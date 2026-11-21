@@ -1350,14 +1350,15 @@ def stage_part_time() -> None:
 
     # rule 4: reopen only after three passing runs in a row
     set_free(FREE_OK_GB)
-    reopened = wait_for(is_open, 120, 3)
+    # node_check reopens first and writes its log line last (after the report, manifest and docker sweep): wait for both
+    reopened = wait_for(lambda: is_open() and any("reopen" in d for _, d in pt_log()), 120, 3)
     log = pt_log()
     last = max((i for i, (_, d) in enumerate(log) if "reopen" in d), default=-1)
     streak = 0
     while last - streak >= 0 and log[last - streak][0] >= CLOSE_GB * MB_PER_GB:
         streak += 1
     check("pt1 reopens at the third passing check in a row, not before", bool(reopened) and last >= 0 and streak == PASSES_TO_REOPEN,
-          f"passing runs ending at the reopen line: {streak}; {log[max(last - 3, 0):last + 1]}")
+          f"open with a reopen line: {bool(reopened)}; passing runs ending at the reopen line: {streak}; {log[max(last - 3, 0):last + 1]}")
 
     # rule 2, repeated: a job pushed twice from the same node is barred from it
     fill = filler("pt-fill4", 4)
