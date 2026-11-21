@@ -13,6 +13,7 @@ import portal_relay
 import pytest
 
 KEY = "k" * 32
+SLOW_SENDER_ENDS_BY_S = 1.5  # past the 0.5 s head timeout, before the 2 s the slow sender would take
 FORGED = (b"X-Gpujobs-User: root", b"x-gpujobs-user: root", b"X_Gpujobs_User: root", b"X-Frontdoor-Key: guessed",
           b"x_frontdoor_key: guessed", b"Connection: keep-alive", b"Keep-Alive: timeout=5", b"Upgrade: websocket")
 
@@ -126,7 +127,7 @@ def test_a_slow_head_is_cut_off_at_one_deadline_not_per_read(monkeypatch):
             time.sleep(0.1)
     except OSError:
         pass
-    assert client.recv(4096).startswith(b"HTTP/1.1 408") and time.monotonic() - started < 1.5
+    assert client.recv(4096).startswith(b"HTTP/1.1 408") and time.monotonic() - started < SLOW_SENDER_ENDS_BY_S
 
 
 def test_no_account_can_take_every_connection():
@@ -156,8 +157,9 @@ def test_serving_survives_a_failed_accept_and_closes_what_it_has_no_slot_for(mon
             raise event
         return event
 
-    served.sendall(b"GET / HTTP/1.1\r\n\r\n")  # no host: answered 421 by the one slot's thread
     with pytest.raises(_Stop):
         portal_relay.serve(SimpleNamespace(accept=accept), KEY, slots)
     assert turned_away.recv(4096) == b""  # closed at once: the only slot was taken
+    # sent only now, so the slot's thread is still waiting for its head while the second connection arrives
+    served.sendall(b"GET / HTTP/1.1\r\n\r\n")  # no host: answered 421 by the one slot's thread
     assert served.recv(4096).startswith(b"HTTP/1.1 421")
