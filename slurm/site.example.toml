@@ -38,6 +38,9 @@ dgx_gate = false
 # Confine each job to the GPUs it holds (cgroup.conf ConstrainDevices). Turn off only where the host cannot load slurm's
 # BPF device filter (a container): slurm 26.05 fails every job launch there, 23.11 only logged it. Default: true
 constrain_devices = true
+# The swap a job may use, in percent of its --mem (cgroup.conf ConstrainSwapSpace and AllowedSwapSpace); 0 makes --mem a
+# hard cap. Absent: slurm's default, swap not limited, so a job at its cap goes on in swap.
+# job_swap_percent = 0
 # Part-time machines only. True when they mount this state_dir (one shared filesystem): then no job state is copied back
 # from them. Default: false (the agent copies each machine's state_dir here every minute, over ssh, read-only)
 # shared_state = false

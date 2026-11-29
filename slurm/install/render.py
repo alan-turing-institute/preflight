@@ -235,6 +235,8 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         "accounting_tres": "gres/gpu,gres/shard" if site.sharing else "gres/gpu",
         "admin_group": site.admin_group,
         "constrain_devices": "yes" if site.constrain_devices else "no",
+        "swap_space": "" if site.job_swap_percent is None else
+        f"ConstrainSwapSpace=yes\nAllowedSwapSpace={site.job_swap_percent:g}\n",
         "requeue_delay_s": site.requeue_delay_s,
         "service_partition": _service_partition(site, names),
         "def_mem_mb": min(DEF_MEM_MB, *(n.real_memory_mb - (n.mem_spec_limit_mb or 0) for n in site.nodes)),

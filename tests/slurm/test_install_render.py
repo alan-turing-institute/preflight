@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 import gpu_jobs
 import site_config
 
@@ -155,6 +157,11 @@ def test_eight_gpu_site_and_extra_slot():
     site = site_config.parse(raw)
     files = render.render(site, "slurm", {"slurm_conf": "Prolog=/x"})
     assert "\nConstrainDevices=no\n" in files["/etc/slurm/cgroup.conf"].content  # the golden default is yes
+    assert "Swap" not in files["/etc/slurm/cgroup.conf"].content  # no job_swap_percent: slurm's default, swap unlimited
+    capped = render.render(site_config.parse({**raw, "job_swap_percent": 0}), "slurm", {"slurm_conf": "Prolog=/x"})
+    assert capped["/etc/slurm/cgroup.conf"].content.endswith("ConstrainSwapSpace=yes\nAllowedSwapSpace=0\n")
+    with pytest.raises(site_config.SiteError, match="job_swap_percent"):
+        site_config.parse({**raw, "job_swap_percent": -1})
     gres = files["/etc/slurm/gres.conf"].content.splitlines()
     assert [ln for ln in gres if not ln.startswith("#")] == [
         f"NodeName=n1 Name=gpu Type=h100 File=/dev/nvidia{i}" for i in range(8)

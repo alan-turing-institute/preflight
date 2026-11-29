@@ -320,6 +320,9 @@ class Site:
     maintenance: Maintenance | None = None  # None: no maintenance banner on the jobs page
     slurm_release: SlurmRelease | None = None  # None: no release watch
     constrain_devices: bool = True  # cgroup.conf ConstrainDevices: a job sees only the GPUs it holds
+    # cgroup.conf ConstrainSwapSpace + AllowedSwapSpace: the swap a job may use, in percent of its --mem; 0 makes --mem a
+    # hard cap (no swap). None: slurm's default, swap not limited, so a job at its cap goes on in swap
+    job_swap_percent: float | None = None
     shared_state: bool = False  # the part-time nodes see this state_dir (a shared filesystem): nothing is copied back
     node_python: str = "/usr/bin/python3"  # the interpreter a part-time job's wrapper runs with, there
     remotes: dict[str, Remote] = field(default_factory=dict)  # `[remote.NAME]` tables
@@ -695,6 +698,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "hostguard": False,
             "dgx_gate": False,
             "constrain_devices": True,
+            "job_swap_percent": None,
             "metrics": {},
             "portal": {},
             "notify_command": [],
@@ -734,6 +738,9 @@ def parse(raw: dict[str, Any]) -> Site:
     fraction = top["sharing_memory_fraction"]
     if fraction is not None and (isinstance(fraction, bool) or not isinstance(fraction, int | float) or not 0 < fraction <= 1):
         raise SiteError(f"site file: sharing_memory_fraction = {fraction!r}; expected a number above 0 and at most 1")
+    swap = top["job_swap_percent"]
+    if swap is not None and (isinstance(swap, bool) or not isinstance(swap, int | float) or swap < 0):
+        raise SiteError(f"site file: job_swap_percent = {swap!r}; expected a number of percent, 0 or more (0: no swap)")
     nodes = tuple(_parse_node(n, i) for i, n in enumerate(top["nodes"]))
     if nodes and not any(not n.part_time for n in nodes):
         raise SiteError("site file: every node is part_time; slurmctld runs on a full node, so list at least one")
@@ -776,6 +783,7 @@ def parse(raw: dict[str, Any]) -> Site:
         maintenance=_parse_maintenance(top["maintenance"]) if top["maintenance"] is not None else None,
         slurm_release=_parse_slurm_release(top["slurm_release"]) if top["slurm_release"] is not None else None,
         constrain_devices=top["constrain_devices"],
+        job_swap_percent=None if swap is None else float(swap),
         shared_state=top["shared_state"],
         node_python=top["node_python"],
         remotes=_parse_remotes(top["remote"]),
