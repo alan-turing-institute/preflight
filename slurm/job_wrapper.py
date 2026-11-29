@@ -435,7 +435,11 @@ def run_and_measure(
     if docker and received:  # a command that ended at once on SIGTERM left the loop before the pass-on above
         pass_term(job_id, leg_started, told=frozenset(told))
     final = read_int(cgroup / "memory.peak") if cgroup else None
-    total_peak = max(peak_total, final or 0)
+    # memory.peak counts RAM only: with no swap limit on the job (slurm's ConstrainSwapSpace unset) a job at its cap goes
+    # on in swap, so its need is RAM plus swap. Both peaks, summed: an upper bound, the safe side for sizing (2026-11-29:
+    # two jobs at their 10 and 8 GiB caps held 12.0 and 11.4 GiB more in swap, and the advice named the cap).
+    swap = (read_int(cgroup / "memory.swap.peak") or 0) if cgroup else 0
+    total_peak = max(peak_total, final or 0) + swap
     return {
         "exit": status,
         "pid": child.pid,
@@ -444,8 +448,9 @@ def run_and_measure(
         "peak_gpu_mib": peak_gpu,
         # the most the job held that the host could not take back (D35's sizing figure); the kernel's peak, page
         # cache included, is kept beside it and stands in only when the held figure was never read
-        "peak_mem_bytes": peak_mem if held_seen else total_peak,
+        "peak_mem_bytes": peak_mem + swap if held_seen else total_peak,
         "peak_mem_total_bytes": total_peak,
+        "peak_swap_bytes": swap,
         "peak_container_bytes": peak_ctr,
         "docker": docker,
         **({"stopped": stopped} if stopped else {}),
@@ -494,6 +499,7 @@ class Usage:
     cap_killed: bool = False  # the job's memory cap killed one of its processes during the run
     guard_killed: bool = False  # the host's OOM guard killed it
     containers_bytes: int = 0  # the part of mem_peak_bytes held by the run's docker containers (outside its cgroup)
+    swap_bytes: int = 0  # the part of mem_peak_bytes in swap (`memory.swap.peak`), beyond what its cap let it hold in RAM
     # D51: share of the run's wall time in which some, or all, of its work waited on memory, and how often it reached its
     # cap. A cap reached with little waiting is a file read once through the page cache; much waiting is a run its cap slows.
     mem_wait_some: float | None = None
@@ -529,6 +535,7 @@ def measure_usage(cgroup: Path | None, outcome: dict[str, object], before: Count
         cap_killed=bool(kills and kills > 0),
         guard_killed=guard_killed,
         containers_bytes=int(outcome.get("peak_container_bytes") or 0),
+        swap_bytes=int(outcome.get("peak_swap_bytes") or 0),
         mem_wait_some=waited(before.wait_some_usec, after.wait_some_usec),
         mem_wait_full=waited(before.wait_full_usec, after.wait_full_usec),
         cap_hits=grew(before.cap_hits, after.cap_hits),
@@ -543,7 +550,8 @@ def usage_lines(u: Usage, *, gpu_job: bool, cores_cap: int | None, most_mb: int 
     if u.mem_peak_bytes is None:
         memory = "memory peak unknown"
     else:
-        peak = gpu_jobs.size_text(u.mem_peak_bytes) + (f" (containers {gpu_jobs.size_text(u.containers_bytes)})" if u.containers_bytes else "")
+        parts = [f"{what} {gpu_jobs.size_text(n)}" for what, n in (("containers", u.containers_bytes), ("swap", u.swap_bytes)) if n]
+        peak = gpu_jobs.size_text(u.mem_peak_bytes) + (f" ({', '.join(parts)})" if parts else "")
         memory = (f"memory peak {peak} of {gpu_jobs.size_text(u.mem_asked_bytes)} asked ({round(100 * u.mem_peak_bytes / u.mem_asked_bytes)}%)"
                   if u.mem_asked_bytes else f"memory peak {peak} (asked unknown)")
     if u.mem_wait_some is not None:  # D51; nothing on a kernel without PSI

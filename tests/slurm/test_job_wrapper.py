@@ -246,6 +246,13 @@ def test_sigterm_is_passed_to_the_child_which_saves_then_the_leg_is_recorded(
     leg = job_wrapper.run_and_measure([sys.executable, "-c", "import time; time.sleep(0.5)"], tmp_path / "h.jsonl", None, 0.05, "5",
                                       leg_started=42.0)
     assert (leg["peak_mem_bytes"], leg["peak_mem_total_bytes"]) == (80, 150)
+    # a job at its cap goes on in swap (no swap limit): its need is RAM plus swap, in the figure --mem auto reads
+    cg = tmp_path / "cg"
+    cg.mkdir()
+    (cg / "memory.swap.peak").write_text("40\n")
+    leg = job_wrapper.run_and_measure([sys.executable, "-c", "import time; time.sleep(0.5)"], tmp_path / "w.jsonl", cg, 0.05, "5",
+                                      leg_started=42.0)
+    assert (leg["peak_mem_bytes"], leg["peak_mem_total_bytes"], leg["peak_swap_bytes"]) == (120, 190, 40)
     assert sampled[0][2:] == ("5", 42.0)  # containers are counted only from this run's start
     # docker refusing this user (or hung) at the leg's one probe: said once, and no other docker call this leg
     monkeypatch.setattr(job_wrapper, "job_containers", lambda *_a, **_k: None)
@@ -534,6 +541,9 @@ def test_the_end_of_run_report_measures_from_the_cgroup_and_advises_the_next_req
     contained = job_wrapper.Usage(40 * gib, int(9.4e9), 8, 1.7, containers_bytes=int(3.7e9))
     assert job_wrapper.usage_lines(contained, gpu_job=True, cores_cap=8, most_mb=most_mb)[0].startswith(
         "[job] used: memory peak 9.4 GB (containers 3.7 GB) of 42.9 GB asked")  # the share outside the job's cgroup
+    swapped = dataclasses.replace(contained, swap_bytes=int(2e9))
+    assert job_wrapper.usage_lines(swapped, gpu_job=True, cores_cap=8, most_mb=most_mb)[0].startswith(
+        "[job] used: memory peak 9.4 GB (containers 3.7 GB, swap 2.0 GB) of 42.9 GB asked")
     assert "--mem 7G or more" in lines(peak=6.7e9, asked=2 * gib, guard=True)[1]  # stopped over its ask: its peak + 10% (D44)
     assert lines(peak=None, asked=None, avg=None) == ["[job] used: memory peak unknown; cores in use unknown of 8 held"]
     waited = dataclasses.replace(contained, containers_bytes=0, mem_wait_some=0.25, mem_wait_full=0.1, cap_hits=5)
