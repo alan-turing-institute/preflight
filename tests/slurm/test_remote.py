@@ -55,7 +55,7 @@ class Box:
         if argv[-1].endswith("gpujobs-submit --help"):
             return SimpleNamespace(returncode=0, stdout="usage: submit.py" + ("" if self.old else " [--check CMD]"), stderr="")
         if argv[0] == "rsync":
-            out = ">f.st...... run.py\n"
+            out = "<f.st...... run.py\n"  # a push itemizes sent files as "<f" (rsync(1))
         elif argv[0] == "ssh" and "md5sum" in argv[-1]:
             names = argv[-1].split("md5sum ")[1].replace("'", "").split()
             out = "".join(
@@ -66,11 +66,14 @@ class Box:
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
 
 
-def test_sync_then_submit_in_the_same_place_with_the_same_arguments(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sync_then_submit_in_the_same_place_with_the_same_arguments(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     box = Box(repo)
     monkeypatch.setattr(remote.subprocess, "run", box)
     result = remote.submit(arguments(repo), SimpleNamespace(remotes={"turing": REMOTE}))
     assert result.startswith("[submit] job 7")
+    assert "copied 1 changed item(s)" in capsys.readouterr().out  # the sent file counted, not "copied 0"
     rsync = next(c for c in box.calls if c[0] == "rsync")
     assert f"{repo}/./run.py" in rsync and f"{repo}/./src/lib.py" in rsync  # the import closure, deferred module included
     assert f"{repo}/./data/set/" in rsync and "--checksum" in rsync and rsync[-1] == "box:sync/p/"

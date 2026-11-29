@@ -144,6 +144,17 @@ def project_root(remote: site_config.Remote, project: str) -> str:
     return f"{remote.root.rstrip('/')}/{project}"
 
 
+# rsync --itemize-changes line prefixes (rsync(1), a file format fact): a file sent to the remote ("<f"), received
+# here (">f", a pull), or a directory created ("cd"). A push itemizes its files as "<f" only, so counting ">f" alone
+# printed "copied 0 changed item(s)" while files were sent (found 2026-11-28).
+CHANGED_PREFIXES = ("<f", ">f", "cd")
+
+
+def _changed_items(itemized: str) -> int:
+    """How many files or folders an rsync --itemize-changes listing says were sent, received or created."""
+    return sum(1 for line in itemized.splitlines() if line.startswith(CHANGED_PREFIXES))
+
+
 def sync(
     remote: site_config.Remote, root: str, repo: Path, files: list[str], data: list[str], outside: list[tuple[Path, str]] = ()
 ) -> int:
@@ -154,7 +165,7 @@ def sync(
         ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", " ".join(SSH), *sources, f"{remote.host}:{root}/"],
         "rsync",
     )
-    changed = sum(1 for line in out.splitlines() if line.startswith((">f", "cd")))
+    changed = _changed_items(out)
     if outside:
         _run([*SSH, remote.host, f"mkdir -p {shlex.quote(remote.data_root)}"], f"creating {remote.data_root} on {remote.host}")
         for parent, name in outside:  # a folder already there, byte for byte, costs a read on each side and no transfer
@@ -166,7 +177,7 @@ def sync(
                  f"{remote.host}:{remote.data_root}/"],
                 "rsync of data",
             )
-            changed += sum(1 for line in out.splitlines() if line.startswith((">f", "cd")))
+            changed += _changed_items(out)
     return changed
 
 
