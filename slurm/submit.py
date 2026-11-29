@@ -23,8 +23,9 @@ SERVICE (D20, sites with `[service]`): `--service` runs a background service's C
 (`--mem` required). When cores are short the agent suspends CPU-only jobs for it within seconds (they keep their memory,
 lose nothing and are resumed when it has gone); it never touches a GPU job, never waits for the card, and waits when
 memory is short. Which jobs it may suspend is its owner's consent (D9): `--suspend J[,J]` only those, `--no-suspend`
-none, neither any. With `--dry-run` the first line is `[submit] service room: {json}`: `starts` (`now`,
-`after_suspending` or `waits`), `suspends` ([{job, user, name, what}]) and `why`. Only the site's service group and
+none, neither any. With `--dry-run` it prints one stdout line `[submit] service room: {json}` (find it by that
+prefix; other `[submit]` lines come before it): `starts` (`now`, `after_suspending` or `waits`), `suspends` ([{job,
+user, name, what}]) and `why`. Only the site's service group and
 admins may use it.
 
 MEMORY: `--mem` is optional. Without it (or with `auto`) a job given `--name` asks for the highest peak of that name's
