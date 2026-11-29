@@ -1,0 +1,10 @@
+# Runs gpujobs-self-update.service at boot and every [self_update] every_s seconds.
+[Unit]
+Description=check $branch of $repo for new job tools every $every_s s
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=${every_s}s
+
+[Install]
+WantedBy=timers.target

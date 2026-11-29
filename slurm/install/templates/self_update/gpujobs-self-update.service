@@ -1,0 +1,15 @@
+# Installs the job tools from the site's [self_update] branch when it has moved. Rendered by
+# slurm/install/components/part_time.py on a part-time machine; README "Part-time machines update themselves".
+[Unit]
+Description=install the job tools from $branch of $repo when it has moved
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# root-only, so no local user can change what root runs (self_update.py refuses it otherwise)
+StateDirectory=gpujobs-self-update
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 $install_dir/slurm/self_update.py --site /etc/gpujobs/site.toml
+# a hung fetch must not outlive the next check
+TimeoutStartSec=${every_s}s

@@ -18,6 +18,7 @@ import subprocess
 import sys
 from enum import StrEnum
 from pathlib import Path
+from string import Template
 
 import render
 
@@ -29,6 +30,9 @@ KNOWN_HOSTS = str(Path(render.COPY_KEY).parent / "known_hosts")  # under the sta
 OWNERS_DIR = "owners"  # under the state dir of each part-time machine: node_check.py (root) writes its manifest there
 MUNGE_KEY = "/etc/munge/munge.key"
 SLURMD_DROP_IN = "/etc/systemd/system/slurmd.service.d/10-conf-server.conf"
+#: The self-update units (D56), rendered from templates/self_update/ when the site has `[self_update]`.
+SELF_UPDATE_UNITS = ("gpujobs-self-update.service", "gpujobs-self-update.timer")
+SYSTEM_UNIT_DIR = "/etc/systemd/system"
 #: The controller's slurm.conf (metrics on) names `Prolog=/etc/slurm/prolog.d/*.sh` and the same for Epilog; configless
 #: slurmd does not ship those scripts, and slurm 26.05 fails every job on a node where the glob matches nothing (drains
 #: the node, holds the job). A script that does nothing makes it match.
@@ -237,6 +241,28 @@ def _write_drop_in(controller: str) -> list[list[str]]:
     return [["systemctl", "daemon-reload"]]
 
 
+def _self_update_units(site) -> list[list[str]]:
+    """With `[self_update]`: write and start the timer that installs the tools from its branch (D56). Without it: take
+    away units an earlier install left, so turning it off in the site file turns it off here."""
+    folder = components.ROOT / SYSTEM_UNIT_DIR.lstrip("/")
+    timer = SELF_UPDATE_UNITS[1]
+    if site.self_update is None:
+        if not (folder / timer).exists():
+            return []
+        for unit in SELF_UPDATE_UNITS:
+            (folder / unit).unlink(missing_ok=True)
+        print("[install] self-update: no [self_update] in the site file, its units were removed")
+        return [["systemctl", "disable", "--now", timer], ["systemctl", "daemon-reload"]]
+    cfg = site.self_update
+    values = {"install_dir": site.install_dir, "repo": cfg.repo, "branch": cfg.branch, "every_s": cfg.every_s}
+    folder.mkdir(parents=True, exist_ok=True)
+    for unit in SELF_UPDATE_UNITS:
+        (folder / unit).write_text(Template((render.TEMPLATES / "self_update" / unit).read_text()).substitute(values))
+    print(f"[install] self-update: this machine installs the tools from {cfg.branch} of {cfg.repo} when it moves "
+          f"(checked every {cfg.every_s} s; `journalctl -u gpujobs-self-update` shows each check)")
+    return [["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", timer]]
+
+
 def _write_noop_hooks() -> list[list[str]]:
     for directory in HOOK_DIRS:
         path = components.ROOT / directory.lstrip("/") / HOOK_NAME
@@ -323,6 +349,7 @@ def steps(site, args, manager: str, tools_apply, site_copy_apply) -> list:
         lambda: _write_drop_in(args.controller),
         lambda: _controller_name_resolves(site, args.controller),
         _write_noop_hooks,
+        lambda: _self_update_units(site),
         ["install", "-d", "-m", "0755", "/var/log/slurm"],  # the controller's slurm.conf logs slurmd there; Fedora's rpm makes no such directory
         lambda: _firewall(args.controller),
         _enable_services,

@@ -1056,6 +1056,18 @@ machine may have changed during the wait). If one no longer holds it prints why,
 `ExcNodeList` to include the node once the job waits again (a running job cannot change its own list), only for an event
 written by the job's own user. Three refusals in a row fail the job (exit code 6) rather than loop.
 
+#### Part-time machines update themselves
+
+With `[self_update]` in the site file (`site.example.toml`), `apply --part-time` also installs
+`gpujobs-self-update.timer` there. At boot and every `every_s` seconds (default 1800, Puppet's run interval) it asks the
+repository for the branch's newest commit (`git ls-remote`, a few kilobytes); only when that differs from the commit it
+last installed does it fetch it into a root-only folder (`/var/lib/gpujobs-self-update`) and run that commit's own
+`install.py apply --component tools`. A failed fetch or install leaves the last good tools in place and is tried again
+at the next check. Each check is one `[self-update]` line: `journalctl -u gpujobs-self-update`. What root installs is
+only what is on the branch, so nothing a local user writes can make root run it; the trust is the branch's push rights.
+Changes that restart slurm (a release, the node's layout) still need `apply --part-time` there by hand. Removing the
+table and running `apply --part-time` again removes the timer.
+
 ## 9. Uninstall
 
 There is no uninstall command. Removal is manual and not tested. Stop and disable the services you installed

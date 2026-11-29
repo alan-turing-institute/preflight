@@ -161,6 +161,15 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # status_file = "/var/lib/restart-slot/status.json"
 # request_dir = "/var/lib/restart-slot/requests"
 
+# Part-time machines install the tools themselves from this branch of the repository whenever it moves (a root timer,
+# one small request per check). Only what is on the branch is installed, so give a repository and branch only people
+# trusted with root push to. Absent: run `install.py apply --component tools` on each part-time machine by hand.
+# Changes that restart slurm (a release, a node layout) still go through `apply --part-time` by hand.
+# [self_update]
+# repo = "https://github.com/your-org/preflight"   # https only
+# branch = "main"              # Default: main
+# every_s = 1800               # seconds between checks, and the most one check may take. Default: 1800 (Puppet's own)
+
 # Optional. slurmd runs slurm/node_check.py on every node each interval (as root): it closes a node that is low on
 # memory (or on battery) and reopens it, and requeues a resume job when memory is lower still. Per-node thresholds are
 # in [[nodes]]; settings are rendered to /etc/gpujobs/node_check.json. Leave the table out for no health check.

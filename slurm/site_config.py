@@ -172,6 +172,17 @@ class Node:
 
 
 @dataclass(frozen=True)
+class SelfUpdate:
+    """`[self_update]`: each part-time machine installs the tools itself from `branch` of the public `repo`, checked
+    every `every_s` seconds, so a pushed change reaches it with no one typing sudo there. Only what is on that branch
+    is installed: nothing a local user writes can make root run it (the trust is the branch's own push rights)."""
+
+    repo: str
+    branch: str = "main"
+    every_s: int = 1800  # Puppet's default run interval: one small request per check, an install only on a new commit
+
+
+@dataclass(frozen=True)
 class Maintenance:
     """`[maintenance]`: a restart slot run outside these tools (the site's own) writes `status_file`, a JSON status of
     the updates waiting for a restart, which the jobs page shows its admins; its buttons leave requests in
@@ -318,6 +329,7 @@ class Site:
     slurm_steps: tuple[tuple[str, str], ...] = ()  # ([slurm] steps) the releases `upgrade-slurm` passes through, in order
     health_check: HealthCheck | None = None  # None: no health-check lines and no node_check.json
     maintenance: Maintenance | None = None  # None: no maintenance banner on the jobs page
+    self_update: SelfUpdate | None = None  # None: part-time machines are updated by hand (install.py apply there)
     slurm_release: SlurmRelease | None = None  # None: no release watch
     constrain_devices: bool = True  # cgroup.conf ConstrainDevices: a job sees only the GPUs it holds
     # cgroup.conf ConstrainSwapSpace + AllowedSwapSpace: the swap a job may use, in percent of its --mem; 0 makes --mem a
@@ -488,6 +500,17 @@ def _check_part_time(node: Node, where: str) -> None:
 
 #: The shortest `[health_check] interval_s`: slurm's HealthCheckTimeout must stay below it.
 MIN_HEALTH_CHECK_S = 10
+
+
+def _parse_self_update(raw: Any) -> SelfUpdate:
+    t = _table(raw, "self_update", {"repo"}, {"branch": SelfUpdate.branch, "every_s": SelfUpdate.every_s})
+    if not (isinstance(t["repo"], str) and t["repo"].startswith("https://")):
+        raise SiteError(f"site file: self_update.repo = {t['repo']!r}; expected an https:// address of the repository")
+    if not (isinstance(t["branch"], str) and t["branch"] and not t["branch"].startswith("-")):
+        raise SiteError(f"site file: self_update.branch = {t['branch']!r}; expected a branch name")
+    if type(t["every_s"]) is not int or t["every_s"] < 1:
+        raise SiteError(f"site file: self_update.every_s = {t['every_s']!r}; expected whole seconds, 1 or more")
+    return SelfUpdate(t["repo"], t["branch"], t["every_s"])
 
 
 def _parse_maintenance(raw: Any) -> Maintenance:
@@ -687,6 +710,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "slurm": None,
             "health_check": None,
             "maintenance": None,
+            "self_update": None,
             "slurm_release": None,
             "shared_state": False,
             "node_python": "/usr/bin/python3",
@@ -781,6 +805,7 @@ def parse(raw: dict[str, Any]) -> Site:
         slurm_steps=slurm[1],
         health_check=_parse_health_check(top["health_check"]) if top["health_check"] is not None else None,
         maintenance=_parse_maintenance(top["maintenance"]) if top["maintenance"] is not None else None,
+        self_update=_parse_self_update(top["self_update"]) if top["self_update"] is not None else None,
         slurm_release=_parse_slurm_release(top["slurm_release"]) if top["slurm_release"] is not None else None,
         constrain_devices=top["constrain_devices"],
         job_swap_percent=None if swap is None else float(swap),
