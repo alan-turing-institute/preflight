@@ -268,6 +268,35 @@ def test_the_session_notice_names_held_and_recent_applied_only() -> None:
     assert session_notice.project_for(Path("/x/ab"), projects) is None
 
 
+def test_a_project_skipped_for_two_weeks_is_told_in_its_sessions() -> None:
+    """2026-11: a project with a job always queued was skipped every week and its sessions heard nothing."""
+    log = [
+        "2026-10-25T05:00:00+00:00 p applied (3 packages) tests pass commit abc",
+        "2026-10-25T05:00:00+00:00 q held (1 packages) the tests failed",
+        "2026-10-26T09:00:00+00:00 dry-run p would_apply (2 packages) tests pass",
+        "2026-11-01T05:00:00+00:00 p skipped (0 packages) a job of this project is queued or running: p:x",
+        "2026-11-01T05:00:00+00:00 q applied (1 packages) tests pass commit def",
+        "2026-11-08T05:00:00+00:00 p deferred (2 packages) the check had not finished",
+        "2026-11-15T05:00:00+00:00 p skipped (0 packages) a job of this project is queued or running: p:y",
+    ]
+    since = session_notice.behind_since("p", log)
+    assert since == dt.datetime(2026, 11, 1, 5, tzinfo=dt.UTC)  # dry runs and other projects do not count
+    assert session_notice.behind_since("q", log) is None  # held, then applied: the streak ended
+    record = {
+        "name": "p",
+        "status": "skipped",
+        "date": "2026-11-15T05:00:00+00:00",
+        "reason": "a job of this project is queued or running: p:y",
+        "changed": [],
+        "commit": "",
+    }
+    two_weeks = dt.timedelta(days=14)
+    stuck = session_notice.notice(record, dt.datetime(2026, 11, 16, tzinfo=dt.UTC), since, two_weeks)
+    assert stuck and "since 2026-11-01" in stuck and "run --project p" in stuck and "queued or running: p:y" in stuck
+    assert session_notice.notice(record, dt.datetime(2026, 11, 14, tzinfo=dt.UTC), since, two_weeks) is None
+    assert session_notice.notice(record, dt.datetime(2026, 11, 16, tzinfo=dt.UTC), since, None) is None
+
+
 def test_apply_commits_the_lock_alone_unless_it_is_ignored_and_refuses_a_moved_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

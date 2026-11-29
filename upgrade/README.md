@@ -5,7 +5,7 @@ Dependency upgrades for the uv projects on this machine.
 | File | What it does |
 |---|---|
 | `weekly.py` | `run [--project NAME] [--dry-run] [--deadline-hours H] [--check-level L] [--poll-seconds S]`: the weekly upgrade of every project in `projects.toml` |
-| `session_notice.py` | one line at session start when the project under the working directory has an upgrade held or just applied |
+| `session_notice.py` | one line at session start when the project under the working directory has an upgrade held or just applied, or has gone `--stuck-days` (14) without one |
 | `torch_upgrade.py` | by hand: `build` a side venv with a new PyTorch stack, `check` it on the GPU (one project, one PyTorch move) |
 | `upgrade_common.py` | what the two share: `run`, `freeze`, hostguard, one slurm job for a check (submit, queue, cancel), probe comparison |
 | `projects.example.toml` | the registry format; copy it to `projects.toml` (local to the machine, not tracked) and list your projects; its optional `[discover]` table sets where unlisted projects are found (`roots`) and their tests' cap (`test_cap_s`) |
@@ -39,8 +39,11 @@ locked version, because tests do not measure numbers or speed.
 
 State: `~/.local/state/upgrades/<name>.json` and `weekly.log`; a dry run writes `dry-run/<name>.json`. The status is
 `applied`, `held`, `deferred`, `skipped`, `up_to_date` or `error`. A `skipped` or `deferred` week leaves a standing
-hold or a recent apply in the file (`session_notice.py` keeps announcing it); a `deferred` one is not announced itself,
-since the next run simply tries again.
+hold or a recent apply in the file (`session_notice.py` keeps announcing it); a single `skipped` (job running) or
+`deferred` week is not announced, since the next run simply tries again, but once the project's results have left it
+un-upgraded for longer than `--stuck-days` (default 14, two weekly runs), its sessions are told, with the
+`weekly.py run --project` command (a project with a job always queued was skipped every week from 2026-11-01 and
+heard nothing until 2026-11-29). The streak is read from `weekly.log`.
 
 ## Probe contract (`check = "numbers"`)
 
