@@ -100,6 +100,38 @@ def parent_packages(name: str, found: Path) -> list[Path]:
     return [init for init in inits if init.is_file()]
 
 
+def relative_targets(importer: Path, node: ast.ImportFrom) -> list[Path]:
+    """The first-party files a relative import (``from .a import b``, ``from .. import c``) in ``importer`` loads.
+
+    Python resolves it against the importer's own package (its folder; an ``__init__.py`` is the package itself), one
+    folder up per extra dot, so no search root is involved. As for an absolute import, both ``module`` and
+    ``module.name`` are probed (``name`` may be a submodule or merely a class), and the ``__init__.py`` of every package
+    from the base down to each file found is included, since Python runs each of them.
+
+    2026-11-28: relative imports were skipped, so ``autocast/nn/__init__.py`` (shipped since 031796c) went out without
+    the ``.residual`` and ``.spatial_attention`` it imports, and nine Turing jobs died at start-up after the copy and
+    the import check had both passed.
+    """
+    base = importer.parent
+    for _ in range(node.level - 1):
+        base = base.parent
+    stem = base.joinpath(*node.module.split(".")) if node.module else base
+    probes = ([stem] if node.module else []) + [stem / alias.name for alias in node.names]
+    found: list[Path] = []
+    for probe in probes:
+        for candidate in (probe.parent / f"{probe.name}.py", probe / "__init__.py"):
+            if candidate.is_file():
+                found.append(candidate)
+                folder = candidate.parent
+                while folder.is_relative_to(base):
+                    found.extend(init for init in (folder / "__init__.py",) if init.is_file())
+                    if folder == base:
+                        break
+                    folder = folder.parent
+    found.extend(init for init in (base / "__init__.py",) if init.is_file())  # `from . import x` runs the package
+    return found
+
+
 def closure(entry: Path, search: list[Path]) -> tuple[set[Path], set[str]]:
     """Every first-party file reachable from ``entry`` by any import.
 
@@ -143,6 +175,9 @@ def closure(entry: Path, search: list[Path]) -> tuple[set[Path], set[str]]:
                 primaries = [node.module]
                 probes = [node.module]
                 probes += [f"{node.module}.{alias.name}" for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level > 0:
+                pending.extend(target.resolve() for target in relative_targets(path, node))
+                continue
             else:
                 continue
             for name in probes:

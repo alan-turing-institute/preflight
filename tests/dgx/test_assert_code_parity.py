@@ -93,6 +93,32 @@ def test_closure_includes_the_init_of_every_package_above_an_imported_module(tmp
     }  # and the parent's own imports are followed (helper.py)
 
 
+def test_closure_follows_relative_imports_from_the_importers_own_package(tmp_path: Path) -> None:
+    """2026-11-28: `autocast/nn/__init__.py` was shipped without the `.residual` it imports, so nine Turing jobs died
+    at start-up after the copy and the import check had passed.
+
+    MUTATION: dropping the `level > 0` branch from `closure` (every file below except the entry and the two absolute
+    ones goes missing); dropping the package walk in `relative_targets` (`sub/deep/__init__.py` goes missing).
+    """
+    root = tmp_path / "repo"
+    write(root / "src" / "pkg" / "__init__.py", "from .residual import Block\nfrom . import sibling\n")
+    write(root / "src" / "pkg" / "residual.py", "class Block: ...\n")
+    write(root / "src" / "pkg" / "sibling.py", "")
+    write(root / "src" / "pkg" / "helper.py", "")
+    write(root / "src" / "pkg" / "unused.py", "")  # imported by nobody: must stay out
+    write(root / "src" / "pkg" / "sub" / "__init__.py", "")
+    write(root / "src" / "pkg" / "sub" / "mod.py", "from ..helper import thing\nfrom .deep.leaf import value\n")
+    write(root / "src" / "pkg" / "sub" / "deep" / "__init__.py", "")
+    write(root / "src" / "pkg" / "sub" / "deep" / "leaf.py", "")
+    write(root / "scripts" / "entry.py", "import pkg.sub.mod\n")
+    found, unresolved = closure(root / "scripts" / "entry.py", [root / "src", root / "scripts"])
+    assert {p.relative_to(root).as_posix() for p in found} == {
+        "scripts/entry.py", "src/pkg/__init__.py", "src/pkg/residual.py", "src/pkg/sibling.py", "src/pkg/helper.py",
+        "src/pkg/sub/__init__.py", "src/pkg/sub/mod.py", "src/pkg/sub/deep/__init__.py", "src/pkg/sub/deep/leaf.py",
+    }
+    assert unresolved == set()  # a class (Block, thing, value) is never a missing module
+
+
 def test_stdlib_imports_are_not_first_party(study: Path) -> None:
     """MUTATION: resolving unknown modules to a path anyway.
 
