@@ -183,9 +183,12 @@ search_paths="$REMOTE_ROOT/src:$REMOTE_ROOT/$entry_dir"
 for ((i = 0; i < ${#searches[@]}; i += 2)); do
     search_paths="$search_paths:$REMOTE_ROOT/${searches[i + 1]}"
 done
+# The pipe stays on THIS side of on_box: `set -o pipefail` above does not
+# cross into the shell on_box spawns, so a pipe inside the command string
+# would hand this leg tail's exit status instead of python's.
 if ! on_box \
         "cd '$REMOTE_ROOT' && PYTHONPATH='$search_paths' \
-         .venv/bin/python -c 'import $entry_mod' 2>&1 | tail -20"; then
+         .venv/bin/python -c 'import $entry_mod' 2>&1" | tail -20; then
     echo "[dgx] REFUSED by leg 2: the entrypoint does not import on $HOST." >&2
     exit 3
 fi
