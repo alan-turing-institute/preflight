@@ -57,6 +57,15 @@ import, the host memory guard), its GPU leg deferred to launch, where the job wr
 manifest it writes is copied per job, so two queued jobs with one entry script cannot overwrite each
 other's. Then `audit.py`, and the job's sidecar record.
 
+TURING FIRST (site field `idle_alternative`, `turing_first.py`): a local GPU submission (`--gpu` or `--gpus`, no `--site`)
+that cannot start now on this box, by the room figures printed as `[submit] room:`, is REFUSED while the site's idle
+alternative (a `[remote.NAME]`) is idle: its node idle and its card free, read with the code `status.py --site NAME`
+uses, within that remote's `status_timeout_s`. The refusal prints the user's own arguments with `--site NAME` put first,
+and what to add for a remote job (`--repo` and `--entry`, `--data`, `--remote-python`). `--local-reason 'why'` keeps the
+job here (data that exists only on this box, a job that must run here): the reason is printed and kept in the job's
+record. A remote that does not answer, or whose output is not understood, allows the job (fail open) and says so. Every
+decision, a `--dry-run` too, prints one `[submit] turing-first: ...` line. Nothing is moved by itself.
+
 Every job gets `--requeue` (a `steady` job is protected by its partition's `PreemptMode=OFF`, not by
 `--no-requeue`, which would also stop recovery after a node failure) and `--open-mode=append` (a
 requeued job keeps its first leg's log). The job name is `P:class:NAME`.
@@ -90,6 +99,7 @@ import jobs_view
 import portability
 import remote
 import site_config
+import turing_first
 import wait
 from gpu_jobs import (  # shared with the job wrapper's advice (D37)
     AUTO_MARGIN,
@@ -286,14 +296,33 @@ def settle_check(arguments: argparse.Namespace, site: site_config.Site, *, dry_r
     return outcome
 
 
-def print_room(need: jobs_view.Need, site: site_config.Site, queue: list[gpu_jobs.QueuedJob] | None) -> None:
-    """D48: what the job needs against what each node it may use has free now, and which running jobs hold the rest
-    (`jobs_view.room`). Information only; nothing when slurm does not answer."""
+def room_for(need: jobs_view.Need, site: site_config.Site,
+             queue: list[gpu_jobs.QueuedJob] | None) -> list[jobs_view.NodeRoom] | None:
+    """D48: what `need` has free on each node it may use now (`jobs_view.room`); None when slurm does not answer."""
     rooms = None if queue is None else jobs_view.rooms_now({job.job_id: job for job in queue}, site)
+    return None if rooms is None else rooms(need)
+
+
+def print_room(need: jobs_view.Need, rooms: list[jobs_view.NodeRoom] | None) -> None:
+    """D48: what the job needs against what each node it may use has free now, and which running jobs hold the rest.
+    Information only; nothing when slurm does not answer."""
     if rooms is None:
         return
-    for line in jobs_view.room_text(rooms(need), need, queued=False):
+    for line in jobs_view.room_text(rooms, need, queued=False):
         print(gpu_jobs.printable(f"[submit] room: {line}"))  # names and projects are what their submitters typed
+
+
+def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: site_config.Site,
+                        rooms: list[jobs_view.NodeRoom] | None) -> turing_first.Decision:
+    """The module docstring's TURING FIRST: print the decision line (a dry run too), `Refused` when it is a refusal."""
+    decision = turing_first.decide(
+        alternative=site.idle_alternative, gpus=arguments.gpus, via_site=bool(arguments.site),
+        local=turing_first.local_verdict(rooms), reason=arguments.local_reason or "",
+        read_remote=lambda: turing_first.read(site, site.idle_alternative))
+    print(gpu_jobs.printable(decision.line(site.idle_alternative)))  # the reason is what its submitter typed
+    if decision.verdict is turing_first.Verdict.REFUSED:
+        raise Refused(turing_first.remedy(argv, site.idle_alternative, arguments))
+    return decision
 
 
 def warn_device(arguments: argparse.Namespace, queue: list[gpu_jobs.QueuedJob] | None) -> None:
@@ -693,6 +722,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--size", nargs=2, default=None, metavar=("COUNT", "UNIT"),
                    help="the job's size in a unit of the project's choosing (e.g. 30 detectors): memory is then sized from "
                         "earlier runs of this project that declared the same unit (D48, site field memory_from_size)")
+    p.add_argument("--local-reason", default=None, metavar="TEXT",
+                   help="why this GPU job must be queued here although the site's idle alternative is idle (data that "
+                        "exists only on this box, a job that must run here); printed and kept in the job's record")
     checks.add_arguments(p)
     p.add_argument("--dry-run", action="store_true", help="print the sbatch script and submit nothing")
     p.add_argument("command", nargs=argparse.REMAINDER)
@@ -722,6 +754,10 @@ def submit(argv: list[str]) -> str:
     if (arguments.data or arguments.data_base or arguments.data_env or arguments.remote_python) and not arguments.site:
         msg = "--data, --data-base, --data-env and --remote-python go with --site (they say what to sync to that site and how to check it)"
         raise Refused(msg)
+    if arguments.local_reason is not None and (arguments.site or not arguments.local_reason.strip()):
+        msg = ("--local-reason goes with a local submission (not --site) and needs the reason as its text: why this job "
+               "must be queued on this box")
+        raise Refused(msg)
     fetching = (arguments.fetch_to or arguments.fetch_filters or arguments.fetch_then or arguments.fetch_max_size
                 or arguments.fetch_on or arguments.fetch_existing
                 or arguments.fetch_keep_free is not None or arguments.fetch_wait is not None)
@@ -729,6 +765,7 @@ def submit(argv: list[str]) -> str:
         msg = "--fetch-back goes with --site, and the other --fetch-* options go with --fetch-back"
         raise Refused(msg)
     if arguments.site:
+        print(turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "--site given").line(arguments.site))
         arguments.name = arguments.name or Path(arguments.command[0]).name
         local = gpu_jobs.load_site()
         try:  # the check runs on that site, after the sync and before the job is queued there (D47)
@@ -816,8 +853,11 @@ def submit(argv: list[str]) -> str:
     )
     card_gpus = 0 if packing.shards else arguments.gpus  # a shard job holds shards of a card, no whole GPU
     queue = gpu_jobs.read_queue()  # once: the room, device and chain lines all describe the same moment
-    print_room(jobs_view.Need(gpu_jobs.mem_mb_or_none(mem), arguments.cpus, card_gpus, packing.shards, bool(bound),
-                              partition, frozenset(placed.excluded) if included else frozenset()), site, queue)
+    need = jobs_view.Need(gpu_jobs.mem_mb_or_none(mem), arguments.cpus, card_gpus, packing.shards, bool(bound),
+                          partition, frozenset(placed.excluded) if included else frozenset())
+    rooms = room_for(need, site, queue)
+    print_room(need, rooms)
+    first = settle_turing_first(argv, arguments, site, rooms)
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
     if arguments.dry_run:
@@ -868,6 +908,9 @@ def submit(argv: list[str]) -> str:
         **({"part_time": {v.node: v.reason or "included" for v in placed.verdicts}} if placed else {}),
         **({"cores_from_history": history_cores} if history_cores else {}),
         check=checked.record,
+        **({"turing_first": {"verdict": str(first.verdict), "alternative": site.idle_alternative,
+                             "local_reason": arguments.local_reason}}
+           if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
         **({"size": {"count": size[0], "unit": size[1]}, "size_memory": sized} if size else {}),
     )
     pauses = {

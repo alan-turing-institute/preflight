@@ -47,6 +47,14 @@ def test_each_local_site_file_still_loads(path: Path) -> None:
     assert gpujobs_site.load(path).nodes
 
 
+def test_the_idle_alternative_defaults_to_none_and_names_a_remote_that_takes_jobs(tmp_path: Path) -> None:
+    plain = gpujobs_site.load(write(tmp_path, MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\n"))
+    assert (plain.idle_alternative, plain.remotes["t"].status_timeout_s) == ("", 30.0)
+    named = gpujobs_site.load(write(tmp_path, "idle_alternative = 't'\n" + MINIMAL
+                                    + "[remote.t]\nhost = 'h'\nroot = 'r'\nstatus_timeout_s = 5\n"))
+    assert (named.idle_alternative, named.remotes["t"].status_timeout_s) == ("t", 5.0)
+
+
 def test_fixture_site_file_loads(tmp_path: Path) -> None:
     site = gpujobs_site.load(ROOT / "tests/slurm/fixtures/site.toml")
     assert (site.name, site.cluster_name, site.account) == ("gpu-node-1", "spark", "local") and site.unified_memory and site.hostguard and site.dgx_gate
@@ -206,6 +214,10 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         ("cpus_from_history = 'always'\n" + MINIMAL, "cpus_from_history"),
         ("memory_from_size = 'maybe'\n" + MINIMAL, "memory_from_size"),
         ("require_check = 'maybe'\n" + MINIMAL, "require_check"),
+        ("idle_alternative = 'nowhere'\n" + MINIMAL, "idle_alternative = 'nowhere' names no [remote.NAME] that takes jobs"),
+        ("idle_alternative = 'f'\n" + MINIMAL + "[remote.f]\nhost = 'h'\nroot = 'r'\nsubmit_command = ''\n",
+         "idle_alternative = 'f' names no"),  # a fetch-only remote takes no job
+        ("idle_alternative = 3\n" + MINIMAL, "idle_alternative = 3; expected the name"),
         (MINIMAL + "[tuning]\nhistory_runs = 2.5\n", "tuning.history_runs = 2.5"),  # a count of runs is whole
         (MINIMAL + "[tuning]\nauto_margin = 0\n", "tuning.auto_margin = 0"),
         (MINIMAL + "[tuning]\nauto_margin = true\n", "tuning.auto_margin = True"),
@@ -226,6 +238,7 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nfetch_exclude = '*.ckpt'\n", "expected a list of rsync patterns"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nfetch_keep_free_gb = -1\n", "fetch_keep_free_gb = -1"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nfetch_lost_after_s = 0\n", "fetch_lost_after_s = 0"),
+        (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nstatus_timeout_s = 0\n", "status_timeout_s = 0"),
         (MINIMAL + "[[nodes]]\nname = 'm'\ncpus = 2\nreal_memory_mb = 1000\n[service]\ncores = 1\n", "a site of one node"),
         (MINIMAL + "[service]\ncores = 1\ngroups = 'g'\n", "unknown key(s) in [service]: groups"),
         (MINIMAL + "[slurm]\nversion = '26.05.5'\n", "needs both version and sha256"),

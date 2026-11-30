@@ -256,6 +256,7 @@ class Remote:
     fetch_lost_after_s: int = 3600  # a job id the accounting there has not known for this long is lost
     auth_expired_text: str = ""  # text in ssh's error when the login there has expired (a certificate); "" = never checked
     renew_hint: str = ""  # what to tell the user to run when it has
+    status_timeout_s: float = 30.0  # how long a read of its queue may take (`submit.py` "Turing first"); then it counts as unreachable
 
 
 #: `[remote.NAME]` texts that may be empty (an empty `submit_command` makes the remote fetch-only).
@@ -343,6 +344,7 @@ class Site:
     cpus_from_history: Policy = Policy.RECOMMEND  # cores for a named CPU-only job without --cpus (D35)
     memory_from_size: Policy = Policy.RECOMMEND  # memory for a job given --size, from runs of its project and unit (D48)
     require_check: Policy = Policy.RECOMMEND  # every submission states --check or --no-check REASON (D47)
+    idle_alternative: str = ""  # a `[remote.NAME]` a local GPU job that cannot start now is refused for while it is idle; "" = none
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
 
     @property
@@ -562,7 +564,7 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
             raise SiteError(f"{where}.fetch_retry_s = {retry!r}; expected a list of whole seconds above 0")
         if not _whole(t["fetch_lost_after_s"]) or t["fetch_lost_after_s"] <= 0:
             raise SiteError(f"{where}.fetch_lost_after_s = {t['fetch_lost_after_s']!r}; expected whole seconds above 0")
-        for key, above_zero in (("fetch_keep_free_gb", False), ("fetch_wait_days", True)):
+        for key, above_zero in (("fetch_keep_free_gb", False), ("fetch_wait_days", True), ("status_timeout_s", True)):
             value = t[key]
             if (isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value)
                     or value < 0 or (above_zero and value == 0)):
@@ -570,8 +572,19 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
         remotes[name] = Remote(**{
             **t, "fetch_exclude": tuple(exclude), "fetch_retry_s": tuple(retry),
             "fetch_keep_free_gb": float(t["fetch_keep_free_gb"]), "fetch_wait_days": float(t["fetch_wait_days"]),
+            "status_timeout_s": float(t["status_timeout_s"]),
         })
     return remotes
+
+
+def _idle_alternative(value: Any, remotes: dict[str, Remote]) -> str:
+    """`idle_alternative`: "" (none) or the name of a `[remote.NAME]` that takes jobs (it has a `submit_command`)."""
+    if not isinstance(value, str) or value != value.strip():
+        raise SiteError(f"site file: idle_alternative = {value!r}; expected the name of a [remote.NAME] table, or \"\" for none")
+    if value and (value not in remotes or not remotes[value].submit_command):
+        known = ", ".join(sorted(n for n, r in remotes.items() if r.submit_command)) or "none"
+        raise SiteError(f"site file: idle_alternative = {value!r} names no [remote.NAME] that takes jobs (known: {known})")
+    return value
 
 
 def _whole(value: Any) -> bool:
@@ -719,6 +732,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "cpus_from_history": Policy.RECOMMEND.value,
             "memory_from_size": Policy.RECOMMEND.value,
             "require_check": Policy.RECOMMEND.value,
+            "idle_alternative": "",
             "hostguard": False,
             "dgx_gate": False,
             "constrain_devices": True,
@@ -753,6 +767,7 @@ def parse(raw: dict[str, Any]) -> Site:
     )
     if not isinstance(p["session_days"], int) or isinstance(p["session_days"], bool) or p["session_days"] < 0:
         raise SiteError(f"site file: portal.session_days = {p['session_days']!r}; expected a whole number of days, 0 or more")
+    remotes = _parse_remotes(top["remote"])
     if type(top["shared_state"]) is not bool:
         raise SiteError("site file: shared_state must be true or false")
     if not isinstance(top["node_python"], str) or not top["node_python"].startswith("/"):
@@ -811,12 +826,13 @@ def parse(raw: dict[str, Any]) -> Site:
         job_swap_percent=None if swap is None else float(swap),
         shared_state=top["shared_state"],
         node_python=top["node_python"],
-        remotes=_parse_remotes(top["remote"]),
+        remotes=remotes,
         requeue_delay_s=top["requeue_delay_s"],
         sharing_memory_fraction=None if fraction is None else float(fraction),
         cpus_from_history=_enum(Policy, top["cpus_from_history"], "cpus_from_history"),
         memory_from_size=_enum(Policy, top["memory_from_size"], "memory_from_size"),
         require_check=_enum(Policy, top["require_check"], "require_check"),
+        idle_alternative=_idle_alternative(top["idle_alternative"], remotes),
         tuning=_parse_tuning(top["tuning"]),
     )
 

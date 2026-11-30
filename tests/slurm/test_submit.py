@@ -17,6 +17,7 @@ import remote
 import pytest
 import site_config
 import submit
+import turing_first
 import wait
 
 DIRECTIVE = "#S" + "BATCH"  # spelled in two halves so a text-matching guard does not read a submission here
@@ -27,12 +28,14 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               node_python: str = "/usr/bin/python3", sharing_memory_fraction: float | None = None,
               cpus_from_history: site_config.Policy = site_config.Policy.OFF,
               memory_from_size: site_config.Policy = site_config.Policy.RECOMMEND,
-              require_check: site_config.Policy = site_config.Policy.OFF) -> None:
+              require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "",
+              remotes: dict | None = None) -> None:
     """`load` returns just the fields submit.py reads."""
     site = SimpleNamespace(lease=lease, dgx_gate=dgx_gate, nodes=nodes, cpu_job_cap=cpu_job_cap, service=service,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
-                           memory_from_size=memory_from_size, require_check=require_check)
+                           memory_from_size=memory_from_size, require_check=require_check,
+                           idle_alternative=idle_alternative, remotes=remotes or {})
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -190,7 +193,8 @@ def test_fetch_back_goes_with_a_site_and_its_record_is_printed_before_the_remote
                         lambda arguments, _site, out, pairs: seen.append((out, pairs, arguments.fetch_filters)) or "[fetch] recorded")
     assert submit.submit([*RESUME, "--site", "turing", "--fetch-back", "out", "--fetch-exclude", "*.ckpt", "--", "x"]) == "[submit] job 7\n7"
     assert seen == [("[submit] job 7\n7", [("sync/p/out", "/home/u/p/out")], [("-", "*.ckpt")])]
-    assert capsys.readouterr().out == "[fetch] recorded\n"  # before the output, whose last line is the job id
+    # the turing-first line first, then the record, before the output, whose last line is the job id
+    assert capsys.readouterr().out == "[submit] turing-first: not applicable (--site given)\n[fetch] recorded\n"
 
 
 def test_an_unknown_class_is_refused_by_the_parser() -> None:
@@ -544,8 +548,7 @@ def room(capsys: pytest.CaptureFixture[str], *flags: str) -> dict:
     """The dry run's `service room` line, as a dict."""
     capsys.readouterr()
     dry("--project", "p", "--what", "w", "--class", "restart", "--mem", "12G", "--cpus", "2", "--service", *flags, "--", "x")
-    line = capsys.readouterr().out.splitlines()[0]
-    assert line.startswith("[submit] service room: ")
+    (line,) = [text for text in capsys.readouterr().out.splitlines() if text.startswith("[submit] service room: ")]
     return json.loads(line.removeprefix("[submit] service room: "))
 
 
@@ -793,3 +796,129 @@ def test_the_check_runs_before_queuing_hidden_from_the_gpu_bounded_and_reused(tm
         dry("--project", "p", "--what", "w", "--class", "restart", "--", "true")
     assert "--job-name=p:restart:true" in dry("--project", "p", "--what", "w", "--class", "restart", "--check", "true",
                                                "--", "true")  # a dry run names the check and runs nothing
+
+
+# ---- Turing first: a local GPU job that would wait here is refused while the site's idle alternative is idle ----
+
+#: What `status.py --site turing` printed for an idle box, verbatim (read once, 30 Nov).
+IDLE_STATUS = (
+    "[status] node: idle|none\n[status] no jobs in slurm\n"
+    "[card] FREE: no slurm job, GPU lease or compute process holds it (4 W, 0 compute process(es) holding 0 MB of card "
+    "memory; GPU-Util is not a test of this)\n[audit] no GPU work outside slurm and the lease protocol\n"
+    "[fetch] fetch-back: 13 done, 3 skipped\n"
+)
+BUSY_STATUS = IDLE_STATUS.replace("idle|none", "mixed|none").replace("[card] FREE:", "[card] HELD by slurm job 9 (x):")
+WAITING_STATUS = IDLE_STATUS.replace("GPU-Util is not a test of this)", "GPU-Util is not a test of this); GPU jobs waiting for it: 12")
+#: The command of local job 3331, which waited ~2 h while Turing was idle (the pytest GPU test).
+JOB_3331 = ["--project", "proj-a", "--what", "GPU test", "--class", "restart", "--gpu", "--mem", "4G", "--cpus", "2",
+            "--name", "gpu-test"]
+PYTEST = ["--", "python", "-m", "pytest", "tests/gpu", "-x"]
+
+
+class Box:
+    """Stands in for the other site's `status.py` (`remote.status`): the text it answers, or the error; counts reads."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, answer: str | Exception) -> None:
+        self.reads: list[float | None] = []
+        self.answer = answer
+        monkeypatch.setattr(remote, "status", self.status)
+
+    def status(self, _site: object, name: str, timeout: float | None = None) -> str:
+        assert name == "turing"
+        self.reads.append(timeout)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def local_card(monkeypatch: pytest.MonkeyPatch, *, held: bool | None) -> None:
+    """The room figures for one GPU node: its card held by a running job, free, or (None) slurm does not answer."""
+    if held is None:
+        return
+    row = {"name": "n1", "state": "MIXED", "partitions": "normal,steady", "cpus": 20, "cpus_used": 2, "mem_mb": 100000,
+           "mem_used_mb": 1000, "gpus": 1, "gpus_used": int(held), "shards": 0, "shards_used": 0}
+    holder = gpu_jobs.QueuedJob("11", "steady", "RUNNING", "None", "other:restart:m", mem_mb=1000, cpus=2, node="n1", gpus=1)
+    monkeypatch.setattr(gpu_jobs, "node_capacity", lambda *_a, **_k: [row])
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [holder] if held else [])
+    monkeypatch.setattr(gpu_jobs, "partition_tiers", lambda *_a, **_k: None)
+
+
+def first_site(monkeypatch: pytest.MonkeyPatch, alternative: str = "turing") -> None:
+    fake_site(monkeypatch, lease=None, dgx_gate=False, idle_alternative=alternative,
+              remotes={"turing": SimpleNamespace(status_timeout_s=7.0)})
+
+
+@pytest.mark.parametrize(
+    ("held", "answer", "extra", "cpu_only", "alternative", "said", "reads"),
+    [
+        (True, IDLE_STATUS, [], False, "turing", "refused: it would wait here and turing is idle", 1),
+        (False, IDLE_STATUS, [], False, "turing", "allowed: it starts now here", 0),  # the remote is not even asked
+        (True, BUSY_STATUS, [], False, "turing", "allowed: turing is not idle (node mixed)", 1),
+        (True, WAITING_STATUS, [], False, "turing", "allowed: turing is not idle (GPU jobs wait for its card)", 1),
+        (True, remote.RemoteRefused("ssh failed (exit 255)"), [], False, "turing",
+         "allowed: turing could not be read (ssh failed (exit 255)); failing open", 1),
+        (True, "garbage", [], False, "turing", "allowed: turing could not be read (its status output has no node", 1),
+        (True, IDLE_STATUS, ["--local-reason", "data only on this box"], False, "turing",
+         "allowed: declared reason: data only on this box", 0),
+        (None, IDLE_STATUS, [], False, "turing", "allowed: slurm gave no room figures here", 0),
+        (True, IDLE_STATUS, [], True, "turing", "not applicable (CPU-only job)", 0),
+        (True, IDLE_STATUS, [], False, "", "not applicable (no idle_alternative in the site file)", 0),
+    ],
+    ids=["refused", "starts-now", "remote-busy", "remote-queue", "unreachable", "unreadable", "declared-reason", "no-room-figures",
+         "cpu-only", "no-alternative"],
+)
+def test_turing_first_decides_and_prints_every_case(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+                                                     held: bool | None, answer: str | Exception, extra: list[str],
+                                                     cpu_only: bool, alternative: str, said: str, reads: int) -> None:
+    first_site(monkeypatch, alternative)
+    local_card(monkeypatch, held=held)
+    box = Box(monkeypatch, answer)
+    job = [a for a in JOB_3331 if a != "--gpu"] if cpu_only else JOB_3331
+    if said.startswith("refused"):
+        with pytest.raises(submit.Refused):
+            dry(*job, *extra, *PYTEST)
+    else:
+        assert DIRECTIVE in dry(*job, *extra, *PYTEST)  # the batch script: submitted as today
+    out = capsys.readouterr().out
+    assert f"[submit] turing-first: {said}" in out
+    assert out.count("[submit] turing-first:") == 1  # one line per decision
+    assert len(box.reads) == reads and all(t == 7.0 for t in box.reads)  # read within the remote's own timeout
+
+
+def test_the_refusal_names_the_users_own_command_with_site_and_what_to_add(monkeypatch: pytest.MonkeyPatch) -> None:
+    first_site(monkeypatch)
+    local_card(monkeypatch, held=True)
+    Box(monkeypatch, IDLE_STATUS)
+    with pytest.raises(submit.Refused) as refused:
+        submit.submit(["--dry-run", *JOB_3331, *PYTEST])
+    text = str(refused.value)
+    assert ("gpujobs-submit --site turing --dry-run --project proj-a --what 'GPU test' --class restart --gpu "
+            "--mem 4G --cpus 2 --name gpu-test -- python -m pytest tests/gpu -x") in text
+    assert "--repo DIR and --entry SCRIPT" in text and "--data DIR" in text
+    assert "--remote-python" not in text  # the command starts with a Python
+    assert "--local-reason 'why'" in text and "only on this box" in text  # where it may be wrong
+    assert "environ" not in text.lower() and "export " not in text  # no bypass but the declared reason
+    with pytest.raises(submit.Refused) as refused:  # a command that is no Python also needs --remote-python
+        submit.submit(["--dry-run", *JOB_3331, "--repo", ".", "--entry", "t.py", "--", "bash", "run.sh"])
+    assert "--remote-python PATH" in str(refused.value) and "--repo DIR and --entry" not in str(refused.value)
+
+
+def test_a_declared_local_reason_is_kept_in_the_job_record_and_must_be_given_in_words(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    first_site(monkeypatch)
+    local_card(monkeypatch, held=True)
+    Box(monkeypatch, IDLE_STATUS)
+    with pytest.raises(submit.Refused, match="--local-reason"):
+        dry(*JOB_3331, "--local-reason", "  ", *PYTEST)
+    with pytest.raises(submit.Refused, match="not --site"):
+        dry(*JOB_3331, "--local-reason", "x", "--site", "turing", *PYTEST)
+    record = submit_for_real(monkeypatch, tmp_path, job=[*JOB_3331, "--local-reason", "data only on this box", *PYTEST])
+    assert record["turing_first"] == {"verdict": "declared", "alternative": "turing", "local_reason": "data only on this box"}
+    assert "[submit] turing-first: allowed: declared reason: data only on this box" in capsys.readouterr().out
+
+
+def test_the_other_boxs_status_is_read_as_idle_only_when_node_and_card_both_say_so() -> None:
+    assert turing_first.parse_status(IDLE_STATUS).state is turing_first.RemoteState.IDLE
+    assert turing_first.parse_status(BUSY_STATUS).state is turing_first.RemoteState.BUSY
+    assert turing_first.parse_status(IDLE_STATUS.replace("idle|none", "idle*|Not responding")).state is turing_first.RemoteState.BUSY
+    assert turing_first.parse_status(IDLE_STATUS.replace("[card] FREE", "[card] UNKNOWN")).state is turing_first.RemoteState.UNREADABLE

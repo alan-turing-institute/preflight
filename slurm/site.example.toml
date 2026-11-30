@@ -25,6 +25,11 @@ state_dir = "/var/lib/gpujobs"
 # A submission stating neither --check nor --no-check (README, 'Checks before queuing'): "off" (accept it),
 # "recommend" (accept it with a warning) or "enforce" (refuse it). Default: recommend
 # require_check = "recommend"
+# Turing first (README, 'Sending a job to another site'): the name of a [remote.NAME] below. A GPU job submitted here
+# that cannot start now on this box is refused while that site is idle (its node idle, its card free), with the command to
+# run there instead; `--local-reason 'why'` keeps a job here. A site that does not answer lets the job through.
+# Default: "" (no alternative; every GPU job queues here as before)
+# idle_alternative = "turing"
 # Where the code is installed. Default: /opt/gpujobs
 install_dir = "/opt/gpujobs"
 # Unix group of admins: they may act on anyone's jobs and submit urgent work. Default: gpujobs-admin
@@ -122,6 +127,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # submit_command = "gpujobs-submit"   # optional; these are the defaults
 # status_command = "gpujobs-status"
 # data_root = "/data/shared/datasets"   # optional, absolute: where --data folders from OUTSIDE the repo land there
+# status_timeout_s = 30               # how long a read of its queue may take (idle_alternative; status.py --site); above 0
 # Fetch-back (submit.py --site --fetch-back, fetch_back.py add); every key optional, defaults shown:
 # fetch_exclude = []                  # rsync patterns never fetched from there, e.g. ["snapshot-*.ckpt"]
 # fetch_keep_free_gb = 10             # a fetch waits rather than leave less than this free here

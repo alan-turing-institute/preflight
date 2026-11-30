@@ -46,8 +46,11 @@ def _parity():
     return module
 
 
-def _run(argv: list[str], what: str, stdin: str | None = None) -> str:
-    done = subprocess.run(argv, capture_output=True, text=True, check=False, input=stdin)
+def _run(argv: list[str], what: str, stdin: str | None = None, timeout: float | None = None) -> str:
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, check=False, input=stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RemoteRefused(f"{what} did not answer within {timeout:g} s") from None
     if done.returncode != 0:
         raise RemoteRefused(f"{what} failed (exit {done.returncode}): {(done.stderr or done.stdout).strip()[:800]}")
     return done.stdout
@@ -307,6 +310,8 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
     return _run([*SSH, remote.host, command], f"{remote.submit_command} on {remote.host}").strip()
 
 
-def status(site: site_config.Site, name: str) -> str:
+def status(site: site_config.Site, name: str, timeout: float | None = None) -> str:
+    """That site's own status output; `timeout` (seconds) turns a read that hangs into a `RemoteRefused`."""
     remote = pick(site, name)
-    return _run([*SSH, remote.host, remote.status_command], f"{remote.status_command} on {remote.host}").rstrip()
+    return _run([*SSH, remote.host, remote.status_command], f"{remote.status_command} on {remote.host}",
+                timeout=timeout).rstrip()

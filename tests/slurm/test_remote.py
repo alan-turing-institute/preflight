@@ -242,3 +242,17 @@ def test_fetch_back_folders_must_be_inside_the_repo_and_land_where_asked(repo: P
     with pytest.raises(remote.RemoteRefused, match="fetch_back.py add --site turing"):
         remote.submit(arguments(repo), SimpleNamespace(remotes={"turing": fetch_only}))
     assert box.calls == []
+
+
+def test_a_status_read_that_hangs_is_refused_within_its_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`submit.py`'s Turing-first read must not wait on a dead box: the timeout reaches subprocess and its expiry is a refusal."""
+    seen = []
+
+    def hang(argv: list[str], **kw: object) -> SimpleNamespace:
+        seen.append(kw["timeout"])
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    with pytest.raises(remote.RemoteRefused, match=r"gpujobs-status on box did not answer within 5 s"):
+        remote.status(SimpleNamespace(remotes={"t": REMOTE}), "t", timeout=5)
+    assert seen == [5]

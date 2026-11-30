@@ -42,7 +42,7 @@ What else the same command can do, each set out in section 7:
 | Several copies of one job to share a card (the site must enable `shards`) | measure once with `gpujobs-sharing measure`, then submit as usual; `--max-jobs N` sets the number |
 | A CPU-only job to run on a spare machine as well (a "part-time" machine, if the site lists one) | nothing for a `resume` job the machine can run; `--anywhere` if you vouch for it |
 | A small CPU stand-in for a background service | `--service` |
-| A job on another site's slurm | `--site NAME` (the site file's `[remote.NAME]`); `--fetch-back DIR` brings a folder of it home when it ends |
+| A job on another site's slurm | `--site NAME` (the site file's `[remote.NAME]`); `--fetch-back DIR` brings a folder of it home when it ends. A GPU job that would wait here is refused while the site's `idle_alternative` is idle (`--local-reason 'why'` keeps it here) |
 | Urgent work (administrators only) | use `gpujobs-urgent` instead |
 
 **If you are setting up a machine:** `python3 slurm/install/install.py detect > site.toml`, edit it against the commented
@@ -180,6 +180,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `sharing_memory_fraction` | absent | Only for sites that share a card (`shards`, below). A number above 0 and at most 1: the share of a node's jobs memory that the jobs sharing a card may fill together, counted at their measured peaks. It tightens two gates alike: `sharing.py measure` drops any level whose peak memory in use passes it (of the box's total memory), and `submit.py` caps the copies by it (of the node's jobs memory). Absent: they may fill all of it. |
 | `cpus_from_history` | `recommend` | Cores for a CPU-only job given `--name` and no `--cpus` (section 7). `off`: nothing. `recommend`: `submit` prints the cores the job's 3 newest completed runs (`[tuning] history_runs`) of the same `project:class:name` justify and asks as before. `enforce`: it asks for them. The figure is their highest average cores in use (core time over wall time, from `sacct`) times 1.25 (`[tuning] cores_margin`), rounded up, from 1 to the cores the job may have. |
 | `memory_from_size` | `recommend` | Memory for a job given `--size COUNT UNIT` and no `--mem` (section 7, "Memory from a declared size"). `off`: nothing. `recommend`: `submit` prints the memory the project's earlier runs of that unit justify and asks as before. `enforce`: it asks for the larger of that figure and the name's own measured one, except a figure as large as the whole box, which is printed and never applied. |
+| `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
 | `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) and the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`. Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `nodes` | required | One `[[nodes]]` table per compute node; at least one. |
@@ -748,6 +749,17 @@ synced by the same checksum rule to `data_root/<name>` there, where `<name>` is 
 (so `DIR/gpe/x` lands at `data_root/gpe/x`; without `--data-base`, its own folder name), and a folder already there
 byte for byte is only read, not sent. `--data-env NAME` runs the command as `env NAME=<data_root> command`, so a job
 that reads its datasets from an environment variable finds them.
+**Turing first.** With `idle_alternative = "NAME"` in the site file, a GPU submission here (`--gpu` or `--gpus`, no `--site`)
+that cannot start now on this box is refused while `NAME` is idle: "cannot start now" is what the `[submit] room:` lines
+show (no node of the job's partitions has what it needs free); "idle" is `status.py --site NAME`'s own output, its node
+`idle` and its card `FREE` with no GPU job waiting for it, read within that remote's `status_timeout_s`. The refusal prints
+the job's own arguments with `--site NAME` put first and says what to add (`--repo` and `--entry`, `--data` for the data
+folders the job reads, `--remote-python` when the command is not a Python). Where it may be wrong (data that exists only
+here, a job that must run on this box), `--local-reason 'why'` queues the job here: the reason is printed and kept in the
+job's record (`turing_first`). A remote that does not answer, or whose output is not understood, lets the job through
+(fail open) and the line says so. Every decision, `--dry-run` included, prints one `[submit] turing-first: ...` line:
+refused; allowed (starts now here, room figures unavailable, declared reason, remote not idle, remote unreadable); or
+not applicable (CPU-only job, `--site` given, no `idle_alternative`). Nothing is moved by itself.
 `--service`, `--anywhere`, `--suspend` and `--log` belong to the owning site and are refused. `--after` takes ids on
 the other site. The job is watched with that site's own tools; `status.py --site NAME` prints its queue. This site keeps
 no copy of the job, so the local page does not list it (D24).
