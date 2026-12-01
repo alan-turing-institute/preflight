@@ -18,7 +18,8 @@ Per project: skip when a job named `<project>:...` is queued or running, or when
 in `~/cache/upgrades/<name>/` (the scratch lock stays), a side venv from the new lock, then the check:
 
 * `numbers`: the probe under the old and the new venv in ONE slurm job; applied only when every value is identical,
-  and, when the entry names `tests`, that test command passes in the side venv too (same job, after the probes, no GPU).
+  and, when the entry names `tests`, that test command passes in the side venv too (same job, after the probes, no GPU);
+  with `tests_compare`, no test may be red in the side venv that is green under the project's own venv.
   A one-step probe cannot see a path it never runs: on 2026-12-01 Lightning 2.6.6 kept a model project's numbers
   identical and broke every resume.
 * `tests`: the registry's fast test command in the side venv, through slurm without a GPU; applied when it passes.
@@ -61,7 +62,9 @@ bit-reproducible across a PyTorch move (differences near 1e-7) is held every tim
 `<venv>/bin/python COMMAND --out FILE`, cwd = the project; tests: a shell-free command run with the side venv first on
 PATH, cwd = the project), `gpu`, `services` (user units restarted after an apply when active), `sync` (the uv flags that
 rebuild the venv, e.g. `["--extra", "dev"]`), `mem` and `cpus` (slurm memory and cores for the check; cores default to the cluster's 4),
-`tests` (numbers projects only, optional: a fast test command run like a tests check's, on the CPU, after the probes).
+`tests` (numbers projects only, optional: a fast test command run like a tests check's, on the CPU, after the probes),
+`tests_compare` (with `tests`, optional: run the same command under the project's own venv too and hold only for a test red
+under the new lock alone, so `tests` can be the whole suite despite a standing red baseline; either run not finishing holds).
 
 ## Install (the main session enables it after review)
 

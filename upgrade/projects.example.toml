@@ -3,7 +3,8 @@
 # A project joins when it has a .venv and a uv.lock; worktrees do not. `sync` is the uv flags that rebuild the project's
 # real venv (checked against it every week: a lock that does not describe the venv skips the project). A `tests` command
 # must pass on the CURRENT venv: it is a fast selection (target under 30 s), never the whole suite, and leaves out tests
-# already red or flaky on the old venv.
+# already red or flaky on the old venv. A numbers project may instead set `tests_compare = true` with the whole suite as
+# `tests`: it then runs under both venvs and holds only for a test red under the new lock alone.
 
 # Optional: where projects without an entry are looked for, and how long their own tests may run (seconds).
 # These are the defaults; leave the table out to keep them.

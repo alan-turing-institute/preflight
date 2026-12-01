@@ -94,6 +94,10 @@ class Project:
     # the upgrade applies only when it passes too. A one-step probe cannot see a path it never runs (a
     # resume): Lightning 2.6.6 passed a model project's probe on 1 Dec 2026 and broke every resume.
     tests: str = ""
+    # Run `tests` under the project's own (old) venv as well and refuse only tests that fail under the new
+    # lock alone, so the command can be the whole suite despite a standing red baseline. A hand-picked list
+    # misses what nobody listed: wandb 0.31.2 removed a reader one analysis module used (1 Dec 2026).
+    tests_compare: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,7 @@ def load_registry(path: Path = REGISTRY) -> list[Project]:
         "mem",
         "cpus",
         "tests",
+        "tests_compare",
     }
     projects: list[Project] = []
     for entry in entries:
@@ -154,7 +159,11 @@ def load_registry(path: Path = REGISTRY) -> list[Project]:
             mem=entry.get("mem", "8G"),
             cpus=entry.get("cpus"),
             tests=entry.get("tests", ""),
+            tests_compare=bool(entry.get("tests_compare", False)),
         )
+        if project.tests_compare and not project.tests:
+            msg = f"{path}: project {project.name!r} sets tests_compare without a tests command to compare"
+            raise ValueError(msg)
         if any(p.name == project.name for p in projects):
             msg = f"{path}: duplicate project {project.name!r}"
             raise ValueError(msg)
@@ -521,6 +530,10 @@ def submit_numbers(project: Project, venv: Path, scratch: Path, level: str) -> s
     if project.tests:
         # After the probes whatever they did, so a failed probe still leaves the tests' own record.
         command += "; " + tests_leg(project, venv, out, project.tests, hide_gpu=True)
+        if project.tests_compare:
+            command += "; " + tests_leg(
+                project, project.path / ".venv", old_tests_dir(out), project.tests, hide_gpu=True
+            )
     return common.submit(
         project.name,
         f"weekly upgrade check (numbers): {project.name}",
@@ -604,28 +617,59 @@ def tests_leg(
     return f"export {env}; {runner} -- {command}"
 
 
-def read_tests(project: Project, scratch: Path) -> CheckResult:
-    out = check_dir(scratch)
+def old_tests_dir(out: Path) -> Path:
+    """Where a compared test run under the project's own (old) venv records itself."""
+    return out / "old_tests"
+
+
+# pytest's exit codes when every collected test ran: 0 all passed, 1 some failed (a fact of pytest).
+PYTEST_RAN = (0, 1)
+
+
+def _test_run(out: Path) -> tuple[dict, list[str], list[str]] | None:
+    """A timed test run's record, its output lines and its FAILED / ERROR ids; None if it wrote nothing."""
     result = out / "result.json"
     if not result.exists():
+        return None
+    log = out / "output.log"
+    lines = log.read_text().strip().splitlines() if log.exists() else []
+    failed = [line.split(" - ")[0] for line in lines if line.startswith(("FAILED ", "ERROR "))]
+    return json.loads(result.read_text()), lines, failed
+
+
+def read_tests(project: Project, scratch: Path) -> CheckResult:
+    out = check_dir(scratch)
+    run = _test_run(out)
+    if run is None:
         return CheckResult(
             Check.TESTS, False, 0.0, f"the job wrote no result; see {out / 'job.log'}"
         )
-    data = json.loads(result.read_text())
-    lines = (
-        (out / "output.log").read_text().strip().splitlines()
-        if (out / "output.log").exists()
-        else []
-    )
-    failed = [
-        line.split(" - ")[0] for line in lines if line.startswith(("FAILED ", "ERROR "))
-    ]
+    data, lines, failed = run
+    summary = f"exit {data['returncode']} in {data['seconds']:.1f} s: {lines[-1] if lines else ''}"
+    if not project.tests_compare:
+        return CheckResult(
+            Check.TESTS,
+            data["returncode"] == 0,
+            data["seconds"],
+            summary + (f"; {', '.join(failed[:3])}" if failed else ""),
+        )
+    old = _test_run(old_tests_dir(out))
+    if old is None or old[0]["returncode"] not in PYTEST_RAN:
+        return CheckResult(
+            Check.TESTS,
+            False,
+            data["seconds"],
+            f"the run under the old venv did not finish, so nothing to compare; see {old_tests_dir(out)}",
+        )
+    if data["returncode"] not in PYTEST_RAN:
+        return CheckResult(Check.TESTS, False, data["seconds"], f"the run did not finish ({summary})")
+    newly_red = sorted(set(failed) - set(old[2]))
     return CheckResult(
         Check.TESTS,
-        data["returncode"] == 0,
+        not newly_red,
         data["seconds"],
-        f"exit {data['returncode']} in {data['seconds']:.1f} s: {lines[-1] if lines else ''}"
-        + (f"; {', '.join(failed[:3])}" if failed else ""),
+        f"{summary}; red under the new lock only: {len(newly_red)}"
+        + (f" ({', '.join(newly_red[:3])})" if newly_red else f"; red under both: {len(set(failed))}"),
     )
 
 

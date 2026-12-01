@@ -759,3 +759,44 @@ def test_a_numbers_check_with_tests_runs_them_in_the_side_venv_and_holds_when_th
     assert "tests/r.py::t" in checked.detail
     (out / "result.json").write_text(json.dumps({"returncode": 0, "seconds": 3.0}))
     assert weekly.verdict(weekly.read_numbers(project, tmp_path)) is None
+
+
+def test_a_compared_test_run_holds_only_for_tests_red_under_the_new_lock_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1 Dec 2026: wandb 0.31.2 removed a reader one analysis module used; a hand-picked test list
+    # did not include it, so the whole suite runs under both venvs and only new red counts.
+    submitted: list[str] = []
+    monkeypatch.setattr(
+        upgrade_common, "run", lambda argv, **_: submitted.extend(argv) or "job 7"
+    )
+    project = weekly.Project(
+        "p", tmp_path, Check.NUMBERS, "probe.py", tests="python -m pytest", tests_compare=True
+    )
+    weekly.submit_numbers(project, tmp_path / "venv", tmp_path, "high")
+    out = weekly.check_dir(tmp_path)
+    old_dir = weekly.old_tests_dir(out)
+    assert f"VIRTUAL_ENV={tmp_path / '.venv'}" in submitted[-1] and str(old_dir) in submitted[-1]
+    for tag in ("old", "new"):
+        (out / f"{tag}.json").write_text(json.dumps({"values": [1.0]}))
+
+    def record(where: Path, returncode: int, red: list[str]) -> None:
+        where.mkdir(parents=True, exist_ok=True)
+        (where / "result.json").write_text(json.dumps({"returncode": returncode, "seconds": 9.0}))
+        (where / "output.log").write_text("".join(f"{r} - boom\n" for r in red) + "done\n")
+
+    record(old_dir, 1, ["FAILED tests/a.py::t"])
+    record(out, 1, ["FAILED tests/a.py::t"])
+    assert weekly.verdict(weekly.read_numbers(project, tmp_path)) is None  # the baseline cancels
+    record(out, 1, ["FAILED tests/a.py::t", "ERROR tests/b.py"])
+    held = weekly.read_numbers(project, tmp_path)
+    assert weekly.verdict(held) and "ERROR tests/b.py" in held.detail
+    record(out, 2, [])  # interrupted: nothing to compare
+    assert weekly.verdict(weekly.read_numbers(project, tmp_path))
+    record(out, 0, [])
+    (old_dir / "result.json").unlink()
+    assert "old venv did not finish" in weekly.read_numbers(project, tmp_path).detail
+    registry = tmp_path / "projects.toml"
+    registry.write_text('[[project]]\nname="q"\npath="/q"\ncheck="numbers"\ncommand="p"\ntests_compare=true\n')
+    with pytest.raises(ValueError, match="tests_compare without a tests command"):
+        weekly.load_registry(registry)
