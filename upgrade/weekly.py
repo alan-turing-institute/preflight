@@ -90,6 +90,10 @@ class Project:
     cpus: int | None = (
         None  # slurm cores for the check; unset = the cluster default (4 without a GPU)
     )
+    # A numbers project's test command, run in the side venv after the probe in the same job, on the CPU;
+    # the upgrade applies only when it passes too. A one-step probe cannot see a path it never runs (a
+    # resume): Lightning 2.6.6 passed a model project's probe on 1 Dec 2026 and broke every resume.
+    tests: str = ""
 
 
 @dataclass(frozen=True)
@@ -131,6 +135,7 @@ def load_registry(path: Path = REGISTRY) -> list[Project]:
         "sync",
         "mem",
         "cpus",
+        "tests",
     }
     projects: list[Project] = []
     for entry in entries:
@@ -148,6 +153,7 @@ def load_registry(path: Path = REGISTRY) -> list[Project]:
             sync=tuple(entry.get("sync", ())),
             mem=entry.get("mem", "8G"),
             cpus=entry.get("cpus"),
+            tests=entry.get("tests", ""),
         )
         if any(p.name == project.name for p in projects):
             msg = f"{path}: duplicate project {project.name!r}"
@@ -365,6 +371,8 @@ def verdict(result: CheckResult) -> str | None:
                 "the numbers moved: largest relative difference "
                 f"{result.numbers['largest_relative_difference']:.2e}"
             )
+        if not result.passed:  # identical numbers, but the project's tests failed
+            return f"the tests failed ({result.detail})"
         return None
     return None if result.passed else f"the tests failed ({result.detail})"
 
@@ -504,15 +512,20 @@ def check_dir(scratch: Path) -> Path:
 
 
 def submit_numbers(project: Project, venv: Path, scratch: Path, level: str) -> str:
-    """Submit the probe under the old and the new venv as one slurm job; returns the job id."""
+    """Submit the probe under the old and the new venv as one slurm job, then the project's tests if it
+    names any; returns the job id."""
     out = check_dir(scratch)
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
+    command = common.probe_legs(project.path / ".venv", venv, project.command, out)
+    if project.tests:
+        # After the probes whatever they did, so a failed probe still leaves the tests' own record.
+        command += "; " + tests_leg(project, venv, out, project.tests, hide_gpu=True)
     return common.submit(
         project.name,
         f"weekly upgrade check (numbers): {project.name}",
         "weekly-upgrade-check",
-        common.probe_legs(project.path / ".venv", venv, project.command, out),
+        command,
         project.path,
         out / "job.log",
         gpu=project.gpu,
@@ -545,11 +558,18 @@ def read_numbers(project: Project, scratch: Path) -> CheckResult:
         "seconds_per_step_old": old.get("seconds_per_step"),
         "seconds_per_step_new": new.get("seconds_per_step"),
     }
+    passed = diff == 0
+    detail = "identical values" if diff == 0 else f"values differ by {diff:.2e}"
+    if project.tests:
+        tests = read_tests(project, scratch)
+        numbers["tests_passed"] = tests.passed
+        passed = passed and tests.passed
+        detail += f"; tests: {tests.detail}"
     return CheckResult(
         Check.NUMBERS,
-        diff == 0,
+        passed,
         float(new.get("seconds_per_step") or 0.0),
-        "identical values" if diff == 0 else f"values differ by {diff:.2e}",
+        detail,
         numbers,
     )
 
@@ -559,15 +579,11 @@ def submit_tests(project: Project, venv: Path, scratch: Path, level: str) -> str
     out = check_dir(scratch)
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    env = f"VIRTUAL_ENV={venv} PATH={venv}/bin:$PATH" + (
-        "" if project.gpu else " CUDA_VISIBLE_DEVICES="
-    )
-    runner = f"{sys.executable} {Path(common.__file__)} timed {out} {project.path}"
     return common.submit(
         project.name,
         f"weekly upgrade check (tests): {project.name}",
         "weekly-upgrade-check",
-        f"export {env}; {runner} -- {project.command}",
+        tests_leg(project, venv, out, project.command, hide_gpu=not project.gpu),
         project.path,
         out / "job.log",
         gpu=project.gpu,
@@ -575,6 +591,17 @@ def submit_tests(project: Project, venv: Path, scratch: Path, level: str) -> str
         cpus=project.cpus,
         level=level,
     )
+
+
+def tests_leg(
+    project: Project, venv: Path, out: Path, command: str, *, hide_gpu: bool
+) -> str:
+    """The shell command that runs a test command in the side venv, recorded by the timed runner in OUT."""
+    env = f"VIRTUAL_ENV={venv} PATH={venv}/bin:$PATH" + (
+        " CUDA_VISIBLE_DEVICES=" if hide_gpu else ""
+    )
+    runner = f"{sys.executable} {Path(common.__file__)} timed {out} {project.path}"
+    return f"export {env}; {runner} -- {command}"
 
 
 def read_tests(project: Project, scratch: Path) -> CheckResult:

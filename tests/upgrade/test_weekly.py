@@ -52,14 +52,15 @@ def test_registry_parses_validates_and_the_example_and_the_local_one_load(tmp_pa
     good = tmp_path / "p.toml"
     good.write_text(
         '[[project]]\nname="a"\npath="/x"\ncheck="tests"\ncommand="python -m pytest"\n'
-        'services=["u.service"]\nsync=["--extra","dev"]\n'
+        'services=["u.service"]\nsync=["--extra","dev"]\ntests="python -m pytest tests/r"\n'
     )
     (project,) = weekly.load_registry(good)
-    assert (project.check, project.gpu, project.services, project.sync) == (
+    assert (project.check, project.gpu, project.services, project.sync, project.tests) == (
         Check.TESTS,
         False,
         ("u.service",),
         ("--extra", "dev"),
+        "python -m pytest tests/r",
     )
     for bad in ('check="sometimes"', 'colour="red"'):  # an unknown kind; an unknown key
         good.write_text(
@@ -124,6 +125,9 @@ def test_the_decision_in_the_order_the_policy_applies_it() -> None:
     assert (
         decide(result=result(Check.NUMBERS, compared=0)) is Status.HELD
     )  # nothing compared is not identical
+    assert (
+        decide(result=result(Check.NUMBERS, passed=False)) is Status.HELD
+    )  # identical numbers, but the project's tests failed
     assert decide(stack_moved=Change("torch", "2.10.0", "2.15.0")) is Status.HELD
     assert decide(result=None) is Status.ERROR
 
@@ -727,3 +731,31 @@ def test_the_unit_outlasts_the_deadline_and_its_checks_queue_at_the_check_level(
     assert weekly.submit_tests(project, tmp_path / "venv", tmp_path, args.check_level) == "7"
     level_at = submitted_argv.index("--level")
     assert submitted_argv[level_at + 1] == args.check_level == "high"
+
+
+def test_a_numbers_check_with_tests_runs_them_in_the_side_venv_and_holds_when_they_fail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1 Dec 2026: Lightning 2.6.6 kept a model project's one-step numbers identical and broke
+    # every resume, which only the project's tests run.
+    submitted: list[str] = []
+    monkeypatch.setattr(
+        upgrade_common, "run", lambda argv, **_: submitted.extend(argv) or "job 7"
+    )
+    venv = tmp_path / "venv"
+    project = weekly.Project("p", tmp_path, Check.NUMBERS, "probe.py", tests="python -m pytest r")
+    weekly.submit_numbers(project, venv, tmp_path, "high")
+    job = submitted[-1]
+    probes, _, tests = job.partition(f"; export VIRTUAL_ENV={venv} PATH={venv}/bin:$PATH CUDA_VISIBLE_DEVICES=; ")
+    assert "probe.py" in probes and tests.endswith("-- python -m pytest r"), job
+    out = weekly.check_dir(tmp_path)
+    for tag in ("old", "new"):
+        (out / f"{tag}.json").write_text(json.dumps({"values": [1.0, 2.0]}))
+    (out / "result.json").write_text(json.dumps({"returncode": 1, "seconds": 3.0}))
+    (out / "output.log").write_text("FAILED tests/r.py::t - boom\n1 failed\n")
+    checked = weekly.read_numbers(project, tmp_path)
+    assert checked.numbers["largest_relative_difference"] == 0
+    assert weekly.verdict(checked) == f"the tests failed ({checked.detail})"
+    assert "tests/r.py::t" in checked.detail
+    (out / "result.json").write_text(json.dumps({"returncode": 0, "seconds": 3.0}))
+    assert weekly.verdict(weekly.read_numbers(project, tmp_path)) is None

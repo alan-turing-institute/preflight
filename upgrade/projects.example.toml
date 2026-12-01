@@ -30,3 +30,15 @@ gpu = true  # its check runs as one slurm job on the GPU
 services = ["my-gpu-project.service"]  # user services stopped for the upgrade and started again after
 sync = ["--extra", "dev"]
 mem = "24G"
+
+[[project]]
+name = "my-model"
+path = "/home/you/dev/my-model"
+check = "numbers"
+command = "scripts/upgrade_probe.py"  # one real training step: seconds per step and deterministic values
+gpu = true
+services = []
+sync = ["--extra", "dev"]
+mem = "16G"
+# Also run after the probe, in the side venv on the CPU: the paths a one-step probe never runs (here, resume).
+tests = "python -m pytest -q -p no:cacheprovider tests/resume"
