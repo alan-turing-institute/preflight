@@ -183,9 +183,14 @@ search_paths="$REMOTE_ROOT/src:$REMOTE_ROOT/$entry_dir"
 for ((i = 0; i < ${#searches[@]}; i += 2)); do
     search_paths="$search_paths:$REMOTE_ROOT/${searches[i + 1]}"
 done
-if ! on_box \
+# Trimmed here, after the exit code is read: a `| tail` inside the command gave leg 2 tail's
+# exit code, so a failed import (2 Dec 2026: no .venv on the box) passed as OK.
+import_ok=1
+import_log="$(on_box \
         "cd '$REMOTE_ROOT' && PYTHONPATH='$search_paths' \
-         .venv/bin/python -c 'import $entry_mod' 2>&1 | tail -20"; then
+         .venv/bin/python -c 'import $entry_mod'" 2>&1)" || import_ok=0
+if [[ -n "$import_log" ]]; then tail -20 <<< "$import_log"; fi
+if [[ "$import_ok" == 0 ]]; then
     echo "[dgx] REFUSED by leg 2: the entrypoint does not import on $HOST." >&2
     exit 3
 fi
