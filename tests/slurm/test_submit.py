@@ -923,3 +923,27 @@ def test_the_other_boxs_status_is_read_as_idle_only_when_node_and_card_both_say_
     assert turing_first.parse_status(BUSY_STATUS).state is turing_first.RemoteState.BUSY
     assert turing_first.parse_status(IDLE_STATUS.replace("idle|none", "idle*|Not responding")).state is turing_first.RemoteState.BUSY
     assert turing_first.parse_status(IDLE_STATUS.replace("[card] FREE", "[card] UNKNOWN")).state is turing_first.RemoteState.UNREADABLE
+
+
+def test_a_dry_run_runs_the_check_only_with_run_check_and_a_failing_one_is_refused(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A chain is dry-run whole before any job is queued: with --run-check the dry run runs the check (and keeps its pass
+    for the real submission), a failing one is refused as at the queue, and without it the check is only printed."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.chdir(tmp_path)
+    ran = tmp_path / "ran.txt"
+    job = ["--project", "p", "--what", "w", "--class", "restart", "--", "true"]
+    dry("--check", f"sh -c 'echo x >> {ran}'", *job)
+    assert "would run" in capsys.readouterr().out
+    assert not ran.exists()  # printed, not run
+    dry("--run-check", "--check", f"sh -c 'echo x >> {ran}'", *job)
+    assert ran.read_text() == "x\n"
+    submit.submit(["--run-check", "--dry-run", "--check", f"sh -c 'echo x >> {ran}'", *job])  # the pass is reused
+    assert ran.read_text() == "x\n"
+    with pytest.raises(submit.Refused, match="failed \\(exit 3\\).*nothing was queued"):
+        dry("--run-check", "--check", "sh -c 'exit 3'", *job)
+    with pytest.raises(submit.Refused, match="--run-check goes with --dry-run"):
+        submit.submit(["--run-check", "--check", "true", *job])  # a real submission already runs its check
+    with pytest.raises(submit.Refused, match="--run-check does not go with --site"):
+        dry("--run-check", "--site", "turing", "--check", "true", *job)
+

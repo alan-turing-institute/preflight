@@ -682,6 +682,12 @@ code and data are copied and before the job is queued there (so it sees what the
 `env NAME=<data_root> CMD` under `--data-env`); that site's `submit.py` needs `--check` (commit 6950607 or later,
 7d2c902 for its signal handling), and a site without it is refused before anything is copied.
 
+A dry run (`--dry-run`) only prints the check (`would run ... before queuing`). `--run-check`, valid only with
+`--dry-run` (and in `submit` not with `--site`, whose check runs after the sync), runs it as a real submission does: the same
+limit, folder, hidden GPU and pass cache, so the real submission right after reuses the pass, and a failing check is
+refused the same way. A caller that submits a chain of jobs dry-runs every job with `--run-check` first, so one job's
+failing check is found before any earlier job is queued.
+
 The site field `require_check` (section 4) decides what happens when a submission states neither flag: nothing
 (`off`), a warning (`recommend`), or a refusal naming both flags (`enforce`).
 

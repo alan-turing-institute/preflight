@@ -16,6 +16,9 @@ inputs); this module only runs it, safely:
   direct child also by `PR_SET_PDEATHSIG` if the tool is killed outright;
 - for at most `CHECK_TIMEOUT_S`.
 
+A dry run only prints the check; with `--run-check` it runs it as a real submission does, and leaves its pass in the
+cache, so a chain of jobs can be dry-run whole (every job's check run) before any job is queued.
+
 A sweep submitting many jobs with one check runs it once: the same command, from the same folder, by the same user
 that passed within `CHECK_REUSE_S` counts as passed (the user's own cache, so no other user can plant a pass), and
 identical checks submitted at once wait on one lock and reuse the first one's pass.
@@ -89,6 +92,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                             f"inputs, run here before the job is queued; a failure refuses the job ({HOW_TO})")
     group.add_argument("--no-check", default=None, metavar="REASON",
                        help="why no check is possible for this job; kept in its record and shown on its page")
+    parser.add_argument("--run-check", action="store_true",
+                        help="with --dry-run: also run the job's --check now, as a real submission would (same limits, "
+                             "same pass cache), so a job whose check fails is refused in the dry run, not at the real queue")
 
 
 def refuse_nested() -> None:
@@ -96,6 +102,14 @@ def refuse_nested() -> None:
     if os.environ.get(IN_CHECK):
         msg = (f"{IN_CHECK} is set: this is running inside a pre-queue check, and a check must not queue jobs; make the "
                "check try the steps without submitting them")
+        raise CheckRefused(msg)
+
+
+def refuse_run_check_without_dry_run(run_check: bool, dry_run: bool) -> None:
+    """`--run-check` only means something in a dry run, which otherwise prints the check and runs nothing."""
+    if run_check and not dry_run:
+        msg = ("--run-check goes with --dry-run: a real submission already runs the job's --check before it queues; add "
+               "--dry-run to run the check without queuing, or leave --run-check out")
         raise CheckRefused(msg)
 
 

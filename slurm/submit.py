@@ -66,6 +66,11 @@ job here (data that exists only on this box, a job that must run here): the reas
 record. A remote that does not answer, or whose output is not understood, allows the job (fail open) and says so. Every
 decision, a `--dry-run` too, prints one `[submit] turing-first: ...` line. Nothing is moved by itself.
 
+CHECK IN A DRY RUN: `--dry-run` only prints the job's `--check`. With `--run-check` (valid only with `--dry-run`, and not
+with `--site`) the dry run runs it as a real submission does, in `checks.settle`: the same time limit, folder, hidden GPU
+and pass cache, so the real submission right after reuses the pass. A failing check is refused as it is at the queue, so
+a caller dry-running a chain of jobs first sees every job's check fail before any job is queued.
+
 Every job gets `--requeue` (a `steady` job is protected by its partition's `PreemptMode=OFF`, not by
 `--no-requeue`, which would also stop recovery after a node failure) and `--open-mode=append` (a
 requeued job keeps its first leg's log). The job name is `P:class:NAME`.
@@ -741,6 +746,14 @@ def submit(argv: list[str]) -> str:
     if not arguments.command:
         msg = "no command after --"
         raise Refused(msg)
+    try:
+        checks.refuse_run_check_without_dry_run(arguments.run_check, arguments.dry_run)
+    except checks.CheckRefused as refusal:
+        raise Refused(str(refusal)) from None
+    if arguments.run_check and arguments.site:
+        msg = ("--run-check does not go with --site: that site runs the check after the sync, which a dry run does not "
+               "do; run the dry run on that site's own submit.py, or leave --run-check out")
+        raise Refused(msg)
     if ":" in arguments.project:
         # the job name is project:class:name, and tools read the class back from it (QueuedJob.job_class): a ':' here
         # could make a restart job read as one that resumes, and urgent.py would then requeue it and lose its run
@@ -861,7 +874,7 @@ def submit(argv: list[str]) -> str:
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
     if arguments.dry_run:
-        settle_check(arguments, site, dry_run=True)
+        settle_check(arguments, site, dry_run=not arguments.run_check)  # --run-check: the check runs, its pass is kept
         if arguments.service:
             print(f"[submit] service room: {json.dumps(service_room(site, arguments.cpus, gpu_jobs.mem_mb(mem), consent))}")
         return script

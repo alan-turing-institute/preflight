@@ -196,6 +196,11 @@ def run(argv: list[str]) -> int:
     except checks.CheckRefused as refusal:
         print(f"[urgent] REFUSED: {refusal}", file=sys.stderr)
         return 1
+    try:
+        checks.refuse_run_check_without_dry_run(arguments.run_check, arguments.dry_run)
+    except checks.CheckRefused as refusal:
+        print(f"[urgent] REFUSED: {refusal}", file=sys.stderr)
+        return 1
     arguments.command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
     if not arguments.command:
         print("[urgent] REFUSED: no command after --", file=sys.stderr)
@@ -296,7 +301,7 @@ def run(argv: list[str]) -> int:
     )
     if arguments.dry_run:
         try:
-            submit.settle_check(arguments, site, dry_run=True, said="[urgent]")
+            submit.settle_check(arguments, site, dry_run=not arguments.run_check, said="[urgent]")
         except submit.Refused as refused:
             print(f"[urgent] REFUSED: {refused}", file=sys.stderr)
             return 1
