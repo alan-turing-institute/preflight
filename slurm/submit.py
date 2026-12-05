@@ -57,8 +57,8 @@ import, the host memory guard), its GPU leg deferred to launch, where the job wr
 manifest it writes is copied per job, so two queued jobs with one entry script cannot overwrite each
 other's. Then `audit.py`, and the job's sidecar record.
 
-TURING FIRST (site field `idle_alternative`, `turing_first.py`): a local GPU submission (`--gpu` or `--gpus`, no `--site`)
-that cannot start now on this box, by the room figures printed as `[submit] room:`, is REFUSED while the site's idle
+TURING FIRST (site field `idle_alternative`, `turing_first.py`): a local GPU submission (`--gpu` or `--gpus`, no `--site`,
+no `--after`: a dependency does not cross boxes) that cannot start now on this box, by the room figures printed as `[submit] room:`, is REFUSED while the site's idle
 alternative (a `[remote.NAME]`) is idle: its node idle and its card free, read with the code `status.py --site NAME`
 uses, within that remote's `status_timeout_s`. The refusal prints the user's own arguments with `--site NAME` put first,
 and what to add for a remote job (`--repo` and `--entry`, `--data`, `--remote-python`). `--local-reason 'why'` keeps the
@@ -316,7 +316,7 @@ def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: si
                         rooms: list[jobs_view.NodeRoom] | None) -> turing_first.Decision:
     """The module docstring's TURING FIRST: print the decision line (a dry run too), `Refused` when it is a refusal."""
     decision = turing_first.decide(
-        alternative=site.idle_alternative, gpus=arguments.gpus, via_site=bool(arguments.site),
+        alternative=site.idle_alternative, gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
         local=turing_first.local_verdict(rooms), reason=arguments.local_reason or "",
         read_remote=lambda: turing_first.read(site, site.idle_alternative))
     print(gpu_jobs.printable(decision.line(site.idle_alternative)))  # the reason is what its submitter typed

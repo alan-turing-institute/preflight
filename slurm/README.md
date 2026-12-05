@@ -749,8 +749,8 @@ synced by the same checksum rule to `data_root/<name>` there, where `<name>` is 
 (so `DIR/gpe/x` lands at `data_root/gpe/x`; without `--data-base`, its own folder name), and a folder already there
 byte for byte is only read, not sent. `--data-env NAME` runs the command as `env NAME=<data_root> command`, so a job
 that reads its datasets from an environment variable finds them.
-**Turing first.** With `idle_alternative = "NAME"` in the site file, a GPU submission here (`--gpu` or `--gpus`, no `--site`)
-that cannot start now on this box is refused while `NAME` is idle: "cannot start now" is what the `[submit] room:` lines
+**Turing first.** With `idle_alternative = "NAME"` in the site file, a GPU submission here (`--gpu` or `--gpus`, no `--site`,
+no `--after`: a dependency does not cross boxes) that cannot start now on this box is refused while `NAME` is idle: "cannot start now" is what the `[submit] room:` lines
 show (no node of the job's partitions has what it needs free); "idle" is `status.py --site NAME`'s own output, its node
 `idle` and its card `FREE` with no GPU job waiting for it, read within that remote's `status_timeout_s`. The refusal prints
 the job's own arguments with `--site NAME` put first and says what to add (`--repo` and `--entry`, `--data` for the data
@@ -759,7 +759,7 @@ here, a job that must run on this box), `--local-reason 'why'` queues the job he
 job's record (`turing_first`). A remote that does not answer, or whose output is not understood, lets the job through
 (fail open) and the line says so. Every decision, `--dry-run` included, prints one `[submit] turing-first: ...` line:
 refused; allowed (starts now here, room figures unavailable, declared reason, remote not idle, remote unreadable); or
-not applicable (CPU-only job, `--site` given, no `idle_alternative`). Nothing is moved by itself.
+not applicable (CPU-only job, `--site` given, `--after` a job here, no `idle_alternative`). Nothing is moved by itself.
 `--service`, `--anywhere`, `--suspend` and `--log` belong to the owning site and are refused. `--after` takes ids on
 the other site. The job is watched with that site's own tools; `status.py --site NAME` prints its queue. This site keeps
 no copy of the job, so the local page does not list it (D24).

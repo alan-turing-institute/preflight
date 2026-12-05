@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -110,13 +110,20 @@ def read(site: site_config.Site, name: str) -> Reading:
         return Reading(RemoteState.UNREADABLE, str(error))
 
 
-def decide(*, alternative: str, gpus: int, via_site: bool, local: Local, reason: str,
+def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str], local: Local, reason: str,
            read_remote: Callable[[], Reading]) -> Decision:
-    """The rule. `read_remote` is called only when the answer depends on it (the job would wait here, no reason given)."""
+    """The rule. `read_remote` is called only when the answer depends on it (the job would wait here, no reason given).
+
+    A job queued `--after` a job of this box's slurm is not the rule's: a slurm dependency does not cross boxes, and
+    such a job usually reads its upstream's output here. It is also the case the room figures misread, since the card
+    it waits for is often held by its own upstream (5 Dec 2026: a chain's rank step was refused behind its own training
+    job, leaving the chain half queued)."""
     if via_site:
         return Decision(Verdict.NOT_APPLICABLE, "--site given")
     if not gpus:
         return Decision(Verdict.NOT_APPLICABLE, "CPU-only job")
+    if after:
+        return Decision(Verdict.NOT_APPLICABLE, f"queued after job {', '.join(after)} on this box")
     if not alternative:
         return Decision(Verdict.NOT_APPLICABLE, "no idle_alternative in the site file")
     if local is Local.STARTS_NOW:

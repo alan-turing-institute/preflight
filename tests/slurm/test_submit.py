@@ -863,9 +863,10 @@ def first_site(monkeypatch: pytest.MonkeyPatch, alternative: str = "turing") -> 
         (None, IDLE_STATUS, [], False, "turing", "allowed: slurm gave no room figures here", 0),
         (True, IDLE_STATUS, [], True, "turing", "not applicable (CPU-only job)", 0),
         (True, IDLE_STATUS, [], False, "", "not applicable (no idle_alternative in the site file)", 0),
+        (True, IDLE_STATUS, ["--after", "3484"], False, "turing", "not applicable (queued after job 3484 on this box)", 0),
     ],
     ids=["refused", "starts-now", "remote-busy", "remote-queue", "unreachable", "unreadable", "declared-reason", "no-room-figures",
-         "cpu-only", "no-alternative"],
+         "cpu-only", "no-alternative", "after-a-job-here"],
 )
 def test_turing_first_decides_and_prints_every_case(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
                                                      held: bool | None, answer: str | Exception, extra: list[str],
