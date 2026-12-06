@@ -221,7 +221,7 @@ def run(argv: list[str], workdir: Path, timeout_s: float = CHECK_TIMEOUT_S,
         grace_s: float = CHECK_KILL_GRACE_S) -> tuple[int | None, float, int]:
     """Run the check: (exit code, None when the time limit stopped it; seconds; its peak resident bytes, the largest
     single process of it as the kernel reports for a reaped child). Its process group is killed whatever happens."""
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", IN_CHECK: "1"}
+    env = {**os.environ, **dict.fromkeys(gpu_jobs.GPU_VISIBILITY_VARS, ""), IN_CHECK: "1"}
     started = time.monotonic()
     try:
         child = subprocess.Popen(argv, cwd=workdir, stdin=subprocess.DEVNULL, env=env, start_new_session=True,

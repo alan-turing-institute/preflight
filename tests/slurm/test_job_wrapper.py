@@ -333,6 +333,26 @@ def test_an_unverifiable_manifest_refuses_the_launch(tmp_path: Path) -> None:
     assert "records no files" in done.stderr  # the checker ran and refused; a checker that could not run says otherwise
 
 
+def test_a_job_that_holds_no_gpu_runs_with_every_gpu_hidden(tmp_path: Path) -> None:
+    """2026-12-03: a CPU job's worker processes were reported opening contexts on the card while a GPU job waited. The
+    command's own environment is read, through the real wrapper; a job slurm gave a GPU or shards keeps what it got."""
+    show = "import os; print([os.environ.get(name) for name in ('CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES')])"
+    base = {name: value for name, value in os.environ.items() if name not in (job_wrapper.JOB_GPUS_ENV, job_wrapper.SHARDS_ENV, *job_wrapper.gpu_jobs.GPU_VISIBILITY_VARS)}
+    base.update(SLURM_GPU_STATE_DIR=str(tmp_path / "state"), SLURM_JOB_ID="77", CUDA_VISIBLE_DEVICES="0")
+    for extra, expected, said in (
+        ({}, "['', '']", "none held, hidden"),
+        ({job_wrapper.JOB_GPUS_ENV: "0"}, "['0', None]", "held by this job"),
+        ({job_wrapper.SHARDS_ENV: "2"}, "['0', None]", "held by this job"),
+    ):
+        done = subprocess.run([sys.executable, str(WRAPPER), "--sample", "0.2", "--", sys.executable, "-c", show],
+                              env={**base, **extra}, check=False, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        assert expected in done.stdout.splitlines() and f"[job] GPU: {said}" in done.stdout, (extra, done.stdout)
+    # submitted as GPU work (it waits for the card or the lease): left visible though slurm's variables are absent
+    assert "held" in job_wrapper.hide_gpu_unless_held(env := {"CUDA_VISIBLE_DEVICES": "0"}, gpu_asked=True)
+    assert env == {"CUDA_VISIBLE_DEVICES": "0"}
+
+
 def test_bookkeeping_that_cannot_be_written_never_fails_the_job(tmp_path: Path) -> None:
     state = tmp_path / "state"
     for blocked in ("footprints/79.jsonl", "jobs/79.json"):

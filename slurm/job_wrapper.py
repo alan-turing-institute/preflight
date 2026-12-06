@@ -54,7 +54,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -83,6 +83,8 @@ from gpu_jobs import (  # audit.py imports gpu_mib_by_pid from here
 
 #: Slurm sets this in the environment of a job that asked for shards of a card.
 SHARDS_ENV = "SLURM_SHARDS_ON_NODE"
+#: Slurm sets this in the environment of a batch job it gave GPUs (sbatch(1), OUTPUT ENVIRONMENT VARIABLES).
+JOB_GPUS_ENV = "SLURM_JOB_GPUS"
 PREFLIGHT = Path(__file__).resolve().parents[1]
 PARITY = PREFLIGHT / "dgx" / "assert_code_parity.py"
 
@@ -357,6 +359,19 @@ def sender_text(info: signal.struct_siginfo) -> str:
 def note_sender(senders: list[str], info: signal.struct_siginfo) -> None:
     senders.append(sender_text(info))
     print(f"[job] {senders[-1]}", file=sys.stderr, flush=True)
+
+
+def hide_gpu_unless_held(environ: MutableMapping[str, str], *, gpu_asked: bool) -> str:
+    """Hide every GPU from a job that holds none, in `environ` (the command inherits it), and say which was decided.
+
+    A job holds a GPU when it was submitted as GPU work (`gpu_asked`: it waits for the card or the lease) or slurm gave
+    it GPUs or shards. Any other job gets `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` empty, so a library that
+    looks for a GPU by itself (torch, in each worker process) opens no context on the card outside slurm and the lease
+    (2026-12-03: CPU job workers were reported holding contexts on the card while a GPU job waited)."""
+    if gpu_asked or JOB_GPUS_ENV in environ or SHARDS_ENV in environ:
+        return "[job] GPU: held by this job, left visible"
+    environ.update(dict.fromkeys(gpu_jobs.GPU_VISIBILITY_VARS, ""))
+    return f"[job] GPU: none held, hidden ({', '.join(f'{name}=' for name in gpu_jobs.GPU_VISIBILITY_VARS)})"
 
 
 def run_and_measure(
@@ -767,6 +782,7 @@ def main() -> int:
     # The cores this leg was allowed (the cgroup's cpuset reaches this process), by top speed: a run's speed depends on them on a
     # host whose cores differ, and slurm does not choose among them. Read before the command starts; None on a host of alike cores.
     received = best_effort("cores", lambda: cores.CoreSpeeds.read().received(os.sched_getaffinity(0)))
+    print(hide_gpu_unless_held(os.environ, gpu_asked=arguments.needs_card or arguments.needs_lease), flush=True)
     # core time and memory-cap kills are read right around the command, on a monotonic clock (D37's report)
     before, clock_start = cgroup_counters(cgroup), time.monotonic()
     outcome = run_and_measure(command, footprint, cgroup, arguments.sample, job_id, leg_started=leg_started)

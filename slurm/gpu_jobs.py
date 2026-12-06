@@ -63,6 +63,10 @@ STATE_DIR = _STATE
 LEASE_DIR = _LEASE
 #: The project name slurm's keeper holds the lease under.
 LEASE_PROJECT = "slurm"
+#: The variables by which the CUDA and ROCm runtimes choose devices (a fact of those runtimes): set empty, a process
+#: sees no GPU. A convention, not a wall (`docker run --gpus` ignores it): slurm's device confinement is the wall at a
+#: site that turns it on, and the audit's report of GPU work outside slurm finds a breach.
+GPU_VISIBILITY_VARS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 #: A slurm job id (an array task as `<job>_<task>`). Files in the shared sticky directories are named by whoever made
 #: them, so a tool acts on or prints only names that match this.
 JOB_ID = re.compile(r"\d+(?:_\d+)?", re.ASCII)
