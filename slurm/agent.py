@@ -18,8 +18,10 @@ Plan 3.5 (`plan notes`). One system service, run as SlurmUser
 3. RESTORE ORDER after urgent work: `requests/restore_order-*.json` written by an admin names the urgent job
    (`urgent`), the jobs it may pre-empt (`victims`) and the jobs held meanwhile (`held`). The held jobs are released
    once the urgent job has left the queue and every victim is running, gone or held (a pre-empted victim can run
-   again only after the urgent job; one slurm did not pre-empt never stopped). A file owned by a non-admin, or
-   naming no urgent job, is ignored.
+   again only after the urgent job; one slurm did not pre-empt never stopped). A victim in `cpu_fill` or `part_time`
+   is not waited for: a held job cannot take its place, since a GPU job pre-empts a `cpu_fill` job whenever it
+   needs the cores, and a part-time machine is another machine (D23, D22). A file owned by a non-admin, or naming
+   no urgent job, is ignored.
 3a. PART-TIME MACHINES (D22, sites with part-time nodes): `requests/part_time-<node>-<ns>.json` written by an admin from
    the page: `accept` (resume the node, only when the page's own drain is what holds it, never a health-check or
    foreign one), `close` (drain, reason `gpujobs-admin: closed from the page`), `give_back` (close, then requeue every
@@ -137,6 +139,9 @@ COPY_OPTIONS = [
     *(f"--include=/{sub}/***" for sub in ("jobs", "events", "logs", "footprints", "owners")), "--exclude=*",
 ]
 RESUME_PROTECTED = frozenset({gpu_jobs.Partition.URGENT, gpu_jobs.Partition.SERVICE})
+#: A job waiting only in these partitions is not overtaken by a held job: a GPU job pre-empts one in `cpu_fill` (a
+#: lower tier, D23) and `part_time` is another machine (D22). Facts of the partition design, not tuning.
+NOT_OVERTAKEN = frozenset({gpu_jobs.Partition.CPU_FILL, gpu_jobs.Partition.PART_TIME})
 
 #: The idle check (Part C2) looks this often, and tells one project about one holder at most this often.
 IDLE_EVERY_S = gpu_jobs.TUNING.idle_every_s  # site file [tuning]
@@ -535,6 +540,12 @@ def _dicts(value: object) -> dict[str, dict[str, object]]:
     return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
 
 
+def _not_overtaken(job: gpu_jobs.QueuedJob) -> bool:
+    """Whether a held job cannot take this waiting job's place: it waits only in `NOT_OVERTAKEN` partitions (a pending
+    job lists every partition it asked for, `cpu_fill,part_time`)."""
+    return set(job.partition.split(",")) <= NOT_OVERTAKEN
+
+
 def _strings(value: object) -> list[str]:
     return [str(item) for item in value] if isinstance(value, list) else []
 
@@ -923,9 +934,11 @@ class Agent:
             victims = [v for v in _strings(order.get("victims")) if gpu_jobs.JOB_ID.fullmatch(v)]
             # A pre-empted victim is requeued and can run again only once the urgent job's resources are free; a
             # victim slurm did not pre-empt never stopped. So: the urgent job gone, then each victim running, gone,
-            # or held (a held one does not start by itself, and must not keep the waiting jobs held forever).
+            # or held (a held one does not start by itself, and must not keep the waiting jobs held forever), or
+            # waiting where a held job cannot take its place (a `cpu_fill` job waits for cores for as long as GPU
+            # jobs hold them, which was 55 minutes on 2026-11-29: that is not the order the hold protects).
             if urgent in jobs or any(
-                v in jobs and not (jobs[v].active or jobs[v].held) for v in victims
+                v in jobs and not (jobs[v].active or jobs[v].held or _not_overtaken(jobs[v])) for v in victims
             ):
                 continue
             held = [  # one that has left the queue or was released meanwhile needs nothing (slurm refuses it)

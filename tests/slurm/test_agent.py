@@ -499,6 +499,28 @@ def test_restore_order_ignores_a_non_admin_then_releases_for_an_admin_once_the_u
     assert world.writes == []
 
 
+def test_restore_order_does_not_wait_for_a_victim_that_a_held_job_cannot_overtake(world: World) -> None:
+    # 2026-11-29: four victims, one in `normal`, three in `cpu_fill`; a cpu_fill one waited for cores 55 minutes (more
+    # urgent work kept pre-empting them) and the held jobs waited with it, though they cannot take its place.
+    path = world.request("9", ["1", "2", "3"], ["7"])
+    world.admins = {gpu_jobs._owner(path)}
+    fill = dataclasses.replace(job("2", "PENDING", "Resources"), partition="cpu_fill,part_time")
+    fill_alone = dataclasses.replace(job("3", "PENDING", "Resources"), partition="cpu_fill")
+    held = job("7", "PENDING", "JobHeldAdmin", 0)
+    world.queue = [job("1", "PENDING", "BeginTime"), fill, fill_alone, held]
+    world.step()  # the card victim has not started again: its place is what the hold protects
+    assert world.writes == [] and path.exists()
+    world.queue = [job("1"), fill, fill_alone, held]
+    world.step()  # it runs; the cpu_fill victims still wait for cores
+    assert [w[0] for w in world.writes] == ["release", "update"] and not path.exists()
+    world.queue = [job("1"), dataclasses.replace(job("2", "PENDING", "Resources"), partition="cpu_fill,normal")]
+    path = world.request("10", ["2"], ["8"])
+    world.queue.append(job("8", "PENDING", "JobHeldAdmin", 0))
+    world.writes.clear()
+    world.step()  # a job that also asked for a GPU partition can be overtaken there: it is waited for
+    assert world.writes == [] and path.exists()
+
+
 def test_restore_order_releases_once_when_the_victim_left_and_the_file_cannot_be_deleted(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
