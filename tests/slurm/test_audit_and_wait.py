@@ -29,6 +29,7 @@ def test_attribution_by_job_cgroup_service_cgroup_and_ancestry(tmp_path: Path, m
     fake_proc(proc, owner, "/user.slice/service-a-models.service", 1)
     fake_proc(proc, 101, "/system.slice/gpu-node-1_slurmstepd.scope/job_5/step_batch", 1)
     fake_proc(proc, 108, "/system.slice/slurmstepd.scope/s00000000000RN/step_batch/user/task_0", 1)  # 26.05: the SLUID
+    fake_proc(proc, 109, "/system.slice/gpu-node-1_slurmstepd.scope/job_6/step_batch", 1)  # a CPU job's worker (2026-12-03)
     fake_proc(proc, 102, "/user.slice/service-a-models.service", 1)  # same unit as the lease owner
     fake_proc(proc, 103, "/user.slice/other.scope", owner)  # a child of the lease owner
     fake_proc(proc, 104, "/user.slice/proj-a-patch4.service", 1, "python train patch4\x1b[2J")
@@ -38,14 +39,17 @@ def test_attribution_by_job_cgroup_service_cgroup_and_ancestry(tmp_path: Path, m
     fake_proc(proc, 106, f"/system.slice/docker-{other}.scope", 2)
     fake_proc(proc, 107, f"/system.slice/docker-{bare}.scope", 2)
     labels = {labelled: "service-a", other: "service-b"}
-    usage = {101: 100.0, 102: 200.0, 103: 300.0, 104: 400.0, 105: 1.0, 106: 2.0, 107: 3.0, 108: 5.0}
+    usage = {101: 100.0, 102: 200.0, 103: 300.0, 104: 400.0, 105: 1.0, 106: 2.0, 107: 3.0, 108: 5.0, 109: 170.0}
     label_of = lambda cgroup, _label: next((v for k, v in labels.items() if k in cgroup), "")
-    found = audit.unregistered(usage, leases, proc, label_of, containers=list, queue=list)
-    assert [(s.pid, s.mib) for s in found] == [(104, 400.0), (106, 2.0), (107, 3.0)]
+    Job, Box = audit.gpu_jobs.QueuedJob, audit.gpu_jobs.JobContainer
+    running = [Job("5", "normal", "RUNNING", "None", "p:resume:g", gpus=1, node="here", start=100),
+               Job("6", "cpu", "RUNNING", "None", "p:restart:h", node="here", start=100)]
+    found = audit.unregistered(usage, leases, proc, label_of, containers=list, queue=lambda: running, here="here")
+    assert [(s.pid, s.mib) for s in found] == [(104, 400.0), (106, 2.0), (107, 3.0), (109, 170.0)]
+    assert found[-1].why == "process of job 6, which holds no GPU or shards"  # in a job is slurm's only with a GPU
     assert "patch4" in found[0].command and found[0].command.isprintable()  # any user's command line reaches admins' terminals
 
     # a container labelled slurm-job=J is slurm's only while J runs here, holds the card, and was made in this run
-    Job, Box = audit.gpu_jobs.QueuedJob, audit.gpu_jobs.JobContainer
     queue = [Job("7", "normal", "RUNNING", "None", "p:resume:a", gpus=1, node="here", start=100),
              Job("8", "normal", "RUNNING", "None", "p:resume:b", gpus=1, node="elsewhere", start=100),
              Job("9", "cpu", "RUNNING", "None", "p:resume:c", node="here", start=100),
@@ -72,7 +76,8 @@ def test_attribution_by_job_cgroup_service_cgroup_and_ancestry(tmp_path: Path, m
     assert "job 7" in audit.report(two)[1]
     asked: list[int] = []
     count = lambda: asked.append(1) or None
-    assert audit.unregistered({101: 1.0}, leases, proc, label_of, containers=count, here="here") == [] and asked == []
+    assert audit.unregistered({101: 1.0}, leases, proc, label_of, containers=count, queue=lambda: running,
+                              here="here") == [] and asked == []
     assert [s.pid for s in audit.unregistered({200: 1.0}, leases, proc, label_of, containers=count, here="here")] == [200]
     assert asked == [1]  # asked once, only for a process nothing else accounts for
 

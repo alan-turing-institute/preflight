@@ -102,6 +102,9 @@ def test_declared_sharing_skips_the_occupancy_check(monkeypatch) -> None:
     monkeypatch.setattr(audit, "command_of", lambda *_a: "python")
     monkeypatch.setattr(job_wrapper.gpu_jobs, "container_label", lambda *_a: "")
     monkeypatch.setattr(job_wrapper.gpu_jobs, "known_containers", list)
+    neighbour = audit.gpu_jobs.QueuedJob("5", "normal", "RUNNING", "None", "p:resume:n", shards=2,
+                                         node=audit.gpu_jobs.this_host(), start=1)
+    monkeypatch.setattr(job_wrapper.gpu_jobs, "read_queue", lambda: [neighbour])
     free, why = job_wrapper.card_is_free({1}, shard_job=True)
     assert not free and "pid 20" in why and "pid 10" not in why  # pid 10 is a neighbouring slurm job's
     monkeypatch.setattr(job_wrapper.gpu_jobs, "gpu_usage", lambda: {10: 300.0})

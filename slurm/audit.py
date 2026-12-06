@@ -62,6 +62,21 @@ class Stray(NamedTuple):
     why: str = ""
 
 
+def holder_reason(job_id: str, queue: list[gpu_jobs.QueuedJob] | None, here: str, what: str) -> str:
+    """Why GPU work of job `job_id` (`what`: "container of", "process of") is not slurm's allocation of a card here;
+    "" when the job runs on this node holding a GPU or shards."""
+    if queue is None:
+        return f"{what} job {job_id}; the queue could not be read"
+    job = next((j for j in queue if j.job_id == job_id), None)
+    if job is None or job.state != gpu_jobs.State.RUNNING:
+        return f"{what} job {job_id}, which is not running"
+    if job.node != here:
+        return f"{what} job {job_id}, which runs on {job.node or 'no node'}, not here"
+    if not job.uses_card:
+        return f"{what} job {job_id}, which holds no GPU or shards"
+    return ""
+
+
 def job_container_reason(container: gpu_jobs.JobContainer, queue: list[gpu_jobs.QueuedJob] | None, here: str,
                          gpus_here: int | None) -> str:
     """Why GPU work in a container labelled `slurm-job=J` is not slurm's allocation of this card; "" when it is: J runs
@@ -69,15 +84,9 @@ def job_container_reason(container: gpu_jobs.JobContainer, queue: list[gpu_jobs.
     the GPU J holds would have to be matched), and the container was made during J's current run (not left by an
     earlier run of the same id). A multi-node job's node list never equals one host: never excused."""
     job_id = container.job_id
-    if queue is None:
-        return f"container of job {job_id}; the queue could not be read"
-    job = next((j for j in queue if j.job_id == job_id), None)
-    if job is None or job.state != gpu_jobs.State.RUNNING:
-        return f"container of job {job_id}, which is not running"
-    if job.node != here:
-        return f"container of job {job_id}, which runs on {job.node or 'no node'}, not here"
-    if not job.uses_card:
-        return f"container of job {job_id}, which holds no GPU or shards"
+    if why := holder_reason(job_id, queue, here, "container of"):
+        return why
+    job = next(j for j in queue or [] if j.job_id == job_id)
     if gpus_here != 1:
         return f"container of job {job_id}, on a node with {gpus_here or 'an unknown number of'} GPUs: which one it holds is not checked"
     if not container.of_run(job):
@@ -97,8 +106,8 @@ def unregistered(
     gpus_here: Callable[[str], int | None] | None = None,
 ) -> list[Stray]:
     """GPU work no job and no lease accounts for, a labelled container's with the reason. The job
-    containers and the queue are asked for once, and only when some process is not otherwise accounted for; either not
-    answering (None) excuses nothing."""
+    containers and the queue are asked for once, and only when some process is not accounted for by a lease; either not
+    answering (None) excuses nothing. A process in a job's cgroup is that job's only if the job holds a GPU or shards."""
     usage = gpu_mib_by_pid() if usage is None else usage
     containers, queue = containers or gpu_jobs.known_containers, queue or gpu_jobs.read_queue  # looked up when called
     lease_dir = lease_dir or gpu_jobs.LEASE_DIR
@@ -111,7 +120,15 @@ def unregistered(
     gpus = functools.cache(lambda: (gpus_here or _gpus_on)(host))
     for pid, mib in sorted(usage.items()):
         cgroup = cgroup_of(pid, proc)
-        if "/job_" in cgroup or "slurmstepd.scope/" in cgroup or cgroup in lease_cgroups or any(descends_from(pid, owner, proc) for owner in leases):
+        if cgroup in lease_cgroups or any(descends_from(pid, owner, proc) for owner in leases):
+            continue
+        if job_id := gpu_jobs.job_of_cgroup(cgroup):
+            # inside a job: slurm's only if that job holds a GPU or shards (2026-12-03: a CPU job's spawned workers were
+            # reported holding contexts on the card, and this check excused every process in any job)
+            if why := holder_reason(job_id, read_queue(), host, "process of"):
+                found.append(Stray(pid, mib, command_of(pid, proc), why))
+            continue
+        if "slurmstepd.scope/" in cgroup:
             continue
         if label_of(cgroup, "gpu-lease-project") in leases.values():
             continue
