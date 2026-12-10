@@ -1323,17 +1323,38 @@ class JobContainer:
         return self.job_id == job.job_id and self.created >= job.start
 
 
+def container_runtime(site: site_config.Site | None = None) -> str:
+    """The command that lists this machine's job containers: `docker`, or the account's own `podman` in a user-mode install
+    (rootless podman containers are the account's, so only that account sees them)."""
+    try:
+        site = site or site_config.load()
+    except site_config.SiteError:
+        return "docker"
+    return site.user.container_runtime.value if site.mode is site_config.InstallMode.USER else "docker"
+
+
+def _created_epoch(text: str) -> float:
+    """A container's creation time: epoch seconds (podman's `.Created.Unix`) or docker's ISO 8601 text."""
+    try:
+        return float(text)
+    except ValueError:
+        return datetime.fromisoformat(text).timestamp()
+
+
 def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callable[..., subprocess.CompletedProcess] | None = None,
-                   proc: Path = Path("/proc")) -> list[JobContainer] | None:
-    """The containers labelled `slurm-job` (`= job_id` when given) created at or after `since`; None when docker is
+                   proc: Path = Path("/proc"), runtime: str | None = None) -> list[JobContainer] | None:
+    """The containers labelled `slurm-job` (`= job_id` when given) created at or after `since`; None when the runtime is
     absent, refuses (no permission) or does not answer, so a caller counts and excuses nothing rather than guess."""
     run = run or subprocess.run
+    runtime = runtime or container_runtime()
     label = JOB_LABEL if job_id is None else f"{JOB_LABEL}={job_id}"
     # the labels come last and as JSON: their values are whatever the container's creator chose, and JSON escapes a
     # newline or "|" that would otherwise forge a line for another container
     fmt = "{{.Id}}|{{.Created}}|{{.State.Pid}}|{{json .Config.Labels}}"
+    if runtime == "podman":  # podman's .Created is a Go time, which prints in no ISO form; its Unix method is a number
+        fmt = fmt.replace("{{.Created}}", "{{.Created.Unix}}")
     try:
-        listed = run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label={label}"], capture_output=True, text=True,
+        listed = run([runtime, "ps", "-aq", "--no-trunc", "--filter", f"label={label}"], capture_output=True, text=True,
                      timeout=DOCKER_TIMEOUT_S, check=False)
         if listed.returncode != 0:
             return None
@@ -1341,7 +1362,7 @@ def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callab
         if not ids:
             return []
         # every line inspect prints counts even when it exits 1: a container gone between the two calls is just absent
-        shown = run(["docker", "inspect", "-f", fmt, *ids], capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S, check=False)
+        shown = run([runtime, "inspect", "-f", fmt, *ids], capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if shown.returncode != 0 and not (shown.stdout or "").strip():
@@ -1350,7 +1371,7 @@ def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callab
     for line in (shown.stdout or "").splitlines():
         cid, created, pid, labels = (line.split("|", 3) + ["", "", ""])[:4]
         try:
-            when, owner = datetime.fromisoformat(created).timestamp(), json.loads(labels).get(JOB_LABEL)
+            when, owner = _created_epoch(created), json.loads(labels).get(JOB_LABEL)
         except (ValueError, AttributeError):
             continue
         if cid not in wanted or not isinstance(owner, str) or not _DIGITS.fullmatch(owner) or not _DIGITS.fullmatch(pid) \

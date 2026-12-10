@@ -262,3 +262,34 @@ def test_resume_node_uses_no_sudo_for_the_account_that_is_slurms_own_user(monkey
     monkeypatch.setattr(gpu_jobs, "load_site", lambda: site_config.parse({k: v for k, v in RAW.items() if k not in ("mode", "user")}))
     assert resume.main() == 0
     assert [c[0] for c in calls] == ["scontrol", "sudo"]
+
+
+def test_the_job_image_inventory_reports_missing_libraries_unreadable_files_and_files_never_checked_together(tmp_path):
+    site = site_with(tmp_path)
+    layout = layout_of(site)
+    for rel in (*user_mode.build_deps.DAEMONS, *user_mode.build_deps.CLIENTS):
+        (layout.prefix / rel).parent.mkdir(parents=True, exist_ok=True)
+        (layout.prefix / rel).write_text("")
+    (layout.prefix / user_mode.build_deps.PLUGIN_DIR).mkdir(parents=True)
+    plugin = layout.prefix / user_mode.build_deps.PLUGIN_DIR / "serializer_json.so"
+    plugin.write_text("")
+    seen: list[list[str]] = []
+
+    def run(argv):
+        seen.append(argv)
+        report = (f"FILE {plugin} 0\n\tlibjson-c.so.5 => not found\n"
+                  f"FILE {layout.bin / 'squeue'} 1\nldd: {layout.bin / 'squeue'}: Permission denied\n"
+                  f"FILE {layout.bin / 'sinfo'} 0\n\tlibc.so.6 => /lib/libc.so.6 (0x1)\n")
+        return done(report)
+
+    problems = user_mode.image_inventory(site, layout, "docker.io/library/ubuntu:24.04", run)
+    command = " ".join(seen[0])
+    assert "--userns=keep-id" in command and "label=disable" in command and f"-v {layout.prefix}:{layout.prefix}:ro" in command
+    assert any("serializer_json.so needs libjson-c.so.5, which the image docker.io/library/ubuntu:24.04 does not have" in p for p in problems)
+    assert any("squeue could not be inspected" in p and "Permission denied" in p for p in problems)
+    assert any("sbatch was not inspected" in p for p in problems)  # a file the container never reported is a gap, not a pass
+    assert not any("sinfo" in p for p in problems)
+    failing = lambda argv: done("", 125, "Error: no such image")  # noqa: E731
+    assert "could not run" in user_mode.image_inventory(site, layout, "nope", failing)[0]
+    with pytest.raises(ValueError, match="rootless podman only"):
+        layout.container_slurm_options(site_config.ContainerRuntime.DOCKER)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs  # noqa: E402 - path set just above
+import site_config  # noqa: E402
 from gpu_jobs import cgroup_of  # noqa: E402 - also used as audit.cgroup_of
 from job_wrapper import gpu_mib_by_pid  # noqa: E402
 
@@ -43,6 +45,26 @@ def descends_from(pid: int, ancestor: int, proc: Path = Path("/proc")) -> bool:
         seen.add(pid)
         pid = parent_of(pid, proc)
     return False
+
+
+#: slurmstepd's process title for a job's step: `slurmstepd: [77.batch]`, `slurmstepd: [77.0]` (slurm sets it with setproctitle).
+_STEPD_TITLE = re.compile(r"^slurmstepd: \[(\d+)(?:\.[\w]+)?\]")
+
+
+def job_of_ancestry(pid: int, proc: Path = Path("/proc")) -> str | None:
+    """The slurm job whose step daemon is an ancestor of `pid`, by its process title; None for a process no step started.
+    Where a job has no cgroup (a user-mode install) this is how a job's process is told from one started outside slurm."""
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            title = (proc / str(pid) / "cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
+        except OSError:
+            title = ""
+        if found := _STEPD_TITLE.match(title):
+            return found[1]
+        pid = parent_of(pid, proc)
+    return None
 
 
 def command_of(pid: int, proc: Path = Path("/proc")) -> str:
@@ -78,7 +100,7 @@ def holder_reason(job_id: str, queue: list[gpu_jobs.QueuedJob] | None, here: str
 
 
 def job_container_reason(container: gpu_jobs.JobContainer, queue: list[gpu_jobs.QueuedJob] | None, here: str,
-                         gpus_here: int | None) -> str:
+                         gpus_here: int | None, trust_label: bool = False) -> str:
     """Why GPU work in a container labelled `slurm-job=J` is not slurm's allocation of this card; "" when it is: J runs
     on this node, holds a GPU or shards, the node has one GPU (docker is not held to slurm's devices, so on several
     the GPU J holds would have to be matched), and the container was made during J's current run (not left by an
@@ -87,7 +109,7 @@ def job_container_reason(container: gpu_jobs.JobContainer, queue: list[gpu_jobs.
     if why := holder_reason(job_id, queue, here, "container of"):
         return why
     job = next(j for j in queue or [] if j.job_id == job_id)
-    if gpus_here != 1:
+    if gpus_here != 1 and not trust_label:  # user mode: the GPU helper gave it exactly the job's cards (gpu_container.py)
         return f"container of job {job_id}, on a node with {gpus_here or 'an unknown number of'} GPUs: which one it holds is not checked"
     if not container.of_run(job):
         return f"container of job {job_id}, made before its current run started"
@@ -118,11 +140,12 @@ def unregistered(
     # each asked once, and only when a process is not otherwise accounted for
     listed, read_queue = functools.cache(containers), functools.cache(queue)
     gpus = functools.cache(lambda: (gpus_here or _gpus_on)(host))
+    trust_label = functools.cache(lambda: gpu_jobs.load_site().mode is site_config.InstallMode.USER)
     for pid, mib in sorted(usage.items()):
         cgroup = cgroup_of(pid, proc)
         if cgroup in lease_cgroups or any(descends_from(pid, owner, proc) for owner in leases):
             continue
-        if job_id := gpu_jobs.job_of_cgroup(cgroup):
+        if job_id := gpu_jobs.job_of_cgroup(cgroup) or job_of_ancestry(pid, proc):
             # inside a job: slurm's only if that job holds a GPU or shards (2026-12-03: a CPU job's spawned workers were
             # reported holding contexts on the card, and this check excused every process in any job)
             if why := holder_reason(job_id, read_queue(), host, "process of"):
@@ -135,7 +158,7 @@ def unregistered(
         container = next((c for c in listed() or [] if gpu_jobs.within(cgroup, c.cgroup)), None)
         why = ""
         if container is not None:
-            why = job_container_reason(container, read_queue(), host, gpus())
+            why = job_container_reason(container, read_queue(), host, gpus(), trust_label=trust_label())
             if not why:
                 continue
         found.append(Stray(pid, mib, command_of(pid, proc), why))
