@@ -60,6 +60,7 @@ class Machine:
         self.pull_rc, self.image_local = 0, False
         self.subids, self.getsubids_rc, self.group_exists = f"{ACCOUNT}:100000:65536\n", 1, True
         self.topo = TOPO.format(cpus="0-23,48-71")
+        self.saved_cluster = ""  # the ClusterName an earlier slurm left in the state folder ("" = none)
         self.__dict__.update(broken)
         self.calls: list[list[str]] = []
 
@@ -94,7 +95,8 @@ class Machine:
             euid=lambda: self.euid, run=self.run, which=lambda name: None if name in self.missing else f"/usr/bin/{name}",
             hostname=lambda: self.host, exists=lambda path: str(path) not in self.missing, writable=lambda path: True,
             port_free=lambda port: port not in self.busy_ports,
-            read_text=lambda path: self.subids if path.name in ("subuid", "subgid") else self.controllers)
+            read_text=lambda path: (self.subids if path.name in ("subuid", "subgid") else self.saved_cluster if path.name == "clustername"
+                                    else self.controllers))
 
 
 def layout_of(site, tmp_path=None):
@@ -106,11 +108,13 @@ def test_every_refusal_arrives_in_one_report(tmp_path):
     layout = layout_of(site)
     assert user_mode.preflight(site, layout, Machine().probes(), layout.account) == []
     sick = Machine(linger="Linger=no", podman="podman version 4.3.1", busy_ports={16817, 13306}, host="other.example.org",
-                   jobs="12 R\n", controllers="pids", euid=0, missing={"/run/user/1009", "/dev/nvidia2"}, subids="other:100000:65536\n", group_exists=False)
+                   jobs="12 R\n", controllers="pids", euid=0, missing={"/run/user/1009", "/dev/nvidia2"}, subids="other:100000:65536\n", group_exists=False,
+                   saved_cluster="old-name\n")
     problems = user_mode.preflight(site, layout, sick.probes(), layout.account, cgroup_conf="ConstrainCores=yes\nConstrainRAMSpace=yes\n")
     wanted = ["running as root", "node is 'gpu-node-1'", "linger is off", "does not exist: the account has no systemd user manager",
               "no quadlet generator", "port 16817 (slurmctld)", "port 13306 (the accounting database)", "cgroup controller(s) cpuset, memory",
-              "GPU device /dev/nvidia2", "running job(s)", "no subordinate subuid or subgid range", "admin_group = "]
+              "GPU device /dev/nvidia2", "running job(s)", "no subordinate subuid or subgid range", "admin_group = ",
+              "ran as cluster 'old-name'"]
     wanted[1] = "this machine is 'other' but the site file's node is 'gpu-node-1'"
     assert [next((i for i, p in enumerate(problems) if w in p), -1) >= 0 for w in wanted] == [True] * len(wanted), problems
     assert len(problems) == len(wanted)  # exactly these, none twice, none dropped

@@ -252,6 +252,7 @@ def preflight(site: Site, layout: Layout, probes: Probes, running: layouts.Accou
     out += _subid_problems(me, probes)
     out += _group_problems(site, probes)
     out += _port_problems(site, layout, probes)
+    out += _cluster_problems(site, layout, probes)
     out += _folder_problems(layout, probes)
     needed = cgroup_controllers_needed(cgroup_conf)
     given = set((probes.read_text(Path(DELEGATED.format(uid=me.uid))) or "").split())
@@ -332,6 +333,20 @@ def _group_problems(site: Site, probes: Probes) -> list[str]:
         return [(f"admin_group = {site.admin_group!r} is not a group on this machine (`getent group {site.admin_group}`): the urgent "
                  "partition would admit no one; set admin_group in the site file to the account's own group (`id -gn`)")]
     return []
+
+
+CLUSTER_NAME_FILE = "clustername"  # slurmctld's own file in StateSaveLocation: the ClusterName it first ran with (a fact of slurm)
+
+
+def _cluster_problems(site: Site, layout: Layout, probes: Probes) -> list[str]:
+    """slurmctld refuses to start when its ClusterName differs from the one saved in its state folder (an earlier slurm of this
+    account, by hand or by an older site file): refuse before the build, naming the name to use."""
+    saved = (probes.read_text(layout.state_save / CLUSTER_NAME_FILE) or "").strip()
+    if not saved or saved == site.cluster_name:
+        return []
+    return [(f"{layout.state_save} holds a slurm that ran as cluster {saved!r}, but the site file's cluster is {site.cluster_name!r} "
+             f"(slurmctld would refuse to start): add `cluster_name = {saved!r}` at the top level of the site file (above the first "
+             "table, beside `name`) to keep that slurm's accounting history, or choose another `[user] root` for a new one")]
 
 
 def _port_problems(site: Site, layout: Layout, probes: Probes) -> list[str]:
