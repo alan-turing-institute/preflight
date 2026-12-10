@@ -1,9 +1,7 @@
 # User-space install: working notes (10 Dec 2026)
 
 Brief: add an install for an account without admin rights to `slurm/install/`, reproducing what was proven by hand on a
-4-GPU A100 node. Branch `slurm-user-mode` from `slurm-gpu-jobs` (2bffb56), worktree
-`preflight/.claude/worktrees/preflight-wt-user-mode` (the hook that keeps worktrees out of the synced tree refused
-`~/dev/turing/preflight-wt-user-mode`). Nothing was applied to a real machine, nothing pushed.
+4-GPU A100 node. Branch `slurm-user-mode` from `slurm-gpu-jobs` (2bffb56). Nothing was applied to a real machine, nothing pushed.
 
 ## What was searched and reused
 
@@ -48,7 +46,7 @@ Brief: add an install for an account without admin rights to `slurm/install/`, r
 8. Two build OS families, each read from its own index (below): AlmaLinux 9 (dnf) and Ubuntu 24.04 (apt). The build script is
    per family (`build_deps.FAMILIES`: repositories, the one name query, the install, the library folder). Any other OS is refused
    naming what was verified.
-9. Not in user mode (refused with the remedy): munge, cgroup constraints, `job_swap_percent`, part-time nodes, `fast_cpus`,
+9. Not in user mode (refused with the remedy): munge, cgroup constraints, `job_swap_percent`, part-time nodes,
    `[health_check]`, `[lease]`, `[self_update]`, `[slurm_release]`, `[metrics]`, `[portal]`; components other than `slurm`.
 10. The build image is not removed afterwards (the hand script ran `podman rmi -f almalinux:9`): it is a shared image the
     account may use for other things, and rmi of an image in use fails harmlessly anyway.
@@ -180,6 +178,28 @@ the build, the libraries, the units, the database, the shell file and the smoke 
 4. That podman's `inspect -f '{{.Created.Unix}}'` prints epoch seconds (the listing used by the audit), and that a job's
    processes carry the title `slurmstepd: [<id>.batch]` in 26.05 (`audit.job_of_ancestry`).
 5. `CgroupMountpoint` / `IgnoreSystemd` pointing slurm's cgroup/v2 plugin into the account's `user@UID.service` subtree (item 12 c).
+6. That the AlmaLinux 9 package query finds every name (`http-parser-devel` in CRB, `libjwt-devel` in EPEL, `hwloc-devel`,
+   `numactl-devel`), and that the build container's `make install` writes only under the mounted folders (prefix, deps, log,
+   src: `user_build.build_mounts`); it does not write `--sysconfdir`.
+7. That CDI's `nvidia.com/gpu=N`, nvidia-smi's index N and slurm's GRES index N (gres.conf order, `/dev/nvidiaN`) name the same card:
+   the helper, `held_gpu_uuids` and the audit's card comparison all assume it. Also that `squeue --json` lists `gres_detail` with
+   `gpu:1(IDX:N)` for a running job (the audit compares cards from it; `scontrol show job -d N` shows the same `GRES=` text).
+8. That `--env-merge 'PATH=<slurm bin>:${PATH}'` keeps the image's PATH in front of the slurm bin: `podman run --rm --env-merge
+   'PATH=/x:${PATH}' IMAGE printenv PATH` prints `/x:` followed by the image's PATH (the pytorch image: `/opt/conda/bin` among it).
+9. Whether the node has the NVIDIA container toolkit's legacy OCI hook for podman (`ls /usr/share/containers/oci/hooks.d/`): if so, an
+   image that sets `NVIDIA_VISIBLE_DEVICES=all` gets every card whatever the helper's `--device` list says, and the helper should
+   also pass `-e NVIDIA_VISIBLE_DEVICES=void`.
+10. That the epilog, which slurmd starts with no `HOME`, reaches rootless podman: after a cancelled container job
+    `journalctl --user -t gpujobs-job-containers` shows "removed container(s)".
+11. That `$ROOT/mariadb` belongs to a subordinate uid (`ls -ln "$ROOT/mariadb"`), which is why the uninstall uses `podman unshare rm -rf`.
+12. That four lines, and only four, appear in `ss -ltn` for the four ports after the install (INSTALL rule 7).
+13. The first `apply` over the hand build reuses its `etc/db.pass`, `etc/slurm.key` and database (same paths, never rewritten); the
+    smoke is the check that the reused password still opens the database. A `mariadb` pull inside `apply` (`podman pull`) must
+    work on the node (the registry is reachable from it).
+14. That thread N and N+48 are one physical core (`cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list` prints `0,48`):
+    this decides whether two GPU jobs share a physical core (README section 10, "Cores of the GPUs"). The sibling-pair ordering of the
+    layout file is a decision left to the lead: it would change `render.core_kinds_xml`, which the root install also uses.
+15. Whether `getsubids` or `/etc/subuid` is how the account's ranges are listed on this node (preflight accepts either).
 
 ## Unresolved (not verifiable without a real node)
 
@@ -189,6 +209,7 @@ the build, the libraries, the units, the database, the shell file and the smoke 
 - `-Wl,-rpath` via `LDFLAGS` reaching every plugin link (so `ldd` finds `libjwt` without `LD_LIBRARY_PATH`): configure's own
   rpath handling (`auxdir/slurm.m4` X_AC_RPATH) is on, and the host `ldd` check refuses a build where it did not work.
 - The shared partitions, preemption, epilog and `AccountingStorageEnforce=associations` were not part of the hand-proven node
-  config (decision 3). `NodeName=... Boards=1 SocketsPerBoard=1 CoresPerSocket=<cpus>` is the root install's form; the node's
-  real socket layout is not known here.
+  config (decision 3). Without `fast_cpus` the node line is the root install's flat form (`SocketsPerBoard=1 CoresPerSocket=<cpus>`);
+  with it, the DGX's (`SocketsPerBoard=2 CoresPerSocket=48 ThreadsPerCore=1`, item 12 (a)); the node's real socket layout is
+  not known here.
 - Docker as the runtime; OS families other than the two; aarch64 package names; the agent as a user unit (inventory above).

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -160,3 +162,31 @@ def test_the_layout_follows_the_account_and_the_site_root():
         Path("/data/slurm/26.05.6"), Path("/data/slurm/etc"), Path("/run/user/4242/slurm/sack.socket"), Path("/home/x/slurm.sh"))
     assert layout.systemctl == ("systemctl", "--user") and layouts.layout_for(site_config.parse(
         {"name": "n", "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}]})).systemctl == ("systemctl",)
+
+
+GUIDES = ROOT / "slurm"
+#: The check commands of the two guides that a reader runs on its own scripts or on the queue, exactly as the guides print them.
+RULE3 = ("grep -E '(podman|docker) run' YOUR_SCRIPT | grep -c -E "
+         "'nvidia.com/gpu|--gpus|NVIDIA_VISIBLE_DEVICES|--privileged|-v /dev:|--device /dev'")
+MINE = "squeue -h -o '%i %j' | awk -v p=\"$PROJECT:\" 'index($2,p)==1 {print $1}'"
+
+
+def sh(command: str, stdin: str = "", **env: str) -> str:
+    return subprocess.run(["bash", "-c", command], input=stdin, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", **env}).stdout.strip()
+
+
+def test_the_guides_print_the_checks_and_counts_the_code_gives(site, tmp_path):
+    use, install = (GUIDES / "USER_MODE_USE.md").read_text(), (GUIDES / "USER_MODE_INSTALL.md").read_text()
+    assert RULE3 in use and MINE in use  # the guide says what the test runs
+    script = tmp_path / "job.sh"
+    script.write_text("python3 submit.py --gpus 2 -- python3 gpu_container.py -- -v /data:/data img python x.py\n")  # rule 7's --gpus is no container line
+    assert sh(RULE3.replace("YOUR_SCRIPT", str(script))) == "0"
+    script.write_text("podman run --rm --privileged img\n")
+    assert sh(RULE3.replace("YOUR_SCRIPT", str(script))) == "1"
+    queue = "12 myproject:restart:demo\n13 other:resume:x\n14 myproject2:restart:y\n"  # one account submits everyone's jobs: the project says whose
+    assert sh(MINE.replace("squeue -h -o '%i %j' |", "cat |"), queue, PROJECT="myproject") == "12"
+    # `apply` prints as many files as `render` writes: 12, or 13 with the core layout file (not the 13 and 14 the guide once said)
+    plain = dataclasses.replace(site, nodes=(dataclasses.replace(site.nodes[0], fast_cpus=""),))
+    assert (len(user_mode.files(plain)), len(user_mode.files(site))) == (12, 13)
+    assert "installed 12 file(s); units started" in install and "(13 files with `fast_cpus`" in install
+    assert "rendered 12 file(s)" in install and "(13 with `fast_cpus`)" in install

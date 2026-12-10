@@ -10,7 +10,8 @@ Follow these exactly. Each rule has the command that checks it and the output th
 1. MUST run every command below as the one account that will run Slurm. NEVER use root or sudo.
    Check: `id -u` prints a number that is not `0`.
 2. MUST have "linger" on for that account before the install. It keeps your services running after you log out, and only an
-   admin can turn it on (`loginctl enable-linger ACCOUNT`, once). It is the only thing an admin does.
+   admin can turn it on (`loginctl enable-linger ACCOUNT`, once). An admin also provides rootless podman, the account's subordinate
+   uid and gid ranges and, for GPU containers, the CDI device list: Step 1 checks each.
    Check: `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes`.
 3. MUST change the site file, never the files the install wrote, and run `apply` again. NEVER edit `slurm.conf`, `slurmdbd.conf`
    or a unit file by hand.
@@ -46,13 +47,19 @@ Everything is under `$ROOT`, in your home, plus systemd USER units and one shell
 | MariaDB (accounting database, in a container) | port 13306, 127.0.0.1 only | this machine only |
 | credential socket (sackd) | a socket under `/run/user/UID/slurm/` | your account only |
 
-Every request needs your key. Listening on 127.0.0.1 only would need the host name to resolve there or a firewall rule, both
-admin rights, so there is no setting for it.
+Every Slurm command needs a credential made with your key. The daemons also answer plain HTTP without one on the same ports: the
+endpoint index (`/`), the health probes (`/livez`, `/readyz`, `/healthz`) and an empty metrics index; only the configuration
+endpoint asks for a user. Listening on 127.0.0.1 only would need the host name to resolve there or a firewall rule, both admin
+rights, so there is no setting for it.
 
 ## Limits you accept
 
 - Slurm cannot fence cores, memory or GPUs without cgroup rights. A job's GPUs are the ones Slurm puts in `CUDA_VISIBLE_DEVICES`;
-  nothing stops a process from opening another card. Sharing is cooperative: see rule 2 of `USER_MODE_USE.md`.
+  nothing stops a process from opening another card. Sharing is cooperative: see rule 2 of `USER_MODE_USE.md`; `status.py` lists
+  work outside Slurm and work of a job on a card the job was not given.
+- A GPU job's cores are the cores the site file names for its card. If the machine's hardware threads are listed as cores (the
+  `fast_cpus` form of the DGX), two GPU jobs can share one physical core's two threads: see "What Slurm does not isolate" in
+  `USER_MODE_USE.md`.
 - One account runs Slurm and submits to it. Other Unix users cannot reach the credential socket.
 - Only AlmaLinux 9 and Ubuntu 24.04 are supported build systems (their package names were read from their repositories). Any other
   system is refused with that reason.
@@ -66,6 +73,7 @@ Run each check. If one does not print what is shown, fix it as written; do not c
 | `id -u` | not `0` | log in as the account that will run Slurm |
 | `loginctl show-user "$(id -un)" -p Linger` | `Linger=yes` | ask an admin to run `loginctl enable-linger ACCOUNT`, then log out and in |
 | `podman --version` | `podman version 4.4.0` or higher | ask an admin to install rootless podman 4.4 or newer |
+| `grep -c "^$(id -un):" /etc/subuid /etc/subgid` | `/etc/subuid:1` and `/etc/subgid:1` (or `getsubids "$(id -un)"` prints a range, where accounts come from a directory service) | ask an admin to run `usermod --add-subuids 100000-165535 --add-subgids 100000-165535 ACCOUNT`; the database container runs as a user that needs a range |
 | `systemctl --user show-environment >/dev/null && echo ok` | `ok` | log in with a full session (ssh or console), not `su` |
 | `nvidia-smi -L` | one `GPU n:` line per card | the GPU driver is missing: ask an admin |
 | `command -v python3` | a path | ask an admin to install python3 |
@@ -100,6 +108,8 @@ sha256 = "386a0d624fa7c730cf4dfa9171bf6dc66b6816b5683242c5271879999a54a9a7"
 EOF
 ```
 
+The draft names your primary group as `admin_group` (the group allowed to use `urgent.py`). Check: `getent group "$(grep '^admin_group' "$SITE" | cut -d'"' -f2)"` prints a line. If it prints nothing, set `admin_group` in `$SITE` to a group that exists (`id -gn` prints yours).
+
 If you noted a shared CPU Affinity in step 1, add two lines to the `[[nodes]]` table (replace the numbers): `fast_cpus` is the cores
 of the GPUs, `cores_per_gpu` is how many CPUs each GPU job may hold:
 
@@ -132,15 +142,17 @@ each gets its own GPU, and accounting records them.
 Expected last lines:
 
 ```
-installed 13 file(s); units started. Add `source /home/ACCOUNT/.bashrc.d/slurm.sh` to your shell startup (a file in ~/.bashrc.d is read by the usual .bashrc).
+installed 12 file(s); units started. Add `source /home/ACCOUNT/.bashrc.d/slurm.sh` to your shell startup (a file in ~/.bashrc.d is read by the usual .bashrc).
 SMOKE OK
 ```
 
-(14 files with `fast_cpus`; your home folder in place of `/home/ACCOUNT`.)
+(13 files with `fast_cpus`; your home folder in place of `/home/ACCOUNT`.) `SMOKE OK` means: the node registered as idle, every GPU ran one
+job while one more waited, the jobs printed as many different `CUDA_VISIBLE_DEVICES` as the machine has GPUs, and accounting
+recorded all of them. Each job's output is kept under `$ROOT/log/smoke/`.
 
 ## Step 5. Put Slurm on your PATH
 
-If `grep -q bashrc.d ~/.bashrc` prints nothing (the file is not read at login), run:
+If `grep -c bashrc.d ~/.bashrc` prints `0` (the file is not read at login), run:
 
 ```
 echo 'source $HOME/.bashrc.d/slurm.sh' >> ~/.bashrc
@@ -191,7 +203,15 @@ that is missing; run `$INSTALL apply` again after fixing the site file.
 | `constrain_devices = true`, `job_swap_percent is set`, `[user] auth = "munge"`, `the site file asks for something user mode does not install` | remove what the message names from the site file: it needs admin rights |
 | `the build container's repositories lack package(s): ...` | the build image's repositories do not have those packages: set `[user] build_image` to `docker.io/library/almalinux:9` or `docker.io/library/ubuntu:24.04` |
 | `configure found no library for: HAVE_...` | a library the build needs was not found; the lines of `$ROOT/log/configure.log` containing `WARNING` say which |
-| `... could not be inspected on this host` or `... needs libX, which this host does not have` | a built file cannot run here; the build is reused unless the site file changed, so remove `$ROOT/26.05.6/.gpujobs-build.json` and run `apply` again |
+| `... could not be inspected on this host` | a built file cannot run here (`ldd` could not read it): `ls -l` the file named; if it is missing or empty, remove `$ROOT/26.05.6/.gpujobs-build.json` (it exists once a build passed) and run `apply` again to rebuild |
+| `... needs libX, which this host does not have` | add the library file to `bundle_libraries` in the site file's `[user]` table (add the table if there is none), for example `bundle_libraries = ["libX.so.[0-9]*"]` (a file name or glob in the build container's library folder), and run `apply`: it is copied beside Slurm |
+| `ACCOUNT has no subordinate subuid or subgid range` | an admin runs `usermod --add-subuids 100000-165535 --add-subgids 100000-165535 ACCOUNT` (Step 1) |
+| `admin_group = 'G' is not a group on this machine` | set `admin_group` in the site file to a group that exists (`id -gn`) |
+| `FAILED (N): podman pull ...` | the machine cannot reach the image registry for the database image: check `podman pull docker.io/library/mariadb:11` by hand, or set `[user] db_image` to a reachable copy, then run `apply` again |
+| `SMOKE FAIL: the node is not idle ... after slurmd started` | slurmd has not registered with slurmctld: read `$ROOT/log/slurmd.log` and `$ROOT/log/slurmctld.log` |
+| `SMOKE FAIL: the N one-GPU jobs saw M different CUDA_VISIBLE_DEVICES` | two jobs that ran together were given the same card: the `[[nodes.gpus]]` list of the site file does not match the machine (`nvidia-smi -L` lists the real cards; `$INSTALL detect` drafts the list). Fix the site file, run `apply` again, and tell the installation's owner if it repeats |
+| `MISSING  .../26.05.6 (slurm is not built` (from `check`) | run `$INSTALL apply` |
+| `DIFFERS  .../slurm.key (mode 0644, want 0600)` or `db.pass (...)` (from `check`) | `chmod 600 "$ROOT"/etc/slurm.key "$ROOT"/etc/db.pass`; if the key was readable by others, tell the installation's owner: it must be replaced (with no job running, delete `$ROOT/etc/slurm.key` and run `apply`, which makes a new one) |
 | `no package list is verified for OS` | the build image is another system: use one of the two named above |
 
 Failures you can meet later, in a job or a container:
@@ -215,18 +235,22 @@ systemctl --user stop slurmd slurmctld slurmdbd sackd gpujobs-mariadb
 Start again, in this order: `systemctl --user start gpujobs-mariadb sackd slurmdbd slurmctld slurmd`.
 Check: `systemctl --user is-active gpujobs-mariadb sackd slurmdbd slurmctld slurmd` prints `active` five times.
 
-Remove everything (this deletes the accounting history and every job record):
+Remove everything (this deletes the accounting history and every job record). The database runs as user 999 inside rootless
+podman, so its folder belongs to a subordinate user number that the account cannot delete directly (`ls -ln "$ROOT/mariadb"` shows
+it); `podman unshare` deletes it from inside the mapping.
 
 ```
 systemctl --user disable --now slurmd slurmctld slurmdbd sackd gpujobs-mariadb
 rm -f ~/.config/systemd/user/{sackd,slurmdbd,slurmctld,slurmd}.service ~/.config/containers/systemd/gpujobs-mariadb.container
 systemctl --user daemon-reload
+podman unshare rm -rf "$ROOT/mariadb"
 rm -rf "$ROOT"
 rm -f ~/.bashrc.d/slurm.sh
 podman rmi docker.io/library/mariadb:11 docker.io/library/almalinux:9
 ```
 
-Remove the `source` line you added to `~/.bashrc` in step 5, if any. Ask an admin to turn linger off only if nobody else needs it.
+Check: `test -e "$ROOT" || echo gone` prints `gone`. If it still prints nothing and `ls -ln "$ROOT"` shows a folder you cannot enter,
+run `podman unshare rm -rf "$ROOT"` once more. Remove the `source` line you added to `~/.bashrc` in step 5, if any. Ask an admin to turn linger off only if nobody else needs it.
 
 ## NEVER
 
