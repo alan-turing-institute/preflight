@@ -433,8 +433,9 @@ def smoke(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None] =
     if not gpus:
         return ["the node has no GPUs in the site file: the smoke test submits one-GPU jobs"]
     if not _wait_until(lambda: "idle" in (run([str(layout.bin / "sinfo"), "-h", "-o", "%T"]).stdout or "").split(), WAIT_S, sleep):
-        return [(f"the node is not idle {WAIT_S} s after slurmd started (`sinfo -h -o %T`): it has not registered with slurmctld; "
-                 f"see {layout.log}/slurmd.log")]
+        return [(f"the node is not idle {WAIT_S} s after slurmd started (`sinfo -h -o %T`): it has not registered with slurmctld "
+                 f"(see {layout.log}/slurmd.log), or it is drained (`sinfo -h -o '%T %E'` prints the reason; a drained node starts no "
+                 "job, so for the test run `scontrol update nodename=NODE state=resume` and drain it again afterwards)")]
     failures: list[str] = []
     if run([str(layout.bin / "srun"), "-N1", "-n1", "-t", "1", "hostname"]).returncode != 0:
         failures.append("srun -N1 -n1 hostname failed")

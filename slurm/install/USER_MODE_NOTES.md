@@ -168,38 +168,62 @@ the build, the libraries, the units, the database, the shell file and the smoke 
 | the DGX gate, `assert_*` preflight legs | not part of this install | none |
 | MariaDB with unix_socket login (system) | adapted: a rootless container, password in a mode-600 file | none |
 
-## To test on the node (facts the source does not settle)
+## Still to test on the node (needs a container on a GPU)
 
-1. That `task/affinity` binds a batch job to its allocation without root (`taskset -p $$` inside a job) and that the `Cores=` of
-   gres.conf with `enforce-binding` places a GPU job on the GPUs' socket.
-2. That slurmd with the layout file and hwloc registers `Sockets=2 CoresPerSocket=48` without a "low socket*core*thread count" error.
+Numbers are those of the original list (items 1, 2, 4, 5, 6, 8-15 are under 'Checked on the node, 10-11 Dec').
+
 3. The container's own numbering: the helper sets the container's `CUDA_VISIBLE_DEVICES` to `0..n-1` because a CDI device
    `nvidia.com/gpu=2` appears as the container's only card; not run here.
-4. That podman's `inspect -f '{{.Created.Unix}}'` prints epoch seconds (the listing used by the audit), and that a job's
-   processes carry the title `slurmstepd: [<id>.batch]` in 26.05 (`audit.job_of_ancestry`).
-5. `CgroupMountpoint` / `IgnoreSystemd` pointing slurm's cgroup/v2 plugin into the account's `user@UID.service` subtree (item 12 c).
-6. That the AlmaLinux 9 package query finds every name (`http-parser-devel` in CRB, `libjwt-devel` in EPEL, `hwloc-devel`,
-   `numactl-devel`), and that the build container's `make install` writes only under the mounted folders (prefix, deps, log,
-   src: `user_build.build_mounts`); it does not write `--sysconfdir`.
 7. That CDI's `nvidia.com/gpu=N`, nvidia-smi's index N and slurm's GRES index N (gres.conf order, `/dev/nvidiaN`) name the same card:
    the helper, `held_gpu_uuids` and the audit's card comparison all assume it. Also that `squeue --json` lists `gres_detail` with
-   `gpu:1(IDX:N)` for a running job (the audit compares cards from it; `scontrol show job -d N` shows the same `GRES=` text).
-8. That `--env-merge 'PATH=<slurm bin>:${PATH}'` keeps the image's PATH in front of the slurm bin: `podman run --rm --env-merge
-   'PATH=/x:${PATH}' IMAGE printenv PATH` prints `/x:` followed by the image's PATH (the pytorch image: `/opt/conda/bin` among it).
-9. Whether the node has the NVIDIA container toolkit's legacy OCI hook for podman (`ls /usr/share/containers/oci/hooks.d/`): if so, an
-   image that sets `NVIDIA_VISIBLE_DEVICES=all` gets every card whatever the helper's `--device` list says, and the helper should
-   also pass `-e NVIDIA_VISIBLE_DEVICES=void`.
-10. That the epilog, which slurmd starts with no `HOME`, reaches rootless podman: after a cancelled container job
-    `journalctl --user -t gpujobs-job-containers` shows "removed container(s)".
-11. That `$ROOT/mariadb` belongs to a subordinate uid (`ls -ln "$ROOT/mariadb"`), which is why the uninstall uses `podman unshare rm -rf`.
-12. That four lines, and only four, appear in `ss -ltn` for the four ports after the install (INSTALL rule 7).
-13. The first `apply` over the hand build reuses its `etc/db.pass`, `etc/slurm.key` and database (same paths, never rewritten); the
-    smoke is the check that the reused password still opens the database. A `mariadb` pull inside `apply` (`podman pull`) must
-    work on the node (the registry is reachable from it).
-14. That thread N and N+48 are one physical core (`cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list` prints `0,48`):
-    this decides whether two GPU jobs share a physical core (README section 10, "Cores of the GPUs"). The sibling-pair ordering of the
-    layout file is a decision left to the lead: it would change `render.core_kinds_xml`, which the root install also uses.
-15. Whether `getsubids` or `/etc/subuid` is how the account's ranges are listed on this node (preflight accepts either).
+   `gpu:1(IDX:N)` for a running job (the audit compares cards from it; `scontrol show job -d N` shows the same `GRES=` text). The GPU half of this item is open; the `scontrol show job -d` text half is checked below.
+
+## Checked on the node, 10-11 Dec (turing-gpu01, AlmaLinux 9.8, installed from `slurm-user-mode` at 923dfae; no GPU compute)
+
+The first `apply --smoke` (318cfee) built Slurm and passed after one site-file line (`cluster_name = "gpu01"`, below); the commit that fixes the
+layout file (item 1) was shipped and applied again, and the smoke passed again. Each smoke job only printed and slept.
+
+1. `task/affinity` binds a job without root, but with the layout file as first written every job was bound to ONE CPU. `taskset -pc $$`
+   inside a 4-CPU GPU job printed `current affinity list: 71`; slurmd logged `batch_bind: JobId=21 ... CPU input mask for node:
+   0x...F0` then `CPU final HW mask for node: 0x000000800000000000000000`. Cause (`slurmd -C -vvvvvv`, with the layout file's
+   environment): `CPU map[0]=>71` to `CPU map[7]=>71`: `render._mask` wrote a cpuset as one long hex number and hwloc reads that wrongly from
+   the 65th CPU on (the DGX has 20 CPUs, so never met it). Fixed in 4e40a14 (comma-joined 32-bit words). After it, three jobs
+   run together: GPU job with `CUDA_VISIBLE_DEVICES=0` `affinity list: 0-3`, GPU job with `=1` `4-7`, a `cpu` partition job `8-11`; slurm.conf
+   `MaxCPUsPerNode=48` caps the `cpu` partition by count only, so its job took cores 8-11, inside the GPUs' 0-23,48-71 (the partition text in slurm.conf
+   says the cap is by count). Open: the `Cores=0-47` of gres.conf with `enforce-binding` placing a GPU job on the GPUs' socket was not
+   separated from the plain lowest-numbered-core choice (jobs got 0-3 and 4-7 either way); that needs a run with the first cores busy.
+2. `scontrol show node`: `CoresPerSocket=48 ... Sockets=2 ... ThreadsPerCore=1`, `CPUTot=96`, `Gres=gpu:nvidia-a100-80gb-pcie:4(S:0)`;
+   `grep -ci "low socket" ~/slurm/log/slurmd.log` prints `0`. Registered with the layout file.
+4. `podman inspect -f '{{.Created.Unix}}' gpujobs-mariadb` printed `1796945889` while `date +%s` printed `1796946031` (epoch seconds). While jobs ran,
+   `ps -eo pid,args | grep slurmstepd` printed `slurmstepd: [29.batch]`, `[30.batch]`, `[28.batch]`.
+5. Partly. `cat /sys/fs/cgroup/user.slice/user-1009.slice/user@1009.service/cgroup.controllers` prints `memory pids`; the machine has
+   `cpuset cpu io memory hugetlb pids rdma misc`. So only memory and pids are delegated to the account. The trial of `CgroupMountpoint` /
+   `IgnoreSystemd` was not run: it means a hand-edited cgroup.conf, which the guide forbids; it needs a site-file setting first.
+6. Every package name resolved: the build container printed `BUILD-OK` (`$ROOT/log/build.out`), the same run's log
+   also shows EPEL's key import (libjwt-devel came from EPEL). After the install the home folder holds, new since the brief, only `gpujobs-site.toml`,
+   `preflight` and the backup; nothing the build wrote is outside `~/slurm`, the unit folders and `~/.bashrc.d/slurm.sh` (the build container's mounts).
+7. Half: `scontrol show job -d 28` printed `GRES=gpu:nvidia-a100-80gb-pcie:1(IDX:0)` for the job whose script printed `CUDA_VISIBLE_DEVICES=0`
+   (job 28's `scontrol show job -d` only; `squeue --json` was not read). The CDI-index half is open (item 7 above).
+8. `podman run --rm --env-merge 'PATH=/x:${PATH}' docker.io/library/almalinux:9 printenv PATH` printed
+   `/x:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, the image's own PATH without the option being the part after `/x:`.
+9. `ls /usr/share/containers/oci/hooks.d/`: no such folder; `/etc/containers/oci/hooks.d/` exists and is empty. No legacy NVIDIA hook,
+   so `NVIDIA_VISIBLE_DEVICES=void` is not needed on this node (`nvidia-ctk cdi list` shows `nvidia.com/gpu=0..3` and `all`).
+10. Partly. A job started `podman run -d --label slurm-job=$SLURM_JOB_ID docker.io/library/almalinux:9 sleep 300` (no GPU); 12 s later
+    `podman ps -a --filter label=slurm-job=31` listed it `Up 8 seconds`; after `scancel 31` and 6 s it listed nothing. The epilog works. Its
+    decision log is not readable here: `journalctl --user -t gpujobs-job-containers` prints `No journal files were opened due to insufficient
+    permissions` (the account is in neither `adm`, `systemd-journal` nor `wheel`), so `removed container(s)` was not seen.
+11. `ls -ldn ~/slurm/mariadb` prints owner `297606` (the account's subuid base 296608 plus 998): a subordinate id, so the uninstall needs
+    `podman unshare rm -rf`, as the guide says. The deletion itself was not run.
+12. `ss -ltn | grep -E ':(16817|16818|16819|13306) '` prints four lines (13306 on 127.0.0.1, the three others on 0.0.0.0).
+13. `apply` over the hand build: `cmp` of `etc/slurm.key` and `etc/db.pass` against the backup made before the install printed nothing (identical),
+    and the smoke passed with the reused password and database. BUT slurmctld refused to start on the first try: `fatal: CLUSTER NAME MISMATCH`,
+    `~/slurm/state/clustername` holds `gpu01|3707` (name, bar, number) and the site file's default was `turing-gpu01`. Fixed by `cluster_name = "gpu01"` in
+    the site file, a refusal before the build (534c47b, 923dfae) and a section in the guide. The `podman pull` inside `apply` did not run (the image
+    was local); registry reach: `curl https://registry-1.docker.io/v2/` printed HTTP 401 (the registry answers).
+14. `cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list` prints `0,48` (cpu1 `1,49`, cpu48 `0,48`): N and N+48 are one physical core.
+    The abstract cores 0-47 are the machine's 0-23 and 48-71, so a GPU job holding 12 of them can share a physical core's threads with another job's
+    (the README limit stands). `lscpu`: 2 threads per core, 24 cores per socket, 2 sockets.
+15. `getsubids ACCOUNT` prints `0: ACCOUNT 296608 65536` and `/etc/subuid` has `ACCOUNT:296608:65536` (and `/etc/subgid` the same): both work.
 
 ## Unresolved (not verifiable without a real node)
 

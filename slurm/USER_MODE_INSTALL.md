@@ -121,6 +121,12 @@ sed -i 's/^real_memory_mb = .*/&\nfast_cpus = "0-23,48-71"\ncores_per_gpu = 12/'
 
 If every GPU has a different CPU Affinity, or there is none, skip this. If the machine has one kind of core and one socket, skip it.
 
+If this account already ran a Slurm in `$ROOT` (a hand build, or an earlier install with another site file), keep its name:
+`cat "$ROOT"/state/clustername` prints `NAME|NUMBER`. Add `cluster_name = "NAME"` to `$SITE` as a top-level line, above the first
+table, beside `name = ...` (not under `[[nodes]]`). `apply` then reuses that Slurm's `etc/slurm.key`, `etc/db.pass` and database, and
+its accounting history stays. Without the line `apply` stops before building and names the value to set. Its running daemons need no
+stopping, and the build and unit files are replaced in place. `squeue -h` must print nothing first (rule 4).
+
 Show what would be written, without writing:
 
 ```
@@ -136,10 +142,19 @@ Expected last line: `rendered 12 file(s) under /tmp/gpujobs-render` (13 with `fa
 $INSTALL apply --smoke
 ```
 
+A node an admin or a teammate has drained starts no job, so the test below cannot pass on it: `sinfo -h -o '%T %E'` prints `drained`
+and the reason. Run `scontrol update nodename=$(hostname -s) state=resume` before `apply --smoke`, and put the node back afterwards with
+`scontrol update nodename=$(hostname -s) state=drain reason="THE SAME REASON"`. Nothing else is needed. The test's jobs only print and sleep.
+
 It checks everything first and stops listing EVERY problem at once, before it builds or writes anything. Then it builds Slurm in a
 rootless container (several minutes the first time; later runs reuse the build), writes the files, starts the services in order, and
 runs a short test: it submits one more one-GPU job than the machine has GPUs and checks that every GPU runs one job, one waits,
 each gets its own GPU, and accounting records them.
+
+The first run prints only `note: user mode installs the slurm component only...` for the whole build (about 6 minutes on a 96-CPU
+node; `$ROOT/log/make.log` shows it moving). When you work over an ssh connection that may drop, start it detached and read the
+file: `nohup $INSTALL apply --smoke > $HOME/apply.log 2>&1 &`, then `cat $HOME/apply.log`. A second run reuses the build and takes about
+a minute.
 
 Expected last lines:
 
@@ -210,7 +225,9 @@ that is missing; run `$INSTALL apply` again after fixing the site file.
 | `ACCOUNT has no subordinate subuid or subgid range` | an admin gives the account 65536 free ids with the two commands of Step 1 (first free id from `/etc/subuid` and `/etc/subgid`, then `usermod`) |
 | `admin_group = 'G' is not a group on this machine` | set `admin_group` in the site file to a group that exists (`id -gn`) |
 | `FAILED (N): podman pull ...` | the machine cannot reach the image registry for the database image: check `podman pull docker.io/library/mariadb:11` by hand, or set `[user] db_image` to a reachable copy, then run `apply` again |
-| `SMOKE FAIL: the node is not idle ... after slurmd started` | slurmd has not registered with slurmctld: read `$ROOT/log/slurmd.log` and `$ROOT/log/slurmctld.log` |
+| `... holds a slurm that ran as cluster 'NAME', but the site file's cluster is 'OTHER'` | an earlier Slurm of this account used NAME: add `cluster_name = "NAME"` at the top of the site file (Step 3), or set `[user] root` elsewhere for a new Slurm |
+| `SMOKE FAIL: the node is not idle ... after slurmd started` | the node is drained (`sinfo -h -o '%T %E'` prints `drained` and why): resume it for the test and drain it again after (Step 4). Otherwise slurmd has not registered with slurmctld: read `$ROOT/log/slurmd.log` and `$ROOT/log/slurmctld.log` |
+| `fatal: CLUSTER NAME MISMATCH` in `$ROOT/log/slurmctld.log` | the site file's cluster name differs from `$ROOT/state/clustername` (the part before the `\|`). Set `cluster_name` as in Step 3 and run `apply` again |
 | `SMOKE FAIL: the N one-GPU jobs saw M different CUDA_VISIBLE_DEVICES` | two jobs that ran together were given the same card: the `[[nodes.gpus]]` list of the site file does not match the machine (`nvidia-smi -L` lists the real cards; `$INSTALL detect` drafts the list). Fix the site file, run `apply` again, and tell the installation's owner if it repeats |
 | `MISSING  .../26.05.6 (slurm is not built` (from `check`) | run `$INSTALL apply` |
 | `DIFFERS  .../slurm.key (mode 0644, want 0600)` or `db.pass (...)` (from `check`) | `chmod 600 "$ROOT"/etc/slurm.key "$ROOT"/etc/db.pass`; if the key was readable by others, tell the installation's owner: it must be replaced (with no job running, delete `$ROOT/etc/slurm.key` and run `apply`, which makes a new one) |
