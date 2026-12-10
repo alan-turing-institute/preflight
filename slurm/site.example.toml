@@ -245,3 +245,29 @@ allow_from = []         # networks that may reach the portal (include the portal
 #            Only the key's SHA-1 digest goes into the portal's Apache config, never the key itself.
 # user = "alice"
 # key_file = "/etc/gpujobs/portal/proxy_key"
+
+# Installing without admin rights (README section 10): the account runs slurm, built from the [slurm] release in a
+# rootless container, with its daemons as systemd user units. Needs [slurm], one node, linger on for the account
+# (an admin runs `loginctl enable-linger <user>` once) and rootless podman 4.4 or newer. constrain_devices defaults to
+# false in this mode (no cgroup device fencing); munge, cgroup limits, part-time nodes, [health_check], [lease], [metrics]
+# and [portal] are refused. `install.py detect` drafts this when the account has no root and no passwordless sudo.
+# mode = "user"
+# [user]
+# account = ""                  # who runs slurm; "" = whoever runs the installer. A site file rendered elsewhere names it
+# uid = 0                       # its uid (the runtime folder is /run/user/<uid>); 0 = the installer's own
+# home = ""                     # its home; "" = the installer's own
+# root = ""                     # one folder for slurm's prefix, settings, state, spool and logs. Default: <home>/slurm
+# ctld_port = 16817             # off slurm's own 6817-6819 so a system slurm installed later does not clash
+# slurmd_port = 16818
+# dbd_port = 16819
+# db_port = 13306               # the accounting database, published on 127.0.0.1 only
+# container_runtime = "podman"  # builds slurm and runs the database; docker is refused for the database
+# shell_env_file = ""           # sourced by the shell to find slurm. Default: <home>/.bashrc.d/slurm.sh
+# auth = "slurm"                # munge needs root: refused
+# build_image = "docker.io/library/almalinux:9"   # the OS slurm is compiled on (only AlmaLinux 9 is verified)
+# db_image = "docker.io/library/mariadb:11"
+# db_buffer_pool = "4G"         # slurm's accounting guide: at least 4 GiB, the log file 25% of it, lock wait 900 s
+# db_log_file = "1G"
+# db_lock_wait_s = 900
+# bundle_libraries = ["libmariadb.so.3", "libjwt.so.[0-9]*", "libhttp_parser.so.[0-9]*"]   # copied beside slurm, linked by rpath
+# build_jobs = 0                # make -j; 0 = the machine's core count
