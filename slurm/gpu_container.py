@@ -217,7 +217,7 @@ def plan(args: Sequence[str], environ: Mapping[str, str], site: site_config.Site
 
 
 def layout_for(site: site_config.Site):
-    import layouts  # noqa: PLC0415 - slurm/install/, found through the path set above
+    import layouts  # slurm/install/, found through the path set above
 
     return layouts.layout_for(site)
 

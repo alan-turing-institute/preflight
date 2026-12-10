@@ -172,7 +172,7 @@ MINE = "squeue -h -o '%i %j' | awk -v p=\"$PROJECT:\" 'index($2,p)==1 {print $1}
 
 
 def sh(command: str, stdin: str = "", **env: str) -> str:
-    return subprocess.run(["bash", "-c", command], input=stdin, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", **env}).stdout.strip()
+    return subprocess.run(["bash", "-c", command], input=stdin, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", **env}, check=False).stdout.strip()
 
 
 def test_the_guides_print_the_checks_and_counts_the_code_gives(site, tmp_path):
