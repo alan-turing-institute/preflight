@@ -30,7 +30,7 @@ Brief: add an install for an account without admin rights to `slurm/install/`, r
    site_config.py, install/render.py).
 2. `render.py` imports `layouts` inside a function, because the agent installs a copy of render.py beside nothing else
    (`components/agent.py`, agent.py:89-91 imports it for `part_time_nodes_conf`). A top-level import would break the installed agent.
-3. The user-mode slurm.conf is the shared template, not a new minimal one: the tools route jobs to the partitions `normal`,
+3. (Brief item 12 confirms it.) The user-mode slurm.conf is the shared template, not a new minimal one: the tools route jobs to the partitions `normal`,
    `steady`, `cpu`, `cpu_fill`, `urgent` by name (`gpu_jobs.partition_for`, submit.py:466), so the proven file's single
    `normal` partition would break CPU jobs and `urgent.py`. Consequence: the rendered file has more than the node ran with
    (partitions, preemption, the epilog, `AccountingStorageEnforce=associations`, `JobCompType`, `KillWait`, `MinJobAge`,
@@ -45,8 +45,9 @@ Brief: add an install for an account without admin rights to `slurm/install/`, r
    it. That replaces the hand build's variable. Not yet run on a real node (see Unresolved).
 7. Docker as the runtime is refused for the database (quadlet is podman's; a docker bind mount belongs to the container's uid
    999, not proven); the build command itself is runtime-neutral.
-8. Only AlmaLinux 9 is a supported build OS: its package names were read from the repository index files (below). Any other OS
-   is refused naming that, as the brief asks.
+8. Two build OS families, each read from its own index (below): AlmaLinux 9 (dnf) and Ubuntu 24.04 (apt). The build script is
+   per family (`build_deps.FAMILIES`: repositories, the one name query, the install, the library folder). Any other OS is refused
+   naming what was verified.
 9. Not in user mode (refused with the remedy): munge, cgroup constraints, `job_swap_percent`, part-time nodes, `fast_cpus`,
    `[health_check]`, `[lease]`, `[self_update]`, `[slurm_release]`, `[metrics]`, `[portal]`; components other than `slurm`.
 10. The build image is not removed afterwards (the hand script ran `podman rmi -f almalinux:9`): it is a shared image the
@@ -65,9 +66,16 @@ Brief: add an install for an account without admin rights to `slurm/install/`, r
 | `CgroupPlugin=disabled` loads no cgroup plugin; v2 needs BPF and DBUS | `src/interfaces/cgroup.c:47,803`; `src/plugins/cgroup/Makefile.am` (common, v1, and v2 only WITH_BPF and WITH_DBUS) |
 | lz4 only enables `--compress` | `src/common/proc_args.c` (the only user of HAVE_LZ4); kept because the hand build had it |
 
+Ubuntu 24.04 (noble and noble-updates, main and universe, amd64 `Packages.gz`; file names from `Contents-amd64`, 10 Dec 2026):
+`gcc` `make` `bzip2` `tar` `perl` `python3` `pkg-config` `libjson-c-dev` (main), `libjwt-dev` (universe; libjwt 1.17, soname
+`libjwt.so.2`), `libmariadb-dev` (universe; ships `/usr/bin/mariadb_config`; runtime `libmariadb3` `libmariadb.so.3`),
+`libhttp-parser-dev` (main; `libhttp_parser.so.2.9`), `libhwloc-dev` (universe; `libhwloc.so.15`), `libnuma-dev`, `liblz4-dev`.
+The container image's own sources must carry universe (24.04's do).
+
 Package names (AlmaLinux 9, x86_64, repository indexes fetched 10 Dec 2026, name and repository): `gcc` AppStream, `make` `bzip2` `tar`
 BaseOS, `perl` AppStream, `python3` BaseOS, `json-c-devel` CRB, `libjwt-devel` EPEL 9 (provides libjwt.so.1 through `libjwt`),
 `mariadb-connector-c-devel` AppStream, `http-parser-devel` CRB (runtime `http-parser`, AppStream), `lz4-devel` AppStream,
+`hwloc-devel` AppStream (runtime `hwloc-libs`, BaseOS, `libhwloc.so.15`), `numactl-devel` AppStream (`numactl-libs`),
 `epel-release` extras, `dnf-plugins-core` BaseOS. aarch64 was not checked.
 
 Every check reports all gaps together; the tests drive each with several gaps at once and the bash script of the container is
@@ -104,6 +112,75 @@ refused; cgroup keys case-sensitive; client environment without the socket; wron
 component; the container script reports only the first missing package; reports only the first missing config.h macro; the
 golden digests catch a changed byte in a system-mode file (MpiDefault=none to pmi2).
 
+## Brief items 7 to 12 (added 10 Dec ~21:15 to ~21:35 UTC)
+
+Item 7 (listening address): no setting; the limit is in README section 10 and `USER_MODE_INSTALL.md`.
+Item 8: `slurm/gpu_container.py` (tests `test_gpu_container.py`). Item 9: `audit.job_of_ancestry`, the podman listing in
+`gpu_jobs.job_containers`, `trust_label` in `audit.job_container_reason` (tests `test_user_mode_audit.py`). Items 10 and 11:
+`slurm/USER_MODE_INSTALL.md` and `slurm/USER_MODE_USE.md`. Lead's findings: build mount `:z`, `--userns=keep-id` and the rest of
+the container options (`Layout.container_slurm_options`), libjson-c bundled, unreadable files are failures in the inventory
+(`build_deps.ldd_problems`), the job image inventoried (`install.py check-image`). D681: one site file and `apply --smoke` do
+the build, the libraries, the units, the database, the shell file and the smoke check; nothing calls or copies the hand scripts.
+
+### The facts behind item 12 (read from the 26.05.6 source)
+
+- (a) hwloc: `auxdir/x_ac_hwloc.m4` (`--with-hwloc`, HAVE_HWLOC); built in. With `fast_cpus` the node line is the DGX's
+  (`SocketsPerBoard=2 CoresPerSocket=48 ThreadsPerCore=1`, each hardware thread a core, the two sockets being the GPUs' NUMA node
+  and the other) and slurmd reads the DGX's layout file (`HWLOC_XMLFILE`, `render.core_kinds_xml`) in its user unit. The lead's
+  other form (`Sockets=2 CoresPerSocket=24 ThreadsPerCore=2`, hwloc's own view) is not built: the DGX tools (`submit.binding`,
+  `jobs_view.free_fast_cores`, `urgent`) count cores as the layout file does, and a node line that differed would make them and
+  slurm disagree. Without `fast_cpus` the node line is flat (`SocketsPerBoard=1 CoresPerSocket=<cpus>`).
+- (b) `task/affinity`: `src/plugins/task/Makefile.am` builds it always; its sources have no uid test and no cgroup use; binding is
+  `sched_setaffinity`, which `sched_setaffinity(2)` allows on one's own processes. Default is automatic binding (slurm.conf(5),
+  TaskPluginParam). Used. NOT verified on the node: that slurmd's step really binds (see below).
+- (c) memory: slurm's cgroup/v2 plugin makes its own scope `<init cgroup>/system.slice/slurmstepd.scope`
+  (`cgroup_v2.c` `_set_int_cg_ns`, lines 441-445) and moves the stepd into it through systemd's dbus (`_init_new_scope_dbus`),
+  from `/proc/1/cgroup`'s root: it needs the right to start system units, which the account lacks. `IgnoreSystemd`,
+  `CgroupMountpoint` and `CgroupSlice` exist in cgroup.conf and might point it into the account's own `user@UID.service` subtree;
+  that is not derivable from the source and NOT tried. Memory stays `DefMemPerNode` and `--mem` as accounting, and the hostguard
+  (the wrapper's raise of `oom_score_adj`, user-space; earlyoom itself needs root).
+- (d) containers: the epilog is adapted (`user_epilog`), the helper labels every container `slurm-job=<id>`.
+
+### Inventory of the DGX's practices: kept, adapted, impossible
+
+| Practice (file) | In user mode | Right it needs, or how adapted |
+|---|---|---|
+| partitions normal, steady, cpu, cpu_fill, urgent with pre-emption, requeue, KillWait, MinJobAge, DependencyParameters (`templates/slurm/slurm.conf`) | kept, same template | none |
+| `service` partition (`[service]`) | kept | its Unix groups must exist (`AllowGroups`) |
+| `part_time` partition and nodes, `--anywhere`, configless | impossible, refused | root: opening and closing someone else's machine |
+| DefMemPerNode, accounting enforce associations, `user add`, QOS levels (`components.accounting_adds`) | kept; the account's association is added by `apply` | none (the account is SlurmUser) |
+| `install.py user add/admin add/service add` for other Unix users | impossible | root (usermod) and a credential socket other users cannot reach |
+| cred_expire / `requeue_delay_s`, jobcomp, AccountingStorageTRES | kept | none |
+| auth munge | adapted: auth/slurm + sackd | none |
+| cgroup.conf (ConstrainDevices, cores, RAM, swap), proctrack/cgroup, task/cgroup, jobacct cgroup | impossible; replaced by linuxproc, task/affinity, jobacct_gather/linux | cpu, cpuset, devices cgroup controllers (only memory and pids are delegated) and the right to make a system scope |
+| GPU jobs on the fast cores, `cores_per_gpu`, enforce-binding (`submit.binding`, D46) | adapted: `fast_cpus` = the GPUs' NUMA node cores, checked against `nvidia-smi topo -m` | none; layout file read through hwloc |
+| `cores.py` (core speeds) | kept, used to say whether cores differ | none |
+| card sharing (`shards`, `sharing.py`) | kept | none (unproven here) |
+| submit.py checks, classes, levels, `--mem auto`, `--size`, turing-first, remote and fetch-back | kept; `--mem auto` has no measured peaks (no job cgroup) and uses the ask | none |
+| `levels.py` order of the waiting line | the QOS is set; the ordering is the agent's | the agent (below) |
+| agent (`agent.py`: boot re-registration, released-job order, failure notices, idle notices, cpu_fill suspends for the service partition, metrics) | not installed | it runs as SlurmUser, so a user unit could run it; it needs the tools installed at a stable path (it is started from `install_dir`), `systemctl --user` instead of `systemctl show slurmctld` (agent.py:235), and the journal group it reads the OOM guard from. Three changes; NOT built here |
+| `job_wrapper.py` footprints, memory and CPU measurement | adapted: GPU memory by `nvidia-smi`, no cgroup counters | none |
+| job wrapper card check, hide GPU from a job that holds none | adapted / kept (cooperative) | none |
+| `memory_guard.py`, `host_memory.py` (unified-memory nodes) | impossible here | job cgroups; not needed on a node with its own GPU memory |
+| hostguard (`hostguard.py`, oom_score_adj of the job) | kept in the wrapper (raising a score is unprivileged); the earlyoom settings are not installed | root for earlyoom |
+| `gpu_lease_keeper.py`, `[lease]` | not installed | none needed (a user unit exists), not part of this brief's node |
+| job-containers epilog and label | adapted: podman, `XDG_RUNTIME_DIR`, the helper labels | none |
+| `status.py` / `audit.py` count of GPU work outside slurm | adapted: ancestry and label | none |
+| `node_check.py` health check, metrics, portal | not installed | root services and system paths |
+| the DGX gate, `assert_*` preflight legs | not part of this install | none |
+| MariaDB with unix_socket login (system) | adapted: a rootless container, password in a mode-600 file | none |
+
+## To test on the node (facts the source does not settle)
+
+1. That `task/affinity` binds a batch job to its allocation without root (`taskset -p $$` inside a job) and that the `Cores=` of
+   gres.conf with `enforce-binding` places a GPU job on the GPUs' socket.
+2. That slurmd with the layout file and hwloc registers `Sockets=2 CoresPerSocket=48` without a "low socket*core*thread count" error.
+3. The container's own numbering: the helper sets the container's `CUDA_VISIBLE_DEVICES` to `0..n-1` because a CDI device
+   `nvidia.com/gpu=2` appears as the container's only card; not run here.
+4. That podman's `inspect -f '{{.Created.Unix}}'` prints epoch seconds (the listing used by the audit), and that a job's
+   processes carry the title `slurmstepd: [<id>.batch]` in 26.05 (`audit.job_of_ancestry`).
+5. `CgroupMountpoint` / `IgnoreSystemd` pointing slurm's cgroup/v2 plugin into the account's `user@UID.service` subtree (item 12 c).
+
 ## Unresolved (not verifiable without a real node)
 
 - The container script has not been run against a real AlmaLinux container (no real build was allowed). Its shell logic is run
@@ -114,4 +191,4 @@ golden digests catch a changed byte in a system-mode file (MpiDefault=none to pm
 - The shared partitions, preemption, epilog and `AccountingStorageEnforce=associations` were not part of the hand-proven node
   config (decision 3). `NodeName=... Boards=1 SocketsPerBoard=1 CoresPerSocket=<cpus>` is the root install's form; the node's
   real socket layout is not known here.
-- Docker as the runtime; other OS families; aarch64 package names.
+- Docker as the runtime; OS families other than the two; aarch64 package names; the agent as a user unit (inventory above).

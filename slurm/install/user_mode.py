@@ -409,9 +409,11 @@ def apply(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None],
         return 1
     print(f"installed {len(rendered)} file(s); units started. Add `source {layout.shell_env_file}` to your shell startup "
           "(a file in ~/.bashrc.d is read by the usual .bashrc).")
-    if smoke_after and (failures := smoke(site, layout, run, sleep)):
-        _report(failures, prefix="SMOKE FAIL")
-        return 1
+    if smoke_after:
+        if failures := smoke(site, layout, run, sleep):
+            _report(failures, prefix="SMOKE FAIL")
+            return 1
+        print("SMOKE OK")
     return 0
 
 

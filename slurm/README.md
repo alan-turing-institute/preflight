@@ -1124,9 +1124,9 @@ itself (`install.py apply`) is tested with a fake runner; its first run on a rea
 
 **What the install checks, all at once.** (a) Before building, the packages every plugin and library the settings name need,
 read from the settings (`slurm/install/build_deps.py`: auth/slurm needs libjwt and json-c, the accounting plugin the MariaDB
-client, the daemons' HTTP listener an HTTP parser), are resolved in one query of the build container's repositories after EPEL and
-CRB are switched on; every missing package is listed together. Only AlmaLinux 9 is verified (names read from its package index
-on 10 Dec 2026); another OS is refused naming that. (b) After building, every daemon, client and plugin the settings name must
+client, the daemons' HTTP listener an HTTP parser, slurmd's topology hwloc), are resolved in one query of the build container's repositories after EPEL and
+CRB are switched on (AlmaLinux) or the package index is updated (Ubuntu); every missing package is listed together. Only AlmaLinux 9
+and Ubuntu 24.04 are verified (names read from each one's own package index on 10 Dec 2026); another OS is refused naming that. (b) After building, every daemon, client and plugin the settings name must
 exist and load on the host with `ldd` and no `LD_LIBRARY_PATH` (the libraries the host lacks are copied to `<root>/deps` and
 linked by rpath); every missing plugin and library is listed together. configure is told `--with-<library>` for each, so it fails
 instead of dropping a feature, and `config.h` is checked for all of them before the long compile. (c) Before any daemon starts,
@@ -1136,13 +1136,32 @@ the folders creatable; the cgroup controllers the settings use delegated (none a
 machine the site's node; no job running.
 
 **Settings that need root or cgroups are refused, never ignored:** `[user] auth = "munge"`, `constrain_devices = true`,
-`job_swap_percent`, part-time nodes, `fast_cpus`, `[health_check]`, `[lease]`, `[self_update]`, `[slurm_release]`, `[metrics]`,
+`job_swap_percent`, part-time nodes, `[health_check]`, `[lease]`, `[self_update]`, `[slurm_release]`, `[metrics]`,
 `[portal]`, and `container_runtime = "docker"` (the database is a podman quadlet unit; docker's bind mount is not proven).
 Only the `slurm` component is installed; `--component tools` and the others are refused (the tools run from a checkout).
 
 **What is not enforced.** No cgroups are delegated except memory and pids, so `CgroupPlugin=disabled`, processes are tracked by
-`proctrack/linuxproc`, `task/none`: a job's GPUs are given by `CUDA_VISIBLE_DEVICES` and a job can still open another card's
-device file (cooperative). A job's `--mem` and cores are accounted but not capped. One account runs slurm and submits: credentials
+`proctrack/linuxproc`, and cores are bound with `task/affinity` (sched_setaffinity on the account's own processes needs no
+privilege): a job's GPUs are given by `CUDA_VISIBLE_DEVICES` and a job can still open another card's device file (cooperative).
+Slurm's cgroup/v2 plugin cannot be used: it creates its own scope `system.slice/slurmstepd.scope` through systemd's system bus
+(`src/plugins/cgroup/v2/cgroup_v2.c`, `_init_new_scope_dbus`), which needs the right to start system units. Job memory is therefore
+accounted (`DefMemPerNode`, `--mem`) and not capped.
+
+**The daemons listen on every address** (ports 16817 to 16819 by default). `CommunicationParameters=NoCtldInAddrAny,NoInAddrAny`
+binds to what `gethostname()` resolves to, measured on the first node to be the one LAN address (slurmdbd stayed on every address),
+and `SlurmctldHost=host(127.0.0.1)` made clients dial an address nothing listened on; listening on 127.0.0.1 only needs the host
+name to resolve there or a firewall rule, both admin rights, so there is no setting for it. Every request needs a credential made
+with the account's `slurm.key`.
+
+**Cores of the GPUs.** `fast_cpus` names the cores a GPU job is bound to, as on the DGX; on a node whose cores are all one kind
+(`cores.py` shows it) they are the cores of the GPUs' NUMA node, which the install checks against `nvidia-smi topo -m`. slurmd reads the
+DGX's layout file through hwloc, so those cores are one socket and `gres.conf` binds the cards to it.
+
+**Containers.** `gpu_container.py` is the one way a job starts a container: exactly the job's GPUs, the label `slurm-job=<id>` that the
+epilog stops the container by (a rootless podman container runs under conmon, outside the job's process tree), and `--slurm` for a
+container that calls Slurm. `install.py check-image IMAGE` inventories a job image. `status.py` and `audit.py` tell a job's process
+by its `slurmstepd` ancestor and a container by its label, so GPU work started outside Slurm is listed (`[audit]` lines).
+Two guides for colleagues: `USER_MODE_INSTALL.md` and `USER_MODE_USE.md`. A job's `--mem` and cores are accounted but not capped. One account runs slurm and submits: credentials
 are served by `sackd` on a socket under `/run/user/<uid>`, which no other user can reach.
 
 **What in `slurm/` assumes root, munge or cgroup fencing, and what user mode does about each.**
@@ -1152,11 +1171,12 @@ are served by `sackd` on a socket under `/run/user/<uid>`, which no other user c
 | `install/install.py` apply and check, `components/*` | root, apt or dnf, system units, `/etc` | a separate path (`cmd_apply_user`): no sudo, no apt or dnf, user units; the other components are refused |
 | `job_wrapper.py` `card_is_free` / `foreign_gpu_processes` | `nvidia-smi` inside the job shows only its cards (cgroup device fencing) | changed: with no slurm cgroup the check looks only at the GPUs of `CUDA_VISIBLE_DEVICES`; the job's log says so |
 | `job_wrapper.py` `job_cgroup`, memory and CPU measurement, `--mem auto` history | the job's cgroup (`memory.peak`, `cpu.stat`, `memory.events`) | not measured; fields are empty and the log says so, so `--mem auto` has no peaks to size from and uses the ask |
+| `audit.unregistered`, `status.py` count of GPU work outside slurm | a job's process is told by its cgroup path | changed: also by its `slurmstepd` ancestor, and a podman container by its `slurm-job` label (`gpu_jobs.job_containers` asks podman in user mode) |
 | `hide_gpu_unless_held` (a job that holds no GPU sees none) | environment only | works; cooperative, not enforced |
 | `gpu_jobs.job_cgroup`, `audit.py`, `memory_guard.py`, `agent.py` (levels, idle notices, outside-slurm GPU work, memory guard) | job cgroups, a root service | not installed (agent component needs root); levels are not applied, no idle or memory-guard notices |
 | `resume.py --node` | `sudo scontrol` | changed: no sudo when the site is user mode (the account is slurm's own user) |
 | `node_check.py` (`[health_check]`), `lease`, `fetch`, `metrics`, `portal`, `part_time` | root services, system paths | refused in the site file |
-| `gpujobs_containers.sh` epilog | runs as root, removes a job's docker containers | runs as the account: removes the account's own jobs' containers if the account may use docker, exits 0 either way |
+| `gpujobs_containers.sh` epilog | runs as root, removes a job's docker containers | adapted: runs as the account with podman and `XDG_RUNTIME_DIR` set, stops the containers labelled `slurm-job=<id>`, exits 0 either way |
 | `urgent.py`, `submit.py --service` | Unix group membership (`admin_group`, the service group) | set `admin_group` to a group that exists (the account's own); unchanged |
 | `state_dir` | `/var/lib/gpujobs`, root-owned | set it under the account's folder (the draft does) |
 
