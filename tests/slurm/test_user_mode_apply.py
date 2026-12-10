@@ -43,6 +43,10 @@ def done(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess.
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
 
 
+TOPO = ("\tGPU0\tGPU1\tGPU2\tGPU3\tCPU Affinity\tNUMA Affinity\n"
+        + "".join(f"GPU{i}\t" + "\t".join("X" if j == i else "NV12" for j in range(4)) + "\t{cpus}\t0\n" for i in range(4)))
+
+
 class Machine:
     """A fake machine: every probe answers like a healthy user-space host until a test breaks one thing."""
 
@@ -52,6 +56,7 @@ class Machine:
         self.active: set[str] = set()
         self.controllers, self.jobs, self.euid, self.host = "memory pids", "", UID, f"{NODE}.example.org"
         self.missing: set[str] = set()
+        self.topo = TOPO.format(cpus="0-23,48-71")
         self.__dict__.update(broken)
         self.calls: list[list[str]] = []
 
@@ -67,6 +72,8 @@ class Machine:
             return done(self.podman)
         if argv[0] == "squeue":
             return done(self.jobs)
+        if argv[:3] == ["nvidia-smi", "topo", "-m"]:
+            return done(self.topo)
         return done()
 
     def probes(self) -> user_mode.Probes:
@@ -93,6 +100,10 @@ def test_every_refusal_arrives_in_one_report(tmp_path):
     wanted[1] = "this machine is 'other' but the site file's node is 'gpu-node-1'"
     assert [next((i for i, p in enumerate(problems) if w in p), -1) >= 0 for w in wanted] == [True] * len(wanted), problems
     assert len(problems) == len(wanted)  # exactly these, none twice, none dropped
+    wrong = Machine(topo=TOPO.format(cpus="24-47,72-95"))
+    assert any("fast_cpus = '0-23,48-71' is not the cores of the GPUs' NUMA node: GPU0 is on 24-47,72-95" in p
+               for p in user_mode.preflight(site, layout, wrong.probes(), layout.account))
+    assert user_mode.gpu_cpu_affinity(Machine().topo) == dict.fromkeys(("GPU0", "GPU1", "GPU2", "GPU3"), "0-23,48-71")
     gone = Machine(missing={"podman"})
     assert any("no podman on this machine" in p for p in user_mode.preflight(site, layout, gone.probes(), layout.account))
 
@@ -108,9 +119,9 @@ def test_an_account_other_than_the_sites_and_a_reapply_over_its_own_daemons(tmp_
 def test_a_site_that_asks_for_munge_cgroups_or_other_components_is_refused_naming_each():
     raw = {**RAW, "constrain_devices": True, "job_swap_percent": 0, "metrics": {"mode": "local"}, "health_check": {"interval_s": 60},
            "user": {**RAW["user"], "auth": "munge", "container_runtime": "docker"},
-           "nodes": [{**RAW["nodes"][0], "fast_cpus": "0-47"}]}
+           "nodes": [RAW["nodes"][0], {"name": "laptop", "cpus": 8, "real_memory_mb": 16000, "part_time": True, "address": "100.64.0.2"}]}
     problems = user_mode.site_refusals(site_config.parse(raw))
-    for fragment in ('auth = "munge"', "constrain_devices = true", "job_swap_percent", 'container_runtime = "docker"', "fast_cpus",
+    for fragment in ('auth = "munge"', "constrain_devices = true", "job_swap_percent", 'container_runtime = "docker"', "part_time",
                      "[health_check]", "[metrics] mode = 'local'"):
         assert any(fragment in p for p in problems), fragment
     assert user_mode.site_refusals(site_config.parse(RAW)) == []
@@ -198,7 +209,7 @@ def test_the_cli_renders_checks_and_refuses_components_that_need_root(tmp_path, 
     out = tmp_path / "out"
     assert cli.main(["render", "--site", str(site), "--out", str(out)]) == 0
     rendered = sorted(p.name for p in out.rglob("*") if p.is_file())
-    assert rendered == sorted(["slurm.sh", "gpujobs-mariadb.container", "sackd.service", "slurmctld.service", "slurmdbd.service",
+    assert rendered == sorted(["slurm.sh", "core_kinds.xml", "gpujobs-mariadb.container", "sackd.service", "slurmctld.service", "slurmdbd.service",
                                "slurmd.service", "cgroup.conf", "gpujobs_containers.sh", "gres.conf", "mariadb.env", "slurm.conf", "slurmdbd.conf"])
     assert cli.main(["apply", "--site", str(site), "--component", "tools"]) == 1
     assert "install under /opt, /etc or /usr/local as root" in capsys.readouterr().err

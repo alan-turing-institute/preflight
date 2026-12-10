@@ -42,11 +42,13 @@ SYSTEM_PROCESS_BLOCK = (
 )
 #: ... and of an account without admin rights: only memory and pids controllers are delegated to a user (systemd's
 #: Delegate=, `man systemd.resource-control`), so slurm tracks processes by their parent and gives a job its GPUs through
-#: CUDA_VISIBLE_DEVICES alone (cooperative: a job can see the other cards).
+#: CUDA_VISIBLE_DEVICES alone (cooperative: a job can see the other cards). task/affinity binds a job's processes to its cores
+#: with sched_setaffinity on the account's own processes, which needs no privilege (no uid check in src/plugins/task/affinity;
+#: sched_setaffinity(2): CAP_SYS_NICE is only for other users' processes), and is what makes the GPUs' cores (gres.conf Cores=) bind.
 USER_PROCESS_BLOCK = (
-    "# No cgroup delegation for cpu, cpuset or devices to this account: processes are tracked by their parent, and a job's\n"
-    "# GPUs are given by CUDA_VISIBLE_DEVICES (cooperative, not enforced).\n"
-    "ProctrackType=proctrack/linuxproc\nTaskPlugin=task/none\nJobAcctGatherType=jobacct_gather/linux\n"
+    "# No cgroup delegation for cpu, cpuset or devices to this account: processes are tracked by their parent, a job's cores\n"
+    "# are bound with sched_setaffinity (task/affinity), and its GPUs are given by CUDA_VISIBLE_DEVICES (cooperative, not enforced).\n"
+    "ProctrackType=proctrack/linuxproc\nTaskPlugin=task/affinity\nJobAcctGatherType=jobacct_gather/linux\n"
 )
 
 
@@ -120,6 +122,24 @@ class Layout:
         """The environment a client of this slurm needs besides PATH: the credential socket, which clients read from
         SLURM_SACK_SOCKET (src/common/sack_api.c). A root install has none. Libraries are found through the binaries' rpath."""
         return {"SLURM_SACK_SOCKET": str(self.sack_socket)} if self.user_mode else {}
+
+    def container_slurm_options(self, runtime: ContainerRuntime) -> list[str]:
+        """The `run` options of a container that calls this slurm's commands (the press's barrier runs squeue inside its image).
+        Each was needed, measured on an enforcing-SELinux node with rootless podman (10 Dec): the host user by name, because
+        slurm resolves SlurmUser by name (`--userns=keep-id`, else 'Invalid user for SlurmUser'); the host network; the prefix
+        read-only (its libraries are found by rpath, LD_LIBRARY_PATH is set too); the credential socket folder and its variable;
+        and SELinux separation off, because a confined container may not connect to the unconfined sackd's socket (relabelling
+        the socket with :z was not enough). Docker has no keep-id: refused, not guessed."""
+        if not self.user_mode:
+            raise ValueError("only a user-mode install has credentials a container can reach through a socket folder")
+        if runtime is not ContainerRuntime.PODMAN:
+            raise ValueError("calling slurm from a container is proven with rootless podman only (--userns=keep-id); docker has no equivalent")
+        return ["--userns=keep-id", "--network", "host", "--security-opt", "label=disable",
+                "-v", f"{self.prefix}:{self.prefix}:ro", "-v", f"{self.deps}:{self.deps}:ro",
+                "-v", f"{self.etc / 'slurm.conf'}:{self.etc / 'slurm.conf'}:ro", "-e", f"SLURM_CONF={self.etc / 'slurm.conf'}",
+                "-v", f"{self.runtime_folder}:{self.runtime_folder}", "-e", f"SLURM_SACK_SOCKET={self.sack_socket}",
+                "-e", f"LD_LIBRARY_PATH={self.deps}",
+                "-e", f"PATH={self.bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 
     def slurm_values(self, site: Site) -> dict[str, str]:
         """The placeholders of `templates/slurm/slurm.conf` that depend on the install mode."""

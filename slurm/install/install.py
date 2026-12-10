@@ -303,7 +303,30 @@ def cmd_check_user(site, args, modules) -> int:
         print(f"DIFFERS  {d}")
     if not diff:
         print("ok       installed files match the rendered ones")
-    return 1 if diff else 0
+    missing = user_mode.host_inventory(site, layout, extra={"slurm_conf": components.slurm_conf_extra(site)}) if layout.prefix.exists() else []
+    for m in missing:
+        print(f"MISSING  {m}")
+    if layout.prefix.exists() and not missing:
+        print("ok       every daemon, client and plugin is built and loads on this host")
+    return 1 if diff or missing else 0
+
+
+def cmd_check_image(site, args, modules) -> int:
+    """`check-image IMAGE`: every library the installed slurm lacks inside a job image that calls slurm, all together."""
+    if not components.in_user_mode(site):
+        print("REFUSED: check-image is for a user-mode install (mode = \"user\")", file=sys.stderr)
+        return 1
+    layout = layouts.layout_for(site)
+    try:
+        problems = user_mode.image_inventory(site, layout, args.image, extra={"slurm_conf": components.slurm_conf_extra(site)})
+    except ValueError as error:
+        print(f"REFUSED: {error}", file=sys.stderr)
+        return 1
+    for problem in problems:
+        print(f"MISSING  {problem}")
+    if not problems:
+        print(f"ok       every slurm file loads inside {args.image}")
+    return 1 if problems else 0
 
 
 def cmd_check(site, args, modules) -> int:
@@ -588,6 +611,7 @@ def parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("detect", parents=[shared])
     sub.add_parser("check", parents=[shared])
+    sub.add_parser("check-image", parents=[shared]).add_argument("image", help="a job image that calls slurm, e.g. docker.io/library/ubuntu:24.04")
     sub.add_parser("upgrade-slurm", parents=[shared])
     sub.add_parser("render", parents=[shared]).add_argument("--out", type=Path, required=True)
     apply = sub.add_parser("apply", parents=[shared])
@@ -615,6 +639,7 @@ def parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "render": cmd_render,
     "check": cmd_check,
+    "check-image": cmd_check_image,
     "user": cmd_user,
     "admin": cmd_admin,
     "service": cmd_service,

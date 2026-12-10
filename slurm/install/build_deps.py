@@ -25,17 +25,35 @@ class UnsupportedOs(Exception):
     """No package list is verified for the build container's OS; the message names the OS and what was verified."""
 
 
-#: The only OS whose package names were read from its repository index (BaseOS, AppStream, CRB, extras and EPEL 9,
-#: x86_64, 10 Dec 2026). The key is `ID` plus the major `VERSION_ID` of os-release.
+#: The OSes whose package names were read from their own repository index (10 Dec 2026): AlmaLinux 9 (BaseOS, AppStream, CRB,
+#: extras and EPEL 9, x86_64) and Ubuntu 24.04 (noble and noble-updates, main and universe, amd64; file names from
+#: `Contents-amd64`). The key is `ID` plus the major `VERSION_ID` of os-release.
 ALMALINUX9 = "almalinux9"
-VERIFIED_OS = (ALMALINUX9,)
-#: Repositories the packages come from that a fresh container does not have switched on: EPEL (libjwt), CRB (json-c-devel,
-#: http-parser-devel). Run before the one package query.
-REPO_STEPS: dict[str, tuple[tuple[str, ...], ...]] = {
-    ALMALINUX9: (
-        ("dnf", "-y", "-q", "install", "epel-release", "dnf-plugins-core"),
-        ("dnf", "config-manager", "--set-enabled", "crb"),
-    ),
+UBUNTU24 = "ubuntu24"
+VERIFIED_OS = (ALMALINUX9, UBUNTU24)
+
+
+@dataclass(frozen=True)
+class FamilySteps:
+    """The shell steps of one package family inside the build container."""
+
+    prepare: tuple[str, ...]  # run first: switch on the repositories the packages come from
+    offered: str  # prints, one per line, the names among $wanted that the repositories offer (ONE command)
+    install: str  # installs $wanted
+    lib_dir: str  # shell expression for the folder holding shared libraries
+
+
+FAMILIES: dict[str, FamilySteps] = {
+    # EPEL (libjwt) and CRB (json-c-devel, http-parser-devel) are off in a fresh container.
+    ALMALINUX9: FamilySteps(
+        prepare=("dnf -y -q install epel-release dnf-plugins-core", "dnf config-manager --set-enabled crb"),
+        offered="dnf -q repoquery --available --qf '%{name}\\n' $wanted",
+        install="dnf -y -q install $wanted >/dev/null", lib_dir="/usr/lib64"),
+    # universe (libjwt-dev, libmariadb-dev, libhwloc-dev) is on in the Ubuntu 24.04 image's sources; the index is empty until updated.
+    UBUNTU24: FamilySteps(
+        prepare=("export DEBIAN_FRONTEND=noninteractive", "apt-get update -qq >/dev/null"),
+        offered="apt-cache pkgnames",
+        install="apt-get install -y -qq --no-install-recommends $wanted >/dev/null", lib_dir="/usr/lib/$(gcc -print-multiarch)"),
 }
 
 #: Pseudo-plugin: slurmctld and slurmd load an HTTP parser at start (`src/common/http_switch.c`, `http_switch_init`) unless
@@ -57,44 +75,61 @@ class Dependency:
     defines: tuple[str, ...] = ()  # config.h macros that prove configure found it
     plugin_files: tuple[str, ...] = ()  # files that exist only when it was found
     optional: bool = False  # kept in the build because the hand-proven one had it, not because the settings need it
+    bundle: tuple[str, ...] = ()  # runtime libraries (globs) copied beside slurm: a host or a job image may lack them
 
 
+#: Runtime libraries, as file-name globs in the library folder, that a host or a job image may lack. Each is the soname of
+#: the library its Dependency links against (names read from the same indexes as the packages).
 DEPENDENCIES: tuple[Dependency, ...] = (
     Dependency(
         "toolchain", "compiler and the build's own scripts (configure, make, tar of the .bz2, the perl and python helpers); "
         "taken from the hand build that worked on 10 Dec, not from a configure check", (TOOLCHAIN,),
-        {ALMALINUX9: ("gcc", "make", "bzip2", "tar", "perl", "python3")}),
+        {ALMALINUX9: ("gcc", "make", "bzip2", "tar", "perl", "python3"),
+         UBUNTU24: ("gcc", "make", "bzip2", "tar", "perl", "python3", "pkg-config")}),
     Dependency(
         "json-c", "auth/slurm calls serializer_required(MIME_TYPE_JSON) when it loads (src/plugins/auth/slurm/auth_slurm.c, "
         "init); serializer/json is built only WITH_JSON_PARSER (src/plugins/serializer/Makefile.am, auxdir/x_ac_json.m4); "
-        "the tools read `squeue --json` and `sacct --json`", ("auth_slurm.so", "serializer_json.so"),
-        {ALMALINUX9: ("json-c-devel",)}, "--with-json", ("HAVE_JSON",), ("serializer_json.so",)),
+        "the tools read `squeue --json` and `sacct --json`; a job image rarely has libjson-c (measured 10 Dec: Ubuntu image, "
+        "'serializer_required: could not find plugin for application/json')", ("auth_slurm.so", "serializer_json.so"),
+        {ALMALINUX9: ("json-c-devel",), UBUNTU24: ("libjson-c-dev",)}, "--with-json", ("HAVE_JSON",), ("serializer_json.so",),
+        bundle=("libjson-c.so.[0-9]*",)),
     Dependency(
         "libjwt", "auth/slurm and cred/slurm are one plugin, built only WITH_JWT (src/plugins/auth/Makefile.am, "
         "auxdir/x_ac_jwt.m4); cred/slurm is served by auth_slurm.so (src/interfaces/cred.c)", ("auth_slurm.so",),
-        {ALMALINUX9: ("libjwt-devel",)}, "--with-jwt", ("HAVE_JWT",), ("auth_slurm.so",)),
+        {ALMALINUX9: ("libjwt-devel",), UBUNTU24: ("libjwt-dev",)}, "--with-jwt", ("HAVE_JWT",), ("auth_slurm.so",),
+        bundle=("libjwt.so.[0-9]*",)),
     Dependency(
         "mariadb-connector-c", "slurmdbd.conf StorageType=accounting_storage/mysql: the plugin is built only WITH_MYSQL, "
         "which configure finds through mysql_config or mariadb_config (auxdir/x_ac_databases.m4)",
-        ("accounting_storage_mysql.so",), {ALMALINUX9: ("mariadb-connector-c-devel",)}, "--with-mysql_config=/usr/bin",
-        ("HAVE_MYSQL",), ("accounting_storage_mysql.so",)),
+        ("accounting_storage_mysql.so",), {ALMALINUX9: ("mariadb-connector-c-devel",), UBUNTU24: ("libmariadb-dev",)},
+        "--with-mysql_config=/usr/bin", ("HAVE_MYSQL",), ("accounting_storage_mysql.so",), bundle=("libmariadb.so.3",)),
     Dependency(
         "http-parser", "slurmctld and slurmd start an HTTP listener (their metrics endpoints) through the http_parser plugin "
         "(src/common/http_switch.c; auxdir/x_ac_http_parser.m4); without a parser they log \"cannot create http_parser "
         "context\" at start and answer no HTTP. Skipped when CommunicationParameters has disable_http",
-        (HTTP_LISTENER, "http_parser_libhttp_parser.so"), {ALMALINUX9: ("http-parser-devel",)}, "--with-libhttp-parser",
-        ("HAVE_HTTP_PARSER",), ("http_parser_libhttp_parser.so",)),
+        (HTTP_LISTENER, "http_parser_libhttp_parser.so"), {ALMALINUX9: ("http-parser-devel",), UBUNTU24: ("libhttp-parser-dev",)},
+        "--with-libhttp-parser", ("HAVE_HTTP_PARSER",), ("http_parser_libhttp_parser.so",), bundle=("libhttp_parser.so.[0-9]*",)),
+    Dependency(
+        "hwloc", "slurmd reads the node's sockets, cores and threads through hwloc (auxdir/x_ac_hwloc.m4, src/slurmd/common/xcpuinfo.c); "
+        "without it a two-socket node is seen as 96 one-core sockets, and the DGX's core layout file (HWLOC_XMLFILE, "
+        "install.py core_kind_refusals) is read only by a slurmd built with it", (TOOLCHAIN,),
+        {ALMALINUX9: ("hwloc-devel",), UBUNTU24: ("libhwloc-dev",)}, "--with-hwloc", ("HAVE_HWLOC",), (),
+        bundle=("libhwloc.so.[0-9]*",)),
+    Dependency(
+        "numa", "task/affinity's --mem-bind (src/plugins/task/affinity: HAVE_NUMA; auxdir/x_ac_affinity.m4, which only warns when "
+        "libnuma is absent)", ("task_affinity.so",), {ALMALINUX9: ("numactl-devel",), UBUNTU24: ("libnuma-dev",)}, "", ("HAVE_NUMA",),
+        ("task_affinity.so",), optional=True, bundle=("libnuma.so.1",)),
     Dependency(
         "lz4", "not needed by the settings: it enables `srun --compress` and `sbcast --compress` (src/common/proc_args.c, "
         "auxdir/x_ac_lz4.m4); kept because the build proven by hand on 10 Dec had it", (TOOLCHAIN,),
-        {ALMALINUX9: ("lz4-devel",)}, "--with-lz4", ("HAVE_LZ4",), (), optional=True),
+        {ALMALINUX9: ("lz4-devel",), UBUNTU24: ("liblz4-dev",)}, "--with-lz4", ("HAVE_LZ4",), (), optional=True),
 )
 
 #: What is left out on purpose, and what that disables: shown by the inventory so a missing feature is a stated choice.
 LEFT_OUT = (
     "munge: auth/slurm needs no daemon (configure --without-munge)",
-    ("hwloc: task/affinity and the NUMA layout need it; task/none uses none, and a hybrid CPU's cores are mis-counted with it "
-     "(slurm_build.py)"),
+    ("hwloc is built in, but a hybrid CPU (cores of two speeds) is mis-counted by it: slurm_build.py found 12 of 22 CPUs; "
+     "the site file's fast_cpus layout file is the remedy there"),
     "dbus and libbpf: slurm's cgroup/v2 plugin needs both (src/plugins/cgroup/Makefile.am); CgroupPlugin=disabled loads none",
     "libyaml, libcurl, readline, pam: serializer/yaml, jobcomp/elasticsearch and openapi, command-line editing, pam_slurm",
 )
@@ -169,8 +204,9 @@ def require_verified(key: str) -> None:
     if key not in VERIFIED_OS:
         raise UnsupportedOs(
             f"no package list is verified for {key}: the names were read from the package index of "
-            f"{', '.join(VERIFIED_OS)} only (AlmaLinux 9 repositories BaseOS, AppStream, CRB, extras and EPEL, 10 Dec 2026). "
-            f"Run the build on that OS, or read {key}'s own index and add its package names to build_deps.DEPENDENCIES")
+            f"{', '.join(VERIFIED_OS)} only (AlmaLinux 9 BaseOS, AppStream, CRB, extras and EPEL; Ubuntu 24.04 noble main and "
+            f"universe; 10 Dec 2026). Set [user] build_image to one of those, or read {key}'s own index and add its package "
+            "names to build_deps.DEPENDENCIES and FAMILIES")
 
 
 def packages(deps: Iterable[Dependency], key: str) -> list[str]:
@@ -197,7 +233,26 @@ def unresolved_libraries(ldd_output: str) -> list[str]:
     return _NOT_FOUND.findall(ldd_output)
 
 
-Ldd = Callable[[Path], str]
+#: ldd's own words for a file it could not inspect (`man ldd`; glibc's rtld prints the strerror text after the file name).
+_UNREADABLE = re.compile(r"(Permission denied|No such file|cannot open|not a dynamic executable|cannot read|Operation not permitted)")
+#: What ldd reports for a file: its exit status and everything it printed (standard output and error together).
+Ldd = Callable[[Path], tuple[int, str]]
+
+
+def ldd_problems(path: Path, status: int, output: str, where: str = "this host") -> list[str]:
+    """Every library a file lacks on `where`, and a failure of its own when ldd could not inspect it at all: an unreadable file is a
+    gap, never a clean bill (measured 10 Dec: ldd over files a private SELinux label hid printed nothing missing)."""
+    missing = [f"{path} needs {lib}, which {where} does not have" for lib in unresolved_libraries(output)]
+    if missing:
+        return missing
+    if status != 0 or _UNREADABLE.search(output):
+        return [f"{path} could not be inspected on {where} (ldd exit {status}: {output.strip().splitlines()[-1] if output.strip() else 'no output'})"]
+    return []
+
+
+def bundle_patterns(deps: Iterable[Dependency], extra: Iterable[str] = ()) -> list[str]:
+    """The runtime libraries to copy beside slurm: those of the dependencies in use, then the site's own, once each."""
+    return list(dict.fromkeys([*(b for d in deps for b in d.bundle), *extra]))
 
 
 def host_files(prefix: Path, plugins: Iterable[str]) -> list[Path]:
@@ -207,17 +262,16 @@ def host_files(prefix: Path, plugins: Iterable[str]) -> list[Path]:
 
 def build_problems(prefix: Path, plugins: Iterable[str], exists: Callable[[Path], bool]) -> list[str]:
     """Every daemon, client and named plugin the build did not produce."""
-    return [f"{path} was not built" + (f" (configure found no library for it: {', '.join(d.key for d in DEPENDENCIES if path.name in d.plugin_files)})"
-                                         if path.name in {f for d in DEPENDENCIES for f in d.plugin_files} else "")
+    made_by = {f: d.key for d in DEPENDENCIES for f in d.plugin_files}
+    return [f"{path} was not built" + (f" (configure found no library for it: {made_by[path.name]})" if path.name in made_by else "")
             for path in host_files(prefix, plugins) if not exists(path)]
 
 
-def host_problems(prefix: Path, plugins: Iterable[str], ldd: Ldd, exists: Callable[[Path], bool]) -> list[str]:
-    """Every library any of those files needs that this host does not give it (checked with no LD_LIBRARY_PATH: the
-    binaries must find their libraries through their own rpath)."""
-    out = []
+def host_problems(prefix: Path, plugins: Iterable[str], ldd: Ldd, exists: Callable[[Path], bool], where: str = "this host") -> list[str]:
+    """Every library any of those files needs that `where` does not give it, and every file that could not be inspected
+    (checked with no LD_LIBRARY_PATH: the binaries must find their libraries through their own rpath)."""
+    out: list[str] = []
     for path in host_files(prefix, plugins):
-        if not exists(path):
-            continue  # reported by build_problems
-        out += [f"{path} needs {lib}, which this host does not have" for lib in unresolved_libraries(ldd(path))]
+        if exists(path):  # one that does not is reported by build_problems
+            out += ldd_problems(path, *ldd(path), where=where)
     return out

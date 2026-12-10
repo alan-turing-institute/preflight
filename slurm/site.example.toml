@@ -269,5 +269,5 @@ allow_from = []         # networks that may reach the portal (include the portal
 # db_buffer_pool = "4G"         # slurm's accounting guide: at least 4 GiB, the log file 25% of it, lock wait 900 s
 # db_log_file = "1G"
 # db_lock_wait_s = 900
-# bundle_libraries = ["libmariadb.so.3", "libjwt.so.[0-9]*", "libhttp_parser.so.[0-9]*"]   # copied beside slurm, linked by rpath
+# bundle_libraries = []         # more library files (globs) to copy beside slurm, linked by rpath; the ones slurm needs are derived
 # build_jobs = 0                # make -j; 0 = the machine's core count

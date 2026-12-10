@@ -25,9 +25,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import build_deps
 import components
+import cores
 import layouts
 import render
+import site_config
 import user_build
 from site_config import ContainerRuntime, UserAuth
 
@@ -90,7 +93,10 @@ def _unit(layout: Layout, name: str, description: str, command: str, after: Sequ
         exec_start=f"{layout.sbin / name} {command}")
 
 
-def unit_files(layout: Layout) -> dict[str, str]:
+CORE_KINDS_FILE = "core_kinds.xml"
+
+
+def unit_files(layout: Layout, layout_file: bool = False) -> dict[str, str]:
     """The four daemons' user units, by file name. sackd serves the credential socket from systemd's RuntimeDirectory (the
     only daemon that honours RUNTIME_DIRECTORY, src/plugins/auth/slurm/sack.c) and must not reconfigure itself away."""
     db = f"{layouts.DB_UNIT}.service"
@@ -99,8 +105,25 @@ def unit_files(layout: Layout) -> dict[str, str]:
                                f"RuntimeDirectory={layouts.SACK_FOLDER}\nEnvironment=SACKD_DISABLE_RECONFIG=1\n"),
         "slurmdbd.service": _unit(layout, "slurmdbd", "Slurm accounting daemon (user space)", "-D -s", (db, "sackd.service")),
         "slurmctld.service": _unit(layout, "slurmctld", "Slurm controller (user space)", "-D -s", ("slurmdbd.service",)),
-        "slurmd.service": _unit(layout, "slurmd", "Slurm node daemon (user space)", "-D -s", ("slurmctld.service",)),
+        # the DGX's core layout (render.core_kinds_xml): slurmd reads it through hwloc, so the GPUs' cores are one socket
+        "slurmd.service": _unit(layout, "slurmd", "Slurm node daemon (user space)", "-D -s", ("slurmctld.service",),
+                                f"Environment=HWLOC_XMLFILE={layout.etc / CORE_KINDS_FILE}\nEnvironment=HWLOC_THISSYSTEM=1\n"
+                                if layout_file else ""),
     }
+
+
+def user_epilog(layout: Layout, runtime: ContainerRuntime) -> str:
+    """The DGX's job-containers epilog (it stops every container labelled slurm-job=<id> when the job's allocation is released),
+    for the account's own runtime: rootless podman containers run under conmon, outside the job's process tree, so a cancelled
+    or timed-out job would otherwise leave its container and GPU busy. slurmd gives an epilog no environment, so the account's
+    runtime folder (rootless podman's socket) is set."""
+    text = render.job_containers_epilog()
+    for old, new in (("docker=${DOCKER:-docker}", f"docker=${{DOCKER:-{runtime.value}}}"),
+                     ("export PATH\n", f"export PATH\nXDG_RUNTIME_DIR={layouts.RUNTIME_ROOT / str(layout.account.uid)}\nexport XDG_RUNTIME_DIR\n")):
+        if text.count(old) != 1:
+            raise ValueError(f"the epilog template no longer has the line {old!r} that user mode adapts")
+        text = text.replace(old, new)
+    return text
 
 
 def files(site: Site, extra: dict[str, str] | None = None, db_password: str | None = None) -> dict[str, render.FileSpec]:
@@ -116,13 +139,16 @@ def files(site: Site, extra: dict[str, str] | None = None, db_password: str | No
         str(etc / "cgroup.conf"): _spec(render.template("slurm/user", "cgroup.conf").substitute(values), render.FILE_MODE, me),
         str(etc / "slurmdbd.conf"): _spec(render.template("slurm/user", "slurmdbd.conf").substitute(
             **values, etc=etc, dbd_port=user.dbd_port, db_port=user.db_port, db_password=password), SECRET_MODE, me),
-        str(etc / render.JOB_CONTAINERS_EPILOG_NAME): _spec(render.job_containers_epilog(), render.EXEC_MODE, me),
+        str(etc / render.JOB_CONTAINERS_EPILOG_NAME): _spec(user_epilog(layout, user.container_runtime), render.EXEC_MODE, me),
         str(layout.secrets[layouts.MARIADB_ENV]): _spec(f"MARIADB_PASSWORD={password}\n", SECRET_MODE, me),
         str(layout.shell_env_file): _spec(render.template("slurm/user", "shell.sh").substitute(
             root=layout.root, bin=layout.bin, sack_socket=layout.sack_socket, man=layout.prefix / "share/man",
             site_copy=etc / layouts.SITE_COPY), render.FILE_MODE, me),
     }
-    for name, text in unit_files(layout).items():
+    node = next(n for n in site.full_nodes)
+    if node.fast_cpus:
+        out[str(etc / CORE_KINDS_FILE)] = _spec(render.core_kinds_xml(node), render.FILE_MODE, me)
+    for name, text in unit_files(layout, layout_file=bool(node.fast_cpus)).items():
         out[str(layout.unit_dir / name)] = _spec(text, render.FILE_MODE, me)
     out[str(layout.container_unit_dir / f"{layouts.DB_UNIT}.container")] = _spec(
         render.template("slurm/user", "mariadb.container").substitute(
@@ -155,9 +181,8 @@ def site_refusals(site: Site) -> list[str]:
     if site.user.container_runtime is ContainerRuntime.DOCKER:
         out.append("[user] container_runtime = \"docker\": the accounting database runs as a podman quadlet unit and a docker "
                    "bind mount would belong to the container's uid 999 (not proven); use podman, or build elsewhere")
-    gaps = [f"[[nodes]] {n.name}: {why}" for n in site.nodes for why in (
-        ("part_time (another person's machine needs root to open and close it)",) if n.part_time else ()) +
-        (("fast_cpus (the core layout file is a system drop-in and needs hwloc)",) if n.fast_cpus else ())]
+    gaps = [f"[[nodes]] {n.name}: part_time (another person's machine needs root to open and close it)"
+            for n in site.nodes if n.part_time]
     gaps += [f"[{table}]" for table in NOT_IN_USER_MODE if getattr(site, table)]
     gaps += [f"[{name}] mode = {getattr(site, name).mode.value!r}" for name in ("metrics", "portal")
              if getattr(site, name).mode.value != "off"]
@@ -208,6 +233,7 @@ def preflight(site: Site, layout: Layout, probes: Probes, running: layouts.Accou
     elif probes.run([*layout.systemctl, "show-environment"]).returncode != 0:
         out.append("systemctl --user cannot reach the account's manager: log in with a full session (not `su`), "
                    "or set XDG_RUNTIME_DIR=/run/user/<uid>")
+    out += _fast_cpus_problems(site, probes)
     out += _runtime_problems(site, probes)
     out += _port_problems(site, layout, probes)
     out += _folder_problems(layout, probes)
@@ -221,6 +247,30 @@ def preflight(site: Site, layout: Layout, probes: Probes, running: layouts.Accou
     if (jobs := (probes.run(["squeue", "-h", "-t", "RUNNING,SUSPENDED,COMPLETING"]).stdout or "").strip()):
         out.append(f"slurm has {len(jobs.splitlines())} running job(s); restarting its daemons would kill or requeue them")
     return out
+
+
+def gpu_cpu_affinity(topo: str) -> dict[str, str]:
+    """GPU name -> its CPU list, from `nvidia-smi topo -m` (the "CPU Affinity" column)."""
+    lines = [ln for ln in topo.splitlines() if ln.strip()]
+    header = next((ln.split("\t") for ln in lines if "CPU Affinity" in ln), None)
+    if header is None:
+        return {}
+    column = [h.strip() for h in header].index("CPU Affinity")
+    return {cols[0]: cols[column].strip() for ln in lines if ln.startswith("GPU") and len(cols := ln.split("\t")) > column}
+
+
+def _fast_cpus_problems(site: Site, probes: Probes) -> list[str]:
+    """`fast_cpus` is the DGX's name for the cores a GPU job is bound to. Here they are the cores of the GPUs' NUMA node, which
+    `nvidia-smi topo -m` gives as every GPU's CPU affinity; on a node whose cores are all one kind they are not faster cores."""
+    node = next(n for n in site.nodes if not n.part_time)
+    if not node.fast_cpus or not node.gpus:
+        return []
+    affinity = gpu_cpu_affinity(probes.run(["nvidia-smi", "topo", "-m"]).stdout or "")
+    if not affinity:
+        return ["fast_cpus is set but `nvidia-smi topo -m` gives no CPU affinity for the GPUs: leave fast_cpus out, or fix nvidia-smi"]
+    wrong = {gpu: cpus for gpu, cpus in affinity.items() if set(site_config.cpu_ids(cpus)) != set(node.fast_cpu_ids)}
+    return [f"fast_cpus = {node.fast_cpus!r} is not the cores of the GPUs' NUMA node: " + ", ".join(f"{g} is on {c}" for g, c in wrong.items())
+            + " (`nvidia-smi topo -m`); set fast_cpus to those cores"] if wrong else []
 
 
 def _runtime_problems(site: Site, probes: Probes) -> list[str]:
@@ -380,3 +430,55 @@ def _start(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None])
         if argv == database:
             sleep(POLL_S)
     return ""
+
+
+# -- the inventory of what is installed: this host, and a job image ----------------------------------------------------
+
+def _plugins(site: Site, extra: dict[str, str] | None = None) -> list[str]:
+    return build_deps.required_plugin_files(*conf_texts(site, extra)[:2])
+
+
+def host_inventory(site: Site, layout: Layout, run: Run | None = None, extra: dict[str, str] | None = None) -> list[str]:
+    """Every file of the installed slurm that is missing, unreadable or lacks a library on this host (item 0b), together."""
+    run = run or components.run
+    plugins = _plugins(site, extra)
+    ldd = user_build._host_ldd(run)
+    return [*build_deps.build_problems(layout.prefix, plugins, Path.exists),
+            *build_deps.host_problems(layout.prefix, plugins, ldd, Path.exists)]
+
+
+#: Run in the job image: for each file its ldd status and everything ldd printed, so an unreadable file is seen (never
+#: dropped by filtering for `not found`: the first inventory of 10 Dec reported nothing because it could not read the files).
+IMAGE_SCRIPT = 'for f in "$@"; do out=$(ldd "$f" 2>&1); printf "FILE %s %s\\n%s\\n" "$f" "$?" "$out"; done'
+
+
+def parse_image_report(text: str) -> dict[str, tuple[int, str]]:
+    report: dict[str, tuple[int, str]] = {}
+    current = None
+    for line in text.splitlines():
+        if line.startswith("FILE "):
+            _, path, status = line.rsplit(" ", 2)
+            current = path
+            report[current] = (int(status), "")
+        elif current:
+            report[current] = (report[current][0], report[current][1] + line + "\n")
+    return report
+
+
+def image_inventory(site: Site, layout: Layout, image: str, run: Run | None = None, extra: dict[str, str] | None = None) -> list[str]:
+    """Every library any slurm file lacks inside `image` when a job container calls slurm (the options of
+    `Layout.container_slurm_options`), and every file the container could not inspect, together (item 0b, job image)."""
+    run = run or components.run
+    plugins = _plugins(site, extra)
+    files_ = [str(p) for p in build_deps.host_files(layout.prefix, plugins) if p.exists()]
+    runtime = site.user.container_runtime
+    done = run([runtime.value, "run", "--rm", "--label", "lifecycle=ephemeral", *layout.container_slurm_options(runtime), image,
+                "sh", "-c", IMAGE_SCRIPT, "sh", *files_])
+    if done.returncode != 0:
+        return [f"the container could not run in {image}: {(done.stderr or done.stdout or '').strip()[-300:]}"]
+    report = parse_image_report(done.stdout or "")
+    where = f"the image {image}"
+    problems = [f"{path} was not inspected in {where}" for path in files_ if path not in report]
+    for path, (status, text) in report.items():
+        problems += build_deps.ldd_problems(Path(path), status, text, where)
+    return problems

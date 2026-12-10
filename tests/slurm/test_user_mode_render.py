@@ -58,12 +58,15 @@ def test_slurm_conf_keeps_every_setting_proven_on_the_node_and_differs_only_wher
     want = settings((REFERENCE / "etc/slurm.conf").read_text())
     # the proven file's own differences: the layer's policy (ReturnToService), the site's requeue delay beside the
     # proven AuthInfo, the node and partition lines (typed GPUs, the layer's partitions) compared below
-    stated = {"ReturnToService": ("2", "1"), "AuthInfo": ("disable_sack", "disable_sack,cred_expire=60")}
+    stated = {"ReturnToService": ("2", "1"), "AuthInfo": ("disable_sack", "disable_sack,cred_expire=60"),
+              "TaskPlugin": ("task/none", "task/affinity")}  # binds a job to its cores; the node ran with none
     differing = {k for k in want if k in got and got[k] != want[k]}
     assert {k: (want[k], got[k]) for k in differing - {"NodeName", "PartitionName"}} == stated
     assert set(want) - set(got) == set()  # nothing the node ran with is missing
     node = dict(re.findall(r"(\w+)=(\S+)", f"NodeName={got['NodeName']}"))
     assert (node["CPUs"], node["RealMemory"], node["Gres"]) == ("96", "240000", "gpu:a100:4")  # the node's `Gres=gpu:4`, typed
+    # with the layout file slurmd sees two sockets (the GPUs' cores and the rest), not the 96 one-core sockets of a build without hwloc
+    assert (node["SocketsPerBoard"], node["CoresPerSocket"], node["ThreadsPerCore"]) == ("2", "48", "1")
     normal = re.search(r"^PartitionName=normal (.*)$", rendered[f"{ETC}/slurm.conf"].content, re.MULTILINE)[1]
     assert {"Nodes=gpu-node-1", "Default=YES", "MaxTime=INFINITE", "State=UP"} <= set(normal.split())
 
@@ -71,7 +74,8 @@ def test_slurm_conf_keeps_every_setting_proven_on_the_node_and_differs_only_wher
 def test_the_other_settings_files_and_the_database_unit_equal_the_proven_ones(rendered):
     assert rendered[f"{ETC}/cgroup.conf"].content == (REFERENCE / "etc/cgroup.conf").read_text()
     gres = [ln for ln in rendered[f"{ETC}/gres.conf"].content.splitlines() if not ln.startswith("#")]
-    assert gres == [f"NodeName=gpu-node-1 Name=gpu Type=a100 File=/dev/nvidia{i}" for i in range(4)]  # `File=/dev/nvidia[0-3]`
+    # `File=/dev/nvidia[0-3]`, each card typed and bound to the socket of the GPUs' cores (slurm's core numbers: socket 0 is 0-47)
+    assert gres == ["AutoDetect=off", *(f"NodeName=gpu-node-1 Name=gpu Type=a100 File=/dev/nvidia{i} Cores=0-47" for i in range(4))]
     dbd = settings(rendered[f"{ETC}/slurmdbd.conf"].content)
     ref = settings((REFERENCE / "etc/slurmdbd.conf").read_text())
     assert {k: v for k, v in dbd.items() if k != "StoragePass"} == {k: v for k, v in ref.items() if k != "StoragePass"}
@@ -86,7 +90,13 @@ def test_units_equal_the_proven_ones_except_the_library_path_that_rpath_replaces
         got = lines(rendered[f"{HOME}/.config/systemd/user/{name}.service"].content)
         want = lines((REFERENCE / f"units/{name}.service").read_text())
         want["Service.Environment"] = [e for e in want["Service.Environment"] if not e.startswith("LD_LIBRARY_PATH=")]
+        if name == "slurmd":  # the layout file the DGX's practice adds
+            want["Service.Environment"] += [f"HWLOC_XMLFILE={ETC}/core_kinds.xml", "HWLOC_THISSYSTEM=1"]
         assert got == want, name
+    slurmd = rendered[f"{HOME}/.config/systemd/user/slurmd.service"].content
+    assert f"Environment=HWLOC_XMLFILE={ETC}/core_kinds.xml" in slurmd and "Environment=HWLOC_THISSYSTEM=1" in slurmd
+    assert "HWLOC_XMLFILE" not in rendered[f"{HOME}/.config/systemd/user/slurmctld.service"].content  # only slurmd reads it
+    assert rendered[f"{ETC}/core_kinds.xml"].content.count('type="Package"') == 2  # the GPUs' cores and the others, as the DGX's layout
     env = rendered[f"{HOME}/.bashrc.d/slurm.sh"].content
     ref = (REFERENCE / "shell_env_and_host.txt").read_text()
     for export in ("export PATH=/home/slurm-user/slurm/26.05.6/bin:$PATH", "export SLURM_SACK_SOCKET=/run/user/1009/slurm/sack.socket",
@@ -94,6 +104,15 @@ def test_units_equal_the_proven_ones_except_the_library_path_that_rpath_replaces
         assert export in env and export in ref
     assert "LD_LIBRARY_PATH" not in env  # the build links its libraries by rpath (user_build.py)
     assert f"export GPUJOBS_SITE={ETC}/site.toml" in env  # where the tools find the site
+
+
+def test_the_epilog_stops_the_jobs_podman_containers_as_the_dgx_epilog_stops_docker_ones(rendered):
+    epilog = rendered[f"{ETC}/gpujobs_containers.sh"]
+    assert epilog.mode == 0o755
+    assert "docker=${DOCKER:-podman}" in epilog.content and "XDG_RUNTIME_DIR=/run/user/1009\nexport XDG_RUNTIME_DIR\n" in epilog.content
+    assert "label=slurm-job=$job" in epilog.content  # the label gpu_container.py gives a job's containers
+    assert epilog.content.replace("podman", "docker").replace("XDG_RUNTIME_DIR=/run/user/1009\nexport XDG_RUNTIME_DIR\n", "") == \
+        render.job_containers_epilog().replace("docker=${DOCKER:-docker}", "docker=${DOCKER:-docker}")  # nothing else differs
 
 
 def test_the_root_render_refuses_a_user_mode_site(site):

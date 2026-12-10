@@ -36,9 +36,6 @@ Run = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 MISSING_PACKAGES, CONFIGURE_MISSING, BUNDLE_MISSING, CONFIGURE_FAILED, BUILD_OK = (
     "MISSING-PACKAGES:", "CONFIGURE-MISSING:", "BUNDLE-MISSING:", "CONFIGURE-FAILED", "BUILD-OK")
 MARKER = ".gpujobs-build.json"
-#: The container's folder for the libraries copied beside slurm: where its package manager puts shared libraries on
-#: the 64-bit RPM family (Debian-like families would be /usr/lib/<triplet>; none is verified, build_deps.VERIFIED_OS).
-CONTAINER_LIB = "/usr/lib64"
 CONTAINER_NAME = "slurm-build"
 
 
@@ -71,13 +68,16 @@ def plan_for(site: Site, conf_texts: tuple[str, ...], os_key: str) -> BuildPlan:
     version, sha256 = site.slurm_build  # user mode requires [slurm] (site_config.parse)
     deps = build_deps.needed(*conf_texts)
     return BuildPlan(version, sha256, os_key, site.user.build_image, tuple(build_deps.packages(deps, os_key)),
-                     tuple(build_deps.configure_flags(deps)), tuple(build_deps.configure_defines(deps)), site.user.bundle_libraries)
+                     tuple(build_deps.configure_flags(deps)), tuple(build_deps.configure_defines(deps)),
+                     tuple(build_deps.bundle_patterns(deps, site.user.bundle_libraries)))
 
 
 def container_command(site: Site, layout: Layout, script: str, image: str | None = None, *extra: str) -> list[str]:
-    """`podman run` (or docker) of `script` in the build image, with the install root mounted at the same path."""
+    """`podman run` (or docker) of `script` in the build image, with the install root mounted at the same path. The mount
+    is labelled `:z` (shared), never `:Z`: a private label (one pair of SELinux categories) kept every other container from
+    reading or running slurm's binaries (measured 10 Dec on an enforcing node: 'Permission denied')."""
     return [site.user.container_runtime.value, "run", "--rm", "--label", "lifecycle=ephemeral", "--name", CONTAINER_NAME,
-            "-v", f"{layout.root}:{layout.root}:Z", "-w", str(layout.src), *extra, image or site.user.build_image,
+            "-v", f"{layout.root}:{layout.root}:z", "-w", str(layout.src), *extra, image or site.user.build_image,
             "bash", "-c", script]
 
 
@@ -88,19 +88,21 @@ def build_script(layout: Layout, plan: BuildPlan, jobs: int) -> str:
     q = shlex.quote
     prefix, etc, deps, log = q(str(layout.prefix)), q(str(layout.etc)), q(str(layout.deps)), q(str(layout.log))
     src = f"slurm-{plan.version}"
-    repos = "\n".join(" ".join(map(q, step)) for step in build_deps.REPO_STEPS[plan.os_key])
+    family = build_deps.FAMILIES[plan.os_key]
+    repos = "\n".join(family.prepare)
     wanted = " ".join(map(q, plan.packages))
     flags = " ".join(map(q, plan.flags))
     defines = " ".join(plan.defines)
     patterns = " ".join(q(p) for p in plan.bundle)
     return f"""set -euo pipefail
+libdir="{family.lib_dir}"
 {repos}
 wanted="{wanted}"
-found=$(dnf -q repoquery --available --qf '%{{name}}\\n' $wanted | sort -u)
+found=$({family.offered} | sort -u)
 missing=""
 for p in $wanted; do printf '%s\\n' "$found" | grep -qx -- "$p" || missing="$missing $p"; done
 if [ -n "$missing" ]; then echo "{MISSING_PACKAGES}$missing"; exit 3; fi
-dnf -y -q install $wanted >/dev/null
+{family.install}
 rm -rf {q(src)}
 tar xjf {q(f"{src}.tar.bz2")} --no-same-owner
 cd {q(src)}
@@ -114,7 +116,7 @@ make -j{jobs} >{log}/make.log 2>&1
 make install >{log}/install.log 2>&1
 absent=""
 for pattern in {patterns}; do
-    set -- {CONTAINER_LIB}/$pattern
+    set -- "$libdir"/$pattern
     if [ -e "$1" ]; then cp -L "$@" {deps}/; else absent="$absent $pattern"; fi
 done
 if [ -n "$absent" ]; then echo "{BUNDLE_MISSING}$absent"; exit 5; fi
@@ -130,14 +132,13 @@ def _container_problems(done: subprocess.CompletedProcess[str], plan: BuildPlan)
         if line.startswith(MISSING_PACKAGES):
             out.append(f"the build container's repositories lack package(s): {line.removeprefix(MISSING_PACKAGES).strip()} "
                        "(one query, after the extra repositories were enabled: "
-                       f"{'; '.join(' '.join(step) for step in build_deps.REPO_STEPS[plan.os_key])}); build on an OS whose "
-                       "repositories have them")
+                       f"{'; '.join(build_deps.FAMILIES[plan.os_key].prepare)}); build on an OS whose repositories have them")
         elif line.startswith(CONFIGURE_MISSING):
             out.append(f"configure found no library for: {line.removeprefix(CONFIGURE_MISSING).strip()} (config.h lacks the "
                        "macro; the lines of configure.log with WARNING follow)")
         elif line.startswith(BUNDLE_MISSING):
             out.append(f"the build container has no library file named {line.removeprefix(BUNDLE_MISSING).strip()} in "
-                       f"{CONTAINER_LIB} to copy beside slurm ([user] bundle_libraries)")
+                       "the container's library folder to copy beside slurm")
         elif line.startswith(CONFIGURE_FAILED):
             out.append("configure failed; its last lines are in the container output")
     if done.returncode != 0 and not out:
@@ -160,7 +161,7 @@ def _cached(layout: Layout, plan: BuildPlan) -> bool:
 
 
 def build(site: Site, layout: Layout, conf_texts: tuple[str, ...], run: Run, *, jobs: int,
-          download: slurm_build.Download = slurm_build._download, ldd: Callable[[Path], str] | None = None) -> BuildPlan:
+          download: slurm_build.Download = slurm_build._download, ldd: build_deps.Ldd | None = None) -> BuildPlan:
     """Make sure slurm is built under `layout.prefix` for these settings; raise `UserBuildRefused` listing every gap.
 
     A build made for the same release, tarball, OS, image, packages and flags is reused; the host checks run either way.
@@ -192,5 +193,9 @@ def build(site: Site, layout: Layout, conf_texts: tuple[str, ...], run: Run, *, 
     return plan
 
 
-def _host_ldd(run: Run) -> Callable[[Path], str]:
-    return lambda path: (run(["ldd", str(path)]).stdout or "")
+def _host_ldd(run: Run) -> build_deps.Ldd:
+    def ldd(path: Path) -> tuple[int, str]:
+        done = run(["ldd", str(path)])
+        return done.returncode, (done.stdout or "") + (done.stderr or "")
+
+    return ldd

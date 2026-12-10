@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tomllib
@@ -26,7 +27,9 @@ LAYOUT = layouts.layout_for(SITE)
 CONF = user_mode.conf_texts(SITE)
 ALMA = 'ID="almalinux"\nVERSION_ID="9.8"\n'
 ALL_PACKAGES = ["gcc", "make", "bzip2", "tar", "perl", "python3", "json-c-devel", "libjwt-devel", "mariadb-connector-c-devel",
-                "http-parser-devel", "lz4-devel"]
+                "http-parser-devel", "hwloc-devel", "numactl-devel", "lz4-devel"]
+UBUNTU_PACKAGES = ["gcc", "make", "bzip2", "tar", "perl", "python3", "pkg-config", "libjson-c-dev", "libjwt-dev", "libmariadb-dev",
+                   "libhttp-parser-dev", "libhwloc-dev", "libnuma-dev", "liblz4-dev"]
 
 
 def done(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -38,10 +41,14 @@ def test_the_settings_name_the_plugins_and_the_plugins_name_every_package():
     assert build_deps.named_plugins(*CONF) == sorted([
         "accounting_storage_mysql.so", "accounting_storage_slurmdbd.so", "auth_slurm.so", "gres_gpu.so", "jobacct_gather_linux.so",
         "jobcomp_filetxt.so", "preempt_partition_prio.so", "priority_basic.so", "proctrack_linuxproc.so", "sched_backfill.so",
-        "select_cons_tres.so", "serializer_json.so"])
+        "select_cons_tres.so", "serializer_json.so", "task_affinity.so"])
     assert build_deps.http_listener_wanted(*CONF) and build_deps.HTTP_PLUGIN in build_deps.required_plugin_files(*CONF)
     wanted = build_deps.packages(build_deps.needed(*CONF), build_deps.ALMALINUX9)
-    assert sorted(wanted) == sorted(ALL_PACKAGES)  # the hand build's list, plus the HTTP parser it lacked
+    assert sorted(wanted) == sorted(ALL_PACKAGES)  # the hand build's list, plus the HTTP parser, hwloc and numa it lacked
+    assert sorted(build_deps.packages(build_deps.needed(*CONF), build_deps.UBUNTU24)) == sorted(UBUNTU_PACKAGES)
+    assert build_deps.bundle_patterns(build_deps.needed(*CONF), ["libextra.so.1"]) == [
+        "libjson-c.so.[0-9]*", "libjwt.so.[0-9]*", "libmariadb.so.3", "libhttp_parser.so.[0-9]*", "libhwloc.so.[0-9]*", "libnuma.so.1",
+        "libextra.so.1"]
     # a site that turns the HTTP listener off needs no parser; one that asks for no accounting needs no database client
     quiet = CONF[0] + "CommunicationParameters=disable_http\n"
     assert "http-parser-devel" not in build_deps.packages(build_deps.needed(quiet, CONF[1]), build_deps.ALMALINUX9)
@@ -51,8 +58,24 @@ def test_the_settings_name_the_plugins_and_the_plugins_name_every_package():
 
 def test_an_os_without_a_verified_package_index_is_refused_naming_what_was_verified():
     assert build_deps.os_key('ID="rocky"\nVERSION_ID="9.4"\n') == "rocky9"
+    assert build_deps.os_key('ID=ubuntu\nVERSION_ID="24.04"\n') == build_deps.UBUNTU24 and build_deps.os_key(ALMA) == build_deps.ALMALINUX9
+    for dep in build_deps.DEPENDENCIES:  # every dependency has its packages for every verified family
+        assert set(dep.packages) == set(build_deps.VERIFIED_OS), dep.key
     with pytest.raises(build_deps.UnsupportedOs, match="rocky9.*almalinux9"):
         build_deps.packages(build_deps.needed(*CONF), "rocky9")
+
+
+def command_of(script: str) -> list[str]:
+    return user_build.container_command(SITE, LAYOUT, script)
+
+
+def test_the_ubuntu_build_script_asks_apt_once_and_finds_its_library_folder_itself():
+    plan = user_build.plan_for(SITE, CONF, build_deps.UBUNTU24)
+    script = user_build.build_script(LAYOUT, plan, jobs=8)
+    assert sorted(plan.packages) == sorted(UBUNTU_PACKAGES)
+    assert 'libdir="/usr/lib/$(gcc -print-multiarch)"' in script and "apt-get update" in script and "dnf" not in script
+    assert [ln for ln in script.splitlines() if "apt-cache" in ln] == ["found=$(apt-cache pkgnames | sort -u)"]
+    assert script.count("apt-get install -y -qq --no-install-recommends $wanted") == 1
 
 
 def test_the_build_script_resolves_every_package_in_one_query_after_enabling_the_repositories():
@@ -68,12 +91,15 @@ def test_the_build_script_resolves_every_package_in_one_query_after_enabling_the
     assert order == sorted(order)
     assert "tar xjf slurm-26.05.6.tar.bz2 --no-same-owner" in script
     configure = next(ln for ln in script.splitlines() if ln.startswith("if ! ./configure"))
+    assert 'libdir="/usr/lib64"' in script and "dnf config-manager --set-enabled crb" in script
     for flag in ("--prefix=/home/slurm-user/slurm/26.05.6", "--sysconfdir=/home/slurm-user/slurm/etc", "--without-munge",
-                 "--with-json", "--with-jwt", "--with-mysql_config=/usr/bin", "--with-libhttp-parser", "--with-lz4",
+                 "--with-json", "--with-jwt", "--with-mysql_config=/usr/bin", "--with-libhttp-parser", "--with-hwloc", "--with-lz4",
                  "LDFLAGS=-Wl,-rpath,/home/slurm-user/slurm/deps"):
         assert flag in configure
-    assert all(macro in script for macro in ("HAVE_JSON", "HAVE_JWT", "HAVE_MYSQL", "HAVE_HTTP_PARSER", "HAVE_LZ4"))
-    assert "'libjwt.so.[0-9]*'" in script and "libmariadb.so.3" in script and "libhttp_parser.so" in script  # bundled, quoted globs
+    assert all(macro in script for macro in ("HAVE_JSON", "HAVE_JWT", "HAVE_MYSQL", "HAVE_HTTP_PARSER", "HAVE_HWLOC", "HAVE_NUMA", "HAVE_LZ4"))
+    assert "'libjwt.so.[0-9]*'" in script and "libmariadb.so.3" in script and "'libjson-c.so.[0-9]*'" in script  # bundled, quoted globs
+    assert "-v" in command_of(script) and ":z" in " ".join(user_build.container_command(SITE, LAYOUT, script)) and ":Z" not in " ".join(
+        user_build.container_command(SITE, LAYOUT, script))  # a shared label: a private one hid slurm from every other container
     command = user_build.container_command(SITE, LAYOUT, "true")
     assert command[:8] == ["podman", "run", "--rm", "--label", "lifecycle=ephemeral", "--name", "slurm-build", "-v"]
     assert command[-4:] == ["docker.io/library/almalinux:9", "bash", "-c", "true"]
@@ -85,7 +111,7 @@ def test_missing_packages_configure_gaps_and_bundle_gaps_each_arrive_together():
     assert len(out) == 1 and all(p in out[0] for p in ("libjwt-devel", "json-c-devel", "http-parser-devel"))
     out = user_build._container_problems(done("CONFIGURE-MISSING: HAVE_JWT HAVE_HTTP_PARSER\nBUNDLE-MISSING: libjwt.so.[0-9]* libmariadb.so.3\n", 4), plan)
     assert out[0].startswith("configure found no library for: HAVE_JWT HAVE_HTTP_PARSER")
-    assert out[1].startswith("the build container has no library file named libjwt.so.[0-9]* libmariadb.so.3 in /usr/lib64")
+    assert out[1].startswith("the build container has no library file named libjwt.so.[0-9]* libmariadb.so.3 in the container's library folder")
 
 
 def test_the_host_check_lists_every_missing_plugin_and_every_missing_library_together(tmp_path):
@@ -101,14 +127,19 @@ def test_the_host_check_lists_every_missing_plugin_and_every_missing_library_tog
     needs = {"sbin/slurmdbd": "\tlibmariadb.so.3 => not found\n", "bin/sbatch": "\tlibjwt.so.1 => not found\n\tlibc.so.6 => /lib/libc.so.6 (0x1)\n",
              "lib/slurm/accounting_storage_mysql.so": "\tlibmariadb.so.3 => not found\n"}
 
-    def ldd(path: Path) -> str:
-        return needs.get(str(path.relative_to(prefix)), "")
+    needs["sbin/slurmctld"] = "\tnot a dynamic executable\n"  # ldd could not read it: a failure, not a clean bill
+    needs["bin/squeue"] = "ldd: /x/squeue: Permission denied\n"
+
+    def ldd(path: Path) -> tuple[int, str]:
+        text = needs.get(str(path.relative_to(prefix)), "")
+        return (1 if "Permission" in text or "not a dynamic" in text else 0), text
 
     built = build_deps.build_problems(prefix, plugins, Path.exists)
     host = build_deps.host_problems(prefix, plugins, ldd, Path.exists)
     assert [p.split(" was not built")[0].rsplit("/", 1)[-1] for p in built] == ["auth_slurm.so", "http_parser_libhttp_parser.so"]
     assert "configure found no library for it: libjwt" in built[0]
-    assert [h.split(" needs ")[1].split(",")[0] for h in host] == ["libmariadb.so.3", "libjwt.so.1", "libmariadb.so.3"]  # every file, none dropped
+    assert [h.split(" needs ")[1].split(",")[0] for h in host if " needs " in h] == ["libmariadb.so.3", "libjwt.so.1", "libmariadb.so.3"]
+    assert sorted(Path(h.split(" could not")[0]).name for h in host if "could not be inspected" in h) == ["slurmctld", "squeue"]
 
 
 def fake_build(tmp_path, *, tarball_sha: str | None = None, container: subprocess.CompletedProcess | None = None, ldd: str = ""):
@@ -150,7 +181,7 @@ def test_a_finished_build_is_cached_by_release_os_and_packages_and_the_host_is_c
     assert not any("bash" in c for c in calls) and any(c[0] == "ldd" for c in calls)  # no second build, the host check again
     assert digest  # the real hash function is untouched outside this test
     other = site_config.parse({**tomllib.loads((Path(__file__).parent / "fixtures/user_mode/site_gpu01.toml").read_text()),
-                               "user": {"account": "slurm-user", "uid": 1009, "home": str(tmp_path / "home"), "bundle_libraries": ["libmariadb.so.3"]}})
+                               "user": {"account": "slurm-user", "uid": 1009, "home": str(tmp_path / "home"), "bundle_libraries": ["libextra.so.1"]}})
     calls.clear()
     user_build.build(other, layout, conf, run, jobs=4, download=download)
     assert any("bash" in c for c in calls)  # a different bundle is a different build
@@ -186,7 +217,7 @@ def run_script(tmp_path, *, repo_has: list[str], configure_defines: list[str], l
     for name, text in stubs.items():
         (tmp_path / "bin" / name).write_text(text)
         (tmp_path / "bin" / name).chmod(0o755)
-    script = user_build.build_script(layout, plan, jobs=2).replace(user_build.CONTAINER_LIB, str(tmp_path / "lib64"))
+    script = re.sub(r'^libdir=.*$', f'libdir="{tmp_path / "lib64"}"', user_build.build_script(layout, plan, jobs=2), flags=re.M)
     return subprocess.run(["bash", "-c", script], cwd=layout.src, capture_output=True, text=True, check=False,
                           env={"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin"})
 
@@ -198,10 +229,11 @@ def test_the_build_script_under_bash_lists_every_missing_package_every_configure
     lacking = " ".join(p for p in plan_packages if p in ("json-c-devel", "libjwt-devel", "http-parser-devel"))  # in the plan's order
     assert short.returncode == 3 and short.stdout.strip() == f"MISSING-PACKAGES: {lacking}"
     gap = run_script(tmp_path / "b", repo_has=list(plan_packages), configure_defines=["HAVE_JSON", "HAVE_LZ4"], libs=["libmariadb.so.3"])
-    assert gap.returncode == 4 and "CONFIGURE-MISSING: HAVE_JWT HAVE_MYSQL HAVE_HTTP_PARSER" in gap.stdout and "WARNING" in gap.stdout
-    every = ["HAVE_JSON", "HAVE_JWT", "HAVE_MYSQL", "HAVE_HTTP_PARSER", "HAVE_LZ4"]
+    assert gap.returncode == 4 and "CONFIGURE-MISSING: HAVE_JWT HAVE_MYSQL HAVE_HTTP_PARSER HAVE_HWLOC HAVE_NUMA" in gap.stdout and "WARNING" in gap.stdout
+    every = ["HAVE_JSON", "HAVE_JWT", "HAVE_MYSQL", "HAVE_HTTP_PARSER", "HAVE_HWLOC", "HAVE_NUMA", "HAVE_LZ4"]
     bundle = run_script(tmp_path / "c", repo_has=list(plan_packages), configure_defines=every, libs=["libmariadb.so.3"])
-    assert bundle.returncode == 5 and bundle.stdout.strip().endswith("BUNDLE-MISSING: libjwt.so.[0-9]* libhttp_parser.so.[0-9]*")
+    assert bundle.returncode == 5 and bundle.stdout.strip().endswith(
+        "BUNDLE-MISSING: libjson-c.so.[0-9]* libjwt.so.[0-9]* libhttp_parser.so.[0-9]* libhwloc.so.[0-9]* libnuma.so.1")
     ok = run_script(tmp_path / "d", repo_has=list(plan_packages), configure_defines=every,
-                    libs=["libmariadb.so.3", "libjwt.so.1", "libhttp_parser.so.2"])
+                    libs=["libmariadb.so.3", "libjwt.so.1", "libhttp_parser.so.2", "libjson-c.so.5", "libhwloc.so.15", "libnuma.so.1"])
     assert ok.returncode == 0 and ok.stdout.strip().endswith("BUILD-OK"), ok.stdout + ok.stderr

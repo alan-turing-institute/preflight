@@ -9,6 +9,10 @@ constrain_devices = false
 name = "gpu-node-1"
 cpus = 96
 real_memory_mb = 240000
+# all four A100s are attached to NUMA node 0 (`nvidia-smi topo -m`: CPU affinity 0-23,48-71): the GPU jobs' cores; the
+# cores are all one kind, so this is where the cards are, not a faster kind
+fast_cpus = "0-23,48-71"
+cores_per_gpu = 12
 
 [[nodes.gpus]]
 index = 0

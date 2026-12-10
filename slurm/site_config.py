@@ -94,11 +94,6 @@ class UserAuth(StrEnum):
     MUNGE = "munge"
 
 
-#: Libraries a user-mode build copies beside slurm because a host rarely has them (`[user] bundle_libraries`, globs in
-#: the build container's library folder): libmariadb (slurmdbd), libjwt (auth/slurm), libhttp_parser (the daemons' HTTP listener).
-DEFAULT_BUNDLE_LIBRARIES = ("libmariadb.so.3", "libjwt.so.[0-9]*", "libhttp_parser.so.[0-9]*")
-
-
 @dataclass(frozen=True)
 class UserMode:
     """`[user]`: the settings of a `mode = "user"` install. Each default is the value proven by hand on gpu-node-1
@@ -122,7 +117,7 @@ class UserMode:
     db_buffer_pool: str = "4G"
     db_log_file: str = "1G"
     db_lock_wait_s: int = 900
-    bundle_libraries: tuple[str, ...] = DEFAULT_BUNDLE_LIBRARIES
+    bundle_libraries: tuple[str, ...] = ()  # more library files (globs) to copy beside slurm; the ones slurm needs are derived
     build_jobs: int = 0  # `make -j`; 0 = the machine's core count
 
 
@@ -787,7 +782,7 @@ def _parse_user(raw: Any) -> UserMode:
             raise SiteError(f"site file: user.{key} = {t[key]!r}; expected a whole number, 0 or more")
     bundle = t["bundle_libraries"]
     if not isinstance(bundle, list | tuple) or not all(isinstance(b, str) and b for b in bundle):
-        raise SiteError("site file: user.bundle_libraries must be a list of library file names (globs allowed)")
+        raise SiteError("site file: user.bundle_libraries must be a list of library file names (globs allowed), in addition to the ones the build derives")
     return UserMode(
         t["account"], t["uid"], t["home"], t["root"], t["ctld_port"], t["slurmd_port"], t["dbd_port"], t["db_port"],
         _enum(ContainerRuntime, t["container_runtime"], "user.container_runtime"), t["shell_env_file"],
