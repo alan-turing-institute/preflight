@@ -195,6 +195,7 @@ class QueuedJob:
     start: int = 0  # epoch seconds slurm started the running job (`start_time`); 0 when it has not started
     bound: bool = False  # slurm enforces the job's GPU binding (`--gres-flags=enforce-binding`): its cores must be the card's
     excluded: str = ""  # the raw `excluded_nodes` host list (`--exclude`); "" for none
+    gpu_indices: frozenset[int] = frozenset()  # the GPU numbers slurm gave it (`gres_detail`, "gpu:1(IDX:2)"); empty when not listed
 
     @property
     def uses_card(self) -> bool:
@@ -315,10 +316,23 @@ def parse_squeue(text: str) -> list[QueuedJob]:
                 int(submitted.get("number", 0)) if submitted.get("set") else 0,
                 str(raw.get("nodes") or ""), _sluid(raw),
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
-                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""),
+                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), _gpu_indices(raw),
             )
         )
     return jobs
+
+
+#: `gres_detail` is a list with one string per node, from slurm's gres_stepmgr.c: `gpu:<type>:<count>(IDX:<bit list>)`.
+_GPU_IDX = re.compile(r"\bgpu(?::[^:(),]+)?:\d+\(IDX:([0-9,\-]+)\)")
+
+
+def _gpu_indices(raw: dict) -> frozenset[int]:
+    """The GPU numbers slurm gave a job, from its `gres_detail`; empty when the job lists none."""
+    found: set[int] = set()
+    for detail in raw.get("gres_detail") or []:
+        for spec in _GPU_IDX.findall(str(detail)):
+            found.update(site_config.cpu_ids(spec))
+    return frozenset(found)
 
 
 def _sluid(raw: dict) -> str:
@@ -1697,6 +1711,26 @@ def card_reading(lease_dir: Path | None = None, timeout: float = 10.0) -> CardRe
     services = set(lease_pids(lease_dir, holding=True).values()) - {LEASE_PROJECT} if lease_dir else set()
     watts = gpu_numbers("power.draw", timeout)
     return CardReading(len(usage), len(services), sum(watts) if watts else None)
+
+
+def parse_compute_apps(output: str) -> dict[int, frozenset[str]]:
+    """{pid: the uuids of the cards it computes on} from `nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader`."""
+    found: dict[int, set[str]] = {}
+    for line in output.splitlines():
+        pid, _, uuid = line.partition(",")
+        if _DIGITS.fullmatch(pid.strip()) and uuid.strip():
+            found.setdefault(int(pid), set()).add(uuid.strip())
+    return {pid: frozenset(uuids) for pid, uuids in found.items()}
+
+
+def gpu_cards_by_pid() -> dict[int, frozenset[str]] | None:
+    """Which cards each compute process is on; None when nvidia-smi does not answer (an unknown card is never a free one)."""
+    try:
+        done = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"], capture_output=True,
+                              text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return parse_compute_apps(done.stdout) if done.returncode == 0 else None
 
 
 def gpu_mib_by_pid() -> dict[int, float]:
