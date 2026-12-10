@@ -335,13 +335,13 @@ def _group_problems(site: Site, probes: Probes) -> list[str]:
     return []
 
 
-CLUSTER_NAME_FILE = "clustername"  # slurmctld's own file in StateSaveLocation: the ClusterName it first ran with (a fact of slurm)
+CLUSTER_NAME_FILE = "clustername"  # slurmctld's own file in StateSaveLocation: `ClusterName|number` of the slurm that ran (a fact of slurm)
 
 
 def _cluster_problems(site: Site, layout: Layout, probes: Probes) -> list[str]:
     """slurmctld refuses to start when its ClusterName differs from the one saved in its state folder (an earlier slurm of this
     account, by hand or by an older site file): refuse before the build, naming the name to use."""
-    saved = (probes.read_text(layout.state_save / CLUSTER_NAME_FILE) or "").strip()
+    saved = (probes.read_text(layout.state_save / CLUSTER_NAME_FILE) or "").strip().partition("|")[0]
     if not saved or saved == site.cluster_name:
         return []
     return [(f"{layout.state_save} holds a slurm that ran as cluster {saved!r}, but the site file's cluster is {site.cluster_name!r} "

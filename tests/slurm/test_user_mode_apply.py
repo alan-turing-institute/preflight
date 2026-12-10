@@ -107,9 +107,11 @@ def test_every_refusal_arrives_in_one_report(tmp_path):
     site = site_with(tmp_path)
     layout = layout_of(site)
     assert user_mode.preflight(site, layout, Machine().probes(), layout.account) == []
+    again = Machine(saved_cluster=f"{site.cluster_name}|3707\n")  # slurmctld's file reads `ClusterName|number` (seen on the node)
+    assert user_mode.preflight(site, layout, again.probes(), layout.account) == []
     sick = Machine(linger="Linger=no", podman="podman version 4.3.1", busy_ports={16817, 13306}, host="other.example.org",
                    jobs="12 R\n", controllers="pids", euid=0, missing={"/run/user/1009", "/dev/nvidia2"}, subids="other:100000:65536\n", group_exists=False,
-                   saved_cluster="old-name\n")
+                   saved_cluster="old-name|3707\n")
     problems = user_mode.preflight(site, layout, sick.probes(), layout.account, cgroup_conf="ConstrainCores=yes\nConstrainRAMSpace=yes\n")
     wanted = ["running as root", "node is 'gpu-node-1'", "linger is off", "does not exist: the account has no systemd user manager",
               "no quadlet generator", "port 16817 (slurmctld)", "port 13306 (the accounting database)", "cgroup controller(s) cpuset, memory",
