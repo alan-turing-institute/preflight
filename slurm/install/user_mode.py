@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING
 
 import build_deps
 import components
-import cores
 import layouts
 import render
 import site_config

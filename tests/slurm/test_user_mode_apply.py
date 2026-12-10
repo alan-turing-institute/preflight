@@ -11,18 +11,17 @@ import tomllib
 from pathlib import Path
 
 import pytest
-
 import site_config
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL = str(ROOT / "slurm" / "install")
 if INSTALL not in sys.path:
     sys.path.append(INSTALL)
-import components  # noqa: E402 - path set just above
-import detect  # noqa: E402
-import layouts  # noqa: E402
-import user_build  # noqa: E402
-import user_mode  # noqa: E402
+import components
+import detect
+import layouts
+import user_build
+import user_mode
 
 spec = importlib.util.spec_from_file_location("gpujobs_install_cli", ROOT / "slurm" / "install" / "install.py")
 cli = importlib.util.module_from_spec(spec)
@@ -308,7 +307,7 @@ def test_the_job_image_inventory_reports_missing_libraries_unreadable_files_and_
     assert any("squeue could not be inspected" in p and "Permission denied" in p for p in problems)
     assert any("sbatch was not inspected" in p for p in problems)  # a file the container never reported is a gap, not a pass
     assert not any("sinfo" in p for p in problems)
-    failing = lambda argv: done("", 125, "Error: no such image")  # noqa: E731
+    failing = lambda argv: done("", 125, "Error: no such image")
     assert "could not run" in user_mode.image_inventory(site, layout, "nope", failing)[0]
     with pytest.raises(ValueError, match="rootless podman only"):
         layout.container_slurm_options(site_config.ContainerRuntime.DOCKER)
