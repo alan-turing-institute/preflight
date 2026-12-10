@@ -123,6 +123,12 @@ class Layout:
         SLURM_SACK_SOCKET (src/common/sack_api.c). A root install has none. Libraries are found through the binaries' rpath."""
         return {"SLURM_SACK_SOCKET": str(self.sack_socket)} if self.user_mode else {}
 
+    def client_command(self, name: str) -> list[str]:
+        """The argv prefix that runs this install's own slurm command `name` with the environment its clients need, independent
+        of the caller's PATH and environment (an installer checks the slurm it is about to restart, not whichever is on PATH)."""
+        env = [f"{key}={value}" for key, value in self.client_env().items()]
+        return [*(["env", *env] if env else []), str(self.bin / name)]
+
     def container_slurm_options(self, runtime: ContainerRuntime) -> list[str]:
         """The `run` options of a container that calls this slurm's commands (the press's barrier runs squeue inside its image).
         Each was needed, measured on an enforcing-SELinux node with rootless podman (10 Dec): the host user by name, because

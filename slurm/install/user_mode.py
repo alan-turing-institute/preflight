@@ -244,7 +244,11 @@ def preflight(site: Site, layout: Layout, probes: Probes, running: layouts.Accou
                    f"{', '.join(sorted(given)) or 'none (the file is unreadable)'} to {me.name}")
     out += [f"GPU device {g.device} (node {node.name}) does not exist on this machine" for g in node.gpus
             if not probes.exists(Path(g.device))]
-    if (jobs := (probes.run(["squeue", "-h", "-t", "RUNNING,SUSPENDED,COMPLETING"]).stdout or "").strip()):
+    # This install's own squeue, with its credential socket: before the build it does not exist, and with the daemons down it
+    # cannot answer; both mean no running jobs (a failed call has no output). PATH is not used: before the build it holds no
+    # squeue, or another slurm's.
+    queued = probes.run([*layout.client_command("squeue"), "-h", "-t", "RUNNING,SUSPENDED,COMPLETING"])
+    if jobs := (queued.stdout or "").strip():
         out.append(f"slurm has {len(jobs.splitlines())} running job(s); restarting its daemons would kill or requeue them")
     return out
 

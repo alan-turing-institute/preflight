@@ -70,7 +70,9 @@ class Machine:
             return done(returncode=0 if argv[3] in self.active else 3)
         if argv[1:] == ["--version"]:
             return done(self.podman)
-        if argv[0] == "squeue":
+        command = [a for a in argv if a != "env" and "=" not in a]
+        if Path(command[0]).name == "squeue":
+            self.squeue_argv = argv
             return done(self.jobs)
         if argv[:3] == ["nvidia-smi", "topo", "-m"]:
             return done(self.topo)
@@ -106,6 +108,23 @@ def test_every_refusal_arrives_in_one_report(tmp_path):
     assert user_mode.gpu_cpu_affinity(Machine().topo) == dict.fromkeys(("GPU0", "GPU1", "GPU2", "GPU3"), "0-23,48-71")
     gone = Machine(missing={"podman"})
     assert any("no podman on this machine" in p for p in user_mode.preflight(site, layout, gone.probes(), layout.account))
+
+
+def test_the_running_job_probe_asks_this_installs_squeue_and_survives_a_machine_without_one(tmp_path, monkeypatch):
+    """Review B1 (10 Dec): on a fresh machine squeue is on no PATH, and the probe raised FileNotFoundError, losing every
+    refusal found before it. It must ask the install's own squeue with its credential socket, and a missing one is no jobs."""
+    site = site_with(tmp_path)
+    layout = layout_of(site)
+    busy = Machine(jobs="12 R\n")
+    assert any("running job(s)" in p for p in user_mode.preflight(site, layout, busy.probes(), layout.account))
+    assert busy.squeue_argv[:3] == ["env", f"SLURM_SACK_SOCKET={layout.sack_socket}", str(layout.bin / "squeue")]
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    real = Machine(linger="Linger=no")  # one refusal found before the squeue probe must still arrive
+    probes = user_mode.Probes(**{**real.probes().__dict__, "run": lambda argv: components._real_run(argv)
+                                 if "squeue" in " ".join(argv) else real.run(argv)})
+    problems = user_mode.preflight(site, layout, probes, layout.account)
+    assert any("linger is off" in p for p in problems) and not any("running job(s)" in p for p in problems), problems
+    assert components._real_run([str(tmp_path / "absent")]).returncode == components.NOT_RUNNABLE
 
 
 def test_an_account_other_than_the_sites_and_a_reapply_over_its_own_daemons(tmp_path):

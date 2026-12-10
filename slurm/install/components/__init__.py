@@ -37,8 +37,17 @@ REPLACE_EXISTING_SLURM = False
 ACCOUNTING_WAIT_S = 60
 
 
+#: the shell's exit status for a command it cannot find or run (POSIX: 127 not found, 126 not executable); a fact, not a setting
+NOT_RUNNABLE = 127
+
+
 def _real_run(argv: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, capture_output=True, text=True, check=False)
+    """Run a command; a program that is absent or cannot be executed is a failed result, never a traceback, so a check that
+    probes a tool a fresh machine lacks (squeue before the build) reports instead of losing every refusal found before it."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return subprocess.CompletedProcess(argv, NOT_RUNNABLE, "", f"{argv[0]}: {error}")
 
 
 _runner: Runner = _real_run
