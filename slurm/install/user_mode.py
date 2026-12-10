@@ -342,26 +342,52 @@ def start_commands(layout: Layout) -> list[list[str]]:
             *([*systemctl, "enable", u] for u in layouts.UNITS), *([*systemctl, "restart", u] for u in layouts.UNITS)]
 
 
+SMOKE_FOLDER = "smoke"  # under the log folder: each smoke job's output, read back to see which card it got
+SMOKE_SETTLE_S = 30  # how long the smoke waits for the one-GPU jobs to fill the node's GPUs, polling every POLL_S
+_CARD_LINE = re.compile(r"CUDA_VISIBLE_DEVICES=(\S*)")
+
+
 def smoke_script_argv(layout: Layout, gpus: int) -> list[list[str]]:
-    """The jobs the smoke test submits: one more than the node has GPUs, each asking for one, printing and sleeping only."""
-    return [[str(layout.bin / "sbatch"), "--parsable", "--gres=gpu:1", "-c", "1", "--mem=1G", "-t", "2", f"-J smoke{i}",
+    """The jobs the smoke test submits: one more than the node has GPUs, each asking for one, printing and sleeping only; the
+    output of each lands in the log folder (`%j` is the job id)."""
+    out = str(layout.log / SMOKE_FOLDER / "%j.out")
+    return [[str(layout.bin / "sbatch"), "--parsable", "--gres=gpu:1", "-c", "1", "--mem=1G", "-t", "2", "-J", f"smoke{i}", "-o", out,
              "--wrap", 'echo "$(hostname) CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"; sleep 20'] for i in range(gpus + 1)]
 
 
-def smoke(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None] = time.sleep) -> list[str]:
-    """Minutes-long check of the running slurm, `smoke.sh` as code: a step runs; with G GPUs, G+1 one-GPU jobs are submitted
-    and exactly G run while one waits, each in its own CUDA_VISIBLE_DEVICES; accounting records them. Returns every failure."""
+def _wait_until(condition: Callable[[], bool], limit_s: int, sleep: Callable[[float], None]) -> bool:
+    """Ask `condition` every POLL_S seconds until it holds or `limit_s` has passed; whether it held."""
+    for _ in range(max(limit_s // POLL_S, 0) + 1):
+        if condition():
+            return True
+        sleep(POLL_S)
+    return False
+
+
+def smoke(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None] = time.sleep,
+          read_text: Callable[[Path], str] = lambda p: p.read_text(errors="replace")) -> list[str]:
+    """Minutes-long check of the running slurm, `smoke.sh` as code: the node is idle; a step runs; with G GPUs, G+1 one-GPU
+    jobs are submitted and exactly G run while one waits, each of the G in its own CUDA_VISIBLE_DEVICES (read back from the job
+    outputs); accounting records them. Returns every failure."""
     gpus = sum(len(n.gpus) for n in site.nodes)
     if not gpus:
         return ["the node has no GPUs in the site file: the smoke test submits one-GPU jobs"]
+    if not _wait_until(lambda: "idle" in (run([str(layout.bin / "sinfo"), "-h", "-o", "%T"]).stdout or "").split(), WAIT_S, sleep):
+        return [f"the node is not idle {WAIT_S} s after slurmd started (`sinfo -h -o %T`): it has not registered with slurmctld; "
+                f"see {layout.log}/slurmd.log"]
     failures: list[str] = []
     if run([str(layout.bin / "srun"), "-N1", "-n1", "-t", "1", "hostname"]).returncode != 0:
         failures.append("srun -N1 -n1 hostname failed")
+    (layout.log / SMOKE_FOLDER).mkdir(parents=True, exist_ok=True)
     ids = [(run(argv).stdout or "").strip().split(";")[0] for argv in smoke_script_argv(layout, gpus)]
-    sleep(6)
-    listed = run([str(layout.bin / "squeue"), "-h", "-o", "%T", "-j", ",".join(ids)]).stdout or ""
-    states = listed.split()
-    if states.count("RUNNING") != gpus or states.count("PENDING") != 1:
+    states: list[str] = []
+
+    def filled() -> bool:
+        states[:] = (run([str(layout.bin / "squeue"), "-h", "-o", "%T", "-j", ",".join(ids)]).stdout or "").split()
+        return states.count("RUNNING") == gpus
+
+    filled_up = _wait_until(filled, SMOKE_SETTLE_S, sleep)
+    if not filled_up or states.count("PENDING") != 1:
         failures.append(f"expected {gpus} running and 1 pending, saw {states.count('RUNNING')} and {states.count('PENDING')}")
     for _ in range(40):
         if not (run([str(layout.bin / "squeue"), "-h", "-j", ",".join(ids)]).stdout or "").strip():
@@ -372,7 +398,26 @@ def smoke(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None] =
         failures.append(f"sacct lists {sum('COMPLETED' in line for line in done)} COMPLETED of {gpus + 1} jobs")
     if not all("gres/gpu=1" in line for line in done) or not done:
         failures.append("sacct does not record gres/gpu=1 for every job (AccountingStorageTRES=gres/gpu)")
+    failures += _card_failures(layout, ids, gpus, read_text)
     return failures
+
+
+def _card_failures(layout: Layout, ids: list[str], gpus: int, read_text: Callable[[Path], str]) -> list[str]:
+    """The G jobs that ran together each need their own card: the G+1 outputs name exactly G different CUDA_VISIBLE_DEVICES."""
+    cards = []
+    for job in ids:
+        path = layout.log / SMOKE_FOLDER / f"{job}.out"
+        try:
+            found = _CARD_LINE.search(read_text(path))
+        except OSError:
+            return [f"the smoke job's output {path} cannot be read: the jobs did not run where slurmd writes their output"]
+        cards.append(found[1] if found else "")
+    if "" in cards:
+        return [f"{cards.count('')} smoke job(s) printed no CUDA_VISIBLE_DEVICES: slurm gave them no GPU number"]
+    if len(set(cards)) != gpus:
+        return [f"the {gpus + 1} one-GPU jobs saw {len(set(cards))} different CUDA_VISIBLE_DEVICES ({', '.join(cards)}), not {gpus}: "
+                "jobs were given the same card"]
+    return []
 
 
 def client_environment(layout: Layout) -> None:

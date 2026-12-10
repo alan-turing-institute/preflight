@@ -196,29 +196,54 @@ def test_apply_refuses_before_touching_anything_and_a_failed_build_is_listed_who
     assert "libjwt-devel is missing" in capsys.readouterr().err and not any(c[0] == "systemctl" and c[2] == "restart" for c in healthy.calls)
 
 
-def smoke_runner(*, running: int = 4, completed: int = 5, tres: str = "gres/gpu=1"):
+def smoke_runner(*, running: int = 4, completed: int = 5, tres: str = "gres/gpu=1", registered_after: int = 0, scheduled_after: int = 0):
     ids = iter(range(11, 16))
+    asked = {"sinfo": 0, "squeue": 0}
+    submitted: list[list[str]] = []
 
     def run(argv):
         name = Path(argv[0]).name
+        if name == "sinfo":  # the node reads `unk*` until slurmd has registered
+            asked["sinfo"] += 1
+            return done("idle\n" if asked["sinfo"] > registered_after else "unk*\n")
         if name == "sbatch":
+            submitted.append(argv)
             return done(f"{next(ids)}\n")
         if name == "squeue":
-            return done("RUNNING\n" * running + "PENDING\n" if "-o" in argv else "")
+            asked["squeue"] += "-o" in argv  # the scheduler needs a few seconds to start the jobs it can
+            return done("PENDING\n" * 5 if asked["squeue"] <= scheduled_after else "RUNNING\n" * running + "PENDING\n") if "-o" in argv else done("")
         if name == "sacct":
             return done("COMPLETED  billing=1," + tres + "\n" * 1) if completed == 1 else done(("COMPLETED  " + tres + "\n") * completed)
         return done()
 
+    run.submitted = submitted
     return run
+
+
+def card_outputs(cards: list[str]):
+    """What slurmd wrote for jobs 11..15: the line each smoke job echoed."""
+    return lambda path: f"gpu-node-1 CUDA_VISIBLE_DEVICES={cards[int(path.stem) - 11]}\n"
 
 
 def test_the_smoke_test_passes_a_healthy_node_and_reports_every_failure_of_a_sick_one(tmp_path):
     site = site_with(tmp_path)
     layout = layout_of(site)
-    assert user_mode.smoke(site, layout, smoke_runner(), lambda s: None) == []
-    failures = user_mode.smoke(site, layout, smoke_runner(running=3, completed=4, tres="cpu=1"), lambda s: None)
+    four_cards = card_outputs(["0", "1", "2", "3", "0"])  # the fifth job waited and took a card the first finished with
+    healthy = smoke_runner(registered_after=2, scheduled_after=2)  # slurmd needs a few polls to register, the jobs a few to start: not failures
+    naps = []
+    assert user_mode.smoke(site, layout, healthy, naps.append, four_cards) == []
+    assert [a[a.index("-J") + 1] for a in healthy.submitted] == [f"smoke{i}" for i in range(5)]  # the name is its own argument
+    assert all(a[a.index("-o") + 1] == f"{layout.log}/smoke/%j.out" for a in healthy.submitted) and (layout.log / "smoke").is_dir()
+    assert naps[:4] == [user_mode.POLL_S] * 4
+    failures = user_mode.smoke(site, layout, smoke_runner(running=3, completed=4, tres="cpu=1"), lambda s: None, four_cards)
     assert [f.split(",")[0].split(" (")[0][:28] for f in failures] == [
         "expected 4 running and 1 pen", "sacct lists 4 COMPLETED of 5", "sacct does not record gres/g"]
+    # the jobs ran but two of them were given the same card: every count above is right, the property cooperation needs is not
+    shared = user_mode.smoke(site, layout, smoke_runner(), lambda s: None, card_outputs(["0", "0", "2", "3", "0"]))
+    assert len(shared) == 1 and "saw 3 different CUDA_VISIBLE_DEVICES (0, 0, 2, 3, 0), not 4" in shared[0]
+    # a node that never registers stops the smoke before it submits anything
+    never = smoke_runner(registered_after=10_000)
+    assert "the node is not idle" in user_mode.smoke(site, layout, never, lambda s: None, four_cards)[0] and not never.submitted
 
 
 def test_the_cli_renders_checks_and_refuses_components_that_need_root(tmp_path, capsys):
