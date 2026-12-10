@@ -1,0 +1,219 @@
+"""User mode's refusals (each reports every failure together), the apply order, the smoke test and the CLI wiring."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import site_config
+
+ROOT = Path(__file__).resolve().parents[2]
+INSTALL = str(ROOT / "slurm" / "install")
+if INSTALL not in sys.path:
+    sys.path.append(INSTALL)
+import components  # noqa: E402 - path set just above
+import detect  # noqa: E402
+import layouts  # noqa: E402
+import user_build  # noqa: E402
+import user_mode  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("gpujobs_install_cli", ROOT / "slurm" / "install" / "install.py")
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+
+SITE_FILE = Path(__file__).parent / "fixtures" / "user_mode" / "site_gpu01.toml"
+RAW = tomllib.loads(SITE_FILE.read_text())
+NODE = "gpu-node-1"
+ACCOUNT = "slurm-user"
+UID = 1009
+
+
+def site_with(tmp_path: Path, **user) -> site_config.Site:
+    return site_config.parse({**RAW, "user": {**RAW["user"], "home": str(tmp_path / "home"), **user}})
+
+
+def done(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+class Machine:
+    """A fake machine: every probe answers like a healthy user-space host until a test breaks one thing."""
+
+    def __init__(self, **broken):
+        self.linger, self.manager_rc, self.podman = "Linger=yes", 0, "podman version 5.8.2"
+        self.busy_ports: set[int] = set()
+        self.active: set[str] = set()
+        self.controllers, self.jobs, self.euid, self.host = "memory pids", "", UID, f"{NODE}.example.org"
+        self.missing: set[str] = set()
+        self.__dict__.update(broken)
+        self.calls: list[list[str]] = []
+
+    def run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        self.calls.append(argv)
+        if argv[:2] == ["loginctl", "show-user"]:
+            return done(self.linger + "\n")
+        if argv[:3] == ["systemctl", "--user", "show-environment"]:
+            return done(returncode=self.manager_rc)
+        if argv[:3] == ["systemctl", "--user", "is-active"]:
+            return done(returncode=0 if argv[3] in self.active else 3)
+        if argv[1:] == ["--version"]:
+            return done(self.podman)
+        if argv[0] == "squeue":
+            return done(self.jobs)
+        return done()
+
+    def probes(self) -> user_mode.Probes:
+        return user_mode.Probes(
+            euid=lambda: self.euid, run=self.run, which=lambda name: None if name in self.missing else f"/usr/bin/{name}",
+            hostname=lambda: self.host, exists=lambda path: str(path) not in self.missing, writable=lambda path: True,
+            port_free=lambda port: port not in self.busy_ports, read_text=lambda path: self.controllers)
+
+
+def layout_of(site, tmp_path=None):
+    return layouts.layout_for(site, layouts.Account(ACCOUNT, UID, Path(site.user.home)))
+
+
+def test_every_refusal_arrives_in_one_report(tmp_path):
+    site = site_with(tmp_path)
+    layout = layout_of(site)
+    assert user_mode.preflight(site, layout, Machine().probes(), layout.account) == []
+    sick = Machine(linger="Linger=no", podman="podman version 4.3.1", busy_ports={16817, 13306}, host="other.example.org",
+                   jobs="12 R\n", controllers="pids", euid=0, missing={"/run/user/1009", "/dev/nvidia2"})
+    problems = user_mode.preflight(site, layout, sick.probes(), layout.account, cgroup_conf="ConstrainCores=yes\nConstrainRAMSpace=yes\n")
+    wanted = ["running as root", "node is 'gpu-node-1'", "linger is off", "does not exist: the account has no systemd user manager",
+              "no quadlet generator", "port 16817 (slurmctld)", "port 13306 (the accounting database)", "cgroup controller(s) cpuset, memory",
+              "GPU device /dev/nvidia2", "running job(s)"]
+    wanted[1] = "this machine is 'other' but the site file's node is 'gpu-node-1'"
+    assert [next((i for i, p in enumerate(problems) if w in p), -1) >= 0 for w in wanted] == [True] * len(wanted), problems
+    assert len(problems) == len(wanted)  # exactly these, none twice, none dropped
+    gone = Machine(missing={"podman"})
+    assert any("no podman on this machine" in p for p in user_mode.preflight(site, layout, gone.probes(), layout.account))
+
+
+def test_an_account_other_than_the_sites_and_a_reapply_over_its_own_daemons(tmp_path):
+    site = site_with(tmp_path)
+    someone = layouts.Account("someone", 2000, Path(site.user.home))  # the site file names slurm-user
+    assert any("run this as that account" in p for p in user_mode.preflight(site, layout_of(site), Machine().probes(), someone))
+    ours = Machine(busy_ports={16817, 16818, 16819, 13306}, active={"slurmctld.service", "slurmd.service", "slurmdbd.service", "gpujobs-mariadb.service"})
+    assert user_mode.preflight(site, layout_of(site), ours.probes(), layout_of(site).account) == []  # its own listeners are not a clash
+
+
+def test_a_site_that_asks_for_munge_cgroups_or_other_components_is_refused_naming_each():
+    raw = {**RAW, "constrain_devices": True, "job_swap_percent": 0, "metrics": {"mode": "local"}, "health_check": {"interval_s": 60},
+           "user": {**RAW["user"], "auth": "munge", "container_runtime": "docker"},
+           "nodes": [{**RAW["nodes"][0], "fast_cpus": "0-47"}]}
+    problems = user_mode.site_refusals(site_config.parse(raw))
+    for fragment in ('auth = "munge"', "constrain_devices = true", "job_swap_percent", 'container_runtime = "docker"', "fast_cpus",
+                     "[health_check]", "[metrics] mode = 'local'"):
+        assert any(fragment in p for p in problems), fragment
+    assert user_mode.site_refusals(site_config.parse(RAW)) == []
+
+
+def test_cgroup_controllers_follow_the_cgroup_settings():
+    assert user_mode.cgroup_controllers_needed("CgroupPlugin=disabled\nConstrainCores=yes\n") == set()
+    assert user_mode.cgroup_controllers_needed("CgroupPlugin=autodetect\nConstrainCores=yes\nConstrainRAMSpace=yes\nConstrainDevices=no\n") == {"cpuset", "memory"}
+
+
+def test_apply_makes_secrets_once_builds_then_starts_the_units_in_order_with_accounting_between(tmp_path, monkeypatch):
+    site = site_with(tmp_path)
+    layout = layout_of(site)
+    machine = Machine()
+    built, written = [], []
+    monkeypatch.setattr(user_build, "build", lambda *a, **k: built.append(a) or None)
+    components.set_runner(machine.run)
+    monkeypatch.setattr(components, "accounting_adds", lambda s, u: [["sacctmgr", "-i", "add", "user", u]])
+    monkeypatch.setenv("PATH", "/usr/bin")
+    try:
+        assert user_mode.apply(site, written.append, run=machine.run, probes=machine.probes(), account=layout.account, sleep=lambda s: None) == 0
+    finally:
+        components.set_runner(None)
+    assert len(built) == 1 and list(written[0]) and str(layout.shell_env_file) in written[0]
+    key, password = layout.secrets["slurm.key"], layout.secrets["db.pass"]
+    assert (key.stat().st_mode & 0o777, password.stat().st_mode & 0o777) == (0o600, 0o600) and key.stat().st_size == user_mode.KEY_BYTES
+    assert re.fullmatch(r"[A-Za-z0-9]{32}", password.read_text())
+    assert password.read_text() in written[0][str(layout.etc / "slurmdbd.conf")].content  # the generated password reaches the file
+    first = password.read_text()
+    user_mode.make_secrets(layout)
+    assert password.read_text() == first  # never rewritten: the database was initialised with it
+    order = [" ".join(c) for c in machine.calls if c[:2] == ["systemctl", "--user"] and c[2] in ("daemon-reload", "restart")]
+    assert order == ["systemctl --user daemon-reload", "systemctl --user restart gpujobs-mariadb.service", "systemctl --user restart sackd",
+                     "systemctl --user restart slurmdbd", "systemctl --user restart slurmctld", "systemctl --user restart slurmd"]
+    sequence = [c[-1] if c[:3] == ["systemctl", "--user", "restart"] else c[0] for c in machine.calls]
+    assert sequence.index("sacctmgr") > sequence.index("slurmdbd") and sequence.index("sacctmgr") < sequence.index("slurmctld")
+    assert os.environ["SLURM_SACK_SOCKET"] == "/run/user/1009/slurm/sack.socket" and os.environ["PATH"].startswith(str(layout.bin))
+
+
+def test_apply_refuses_before_touching_anything_and_a_failed_build_is_listed_whole(tmp_path, monkeypatch, capsys):
+    site = site_with(tmp_path)
+    layout = layout_of(site)
+    sick = Machine(linger="Linger=no", busy_ports={16818})
+    assert user_mode.apply(site, lambda files: pytest.fail("wrote"), run=sick.run, probes=sick.probes(), account=layout.account) == 1
+    err = capsys.readouterr().err
+    assert "linger is off" in err and "port 16818" in err and not layout.etc.exists()  # both reported, nothing created
+    healthy = Machine()
+
+    def refuse(*args, **kwargs):
+        raise user_build.UserBuildRefused(["libjwt-devel is missing", "auth_slurm.so was not built"])
+
+    monkeypatch.setattr(user_build, "build", refuse)
+    assert user_mode.apply(site, lambda files: pytest.fail("wrote"), run=healthy.run, probes=healthy.probes(), account=layout.account) == 1
+    assert "libjwt-devel is missing" in capsys.readouterr().err and not any(c[0] == "systemctl" and c[2] == "restart" for c in healthy.calls)
+
+
+def smoke_runner(*, running: int = 4, completed: int = 5, tres: str = "gres/gpu=1"):
+    ids = iter(range(11, 16))
+
+    def run(argv):
+        name = Path(argv[0]).name
+        if name == "sbatch":
+            return done(f"{next(ids)}\n")
+        if name == "squeue":
+            return done("RUNNING\n" * running + "PENDING\n" if "-o" in argv else "")
+        if name == "sacct":
+            return done("COMPLETED  billing=1," + tres + "\n" * 1) if completed == 1 else done(("COMPLETED  " + tres + "\n") * completed)
+        return done()
+
+    return run
+
+
+def test_the_smoke_test_passes_a_healthy_node_and_reports_every_failure_of_a_sick_one(tmp_path):
+    site = site_with(tmp_path)
+    layout = layout_of(site)
+    assert user_mode.smoke(site, layout, smoke_runner(), lambda s: None) == []
+    failures = user_mode.smoke(site, layout, smoke_runner(running=3, completed=4, tres="cpu=1"), lambda s: None)
+    assert [f.split(",")[0].split(" (")[0][:28] for f in failures] == [
+        "expected 4 running and 1 pen", "sacct lists 4 COMPLETED of 5", "sacct does not record gres/g"]
+
+
+def test_the_cli_renders_checks_and_refuses_components_that_need_root(tmp_path, capsys):
+    site = tmp_path / "site.toml"
+    site.write_text(SITE_FILE.read_text().replace('home = "/home/slurm-user"', f'home = "{tmp_path / "home"}"'))
+    out = tmp_path / "out"
+    assert cli.main(["render", "--site", str(site), "--out", str(out)]) == 0
+    rendered = sorted(p.name for p in out.rglob("*") if p.is_file())
+    assert rendered == sorted(["slurm.sh", "gpujobs-mariadb.container", "sackd.service", "slurmctld.service", "slurmdbd.service",
+                               "slurmd.service", "cgroup.conf", "gpujobs_containers.sh", "gres.conf", "mariadb.env", "slurm.conf", "slurmdbd.conf"])
+    assert cli.main(["apply", "--site", str(site), "--component", "tools"]) == 1
+    assert "install under /opt, /etc or /usr/local as root" in capsys.readouterr().err
+    assert cli.main(["check", "--site", str(site), "--root", str(out)]) == 1  # nothing installed under that root: the copy of the site is missing
+    assert "DIFFERS" in capsys.readouterr().out
+
+
+def test_detect_drafts_user_mode_without_root_or_passwordless_sudo_and_the_draft_needs_its_slurm_pin():
+    assert detect.probe_user_mode(lambda argv: None, euid=1000) is True
+    assert detect.probe_user_mode(lambda argv: "", euid=1000) is False  # `sudo -n true` worked
+    assert detect.probe_user_mode(lambda argv: None, euid=0) is False
+    draft = detect.render(hostname=NODE, cpus=96, real_memory_mb=240000, gpus=detect.parse_gpus("0, GPU-0, NVIDIA A100, 40960 MiB"),
+                          slurm_version="not found", os_name="AlmaLinux 9.8", user_mode=True, home="/home/slurm-user")
+    assert 'mode = "user"' in draft and 'state_dir = "/home/slurm-user/slurm/gpujobs"' in draft and "constrain_devices = false" in draft
+    with pytest.raises(site_config.SiteError, match="add a \\[slurm\\] table"):
+        site_config.parse(tomllib.loads(draft))
+    pinned = draft.replace('# [slurm]\n# version = "26.05.6"\n# sha256 = ""', f'[slurm]\nversion = "26.05.6"\nsha256 = "{"0" * 64}"')
+    assert site_config.parse(tomllib.loads(pinned)).mode is site_config.InstallMode.USER

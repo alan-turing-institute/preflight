@@ -72,17 +72,31 @@ def quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+SUDO_CHECK = ["sudo", "-n", "true"]
+USER_MODE_NOTE = (
+    "# This account has no root and no passwordless sudo, so the draft is for the user-space install (mode = \"user\"):\n"
+    "# slurm is built from SchedMD's tarball in a rootless container and runs as this account under its own folders.\n"
+    "# Fill in [slurm] (the release and the sha256 of its tarball), then `install.py apply`. README, \"Installing without admin rights\".\n"
+)
+
+
+def probe_user_mode(run: Runner, euid: int | None = None) -> bool:
+    """True when this account can install only for itself: not root, and no passwordless sudo (`sudo -n true` fails)."""
+    return (os.geteuid() if euid is None else euid) != 0 and run(SUDO_CHECK) is None
+
+
 def render(
     *, hostname: str, cpus: int, real_memory_mb: int, gpus: list[dict], slurm_version: str, os_name: str,
-    core_groups: Mapping[int, list[int]] | None = None,
+    core_groups: Mapping[int, list[int]] | None = None, user_mode: bool = False, home: str = "",
 ) -> str:
     lines = [
         f"# Draft site file for {hostname}, from detect.py. Review before installing.",
         f"# OS: {os_name}",
         f"# Slurm: {slurm_version}",
+        *([USER_MODE_NOTE.rstrip("\n")] if user_mode else []),
         f"name = {quote(hostname)}",
-        'state_dir = "/var/lib/gpujobs"',
-        'install_dir = "/opt/gpujobs"',
+        *(['mode = "user"', f'state_dir = {quote(home + "/slurm/gpujobs")}', "constrain_devices = false"] if user_mode else
+          ['state_dir = "/var/lib/gpujobs"', 'install_dir = "/opt/gpujobs"']),
         'admin_group = "gpujobs-admin"',
         f"unified_memory = {str(is_unified_memory(gpus)).lower()}",
         "hostguard = false",
@@ -115,6 +129,9 @@ def render(
         ]
     lines += ["", "[metrics]", 'mode = "off"', "", "[portal]", 'mode = "off"',
               'auth = "dex-local"', 'server_name = ""', ""]
+    if user_mode:
+        lines += ["# user mode builds this release: take its sha256 from SchedMD's download page",
+                  "# [slurm]", '# version = "26.05.6"', '# sha256 = ""', ""]
     return "\n".join(lines)
 
 
@@ -126,6 +143,8 @@ def detect(
     cpus: int | None = None,
     reserve_mb: int = DEFAULT_RESERVE_MB,
     cpu_root: Path = cores.CPU_ROOT,
+    user_mode: bool | None = None,
+    home: str | None = None,
 ) -> str:
     speeds = cores.CoreSpeeds.read(cpu_root)
     os_text = os_release_path.read_text() if os_release_path.exists() else ""
@@ -137,6 +156,8 @@ def detect(
         slurm_version=(run(["sinfo", "-V"]) or "not found").strip(),
         os_name=parse_os_name(os_text),
         core_groups=speeds.groups() if speeds.mixed else None,
+        user_mode=probe_user_mode(run) if user_mode is None else user_mode,
+        home=home if home is not None else str(Path.home()),
     )
 
 

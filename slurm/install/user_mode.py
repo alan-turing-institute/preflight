@@ -171,7 +171,7 @@ def site_refusals(site: Site) -> list[str]:
 
 def cgroup_controllers_needed(cgroup_conf: str) -> set[str]:
     """Controllers the cgroup.conf asks slurm to use: none when CgroupPlugin=disabled (cgroup.conf(5))."""
-    settings = {k: v.lower() for k, v in re.findall(r"^\s*(\w+)\s*=\s*(\S+)", cgroup_conf, re.MULTILINE)}
+    settings = {k.lower(): v.lower() for k, v in re.findall(r"^\s*(\w+)\s*=\s*(\S+)", cgroup_conf, re.MULTILINE)}
     if settings.get("cgroupplugin") == "disabled":
         return set()
     wanted = {"constraincores": "cpuset", "constrainramspace": "memory", "constrainswapspace": "memory",
@@ -184,15 +184,16 @@ def _podman_version(text: str) -> tuple[int, ...] | None:
     return (int(found[1]), int(found[2])) if found else None
 
 
-def preflight(site: Site, layout: Layout, probes: Probes, cgroup_conf: str = "") -> list[str]:
-    """Every precondition a user-space install assumes that this machine fails, all together (never the first only)."""
+def preflight(site: Site, layout: Layout, probes: Probes, running: layouts.Account, cgroup_conf: str = "") -> list[str]:
+    """Every precondition a user-space install assumes that this machine fails, all together (never the first only).
+    `running` is the account the installer runs as; the layout's own account is the site file's, completed from it."""
     out = site_refusals(site)
     me = layout.account
     if probes.euid() == 0:
         out.append("running as root: user mode installs as the account that will run slurm (root uses the system install); "
                    "sign in as that account")
-    if site.user.account and site.user.account != me.name or site.user.uid and site.user.uid != me.uid:
-        out.append(f"the site file names account {site.user.account or me.name} (uid {site.user.uid or me.uid}); "
+    if me.name != running.name or me.uid != running.uid:
+        out.append(f"the site file names account {me.name} (uid {me.uid}) but this is {running.name} (uid {running.uid}); "
                    "run this as that account")
     node = next(n for n in site.nodes if not n.part_time)
     if probes.hostname().split(".")[0] != node.name:
@@ -335,9 +336,10 @@ def apply(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None],
 
     `write_files` is the installer's own file writer (install.write_files), so modes and secrets are handled once."""
     run = run or components.run
-    layout = layouts.layout_for(site, account or layouts.Account.current())
+    running = account or layouts.Account.current()
+    layout = layouts.layout_for(site, running)
     texts = conf_texts(site, extra)
-    problems = preflight(site, layout, probes or Probes(run=run), texts[2])
+    problems = preflight(site, layout, probes or Probes(run=run), running, texts[2])
     if problems:
         _report(problems)
         return 1

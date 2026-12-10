@@ -50,6 +50,8 @@ import render  # noqa: E402
 import site_config  # noqa: E402
 from site_config import UpgradeExit  # noqa: E402
 import slurm_build  # noqa: E402
+import layouts  # noqa: E402
+import user_mode  # noqa: E402
 from install_earlyoom import differing, install  # noqa: E402
 
 #: slurmdbd's output while it converts the accounting database, kept beside the backup
@@ -287,7 +289,26 @@ def platform_warnings(site, os_release: Path = OS_RELEASE) -> list[str]:
     return out + core_kind_warnings(site)
 
 
+def cmd_check_user(site, args, modules) -> int:
+    """`check` for a user-mode site: the installed files against the rendered ones (the database password as `apply` made it)."""
+    layout = layouts.layout_for(site)
+    password_file = layout.secrets[layouts.DB_PASS]
+    password = password_file.read_text() if password_file.exists() else None
+    files = {**_all(modules, site, "files"), **user_mode.files(site, db_password=password)}
+    files[str(layout.etc / layouts.SITE_COPY)] = render.FileSpec(components.SITE_PATH.read_text(), render.FILE_MODE, layout.slurm_user)
+    with tempfile.TemporaryDirectory() as tmp:
+        diff = differing(args.root, Path(tmp), _stage(files, Path(tmp)))
+    diff += _wrong_mode_or_owner(args.root, files, check_owner=True)
+    for d in diff:
+        print(f"DIFFERS  {d}")
+    if not diff:
+        print("ok       installed files match the rendered ones")
+    return 1 if diff else 0
+
+
 def cmd_check(site, args, modules) -> int:
+    if components.in_user_mode(site):
+        return cmd_check_user(site, args, modules)
     _warn_portal_secrets(site, modules)
     for warning in platform_warnings(site):
         print(f"WARNING  {warning}")
@@ -324,7 +345,24 @@ def apt_install_commands(modules, site) -> list[list[str]]:
     return [["apt-get", "install", "-y", *flags, *packages] for flags, packages in groups.items()]
 
 
+def cmd_apply_user(site, args, modules) -> int:
+    """`apply` for a user-mode site: as the account, no sudo, apt or dnf; everything is checked before anything is touched."""
+    asked = [m for m in (getattr(args, "components", None) or []) if m not in {mod.NAME for mod in modules}]
+    if asked:
+        print(f"REFUSED: component(s) {', '.join(asked)} install under /opt, /etc or /usr/local as root; user mode installs "
+              "slurm only (the tools run from a checkout with GPUJOBS_SITE set)", file=sys.stderr)
+        return 1
+    if left := components.skipped_in_user_mode(site):
+        print(f"note: user mode installs the slurm component only; not installed: {', '.join(left)}", file=sys.stderr)
+    layout = layouts.layout_for(site)
+    copy = {str(layout.etc / layouts.SITE_COPY): render.FileSpec(components.SITE_PATH.read_text(), render.FILE_MODE, layout.slurm_user)}
+    return user_mode.apply(site, lambda rendered: write_files(args.root, {**rendered, **copy}, None),
+                           extra={"slurm_conf": components.slurm_conf_extra(site)}, smoke_after=args.smoke)
+
+
 def cmd_apply(site, args, modules, chown: Chown | None = _chown) -> int:
+    if components.in_user_mode(site):
+        return cmd_apply_user(site, args, modules)
     for warning in platform_warnings(site):
         print(f"WARNING: {warning}", file=sys.stderr)
     refusals = [*kernel_refusals(), *platform_refusals(site, modules), *(r for m in modules for r in m.refusals(site))]
@@ -556,6 +594,8 @@ def parser() -> argparse.ArgumentParser:
     apply.add_argument("--component", action="append", choices=components.ORDER, dest="components")
     apply.add_argument("--replace-existing-slurm", action="store_true",
                        help="take over a slurm this installer did not set up (its settings files are replaced)")
+    apply.add_argument("--smoke", action="store_true",
+                       help="user mode: after starting, submit one-GPU jobs (one more than the GPUs) and check they run and are accounted")
     apply.add_argument("--part-time", metavar="NODE", help="join this machine as that part-time node of the site file")
     apply.add_argument("--i-accept-cluster-trust", action="store_true", dest="accept_cluster_trust")
     apply.add_argument("--controller", help="with --part-time: the controller's address (slurmd's --conf-server, the firewall)")
