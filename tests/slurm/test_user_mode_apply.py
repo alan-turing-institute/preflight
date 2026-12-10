@@ -217,3 +217,37 @@ def test_detect_drafts_user_mode_without_root_or_passwordless_sudo_and_the_draft
         site_config.parse(tomllib.loads(draft))
     pinned = draft.replace('# [slurm]\n# version = "26.05.6"\n# sha256 = ""', f'[slurm]\nversion = "26.05.6"\nsha256 = "{"0" * 64}"')
     assert site_config.parse(tomllib.loads(pinned)).mode is site_config.InstallMode.USER
+
+
+CARDS = "0, GPU-aaa\n1, GPU-bbb\n2, GPU-ccc\n3, GPU-ddd\n"
+COMPUTE = "111, GPU-aaa\n222, GPU-bbb\n"  # job A's process on card 0, job B's on card 1
+
+
+def test_without_cgroup_fencing_a_job_looks_only_at_the_cards_it_holds():
+    """Under device fencing nvidia-smi shows a job only its own cards; in user mode it shows every job's, so two jobs on
+    two cards would each find the other's process on 'their' card and wait for it to leave."""
+    import gpu_jobs
+    import job_wrapper
+
+    assert gpu_jobs.held_gpu_uuids({"CUDA_VISIBLE_DEVICES": "1,3"}, CARDS) == {"GPU-bbb", "GPU-ddd"}
+    assert gpu_jobs.held_gpu_uuids({"CUDA_VISIBLE_DEVICES": "GPU-ccc"}, CARDS) == {"GPU-ccc"}  # by uuid too
+    assert gpu_jobs.held_gpu_uuids({"CUDA_VISIBLE_DEVICES": ""}, CARDS) is None and gpu_jobs.held_gpu_uuids({}, CARDS) is None
+    assert job_wrapper.foreign_gpu_processes({1}, COMPUTE) == [(111, "GPU-aaa"), (222, "GPU-bbb")]  # fenced: all are foreign
+    assert job_wrapper.foreign_gpu_processes({1}, COMPUTE, held_uuids={"GPU-ccc"}) == []  # job C on card 2: free
+    assert job_wrapper.foreign_gpu_processes({1}, COMPUTE, held_uuids={"GPU-bbb"}) == [(222, "GPU-bbb")]  # a process on its own card still counts
+
+
+def test_resume_node_uses_no_sudo_for_the_account_that_is_slurms_own_user(monkeypatch, tmp_path):
+    import gpu_jobs
+    import resume
+
+    calls = []
+    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda argv: calls.append(argv) or 0)
+    monkeypatch.setattr(gpu_jobs, "node_state", lambda: "idle|")
+    monkeypatch.setattr(gpu_jobs, "nodes", lambda: [NODE])
+    monkeypatch.setattr("sys.argv", ["resume.py", "--node"])
+    monkeypatch.setattr(gpu_jobs, "load_site", lambda: site_with(tmp_path))
+    assert resume.main() == 0
+    monkeypatch.setattr(gpu_jobs, "load_site", lambda: site_config.parse({k: v for k, v in RAW.items() if k not in ("mode", "user")}))
+    assert resume.main() == 0
+    assert [c[0] for c in calls] == ["scontrol", "sudo"]

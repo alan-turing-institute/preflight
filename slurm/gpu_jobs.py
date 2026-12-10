@@ -1576,6 +1576,28 @@ def gpu_usage(timeout: float = 30.0) -> dict[int, float] | None:
     return usage
 
 
+def held_gpu_uuids(environ: Mapping[str, str], listing: str | None = None) -> set[str] | None:
+    """The uuids of the GPUs `CUDA_VISIBLE_DEVICES` names (slurm sets it to the job's GPUs, by index or by uuid); None
+    when it is unset or empty, or when nvidia-smi does not list the cards. Where no cgroup fences the devices (a user-mode
+    install, `constrain_devices = false`) `nvidia-smi` shows every job's processes, and this is how a job finds its own."""
+    wanted = [item.strip() for item in environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if item.strip()]
+    if not wanted:
+        return None
+    if listing is None:
+        try:
+            done = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], capture_output=True,
+                                  text=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode != 0:
+            return None
+        listing = done.stdout
+    cards = [tuple(part.strip() for part in line.split(",", 1)) for line in listing.splitlines() if "," in line]
+    by_index = dict(cards)
+    held = {by_index.get(item, item) for item in wanted if item in by_index or item.startswith("GPU-")}
+    return held or None
+
+
 def gpu_numbers(field_name: str, timeout: float = 10.0) -> list[float] | None:
     """One `nvidia-smi --query-gpu` number per GPU; None when it does not answer, or when any GPU gives no number
     (`[N/A]`): a figure over only the GPUs that did answer would misstate the box."""

@@ -113,9 +113,13 @@ KILLED_LEGS_LIMIT = 3
 LAUNCH_REFUSALS_LIMIT = 3
 
 
-def foreign_gpu_processes(own_pids: set[int], output: str | None = None) -> list[tuple[int, str]] | None:
+def foreign_gpu_processes(own_pids: set[int], output: str | None = None,
+                          held_uuids: set[str] | None = None) -> list[tuple[int, str]] | None:
     """(pid, gpu uuid) of every compute process on this job's GPUs that is not in `own_pids`; None when nvidia-smi
-    does not answer (missing, hung or failing), so the caller cannot mistake an unknown card for a free one."""
+    does not answer (missing, hung or failing), so the caller cannot mistake an unknown card for a free one.
+
+    Under cgroup device fencing nvidia-smi shows only this job's GPUs. Without it (a user-mode install) `held_uuids`, the
+    GPUs of CUDA_VISIBLE_DEVICES, limits the look to them, so another job's card is not this job's."""
     if output is None:
         try:
             done = subprocess.run(
@@ -134,14 +138,15 @@ def foreign_gpu_processes(own_pids: set[int], output: str | None = None) -> list
     for line in output.splitlines():
         pid, _, uuid = line.partition(",")
         try:
-            if int(pid) not in own_pids:
+            if int(pid) not in own_pids and (held_uuids is None or uuid.strip() in held_uuids):
                 found.append((int(pid), uuid.strip()))
         except ValueError:
             continue
     return found
 
 
-def card_is_free(own_pids: set[int], max_jobs: int = 1, shard_job: bool = False) -> tuple[bool, str]:
+def card_is_free(own_pids: set[int], max_jobs: int = 1, shard_job: bool = False,
+                 held_uuids: set[str] | None = None) -> tuple[bool, str]:
     """Free when no compute process outside this job's cgroup is on its GPUs; declared sharing skips the check.
 
     A shard job (slurm sets SLURM_SHARDS_ON_NODE) shares the card with other slurm jobs by design, so it refuses only
@@ -159,7 +164,7 @@ def card_is_free(own_pids: set[int], max_jobs: int = 1, shard_job: bool = False)
             f"pid {s.pid}" + (f" ({s.why})" if s.why else "") for s in stray)
     if max_jobs > 1:
         return True, ""
-    foreign = foreign_gpu_processes(own_pids)
+    foreign = foreign_gpu_processes(own_pids) if held_uuids is None else foreign_gpu_processes(own_pids, held_uuids=held_uuids)
     if foreign is None:  # as dgx/assert_gpu_free.py did: occupancy unknown is not free
         return False, "nvidia-smi did not answer, so the card's occupancy is unknown"
     if not foreign:
@@ -729,6 +734,12 @@ def main() -> int:
 
     site = gpu_jobs.load_site()
     cgroup = job_cgroup()
+    held = None
+    if cgroup is None:  # no slurm cgroup: a user-mode install, or cgroups off (README, "Installing without admin rights")
+        held = gpu_jobs.held_gpu_uuids(os.environ)
+        print("[job] no slurm cgroup for this job: its memory is not measured and nothing fences its GPUs; the card check "
+              + ("looks at the GPUs in CUDA_VISIBLE_DEVICES only" if held else "looks at every GPU (CUDA_VISIBLE_DEVICES names none)"),
+              flush=True)
     if arguments.needs_lease or arguments.needs_card:
         ok, reason = wait_for_card(
             needs_lease=arguments.needs_lease and site.lease is not None,
@@ -736,7 +747,7 @@ def main() -> int:
             poll_s=arguments.poll,
             card_free=(
                 (lambda: card_is_free(cgroup_pids(cgroup) if cgroup else {os.getpid()}, arguments.max_jobs,
-                                      shard_job=SHARDS_ENV in os.environ))
+                                      shard_job=SHARDS_ENV in os.environ, held_uuids=held))
                 if arguments.needs_card
                 else lambda: (True, "")
             ),

@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs  # noqa: E402 - path set just above
+import site_config  # noqa: E402
 
 
 def main() -> int:
@@ -29,9 +30,11 @@ def main() -> int:
             print("[resume] slurm names no nodes", file=sys.stderr)
             return 1
         print(f"[resume] node before: {gpu_jobs.node_state()}")
+        # a user-mode install's account is slurm's own SlurmUser and may update nodes itself; elsewhere an admin uses sudo
+        sudo = [] if gpu_jobs.load_site().mode is site_config.InstallMode.USER else ["sudo"]
         status = 0
         for name in names:
-            status = gpu_jobs.run_slurm(["sudo", "scontrol", "update", f"nodename={name}", "state=resume"]) or status
+            status = gpu_jobs.run_slurm([*sudo, "scontrol", "update", f"nodename={name}", "state=resume"]) or status
         print(f"[resume] node after: {gpu_jobs.node_state()}")
         return status
     if not arguments.job_ids:
