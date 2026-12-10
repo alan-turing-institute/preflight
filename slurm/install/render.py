@@ -219,6 +219,12 @@ def job_containers_epilog() -> str:
 
 
 def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
+    import layouts  # here, not at the top: the agent's installed copy of this file has no layouts.py beside it
+
+    if site.mode != "system":  # InstallMode.SYSTEM; compared by value, site_config is imported only for typing here
+        raise ValueError(f"render.render writes a root install's files, and this site's mode is {site.mode!r}: "
+                         "user_mode.files renders the user-space install")
+    layout = layouts.layout_for(site)
     names = [n.name for n in site.full_nodes]  # slurmctld and the partitions' Nodes: full nodes; part-time ones have theirs
     extra_conf = extra.get("slurm_conf", "")
     values = {
@@ -244,6 +250,7 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         "part_time_partition": _part_time_partition(site),
         "extra_slurm_conf": extra_conf if not extra_conf or extra_conf.endswith("\n") else extra_conf + "\n",
         "job_containers_epilog": JOB_CONTAINERS_EPILOG_NAME,
+        **layout.slurm_values(site),
     }
     out = {
         "/etc/slurm/slurm.conf": FileSpec(_template("slurm", "slurm.conf").substitute(values), FILE_MODE, "root"),
