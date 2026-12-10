@@ -289,24 +289,40 @@ def platform_warnings(site, os_release: Path = OS_RELEASE) -> list[str]:
     return out + core_kind_warnings(site)
 
 
+def _secret_problems(root: Path, layout) -> list[str]:
+    """The credential key and the database password, which no render can compare (they are made by `apply`): present and
+    readable by the account only."""
+    out = []
+    for path in (layout.secrets[layouts.SLURM_KEY], layout.secrets[layouts.DB_PASS]):
+        dest = _under(root, str(path))
+        if not dest.exists():
+            out.append(f"{dest} (missing: `apply` makes it)")
+        elif stat.S_IMODE(dest.stat().st_mode) != user_mode.SECRET_MODE:
+            out.append(f"{dest} (mode {stat.S_IMODE(dest.stat().st_mode):04o}, want {user_mode.SECRET_MODE:04o})")
+    return out
+
+
 def cmd_check_user(site, args, modules) -> int:
     """`check` for a user-mode site: the installed files against the rendered ones (the database password as `apply` made it)."""
     layout = layouts.layout_for(site)
+    extra = {"slurm_conf": components.slurm_conf_extra(site)}
     password_file = layout.secrets[layouts.DB_PASS]
     password = password_file.read_text() if password_file.exists() else None
-    files = {**_all(modules, site, "files"), **user_mode.files(site, db_password=password)}
+    files = {**_all(modules, site, "files"), **user_mode.files(site, extra, db_password=password)}
     files[str(layout.etc / layouts.SITE_COPY)] = render.FileSpec(components.SITE_PATH.read_text(), render.FILE_MODE, layout.slurm_user)
     with tempfile.TemporaryDirectory() as tmp:
         diff = differing(args.root, Path(tmp), _stage(files, Path(tmp)))
     diff += _wrong_mode_or_owner(args.root, files, check_owner=True)
+    diff += _secret_problems(args.root, layout)
     for d in diff:
         print(f"DIFFERS  {d}")
     if not diff:
         print("ok       installed files match the rendered ones")
-    missing = user_mode.host_inventory(site, layout, extra={"slurm_conf": components.slurm_conf_extra(site)}) if layout.prefix.exists() else []
+    built = layout.prefix.exists()
+    missing = user_mode.host_inventory(site, layout, extra=extra) if built else [f"{layout.prefix} (slurm is not built: run `apply`)"]
     for m in missing:
         print(f"MISSING  {m}")
-    if layout.prefix.exists() and not missing:
+    if not missing:
         print("ok       every daemon, client and plugin is built and loads on this host")
     return 1 if diff or missing else 0
 

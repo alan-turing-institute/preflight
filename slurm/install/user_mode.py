@@ -51,6 +51,8 @@ SECRET_MODE = 0o600
 DELEGATED = "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
 #: How long `apply` waits for the database and for each daemon to answer, and how often it asks.
 WAIT_S, POLL_S = 120, 2
+#: Where the account's subordinate uid and gid ranges are listed; rootless podman maps the container's users into them.
+SUBUID, SUBGID = Path("/etc/subuid"), Path("/etc/subgid")
 #: Site-file tables that need a component user mode does not install, with what each is.
 NOT_IN_USER_MODE = ("lease", "self_update", "slurm_release", "health_check")
 Run = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
@@ -67,11 +69,20 @@ class Probes:
     exists: Callable[[Path], bool] = Path.exists
     writable: Callable[[Path], bool] = lambda p: os.access(p, os.W_OK)
     port_free: Callable[[int], bool] = field(default=lambda port: _bind_free(port))
-    read_text: Callable[[Path], str | None] = lambda p: p.read_text() if p.exists() else None
+    read_text: Callable[[Path], str | None] = lambda p: _read_text(p)
+
+
+def _read_text(path: Path) -> str | None:
+    """The file's text; None when it is absent or cannot be read (a permission error is a failure line, not a traceback)."""
+    try:
+        return path.read_text()
+    except OSError:
+        return None
 
 
 def _bind_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # slurm's listeners set it too (src/common/net.c): a port in TIME_WAIT, a minute after a daemon stops, is free
         try:
             probe.bind(("0.0.0.0", port))
         except OSError:
@@ -118,7 +129,11 @@ def user_epilog(layout: Layout, runtime: ContainerRuntime) -> str:
     runtime folder (rootless podman's socket) is set."""
     text = render.job_containers_epilog()
     for old, new in (("docker=${DOCKER:-docker}", f"docker=${{DOCKER:-{runtime.value}}}"),
-                     ("export PATH\n", f"export PATH\nXDG_RUNTIME_DIR={layouts.RUNTIME_ROOT / str(layout.account.uid)}\nexport XDG_RUNTIME_DIR\n")):
+                     ("export PATH\n", f"export PATH\nXDG_RUNTIME_DIR={layouts.RUNTIME_ROOT / str(layout.account.uid)}\nexport XDG_RUNTIME_DIR\n"),
+                     # the comments of the DGX's script say docker and root
+                     ("# slurmd epilog: remove the docker containers", f"# slurmd epilog: remove the {runtime.value} containers"),
+                     ("# the docker daemon, not to the job's cgroup", f"# the {runtime.value} runtime, not to the job's cgroup"),
+                     ("# slurmd runs this as root.", f"# slurmd runs this as {layout.account.name}, the account that runs slurm.")):
         if text.count(old) != 1:
             raise ValueError(f"the epilog template no longer has the line {old!r} that user mode adapts")
         text = text.replace(old, new)
@@ -234,6 +249,8 @@ def preflight(site: Site, layout: Layout, probes: Probes, running: layouts.Accou
                    "or set XDG_RUNTIME_DIR=/run/user/<uid>")
     out += _fast_cpus_problems(site, probes)
     out += _runtime_problems(site, probes)
+    out += _subid_problems(me, probes)
+    out += _group_problems(site, probes)
     out += _port_problems(site, layout, probes)
     out += _folder_problems(layout, probes)
     needed = cgroup_controllers_needed(cgroup_conf)
@@ -286,6 +303,32 @@ def _runtime_problems(site: Site, probes: Probes) -> list[str]:
     if site.user.container_runtime is ContainerRuntime.PODMAN and (version is None or version < QUADLET_MIN):
         return [(f"podman {'.'.join(map(str, version)) if version else '(version unreadable)'} has no quadlet generator; "
                  f"the database unit needs podman {'.'.join(map(str, QUADLET_MIN))} or newer")]
+    return []
+
+
+def _subid_problems(me: layouts.Account, probes: Probes) -> list[str]:
+    """Rootless podman maps the database image's user (uid 999) into a subordinate range of the account: without one in
+    /etc/subuid and /etc/subgid (or the account's own directory service, `getsubids`) the database container cannot start."""
+    missing = []
+    for path in (SUBUID, SUBGID):
+        listed = (probes.read_text(path) or "").splitlines()
+        if any(line.split(":", 1)[0] in (me.name, str(me.uid)) for line in listed):
+            continue
+        if probes.run(["getsubids", *(["-g"] if path == SUBGID else []), me.name]).returncode == 0:
+            continue
+        missing.append(path.name)
+    if not missing:
+        return []
+    return [(f"{me.name} has no subordinate {' or '.join(missing)} range: rootless podman cannot map the database image's users; an "
+             f"admin runs `usermod --add-subuids 100000-165535 --add-subgids 100000-165535 {me.name}` (checked in /etc/subuid and "
+             "/etc/subgid, then `getsubids`)")]
+
+
+def _group_problems(site: Site, probes: Probes) -> list[str]:
+    """The urgent partition's AllowGroups is the site's admin group: a group that does not exist refuses `urgent.py` for everyone."""
+    if probes.run(["getent", "group", site.admin_group]).returncode != 0:
+        return [(f"admin_group = {site.admin_group!r} is not a group on this machine (`getent group {site.admin_group}`): the urgent "
+                 "partition would admit no one; set admin_group in the site file to the account's own group (`id -gn`)")]
     return []
 
 
@@ -373,8 +416,8 @@ def smoke(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None] =
     if not gpus:
         return ["the node has no GPUs in the site file: the smoke test submits one-GPU jobs"]
     if not _wait_until(lambda: "idle" in (run([str(layout.bin / "sinfo"), "-h", "-o", "%T"]).stdout or "").split(), WAIT_S, sleep):
-        return [f"the node is not idle {WAIT_S} s after slurmd started (`sinfo -h -o %T`): it has not registered with slurmctld; "
-                f"see {layout.log}/slurmd.log"]
+        return [(f"the node is not idle {WAIT_S} s after slurmd started (`sinfo -h -o %T`): it has not registered with slurmctld; "
+                 f"see {layout.log}/slurmd.log")]
     failures: list[str] = []
     if run([str(layout.bin / "srun"), "-N1", "-n1", "-t", "1", "hostname"]).returncode != 0:
         failures.append("srun -N1 -n1 hostname failed")
@@ -415,8 +458,8 @@ def _card_failures(layout: Layout, ids: list[str], gpus: int, read_text: Callabl
     if "" in cards:
         return [f"{cards.count('')} smoke job(s) printed no CUDA_VISIBLE_DEVICES: slurm gave them no GPU number"]
     if len(set(cards)) != gpus:
-        return [f"the {gpus + 1} one-GPU jobs saw {len(set(cards))} different CUDA_VISIBLE_DEVICES ({', '.join(cards)}), not {gpus}: "
-                "jobs were given the same card"]
+        return [(f"the {gpus + 1} one-GPU jobs saw {len(set(cards))} different CUDA_VISIBLE_DEVICES ({', '.join(cards)}), not {gpus}: "
+                 "jobs were given the same card")]
     return []
 
 
@@ -469,6 +512,10 @@ def _start(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None])
     """Start the units in order, giving accounting its records between slurmdbd and slurmctld; "" or the first failure."""
     database = [*layout.systemctl, "restart", f"{layouts.DB_UNIT}.service"]
     controller = [*layout.systemctl, "restart", "slurmctld"]
+    # the first start would otherwise pull the image inside systemd's 90 s start limit for the unit
+    pull = [site.user.container_runtime.value, "pull", site.user.db_image]
+    if (done := run(pull)).returncode != 0:
+        return f"FAILED ({done.returncode}): {' '.join(pull)}\n{(done.stderr or '').strip()}"
     for argv in start_commands(layout):
         if argv == controller:
             components.wait_for_accounting(sleep=sleep, limit_s=WAIT_S, every_s=POLL_S)

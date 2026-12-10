@@ -160,11 +160,14 @@ class Layout:
         }
         cred_expire = f"cred_expire={site.requeue_delay_s}"
         if not self.user_mode:
-            return {**values, "port_lines": "", "auth_lines": "AuthType=auth/munge\n", "slurmd_user_line": "",
+            return {**values, "epilog_runs_as": "root", "epilog_runtime": ContainerRuntime.DOCKER.value,
+                    "port_lines": "", "auth_lines": "AuthType=auth/munge\n", "slurmd_user_line": "",
                     "auth_info": cred_expire, "process_block": SYSTEM_PROCESS_BLOCK, "accounting_port_line": ""}
         user = site.user
         return {
             **values,
+            "epilog_runs_as": self.slurm_user,
+            "epilog_runtime": user.container_runtime.value,
             "port_lines": f"SlurmctldPort={user.ctld_port}\nSlurmdPort={user.slurmd_port}\n",
             # cred/slurm is served by auth_slurm.so (src/interfaces/cred.c); disable_sack: the daemons cannot create the
             # /run folders their own credential socket hard-codes (src/plugins/auth/slurm/sack.c), sackd serves it instead

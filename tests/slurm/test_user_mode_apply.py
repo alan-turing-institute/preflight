@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import pwd
 import re
+import socket
 import subprocess
 import sys
 import tomllib
@@ -55,6 +57,8 @@ class Machine:
         self.active: set[str] = set()
         self.controllers, self.jobs, self.euid, self.host = "memory pids", "", UID, f"{NODE}.example.org"
         self.missing: set[str] = set()
+        self.pull_rc = 0
+        self.subids, self.getsubids_rc, self.group_exists = f"{ACCOUNT}:100000:65536\n", 1, True
         self.topo = TOPO.format(cpus="0-23,48-71")
         self.__dict__.update(broken)
         self.calls: list[list[str]] = []
@@ -73,6 +77,12 @@ class Machine:
         if Path(command[0]).name == "squeue":
             self.squeue_argv = argv
             return done(self.jobs)
+        if argv[:2] == ["podman", "pull"]:
+            return done(returncode=self.pull_rc, stderr="Error: initializing source docker://mariadb: pinging container registry")
+        if argv[0] == "getsubids":
+            return done(returncode=self.getsubids_rc)
+        if argv[:2] == ["getent", "group"]:
+            return done(returncode=0 if self.group_exists else 2)
         if argv[:3] == ["nvidia-smi", "topo", "-m"]:
             return done(self.topo)
         return done()
@@ -81,7 +91,8 @@ class Machine:
         return user_mode.Probes(
             euid=lambda: self.euid, run=self.run, which=lambda name: None if name in self.missing else f"/usr/bin/{name}",
             hostname=lambda: self.host, exists=lambda path: str(path) not in self.missing, writable=lambda path: True,
-            port_free=lambda port: port not in self.busy_ports, read_text=lambda path: self.controllers)
+            port_free=lambda port: port not in self.busy_ports,
+            read_text=lambda path: self.subids if path.name in ("subuid", "subgid") else self.controllers)
 
 
 def layout_of(site, tmp_path=None):
@@ -93,11 +104,11 @@ def test_every_refusal_arrives_in_one_report(tmp_path):
     layout = layout_of(site)
     assert user_mode.preflight(site, layout, Machine().probes(), layout.account) == []
     sick = Machine(linger="Linger=no", podman="podman version 4.3.1", busy_ports={16817, 13306}, host="other.example.org",
-                   jobs="12 R\n", controllers="pids", euid=0, missing={"/run/user/1009", "/dev/nvidia2"})
+                   jobs="12 R\n", controllers="pids", euid=0, missing={"/run/user/1009", "/dev/nvidia2"}, subids="other:100000:65536\n", group_exists=False)
     problems = user_mode.preflight(site, layout, sick.probes(), layout.account, cgroup_conf="ConstrainCores=yes\nConstrainRAMSpace=yes\n")
     wanted = ["running as root", "node is 'gpu-node-1'", "linger is off", "does not exist: the account has no systemd user manager",
               "no quadlet generator", "port 16817 (slurmctld)", "port 13306 (the accounting database)", "cgroup controller(s) cpuset, memory",
-              "GPU device /dev/nvidia2", "running job(s)"]
+              "GPU device /dev/nvidia2", "running job(s)", "no subordinate subuid or subgid range", "admin_group = "]
     wanted[1] = "this machine is 'other' but the site file's node is 'gpu-node-1'"
     assert [next((i for i, p in enumerate(problems) if w in p), -1) >= 0 for w in wanted] == [True] * len(wanted), problems
     assert len(problems) == len(wanted)  # exactly these, none twice, none dropped
@@ -105,8 +116,27 @@ def test_every_refusal_arrives_in_one_report(tmp_path):
     assert any("fast_cpus = '0-23,48-71' is not the cores of the GPUs' NUMA node: GPU0 is on 24-47,72-95" in p
                for p in user_mode.preflight(site, layout, wrong.probes(), layout.account))
     assert user_mode.gpu_cpu_affinity(Machine().topo) == dict.fromkeys(("GPU0", "GPU1", "GPU2", "GPU3"), "0-23,48-71")
+    assert user_mode.preflight(site, layout, Machine(subids="", getsubids_rc=0).probes(), layout.account) == []  # a directory service gives them
     gone = Machine(missing={"podman"})
     assert any("no podman on this machine" in p for p in user_mode.preflight(site, layout, gone.probes(), layout.account))
+
+
+def test_an_unreadable_file_is_a_failure_line_not_a_traceback_and_a_port_in_time_wait_is_free(tmp_path):
+    assert user_mode.Probes().read_text(tmp_path) is None and user_mode.Probes().read_text(tmp_path / "absent") is None  # a directory: OSError
+    (tmp_path / "controllers").write_text("memory pids")
+    assert user_mode.Probes().read_text(tmp_path / "controllers") == "memory pids"
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # slurm's listeners set it (src/common/net.c); Linux then lets a probe that sets it bind
+    server.bind(("0.0.0.0", 0))
+    server.listen()
+    port = server.getsockname()[1]
+    client = socket.create_connection(("127.0.0.1", port))
+    accepted, _ = server.accept()
+    assert user_mode._bind_free(port) is False  # a live listener is in use
+    accepted.close()  # the server closes first: its side stays in TIME_WAIT for about a minute
+    client.close()
+    server.close()
+    assert user_mode._bind_free(port) is True
 
 
 def test_the_running_job_probe_asks_this_installs_squeue_and_survives_a_machine_without_one(tmp_path, monkeypatch):
@@ -174,6 +204,9 @@ def test_apply_makes_secrets_once_builds_then_starts_the_units_in_order_with_acc
     order = [" ".join(c) for c in machine.calls if c[:2] == ["systemctl", "--user"] and c[2] in ("daemon-reload", "restart")]
     assert order == ["systemctl --user daemon-reload", "systemctl --user restart gpujobs-mariadb.service", "systemctl --user restart sackd",
                      "systemctl --user restart slurmdbd", "systemctl --user restart slurmctld", "systemctl --user restart slurmd"]
+    pulled = [i for i, c in enumerate(machine.calls) if c == ["podman", "pull", "docker.io/library/mariadb:11"]]
+    first_restart = next(i for i, c in enumerate(machine.calls) if c[:3] == ["systemctl", "--user", "restart"])
+    assert len(pulled) == 1 and pulled[0] < first_restart  # the image is pulled before systemd's 90 s start limit applies
     sequence = [c[-1] if c[:3] == ["systemctl", "--user", "restart"] else c[0] for c in machine.calls]
     assert sequence.index("sacctmgr") > sequence.index("slurmdbd") and sequence.index("sacctmgr") < sequence.index("slurmctld")
     assert os.environ["SLURM_SACK_SOCKET"] == "/run/user/1009/slurm/sack.socket" and os.environ["PATH"].startswith(str(layout.bin))
@@ -194,6 +227,14 @@ def test_apply_refuses_before_touching_anything_and_a_failed_build_is_listed_who
     monkeypatch.setattr(user_build, "build", refuse)
     assert user_mode.apply(site, lambda files: pytest.fail("wrote"), run=healthy.run, probes=healthy.probes(), account=layout.account) == 1
     assert "libjwt-devel is missing" in capsys.readouterr().err and not any(c[0] == "systemctl" and c[2] == "restart" for c in healthy.calls)
+    monkeypatch.undo()  # a registry that does not answer stops the install before any unit is restarted, naming the pull
+    monkeypatch.setenv("PATH", os.environ["PATH"])  # `apply` puts the new slurm in this process's environment: restored afterwards
+    monkeypatch.setenv("SLURM_SACK_SOCKET", "")
+    offline = Machine(pull_rc=125)
+    monkeypatch.setattr(user_build, "build", lambda *a, **k: None)
+    assert user_mode.apply(site, lambda files: None, run=offline.run, probes=offline.probes(), account=layout.account, sleep=lambda s: None) == 1
+    assert "FAILED (125): podman pull docker.io/library/mariadb:11" in capsys.readouterr().err
+    assert not any(c[:3] == ["systemctl", "--user", "restart"] for c in offline.calls)
 
 
 def smoke_runner(*, running: int = 4, completed: int = 5, tres: str = "gres/gpu=1", registered_after: int = 0, scheduled_after: int = 0):
@@ -265,8 +306,10 @@ def test_detect_drafts_user_mode_without_root_or_passwordless_sudo_and_the_draft
     assert detect.probe_user_mode(lambda argv: "", euid=1000) is False  # `sudo -n true` worked
     assert detect.probe_user_mode(lambda argv: None, euid=0) is False
     draft = detect.render(hostname=NODE, cpus=96, real_memory_mb=240000, gpus=detect.parse_gpus("0, GPU-0, NVIDIA A100, 40960 MiB"),
-                          slurm_version="not found", os_name="AlmaLinux 9.8", user_mode=True, home="/home/slurm-user")
+                          slurm_version="not found", os_name="AlmaLinux 9.8", user_mode=True, home="/home/slurm-user", account_group="gpu-team")
     assert 'mode = "user"' in draft and 'state_dir = "/home/slurm-user/slurm/gpujobs"' in draft and "constrain_devices = false" in draft
+    assert 'admin_group = "gpu-team"' in draft  # an account cannot create gpujobs-admin: the urgent partition would admit no one
+    assert 'admin_group = "gpujobs-admin"' in detect.render(hostname=NODE, cpus=4, real_memory_mb=1000, gpus=[], slurm_version="x", os_name="x", account_group="gpu-team")
     with pytest.raises(site_config.SiteError, match="add a \\[slurm\\] table"):
         site_config.parse(tomllib.loads(draft))
     pinned = draft.replace('# [slurm]\n# version = "26.05.6"\n# sha256 = ""', f'[slurm]\nversion = "26.05.6"\nsha256 = "{"0" * 64}"')
@@ -336,3 +379,24 @@ def test_the_job_image_inventory_reports_missing_libraries_unreadable_files_and_
     assert "could not run" in user_mode.image_inventory(site, layout, "nope", failing)[0]
     with pytest.raises(ValueError, match="rootless podman only"):
         layout.container_slurm_options(site_config.ContainerRuntime.DOCKER)
+
+
+def test_check_names_an_unbuilt_slurm_and_loose_or_missing_secrets_and_renders_with_the_components_lines(tmp_path, capsys, monkeypatch):
+    me = pwd.getpwuid(os.getuid())  # the check compares the owner of each file with the account that runs slurm
+    site = tmp_path / "site.toml"
+    site.write_text(SITE_FILE.read_text().replace('home = "/home/slurm-user"', f'home = "{tmp_path / "home"}"')
+                    .replace('account = "slurm-user"', f'account = "{me.pw_name}"').replace("uid = 1009", f"uid = {me.pw_uid}"))
+    layout = layouts.layout_for(site_config.load(site))
+    monkeypatch.setattr(components, "slurm_conf_extra", lambda s: "# a line a component adds\n")
+    out = tmp_path / "out"
+    assert cli.main(["render", "--site", str(site), "--out", str(out)]) == 0
+    etc = out / str(layout.etc).lstrip("/")
+    (etc / "site.toml").write_text(site.read_text())
+    (etc / "site.toml").chmod(0o644)
+    (etc / "slurm.key").write_bytes(b"k" * 8)
+    (etc / "slurm.key").chmod(0o644)  # readable by others: anyone holding the key acts as the account in slurm
+    assert cli.main(["check", "--site", str(site), "--root", str(out)]) == 1
+    printed = capsys.readouterr().out
+    assert "slurm.key (mode 0644, want 0600)" in printed and "db.pass (missing" in printed
+    assert f"MISSING  {layout.prefix} (slurm is not built" in printed and "ok       every daemon" not in printed
+    assert "slurm.conf" not in printed  # the component's line is in what `check` renders, as it was in what `render` wrote

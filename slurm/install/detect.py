@@ -4,6 +4,7 @@ Usage: python3 slurm/install/detect.py [--reserve-mb N]
 """
 
 import argparse
+import grp
 import os
 import re
 import socket
@@ -80,6 +81,14 @@ USER_MODE_NOTE = (
 )
 
 
+def primary_group() -> str:
+    """The name of the running account's primary group; "" when its gid has no name."""
+    try:
+        return grp.getgrgid(os.getgid()).gr_name
+    except KeyError:
+        return ""
+
+
 def probe_user_mode(run: Runner, euid: int | None = None) -> bool:
     """True when this account can install only for itself: not root, and no passwordless sudo (`sudo -n true` fails)."""
     return (os.geteuid() if euid is None else euid) != 0 and run(SUDO_CHECK) is None
@@ -87,7 +96,7 @@ def probe_user_mode(run: Runner, euid: int | None = None) -> bool:
 
 def render(
     *, hostname: str, cpus: int, real_memory_mb: int, gpus: list[dict], slurm_version: str, os_name: str,
-    core_groups: Mapping[int, list[int]] | None = None, user_mode: bool = False, home: str = "",
+    core_groups: Mapping[int, list[int]] | None = None, user_mode: bool = False, home: str = "", account_group: str = "",
 ) -> str:
     lines = [
         f"# Draft site file for {hostname}, from detect.py. Review before installing.",
@@ -97,7 +106,8 @@ def render(
         f"name = {quote(hostname)}",
         *(['mode = "user"', f'state_dir = {quote(home + "/slurm/gpujobs")}', "constrain_devices = false"] if user_mode else
           ['state_dir = "/var/lib/gpujobs"', 'install_dir = "/opt/gpujobs"']),
-        'admin_group = "gpujobs-admin"',
+        # a root install's admin group is made by the installer; an account cannot make one, so its own group is the draft's
+        f"admin_group = {quote(account_group)}" if user_mode and account_group else 'admin_group = "gpujobs-admin"',
         f"unified_memory = {str(is_unified_memory(gpus)).lower()}",
         "hostguard = false",
         "dgx_gate = false",
@@ -145,6 +155,7 @@ def detect(
     cpu_root: Path = cores.CPU_ROOT,
     user_mode: bool | None = None,
     home: str | None = None,
+    group: str | None = None,
 ) -> str:
     speeds = cores.CoreSpeeds.read(cpu_root)
     os_text = os_release_path.read_text() if os_release_path.exists() else ""
@@ -158,6 +169,7 @@ def detect(
         core_groups=speeds.groups() if speeds.mixed else None,
         user_mode=probe_user_mode(run) if user_mode is None else user_mode,
         home=home if home is not None else str(Path.home()),
+        account_group=group if group is not None else primary_group(),
     )
 
 

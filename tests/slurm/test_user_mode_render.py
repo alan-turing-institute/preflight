@@ -111,8 +111,15 @@ def test_the_epilog_stops_the_jobs_podman_containers_as_the_dgx_epilog_stops_doc
     assert epilog.mode == 0o755
     assert "docker=${DOCKER:-podman}" in epilog.content and "XDG_RUNTIME_DIR=/run/user/1009\nexport XDG_RUNTIME_DIR\n" in epilog.content
     assert "label=slurm-job=$job" in epilog.content  # the label gpu_container.py gives a job's containers
-    assert epilog.content.replace("podman", "docker").replace("XDG_RUNTIME_DIR=/run/user/1009\nexport XDG_RUNTIME_DIR\n", "") == \
-        render.job_containers_epilog().replace("docker=${DOCKER:-docker}", "docker=${DOCKER:-docker}")  # nothing else differs
+    root_comments = {"# the docker daemon, not": "# the docker runtime, not",  # the DGX script's comments, worded for the account
+                     "# slurmd runs this as root.": "# slurmd runs this as slurm-user, the account that runs slurm."}
+    expected = render.job_containers_epilog()
+    for old, new in root_comments.items():
+        expected = expected.replace(old, new)
+    assert epilog.content.replace("podman", "docker").replace("XDG_RUNTIME_DIR=/run/user/1009\nexport XDG_RUNTIME_DIR\n", "") == expected  # nothing else differs
+    assert "as root" not in epilog.content and "remove the podman containers of the job" in epilog.content
+    conf = rendered[f"{ETC}/slurm.conf"].content  # and the slurm.conf comment that names the epilog says who runs it and what it removes
+    assert "run as slurm-user on every node" in conf and "removes the job's podman containers" in conf and "as root" not in conf.split("Epilog=")[0].split("KillWait")[1]
 
 
 def test_the_root_render_refuses_a_user_mode_site(site):
