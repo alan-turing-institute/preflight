@@ -93,8 +93,20 @@ CORE_KINDS_DROPIN = "/etc/systemd/system/slurmd.service.d/20-core-kinds.conf"
 BYTES_PER_SLURM_MB = 2**20
 
 
+HWLOC_WORD_BITS = 32  # a fact of hwloc's text format: a cpuset is written as 32-bit words, most significant first, joined by commas
+
+
 def _mask(cpus: list[int]) -> str:
-    return hex(sum(1 << cpu for cpu in cpus))
+    """A cpuset as hwloc reads it: comma-joined 32-bit hex words. One long hex number is mis-read from the 65th CPU on (measured
+    on a 96-CPU node: CPUs 64-71 all became CPU 71)."""
+    value = sum(1 << cpu for cpu in cpus)
+    words = []
+    while value:
+        words.append(value & (2**HWLOC_WORD_BITS - 1))
+        value >>= HWLOC_WORD_BITS
+    if not words:
+        return "0x0"
+    return ",".join([f"0x{words[-1]:x}", *(f"0x{word:08x}" for word in reversed(words[:-1]))])
 
 
 def core_kinds_xml(node: Node) -> str:

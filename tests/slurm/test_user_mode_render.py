@@ -191,3 +191,24 @@ def test_the_guides_print_the_checks_and_counts_the_code_gives(site, tmp_path):
     assert (len(user_mode.files(plain)), len(user_mode.files(site))) == (12, 13)
     assert "installed 12 file(s); units started" in install and "(13 files with `fast_cpus`" in install
     assert "rendered 12 file(s)" in install and "(13 with `fast_cpus`)" in install
+
+
+def hwloc_cpus(cpuset: str) -> set[int]:
+    """The CPUs of an hwloc text cpuset: comma-separated 32-bit hex words, most significant first (what hwloc parses)."""
+    value = 0
+    for word in cpuset.split(","):
+        value = (value << 32) | int(word, 16)
+    return {bit for bit in range(value.bit_length()) if value >> bit & 1}
+
+
+def test_layout_file_names_every_cpu_beyond_the_64th_in_hwloc_words(site):
+    """slurmd read a long single hex number as CPU 71 for each of CPUs 64-71 on the 96-CPU node (measured with `slurmd -C`), so every
+    job was bound to one CPU; each core and PU must carry exactly its own CPU, and a small node's masks keep their short form."""
+    node = dataclasses.replace(site.nodes[0], cpus=96, fast_cpus="0-23,48-71")
+    xml = render.core_kinds_xml(node)
+    pus = re.findall(r'<object type="PU" os_index="(\d+)" cpuset="([^"]+)"', xml)
+    assert sorted(int(i) for i, _ in pus) == list(range(96))
+    assert all(hwloc_cpus(cpuset) == {int(index)} for index, cpuset in pus)
+    packages = re.findall(r'<object type="Package" os_index="(\d)" cpuset="([^"]+)"', xml)
+    assert [hwloc_cpus(cpuset) for _, cpuset in packages] == [set(range(0, 24)) | set(range(48, 72)), set(range(24, 48)) | set(range(72, 96))]
+    assert render._mask([0]) == "0x1" and render._mask([0, 4, 5]) == "0x31" and render._mask([32]) == "0x1,0x00000000"
