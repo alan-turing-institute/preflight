@@ -289,7 +289,7 @@ def platform_warnings(site, os_release: Path = OS_RELEASE) -> list[str]:
     return out + core_kind_warnings(site)
 
 
-def _secret_problems(root: Path, layout) -> list[str]:
+def _secret_problems(root: Path, layout: layouts.Layout) -> list[str]:
     """The credential key and the database password, which no render can compare (they are made by `apply`): present and
     readable by the account only."""
     out = []

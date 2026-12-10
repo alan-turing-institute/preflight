@@ -77,7 +77,8 @@ def test_options_that_show_the_container_other_cards_or_relabel_it_are_refused_t
     for form in (["--privileged=true"], ["-v/dev:/dev"], ["--volume", "/dev/nvidiactl:/dev/nvidiactl:ro"], ["--device=/dev"]):
         with pytest.raises(gpu_container.Refused):
             plan([*form, *IMAGE])
-    assert plan(["-v", "/dev/shm:/dev/shm", "-l", "team=a", "--label=slurm-jobs=1", "-v", "/data:/dev-data", *IMAGE])[-4:] == IMAGE  # not cards
+    assert plan(["-v", "/dev/shm:/dev/shm", "-l", "team=a", "--label=slurm-jobs=1", "-v", "/data:/dev-data", "--privileged=false",
+                 *IMAGE])[-4:] == IMAGE  # not cards; --privileged=false is the default spelled out
 
 
 def test_the_press_case_a_container_that_also_calls_slurm_gets_every_option_measured_to_be_needed(monkeypatch):

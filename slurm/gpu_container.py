@@ -25,6 +25,7 @@ import argparse
 import os
 import posixpath
 import re
+import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -150,7 +151,7 @@ def escapes(args: Sequence[str]) -> list[str]:
     every card makes the renumbered `CUDA_VISIBLE_DEVICES` point at a host card another job may hold. Every reason, each
     with what to do instead."""
     out = []
-    if any(a == "--privileged" or a.startswith("--privileged=") for a in args):
+    if any(a == "--privileged" or (a.startswith("--privileged=") and a.partition("=")[2].lower() != "false") for a in args):
         out.append("--privileged: a privileged container sees every card, so CUDA_VISIBLE_DEVICES would select a card another job "
                    "may hold; leave it out (the GPUs slurm gave the job are handed over without it)")
     sources = [v.partition(":")[0] for v in option_values(args, "--volume", "-v")] + [_mount_source(v) for v in option_values(args, "--mount")]
@@ -244,7 +245,7 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
             print(f"[gpu_container] REFUSED: {problem}", file=sys.stderr)
         return 1
     if arguments.dry_run:
-        print(" ".join(command))
+        print(shlex.join(command))
         return 0
     execute(command[0], command)
     return 0

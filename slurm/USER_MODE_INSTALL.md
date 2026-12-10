@@ -32,7 +32,8 @@ Follow these exactly. Each rule has the command that checks it and the output th
 REPO=$HOME/preflight                      # the folder this repository is cloned into
 SITE=$HOME/gpujobs-site.toml              # your site file (step 3 writes it)
 ROOT=$HOME/slurm                          # where Slurm lives (the [user] root of the site file; this is its default)
-INSTALL="python3 $REPO/slurm/install/install.py --site $SITE"
+PY=python3                                # a Python 3.12 or newer (Step 1 checks it, and says what to set if python3 is older)
+INSTALL="$PY $REPO/slurm/install/install.py --site $SITE"
 ```
 
 ## What this installs and what listens where
@@ -47,8 +48,9 @@ Everything is under `$ROOT`, in your home, plus systemd USER units and one shell
 | MariaDB (accounting database, in a container) | port 13306, 127.0.0.1 only | this machine only |
 | credential socket (sackd) | a socket under `/run/user/UID/slurm/` | your account only |
 
-Every Slurm command needs a credential made with your key. The daemons also answer plain HTTP without one on the same ports: the
-endpoint index (`/`), the health probes (`/livez`, `/readyz`, `/healthz`) and an empty metrics index; only the configuration
+Every Slurm command needs a credential made with your key. slurmctld and slurmd also answer plain HTTP without one on their ports
+(slurmdbd does not): the endpoint index (`/`), the health probes (`/livez` measured; `/readyz` and `/healthz` per Slurm's source) and
+an empty metrics index; only the configuration
 endpoint asks for a user. Listening on 127.0.0.1 only would need the host name to resolve there or a firewall rule, both admin
 rights, so there is no setting for it.
 
@@ -73,10 +75,10 @@ Run each check. If one does not print what is shown, fix it as written; do not c
 | `id -u` | not `0` | log in as the account that will run Slurm |
 | `loginctl show-user "$(id -un)" -p Linger` | `Linger=yes` | ask an admin to run `loginctl enable-linger ACCOUNT`, then log out and in |
 | `podman --version` | `podman version 4.4.0` or higher | ask an admin to install rootless podman 4.4 or newer |
-| `grep -c "^$(id -un):" /etc/subuid /etc/subgid` | `/etc/subuid:1` and `/etc/subgid:1` (or `getsubids "$(id -un)"` prints a range, where accounts come from a directory service) | ask an admin to run `usermod --add-subuids 100000-165535 --add-subgids 100000-165535 ACCOUNT`; the database container runs as a user that needs a range |
+| `grep -c "^$(id -un):" /etc/subuid /etc/subgid` | `/etc/subuid:1` and `/etc/subgid:1` (or `getsubids "$(id -un)"` prints a range, where accounts come from a directory service) | ask an admin to give the account 65536 ids that overlap no existing range: `S=$(awk -F: '{e=$2+$3} e>m{m=e} END{print m}' /etc/subuid /etc/subgid)` (the first free id), then `usermod --add-subuids $S-$((S+65535)) --add-subgids $S-$((S+65535)) ACCOUNT`. NEVER a fixed range such as 100000-165535: it is the range the machine's first user already has. The database container runs as a user that needs a range |
 | `systemctl --user show-environment >/dev/null && echo ok` | `ok` | log in with a full session (ssh or console), not `su` |
 | `nvidia-smi -L` | one `GPU n:` line per card | the GPU driver is missing: ask an admin |
-| `command -v python3` | a path | ask an admin to install python3 |
+| `$PY -c 'import sys; print(sys.version_info >= (3, 12))'` | `True` | if `python3.12` exists, set `PY=python3.12`. Otherwise install a Python 3.12 in your home, no admin needed: `curl -LsSf https://astral.sh/uv/install.sh \| UV_NO_MODIFY_PATH=1 sh`, then `$HOME/.local/bin/uv python install 3.12`, then `PY=$($HOME/.local/bin/uv python find 3.12)` (it prints a path ending in `python3.12`). Set `INSTALL` again after changing `PY`. On RHEL 9 and its rebuilds `python3` is 3.9, which stops at the first command with a `SyntaxError` |
 | `nvidia-ctk cdi list` (only if jobs will start GPU containers) | a line `nvidia.com/gpu=0` per card | ask an admin to run `nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` once |
 
 If `nvidia-smi topo -m` shows the same CPU Affinity for every GPU and that is not every CPU, note it (for example
@@ -205,7 +207,7 @@ that is missing; run `$INSTALL apply` again after fixing the site file.
 | `configure found no library for: HAVE_...` | a library the build needs was not found; the lines of `$ROOT/log/configure.log` containing `WARNING` say which |
 | `... could not be inspected on this host` | a built file cannot run here (`ldd` could not read it): `ls -l` the file named; if it is missing or empty, remove `$ROOT/26.05.6/.gpujobs-build.json` (it exists once a build passed) and run `apply` again to rebuild |
 | `... needs libX, which this host does not have` | add the library file to `bundle_libraries` in the site file's `[user]` table (add the table if there is none), for example `bundle_libraries = ["libX.so.[0-9]*"]` (a file name or glob in the build container's library folder), and run `apply`: it is copied beside Slurm |
-| `ACCOUNT has no subordinate subuid or subgid range` | an admin runs `usermod --add-subuids 100000-165535 --add-subgids 100000-165535 ACCOUNT` (Step 1) |
+| `ACCOUNT has no subordinate subuid or subgid range` | an admin gives the account 65536 free ids with the two commands of Step 1 (first free id from `/etc/subuid` and `/etc/subgid`, then `usermod`) |
 | `admin_group = 'G' is not a group on this machine` | set `admin_group` in the site file to a group that exists (`id -gn`) |
 | `FAILED (N): podman pull ...` | the machine cannot reach the image registry for the database image: check `podman pull docker.io/library/mariadb:11` by hand, or set `[user] db_image` to a reachable copy, then run `apply` again |
 | `SMOKE FAIL: the node is not idle ... after slurmd started` | slurmd has not registered with slurmctld: read `$ROOT/log/slurmd.log` and `$ROOT/log/slurmctld.log` |

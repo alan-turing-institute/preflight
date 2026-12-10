@@ -89,7 +89,10 @@ def test_a_jobs_cards_are_read_from_slurms_gres_detail_and_an_unlisted_card_excu
     assert gpu_jobs.parse_squeue(json.dumps({"jobs": [raw]}))[0].gpu_indices == frozenset({0, 1, 3})
     assert gpu_jobs.parse_squeue(json.dumps({"jobs": [{**raw, "gres_detail": []}]}))[0].gpu_indices == frozenset()
     queue[0] = gpu_jobs.QueuedJob(**{**queue[0].__dict__, "gpu_indices": frozenset()})  # slurm listed no card for job 5
-    assert 303 not in [s.pid for s in run()]  # nothing to compare with: excused as before
+    found = {s.pid: s.why for s in run()}
+    assert 303 not in found  # a process in the job's tree: nothing to compare with, excused as before
+    unchecked = "container of job 5, on a node with 4 GPUs: which one it holds is not checked"
+    assert (found.get(500), found.get(502)) == (unchecked, unchecked)  # a labelled container is reported as before user mode
 
 
 def test_podman_containers_are_listed_with_their_creation_time_as_a_number(tmp_path):

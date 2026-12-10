@@ -320,7 +320,9 @@ def _subid_problems(me: layouts.Account, probes: Probes) -> list[str]:
     if not missing:
         return []
     return [(f"{me.name} has no subordinate {' or '.join(missing)} range: rootless podman cannot map the database image's users; an "
-             f"admin runs `usermod --add-subuids 100000-165535 --add-subgids 100000-165535 {me.name}` (checked in /etc/subuid and "
+             "admin gives it 65536 ids that overlap no line of /etc/subuid or /etc/subgid: "
+             "`S=$(awk -F: '{e=$2+$3} e>m{m=e} END{print m}' /etc/subuid /etc/subgid)` prints the first free id S, then "
+             f"`usermod --add-subuids $S-$((S+65535)) --add-subgids $S-$((S+65535)) {me.name}` (checked in /etc/subuid and "
              "/etc/subgid, then `getsubids`)")]
 
 
@@ -513,8 +515,10 @@ def _start(site: Site, layout: Layout, run: Run, sleep: Callable[[float], None])
     database = [*layout.systemctl, "restart", f"{layouts.DB_UNIT}.service"]
     controller = [*layout.systemctl, "restart", "slurmctld"]
     # the first start would otherwise pull the image inside systemd's 90 s start limit for the unit
+    # pulled only when missing, so a re-apply works with the registry out of reach and the image already local
+    exists = [site.user.container_runtime.value, "image", "exists", site.user.db_image]
     pull = [site.user.container_runtime.value, "pull", site.user.db_image]
-    if (done := run(pull)).returncode != 0:
+    if run(exists).returncode != 0 and (done := run(pull)).returncode != 0:
         return f"FAILED ({done.returncode}): {' '.join(pull)}\n{(done.stderr or '').strip()}"
     for argv in start_commands(layout):
         if argv == controller:

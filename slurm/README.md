@@ -1151,9 +1151,10 @@ accounted (`DefMemPerNode`, `--mem`) and not capped.
 binds to what `gethostname()` resolves to, measured on the first node to be the one LAN address (slurmdbd stayed on every address),
 and `SlurmctldHost=host(127.0.0.1)` made clients dial an address nothing listened on; listening on 127.0.0.1 only needs the host
 name to resolve there or a firewall rule, both admin rights, so there is no setting for it. Every Slurm command needs a credential
-made with the account's `slurm.key`; the daemons also answer unauthenticated HTTP on the same ports (measured on slurmctld,
-26.05: `/` the endpoint index, `/livez`, `/readyz` and `/healthz` answer 204, `/metrics/jobs` is empty), and only the configuration
-endpoint asks for a user.
+made with the account's `slurm.key`; slurmctld and slurmd also answer unauthenticated HTTP on their ports (slurmdbd has no HTTP
+handler). Measured on slurmctld, 26.05: `/` the endpoint index, `/livez` answers 204, `/metrics/jobs` is empty; per the source
+(`src/slurmctld/http.c`), `/readyz` and `/healthz` answer 204 while slurmctld serves requests. Only the configuration endpoint asks
+for a user.
 
 **Cores of the GPUs.** `fast_cpus` names the cores a GPU job is bound to, as on the DGX; on a node whose cores are all one kind
 (`cores.py` shows it) they are the cores of the GPUs' NUMA node, which the install checks against `nvidia-smi topo -m`. slurmd reads the

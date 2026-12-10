@@ -57,7 +57,7 @@ class Machine:
         self.active: set[str] = set()
         self.controllers, self.jobs, self.euid, self.host = "memory pids", "", UID, f"{NODE}.example.org"
         self.missing: set[str] = set()
-        self.pull_rc = 0
+        self.pull_rc, self.image_local = 0, False
         self.subids, self.getsubids_rc, self.group_exists = f"{ACCOUNT}:100000:65536\n", 1, True
         self.topo = TOPO.format(cpus="0-23,48-71")
         self.__dict__.update(broken)
@@ -77,6 +77,8 @@ class Machine:
         if Path(command[0]).name == "squeue":
             self.squeue_argv = argv
             return done(self.jobs)
+        if argv[:3] == ["podman", "image", "exists"]:
+            return done(returncode=0 if self.image_local else 1)
         if argv[:2] == ["podman", "pull"]:
             return done(returncode=self.pull_rc, stderr="Error: initializing source docker://mariadb: pinging container registry")
         if argv[0] == "getsubids":
@@ -235,6 +237,9 @@ def test_apply_refuses_before_touching_anything_and_a_failed_build_is_listed_who
     assert user_mode.apply(site, lambda files: None, run=offline.run, probes=offline.probes(), account=layout.account, sleep=lambda s: None) == 1
     assert "FAILED (125): podman pull docker.io/library/mariadb:11" in capsys.readouterr().err
     assert not any(c[:3] == ["systemctl", "--user", "restart"] for c in offline.calls)
+    cached = Machine(pull_rc=125, image_local=True)  # a re-apply with the registry out of reach and the image already local
+    assert user_mode.apply(site, lambda files: None, run=cached.run, probes=cached.probes(), account=layout.account, sleep=lambda s: None) == 0
+    assert not any(c[:2] == ["podman", "pull"] for c in cached.calls)
 
 
 def smoke_runner(*, running: int = 4, completed: int = 5, tres: str = "gres/gpu=1", registered_after: int = 0, scheduled_after: int = 0):

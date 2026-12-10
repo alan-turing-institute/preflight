@@ -16,7 +16,7 @@ One account runs Slurm and submits every job, so `squeue -u` lists everyone's jo
 2. NEVER start GPU work outside Slurm: not in a terminal, not with `nohup`, not in a container you start by hand, not under `tmux`.
    Nothing stops it: Slurm cannot fence the cards here, so the other people's jobs are protected only by everyone doing this.
    A process outside Slurm takes a card a waiting job was promised and can make a running job fail for lack of memory.
-   Check: `python3 "$REPO/slurm/status.py"` prints the line `[audit] no GPU work outside slurm and the lease protocol` (more `[audit]`
+   Check: `"$PY" "$REPO/slurm/status.py"` prints the line `[audit] no GPU work outside slurm and the lease protocol` (more `[audit]`
    lines can follow it). A line `[audit]   pid N, ...` below `GPU work outside slurm` names a process that breaks this rule: no job owns
    it, or it belongs to a job but computes on a card that job was not given (`process of job J on card GPU-..., which job J does not
    hold`, from the card numbers Slurm lists for the job and the card uuids in the site file). A job for which Slurm lists no card is not
@@ -25,8 +25,8 @@ One account runs Slurm and submits every job, so `squeue -u` lists everyone's jo
    `NVIDIA_VISIBLE_DEVICES` yourself: the helper gives the container exactly the GPUs Slurm gave your job, and refuses anything else.
    NEVER pass `--privileged`, mount `/dev` (`/dev/shm` is allowed) or label a container `slurm-job=...`: each shows the container cards
    the job does not hold, and the helper refuses them.
-   Check: `grep -E '(podman|docker) run' YOUR_SCRIPT | grep -c -E 'nvidia.com/gpu|--gpus|NVIDIA_VISIBLE_DEVICES|--privileged|-v /dev:|--device /dev'`
-   prints `0` for every script of yours (`--gpus N` on a `submit.py` line is how you ask Slurm for GPUs, rule 7; it is not a container line).
+   Check: `grep -c -E '(podman|docker) run' YOUR_SCRIPT` prints `0` for every script of yours: every container starts through the
+   helper (`gpu_container.py -- ...`), which refuses the flags above itself, so no script holds a `podman run` or `docker run` line.
 4. MUST NOT cancel, hold, requeue or modify a job that is not yours.
    Check: `squeue -h -o '%i %j' | awk -v p="$PROJECT:" 'index($2,p)==1 {print $1}'` lists the job ids you may touch; touch only those.
 5. NEVER edit `slurm.conf`, restart a Slurm daemon, or change a node's drain state to get a job running. A job that does not start is
@@ -41,7 +41,11 @@ One account runs Slurm and submits every job, so `squeue -u` lists everyone's jo
 ```
 REPO=$HOME/preflight          # the folder the repository is cloned into
 PROJECT=myproject             # your project's short name: letters, digits, dashes
+PY=python3                    # a Python 3.12 or newer: the same PY as the install guide's Step 1
 ```
+
+Check: `$PY -c 'import sys; print(sys.version_info >= (3, 12))'` prints `True`. If it prints `False` or fails, set `PY` as Step 1
+of `USER_MODE_INSTALL.md` says (`python3.12`, or the path `$HOME/.local/bin/uv python find 3.12` prints).
 
 Slurm's commands must be on your PATH. Check: `command -v sbatch` prints a path. If it prints nothing, run
 `source ~/.bashrc.d/slurm.sh` (the shell file the installer wrote; ask the installer's owner for the path if it was moved).
@@ -51,7 +55,7 @@ Slurm's commands must be on your PATH. Check: `command -v sbatch` prints a path.
 A GPU job with one GPU (replace the command after `--`):
 
 ```
-python3 "$REPO/slurm/submit.py" --project "$PROJECT" --what 'print the GPUs the job holds' --class restart \
+"$PY" "$REPO/slurm/submit.py" --project "$PROJECT" --what 'print the GPUs the job holds' --class restart \
     --gpu --mem 8G --name demo --no-check 'demo job' -- nvidia-smi -L
 ```
 
@@ -67,7 +71,7 @@ To see what would be submitted without queuing it, add `--dry-run`.
 ## Watch the queue
 
 ```
-python3 "$REPO/slurm/status.py"
+"$PY" "$REPO/slurm/status.py"
 ```
 
 One line per job: `[status] N STATE USER LEVEL 1 GPU NAME on NODE | memory | what` (`USER` is the shared account, not a person; the
@@ -76,7 +80,7 @@ no process holds any card; `[card] HELD by slurm job N` means at least one card 
 cards, `[card] HELD` does not mean every card is busy: `scontrol show job -d N` shows the cards of job N as `GRES=gpu:1(IDX:2)` (card 2).
 
 Your jobs only: `squeue -h -o '%i %T %j' | awk -v p="$PROJECT:" 'index($3,p)==1'`. Wait for one job and its chain:
-`python3 "$REPO/slurm/wait.py" N` (exit status 0 when every job completed).
+`"$PY" "$REPO/slurm/wait.py" N` (exit status 0 when every job completed).
 
 ## Find the output
 
@@ -97,9 +101,9 @@ If a job of yours (rule 4's check) shows `PD` (pending), read the reason in the 
 Start a job's container only through the helper, from inside the job (the command after `--` in `submit.py` is the job):
 
 ```
-python3 "$REPO/slurm/submit.py" --project "$PROJECT" --what 'run a container on the held GPU' --class restart \
+"$PY" "$REPO/slurm/submit.py" --project "$PROJECT" --what 'run a container on the held GPU' --class restart \
     --gpu --mem 16G --name box --no-check 'demo job' -- \
-    python3 "$REPO/slurm/gpu_container.py" -- -v "$HOME/data:/data" docker.io/pytorch/pytorch:2.10.0-cuda12.6-cudnn9-runtime python -c 'import torch; print(torch.cuda.device_count())'
+    "$PY" "$REPO/slurm/gpu_container.py" -- -v "$HOME/data:/data" docker.io/pytorch/pytorch:2.10.0-cuda12.6-cudnn9-runtime python -c 'import torch; print(torch.cuda.device_count())'
 ```
 
 What the helper does: it reads the GPUs Slurm gave the job, gives the container those cards and no others, labels it `slurm-job=N`
@@ -120,8 +124,8 @@ Choose the options by condition:
 - Cards: a job can open a card it was not given (rules 2 and 3). `status.py` reports it afterwards; it does not stop it.
 - Memory: asked for, accounted, not capped (rule 7).
 - Cores of the GPUs: a GPU job holds the cores the site file names for its card (`cores_per_gpu` of them). The site file may list every
-  hardware thread of those cores as a core. If thread N and thread N+48 are one physical core (check
-  `cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list`: it prints the two threads of core 0, for example `0,48`), two GPU
+  hardware thread of those cores as a core. If `cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list` prints two numbers
+  (for example `0,48`), those two threads are one physical core, and likewise for every core; then two GPU
   jobs can run on the two threads of one physical core when every card is busy, and each is then slower than alone.
 
 ## Failures: the exact message and what to do

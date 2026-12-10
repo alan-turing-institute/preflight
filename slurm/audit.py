@@ -163,6 +163,12 @@ def unregistered(
         job = next((j for j in read_queue() or [] if j.job_id == job_id), None)
         return wrong_card_reason(job, (process_cards() or {}).get(pid), uuid_of(), what) if job and cooperative() else ""
 
+    def cards_known(job_id: str, pid: int) -> bool:
+        """Whether `off_card` can compare: no cgroup fences the cards, slurm lists a card of the job that the site file names,
+        and nvidia-smi names this process's card. Otherwise a container's label says nothing about which card it holds."""
+        job = next((j for j in read_queue() or [] if j.job_id == job_id), None)
+        return bool(job and cooperative() and pid in (process_cards() or {}) and any(i in uuid_of() for i in job.gpu_indices))
+
     for pid, mib in sorted(usage.items()):
         cgroup = cgroup_of(pid, proc)
         if cgroup in lease_cgroups or any(descends_from(pid, owner, proc) for owner in leases):
@@ -180,7 +186,7 @@ def unregistered(
         container = next((c for c in listed() or [] if gpu_jobs.within(cgroup, c.cgroup)), None)
         why = ""
         if container is not None:
-            why = (job_container_reason(container, read_queue(), host, gpus(), cards_checked=cooperative())
+            why = (job_container_reason(container, read_queue(), host, gpus(), cards_checked=cards_known(container.job_id, pid))
                    or off_card(container.job_id, pid, "container of"))
             if not why:
                 continue
