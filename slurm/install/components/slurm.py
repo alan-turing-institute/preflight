@@ -14,10 +14,13 @@ from pathlib import Path
 
 import render
 import slurm_build
+import user_mode
 
 import components
 
 NAME = "slurm"
+#: The one component a `mode = "user"` install has (components.load): the others install under /opt, /etc and /usr/local as root.
+USER_MODE = True
 PACKAGES = ["slurm-wlm", "slurmdbd", "mariadb-server", "munge"]
 #: What the site file's `[slurm]` table replaces: slurm itself comes from `slurm_build`, these two from the distro.
 DISTRO_ONLY = ["mariadb-server", "munge"]
@@ -40,7 +43,10 @@ def enabled(site) -> bool:
 
 
 def files(site) -> dict[str, render.FileSpec]:
-    return render.render(site, NAME, extra={"slurm_conf": components.slurm_conf_extra(site)})
+    extra = {"slurm_conf": components.slurm_conf_extra(site)}
+    if components.in_user_mode(site):
+        return user_mode.files(site, extra)
+    return render.render(site, NAME, extra=extra)
 
 
 def packages(site) -> list[str]:

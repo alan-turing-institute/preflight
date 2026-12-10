@@ -1,0 +1,20 @@
+[Unit]
+Description=MariaDB for the user-space Slurm accounting
+
+[Container]
+ContainerName=${container_name}
+Image=${image}
+Label=lifecycle=service
+PublishPort=127.0.0.1:${db_port}:3306
+Volume=${data}:/var/lib/mysql:Z
+Environment=MARIADB_RANDOM_ROOT_PASSWORD=1 MARIADB_DATABASE=slurm_acct_db MARIADB_USER=slurm
+EnvironmentFile=${env_file}
+# Slurm's accounting page (doc/html/accounting.shtml): pool >= 4 GiB, log file 25% of it, lock wait 900 s, and snapshot
+# isolation OFF (MariaDB 11.6.2+ turns it on; slurmdbd then dies on a write conflict).
+Exec=--innodb-buffer-pool-size=${buffer_pool} --innodb-log-file-size=${log_file} --innodb-lock-wait-timeout=${lock_wait_s} --innodb-snapshot-isolation=OFF
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

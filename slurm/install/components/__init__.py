@@ -13,11 +13,13 @@ import importlib
 import subprocess
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
 from levels import Level
+from site_config import InstallMode
 
 if TYPE_CHECKING:
     from site_config import Site
@@ -104,8 +106,14 @@ def accounting_adds(site: Site, user: str | None = None) -> list[list[str]]:
     return adds
 
 
+def in_user_mode(site: Site) -> bool:
+    """Whether `site` installs without admin rights (a bare test namespace without a `mode` is a root install)."""
+    return getattr(site, "mode", InstallMode.SYSTEM) is InstallMode.USER
+
+
 def load(site: Site, names: list[str] | None = None) -> list[ModuleType]:
-    """The enabled components among `names` (default all), in ORDER; a module not written yet is skipped."""
+    """The enabled components among `names` (default all), in ORDER; a module not written yet is skipped. A site in user
+    mode gets only the components that declare `USER_MODE` (the rest need root: `skipped_in_user_mode` names them)."""
     out = []
     for name in ORDER:
         if names is not None and name not in names:
@@ -116,9 +124,17 @@ def load(site: Site, names: list[str] | None = None) -> list[ModuleType]:
             if exc.name != f"{__name__}.{name}":
                 raise
             continue
-        if module.enabled(site):
+        if module.enabled(site) and (not in_user_mode(site) or getattr(module, "USER_MODE", False)):
             out.append(module)
     return out
+
+
+def skipped_in_user_mode(site: Site, names: list[str] | None = None) -> list[str]:
+    """The components a user-mode site would get in system mode but does not: they need root. Empty for a root install."""
+    if not in_user_mode(site):
+        return []
+    kept = {m.NAME for m in load(site, names)}
+    return [m.NAME for m in load(replace(site, mode=InstallMode.SYSTEM), names) if m.NAME not in kept]
 
 
 def slurm_conf_extra(site: Site) -> str:

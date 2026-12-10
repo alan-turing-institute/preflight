@@ -1,0 +1,136 @@
+"""The user-space install's files against what was proven by hand on gpu-node-1 (10 Dec 2026), and the site file's mode."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+import site_config
+
+ROOT = Path(__file__).resolve().parents[2]
+INSTALL = str(ROOT / "slurm" / "install")
+if INSTALL not in sys.path:
+    sys.path.append(INSTALL)
+import layouts  # noqa: E402 - path set just above
+import render  # noqa: E402
+import user_mode  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures" / "user_mode"
+REFERENCE = FIXTURES / "node_reference"
+HOME = "/home/slurm-user"
+ETC = f"{HOME}/slurm/etc"
+
+
+@pytest.fixture(scope="module")
+def site() -> site_config.Site:
+    return site_config.load(FIXTURES / "site_gpu01.toml")
+
+
+@pytest.fixture(scope="module")
+def rendered(site) -> dict[str, render.FileSpec]:
+    return user_mode.files(site)
+
+
+def settings(text: str) -> dict[str, str]:
+    """`Key=value` lines of a slurm settings file (comments dropped); the last of a repeated key wins."""
+    return dict(re.findall(r"^(\w+)=(.*)$", "\n".join(ln for ln in text.splitlines() if not ln.startswith("#")), re.MULTILINE))
+
+
+def lines(text: str) -> dict[str, list[str]]:
+    """A unit file as {section.key: [values]}, empty values dropped."""
+    out: dict[str, list[str]] = {}
+    section = ""
+    for line in text.splitlines():
+        if line.startswith("["):
+            section = line.strip("[]")
+        elif "=" in line and not line.startswith("#"):
+            key, _, value = line.partition("=")
+            if value:
+                out.setdefault(f"{section}.{key}", []).append(value)
+    return out
+
+
+def test_slurm_conf_keeps_every_setting_proven_on_the_node_and_differs_only_where_stated(rendered):
+    got = settings(rendered[f"{ETC}/slurm.conf"].content)
+    want = settings((REFERENCE / "etc/slurm.conf").read_text())
+    # the proven file's own differences: the layer's policy (ReturnToService), the site's requeue delay beside the
+    # proven AuthInfo, the node and partition lines (typed GPUs, the layer's partitions) compared below
+    stated = {"ReturnToService": ("2", "1"), "AuthInfo": ("disable_sack", "disable_sack,cred_expire=60")}
+    differing = {k for k in want if k in got and got[k] != want[k]}
+    assert {k: (want[k], got[k]) for k in differing - {"NodeName", "PartitionName"}} == stated
+    assert set(want) - set(got) == set()  # nothing the node ran with is missing
+    node = dict(re.findall(r"(\w+)=(\S+)", f"NodeName={got['NodeName']}"))
+    assert (node["CPUs"], node["RealMemory"], node["Gres"]) == ("96", "240000", "gpu:a100:4")  # the node's `Gres=gpu:4`, typed
+    normal = re.search(r"^PartitionName=normal (.*)$", rendered[f"{ETC}/slurm.conf"].content, re.MULTILINE)[1]
+    assert {"Nodes=gpu-node-1", "Default=YES", "MaxTime=INFINITE", "State=UP"} <= set(normal.split())
+
+
+def test_the_other_settings_files_and_the_database_unit_equal_the_proven_ones(rendered):
+    assert rendered[f"{ETC}/cgroup.conf"].content == (REFERENCE / "etc/cgroup.conf").read_text()
+    gres = [ln for ln in rendered[f"{ETC}/gres.conf"].content.splitlines() if not ln.startswith("#")]
+    assert gres == [f"NodeName=gpu-node-1 Name=gpu Type=a100 File=/dev/nvidia{i}" for i in range(4)]  # `File=/dev/nvidia[0-3]`
+    dbd = settings(rendered[f"{ETC}/slurmdbd.conf"].content)
+    ref = settings((REFERENCE / "etc/slurmdbd.conf").read_text())
+    assert {k: v for k, v in dbd.items() if k != "StoragePass"} == {k: v for k, v in ref.items() if k != "StoragePass"}
+    assert dbd["StoragePass"].startswith("<generated at apply")  # a render never holds the password
+    assert (rendered[f"{ETC}/slurmdbd.conf"].mode, rendered[f"{ETC}/mariadb.env"].mode) == (0o600, 0o600)
+    container = rendered[f"{HOME}/.config/containers/systemd/gpujobs-mariadb.container"].content
+    assert container == (REFERENCE / "units/gpujobs-mariadb.container").read_text()
+
+
+def test_units_equal_the_proven_ones_except_the_library_path_that_rpath_replaces(rendered):
+    for name in ("sackd", "slurmdbd", "slurmctld", "slurmd"):
+        got = lines(rendered[f"{HOME}/.config/systemd/user/{name}.service"].content)
+        want = lines((REFERENCE / f"units/{name}.service").read_text())
+        want["Service.Environment"] = [e for e in want["Service.Environment"] if not e.startswith("LD_LIBRARY_PATH=")]
+        assert got == want, name
+    env = rendered[f"{HOME}/.bashrc.d/slurm.sh"].content
+    ref = (REFERENCE / "shell_env_and_host.txt").read_text()
+    for export in ("export PATH=/home/slurm-user/slurm/26.05.6/bin:$PATH", "export SLURM_SACK_SOCKET=/run/user/1009/slurm/sack.socket",
+                   "export MANPATH=/home/slurm-user/slurm/26.05.6/share/man:${MANPATH:-}"):
+        assert export in env and export in ref
+    assert "LD_LIBRARY_PATH" not in env  # the build links its libraries by rpath (user_build.py)
+    assert f"export GPUJOBS_SITE={ETC}/site.toml" in env  # where the tools find the site
+
+
+def test_the_root_render_refuses_a_user_mode_site(site):
+    with pytest.raises(ValueError, match="user_mode.files"):
+        render.render(site, "slurm")
+
+
+def test_site_mode_defaults_to_system_and_user_mode_changes_only_the_cgroup_default():
+    raw = {"name": "n", "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}]}
+    root = site_config.parse(raw)
+    assert (root.mode, root.constrain_devices) == (site_config.InstallMode.SYSTEM, True)
+    user = site_config.parse({**raw, "mode": "user", "slurm": {"version": "26.05.6", "sha256": "0" * 64}})
+    assert (user.mode, user.constrain_devices, user.user.ctld_port) == (site_config.InstallMode.USER, False, 16817)
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"slurm": None}, "add a \\[slurm\\] table"),
+    ({"user": {"ctld_port": 80}}, "below that needs root"),
+    ({"user": {"ctld_port": 20000, "dbd_port": 20000}}, "must differ"),
+    ({"user": {"container_runtime": "lxc"}}, "expected one of podman, docker"),
+    ({"nodes": []}, "exactly one node"),
+    ({"mode": "root"}, "expected one of system, user"),
+])
+def test_user_mode_site_file_errors_name_the_fix(change, message):
+    raw = {"name": "n", "mode": "user", "slurm": {"version": "26.05.6", "sha256": "0" * 64},
+           "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}]}
+    raw = {**raw, **change}
+    with pytest.raises(site_config.SiteError, match=message):
+        site_config.parse({k: v for k, v in raw.items() if v is not None})
+
+
+def test_the_layout_follows_the_account_and_the_site_root():
+    site = site_config.parse({"name": "n", "mode": "user", "slurm": {"version": "26.05.6", "sha256": "0" * 64},
+                              "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}],
+                              "user": {"root": "/data/slurm", "shell_env_file": "/home/x/slurm.sh"}})
+    layout = layouts.layout_for(site, layouts.Account("x", 4242, Path("/home/x")))
+    assert (layout.prefix, layout.etc, layout.sack_socket, layout.shell_env_file) == (
+        Path("/data/slurm/26.05.6"), Path("/data/slurm/etc"), Path("/run/user/4242/slurm/sack.socket"), Path("/home/x/slurm.sh"))
+    assert layout.systemctl == ("systemctl", "--user") and layouts.layout_for(site_config.parse(
+        {"name": "n", "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}]})).systemctl == ("systemctl",)

@@ -54,7 +54,7 @@ def ip_filter_lines(networks: tuple[str, ...]) -> str:
     return f"IPAddressDeny=any\nIPAddressAllow=localhost {' '.join(networks)}\n"
 
 
-def _template(component: str, name: str) -> Template:
+def template(component: str, name: str) -> Template:
     return Template((TEMPLATES / component / name).read_text())
 
 
@@ -218,16 +218,11 @@ def job_containers_epilog() -> str:
     return (TEMPLATES / "slurm" / "job-containers-epilog.sh").read_text()
 
 
-def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
-    import layouts  # here, not at the top: the agent's installed copy of this file has no layouts.py beside it
-
-    if site.mode != "system":  # InstallMode.SYSTEM; compared by value, site_config is imported only for typing here
-        raise ValueError(f"render.render writes a root install's files, and this site's mode is {site.mode!r}: "
-                         "user_mode.files renders the user-space install")
-    layout = layouts.layout_for(site)
+def slurm_values(site: Site, extra: dict[str, str], layout) -> dict[str, str]:
+    """Every placeholder of `templates/slurm/` for `site`: what is the same in both install modes, then the layout's own."""
     names = [n.name for n in site.full_nodes]  # slurmctld and the partitions' Nodes: full nodes; part-time ones have theirs
     extra_conf = extra.get("slurm_conf", "")
-    values = {
+    return {
         "site_name": site.name,
         "head_node": names[0],
         "cluster_name": site.cluster_name,
@@ -252,15 +247,24 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         "job_containers_epilog": JOB_CONTAINERS_EPILOG_NAME,
         **layout.slurm_values(site),
     }
+
+
+def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
+    import layouts  # here, not at the top: the agent's installed copy of this file has no layouts.py beside it
+
+    if getattr(site, "mode", "system") != "system":  # InstallMode.SYSTEM; compared by value, site_config is imported only for typing here
+        raise ValueError(f"render.render writes a root install's files, and this site's mode is {site.mode!r}: "
+                         "user_mode.files renders the user-space install")
+    values = slurm_values(site, extra, layouts.layout_for(site))
     out = {
-        "/etc/slurm/slurm.conf": FileSpec(_template("slurm", "slurm.conf").substitute(values), FILE_MODE, "root"),
-        "/etc/slurm/cgroup.conf": FileSpec(_template("slurm", "cgroup.conf").substitute(values), FILE_MODE, "root"),
-        "/etc/slurm/gres.conf": FileSpec(_template("slurm", "gres.conf").substitute(values), FILE_MODE, "root"),
+        "/etc/slurm/slurm.conf": FileSpec(template("slurm", "slurm.conf").substitute(values), FILE_MODE, "root"),
+        "/etc/slurm/cgroup.conf": FileSpec(template("slurm", "cgroup.conf").substitute(values), FILE_MODE, "root"),
+        "/etc/slurm/gres.conf": FileSpec(template("slurm", "gres.conf").substitute(values), FILE_MODE, "root"),
         "/etc/slurm/slurmdbd.conf": FileSpec(
-            _template("slurm", "slurmdbd.conf").substitute(values), SECRET_MODE, SLURM_USER
+            template("slurm", "slurmdbd.conf").substitute(values), SECRET_MODE, SLURM_USER
         ),
         "/etc/mysql/mariadb.conf.d/90-slurm.cnf": FileSpec(
-            _template("slurm", "mariadb-slurm.cnf").substitute(values), FILE_MODE, "root"
+            template("slurm", "mariadb-slurm.cnf").substitute(values), FILE_MODE, "root"
         ),
         JOB_CONTAINERS_EPILOG: FileSpec(job_containers_epilog(), EXEC_MODE, "root"),
     }
@@ -270,7 +274,7 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
             out[CORE_KINDS_XML] = FileSpec(core_kinds_xml(node), FILE_MODE, "root")
     if site.part_time_nodes:  # owned by SlurmUser: the agent, which runs as it, rewrites the file in place
         out[PART_TIME_CONF_PATH] = FileSpec(part_time_nodes_conf(site), FILE_MODE, SLURM_USER)
-    dropin = _template("slurm", DROPIN).substitute(values)
+    dropin = template("slurm", DROPIN).substitute(values)
     for unit in UNITS:
         out[f"/etc/systemd/system/{unit}.service.d/{DROPIN}"] = FileSpec(dropin, FILE_MODE, "root")
     return out

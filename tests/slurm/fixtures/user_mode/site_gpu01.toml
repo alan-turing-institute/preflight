@@ -1,0 +1,44 @@
+# gpu-node-1 as it was set up by hand on 10 Dec 2026: one A100 node, four GPUs, an account without admin rights.
+name = "gpu01"
+mode = "user"
+state_dir = "/home/slurm-user/slurm/gpujobs"
+admin_group = "slurm-user"
+constrain_devices = false
+
+[[nodes]]
+name = "gpu-node-1"
+cpus = 96
+real_memory_mb = 240000
+
+[[nodes.gpus]]
+index = 0
+uuid = "GPU-0"
+device = "/dev/nvidia0"
+type = "a100"
+
+[[nodes.gpus]]
+index = 1
+uuid = "GPU-1"
+device = "/dev/nvidia1"
+type = "a100"
+
+[[nodes.gpus]]
+index = 2
+uuid = "GPU-2"
+device = "/dev/nvidia2"
+type = "a100"
+
+[[nodes.gpus]]
+index = 3
+uuid = "GPU-3"
+device = "/dev/nvidia3"
+type = "a100"
+
+[slurm]
+version = "26.05.6"
+sha256 = "386a0d624fa7c730cf4dfa9171bf6dc66b6816b5683242c5271879999a54a9a7"
+
+[user]
+account = "slurm-user"
+uid = 1009
+home = "/home/slurm-user"

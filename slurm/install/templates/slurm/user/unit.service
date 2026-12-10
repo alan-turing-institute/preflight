@@ -1,0 +1,11 @@
+[Unit]
+Description=${description}
+${ordering}
+[Service]
+Environment=SLURM_SACK_SOCKET=${sack_socket}
+${extra}ExecStart=${exec_start}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Slurm controller (user space)
+After=slurmdbd.service
+Wants=slurmdbd.service
+
+[Service]
+Environment=LD_LIBRARY_PATH=/home/slurm-user/slurm/deps
+Environment=SLURM_SACK_SOCKET=/run/user/1009/slurm/sack.socket
+
+ExecStart=/home/slurm-user/slurm/26.05.6/sbin/slurmctld -D -s
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

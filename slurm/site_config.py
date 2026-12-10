@@ -101,7 +101,7 @@ DEFAULT_BUNDLE_LIBRARIES = ("libmariadb.so.3", "libjwt.so.[0-9]*", "libhttp_pars
 
 @dataclass(frozen=True)
 class UserMode:
-    """`[user]`: the settings of a `mode = "user"` install. Each default is the value proven by hand on turing-gpu01
+    """`[user]`: the settings of a `mode = "user"` install. Each default is the value proven by hand on gpu-node-1
     (10 Dec 2026). Account, uid and home name whoever runs the installer when left out; a site file states them to be
     rendered on another machine."""
 

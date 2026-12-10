@@ -1,0 +1,20 @@
+[Unit]
+Description=MariaDB for the user-space Slurm accounting
+
+[Container]
+ContainerName=gpujobs-mariadb
+Image=docker.io/library/mariadb:11
+Label=lifecycle=service
+PublishPort=127.0.0.1:13306:3306
+Volume=/home/slurm-user/slurm/mariadb:/var/lib/mysql:Z
+Environment=MARIADB_RANDOM_ROOT_PASSWORD=1 MARIADB_DATABASE=slurm_acct_db MARIADB_USER=slurm
+EnvironmentFile=/home/slurm-user/slurm/etc/mariadb.env
+# Slurm's accounting page (doc/html/accounting.shtml): pool >= 4 GiB, log file 25% of it, lock wait 900 s, and snapshot
+# isolation OFF (MariaDB 11.6.2+ turns it on; slurmdbd then dies on a write conflict).
+Exec=--innodb-buffer-pool-size=4G --innodb-log-file-size=1G --innodb-lock-wait-timeout=900 --innodb-snapshot-isolation=OFF
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
