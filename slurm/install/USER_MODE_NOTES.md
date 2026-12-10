@@ -1,0 +1,117 @@
+# User-space install: working notes (10 Dec 2026)
+
+Brief: add an install for an account without admin rights to `slurm/install/`, reproducing what was proven by hand on a
+4-GPU A100 node. Branch `slurm-user-mode` from `slurm-gpu-jobs` (2bffb56), worktree
+`preflight/.claude/worktrees/preflight-wt-user-mode` (the hook that keeps worktrees out of the synced tree refused
+`~/dev/turing/preflight-wt-user-mode`). Nothing was applied to a real machine, nothing pushed.
+
+## What was searched and reused
+
+- Renderer and templates: `render.py` (`FileSpec`, `template`, `slurm_values` was split out of `_slurm`), the shared
+  `templates/slurm/slurm.conf` and `gres.conf`, the epilog script. The user-only templates are in `templates/slurm/user/`.
+- `slurm_build`: `tarball_url`, `_download`, `_sha256`, the `Download` type. Its debs/rpms path is the root install's; the
+  user-space build is a container compile (`user_build.py`), so only the URL, download and digest are shared.
+- `components/__init__`: `run`/`set_runner` (every external command), `wait_for_accounting`, `accounting_adds` (cluster,
+  account, levels, the account's association), `slurm_conf_extra`.
+- `install.py`: `write_files` (modes, secret never briefly world-readable), `_stage`/`differing`, `_wrong_mode_or_owner`.
+  User-mode `apply` receives `write_files` as an argument, so file writing is not duplicated.
+- `site_config`: `_table`, `_enum`, the Site dataclass and `parse`.
+- Searched for an existing user-service, podman or quadlet code in `slurm/` and `machine/`: only the lease keeper's user unit
+  (`components/lease.py`), which installs a unit under a user's home as root; nothing reusable.
+
+## Decisions and why
+
+1. Mode and layout. `site_config.InstallMode` (system, user) and `[user]`; `layouts.layout_for` is the single place that maps
+   the mode to paths, the `systemctl` command, the unit folder, the owner, and the slurm.conf values that differ. The
+   slurm.conf template reads them as placeholders; a root install fills them with today's text. Proof: the golden test
+   (`test_install_system_golden.py`, digests taken before the first change) and a diff of `install.py render` of the old and the new
+   tree for the repo's example site file, the test fixture and the two machine site files: every rendered configuration file is
+   identical; only the verbatim source copies of the files this branch edits differ (gpu_jobs.py, job_wrapper.py, resume.py,
+   site_config.py, install/render.py).
+2. `render.py` imports `layouts` inside a function, because the agent installs a copy of render.py beside nothing else
+   (`components/agent.py`, agent.py:89-91 imports it for `part_time_nodes_conf`). A top-level import would break the installed agent.
+3. The user-mode slurm.conf is the shared template, not a new minimal one: the tools route jobs to the partitions `normal`,
+   `steady`, `cpu`, `cpu_fill`, `urgent` by name (`gpu_jobs.partition_for`, submit.py:466), so the proven file's single
+   `normal` partition would break CPU jobs and `urgent.py`. Consequence: the rendered file has more than the node ran with
+   (partitions, preemption, the epilog, `AccountingStorageEnforce=associations`, `JobCompType`, `KillWait`, `MinJobAge`,
+   `ReturnToService=1` where the node had 2, `cred_expire=60` beside `disable_sack`). None of these differ by mode, and none was run on
+   the node: `apply --smoke` is the check. The test lists the differences.
+4. `AuthInfo=disable_sack,cred_expire=60`: AuthInfo is a comma list (slurm.conf(5)); `cred_expire` is read from it whatever
+   the plugin (src/interfaces/cred.c:128).
+5. The database password and `slurm.key` are generated at apply into mode-600 files and never rendered; render and check
+   show a placeholder. slurm.key is read as raw bytes and must not be readable by others
+   (src/plugins/auth/slurm/internal.c:215-228, `_check_key_permissions(.., S_IRWXO)`), so 1024 random bytes at mode 600.
+6. No LD_LIBRARY_PATH in units or the shell file: the build links with `-Wl,-rpath,<deps>` and the host check runs `ldd` without
+   it. That replaces the hand build's variable. Not yet run on a real node (see Unresolved).
+7. Docker as the runtime is refused for the database (quadlet is podman's; a docker bind mount belongs to the container's uid
+   999, not proven); the build command itself is runtime-neutral.
+8. Only AlmaLinux 9 is a supported build OS: its package names were read from the repository index files (below). Any other OS
+   is refused naming that, as the brief asks.
+9. Not in user mode (refused with the remedy): munge, cgroup constraints, `job_swap_percent`, part-time nodes, `fast_cpus`,
+   `[health_check]`, `[lease]`, `[self_update]`, `[slurm_release]`, `[metrics]`, `[portal]`; components other than `slurm`.
+10. The build image is not removed afterwards (the hand script ran `podman rmi -f almalinux:9`): it is a shared image the
+    account may use for other things, and rmi of an image in use fails harmlessly anyway.
+
+## Item 0: the inventory, with sources (slurm 26.05.6 source, read from the tarball)
+
+| What | Where it comes from |
+|---|---|
+| auth/slurm and cred/slurm are one plugin, built only WITH_JWT | `src/plugins/auth/Makefile.am`; `auxdir/x_ac_jwt.m4`; cred served by `auth_slurm.so`: `src/interfaces/cred.c:143-148` |
+| auth/slurm loads serializer/json at init, so json-c is required | `src/plugins/auth/slurm/auth_slurm.c` `init()`: `serializer_required(MIME_TYPE_JSON)`; serializer/json is WITH_JSON_PARSER: `src/plugins/serializer/Makefile.am`, `auxdir/x_ac_json.m4` |
+| accounting_storage/mysql needs `mysql_config` or `mariadb_config` | `auxdir/x_ac_databases.m4`; `/usr/bin/mariadb_config` is in `mariadb-connector-c-devel` (AppStream primary.xml file list) |
+| the HTTP listener of slurmctld and slurmd needs an HTTP parser plugin | `src/common/http_switch.c` `http_switch_init`; plugins `http_parser/libhttp_parser` (WITH_LIBHTTP_PARSER) and `llhttp_parser`; `slurmd.c:557`, `controller.c:821`. Without one: `error("cannot create http_parser context")` (`src/interfaces/http_parser.c:114`) and no HTTP listener. This is the hand build's non-fatal slurmd message. It disables only the HTTP endpoints (metrics: `MetricsType`, unset here). Decision: add `http-parser-devel` (CRB) and bundle `libhttp_parser.so.2` (AppStream `http-parser`) so the message goes away; `CommunicationParameters=disable_http` turns the dependency off |
+| `--with-json`, `--with-jwt`, `--with-libhttp-parser`, `--with-lz4` make a missing library an error; without them configure only warns and drops the feature | `auxdir/x_ac_json.m4`, `x_ac_jwt.m4`, `x_ac_http_parser.m4`, `x_ac_lz4.m4` (`test -z "$with_X"` warns, else `AC_MSG_ERROR`). `--with-mysql_config=/usr/bin` likewise. Macros proving each: HAVE_JSON, HAVE_JWT, HAVE_MYSQL, HAVE_HTTP_PARSER, HAVE_LZ4 (`config.h.in`) |
+| `TaskPlugin=task/none`, `MpiDefault=none`, `JobAcctGatherType=none` name no plugin file | `src/common/read_config.c:5276-5279`, `4165`; `src/plugins/task/` has only affinity and cgroup |
+| `CgroupPlugin=disabled` loads no cgroup plugin; v2 needs BPF and DBUS | `src/interfaces/cgroup.c:47,803`; `src/plugins/cgroup/Makefile.am` (common, v1, and v2 only WITH_BPF and WITH_DBUS) |
+| lz4 only enables `--compress` | `src/common/proc_args.c` (the only user of HAVE_LZ4); kept because the hand build had it |
+
+Package names (AlmaLinux 9, x86_64, repository indexes fetched 10 Dec 2026, name and repository): `gcc` AppStream, `make` `bzip2` `tar`
+BaseOS, `perl` AppStream, `python3` BaseOS, `json-c-devel` CRB, `libjwt-devel` EPEL 9 (provides libjwt.so.1 through `libjwt`),
+`mariadb-connector-c-devel` AppStream, `http-parser-devel` CRB (runtime `http-parser`, AppStream), `lz4-devel` AppStream,
+`epel-release` extras, `dnf-plugins-core` BaseOS. aarch64 was not checked.
+
+Every check reports all gaps together; the tests drive each with several gaps at once and the bash script of the container is
+run under bash with stubbed `dnf`, `tar` and `make` to show the same (missing packages, missing config.h macros, missing bundle
+libraries).
+
+Podman: the quadlet generator came with podman 4.4.0 (podman `RELEASE_NOTES.md`, "## 4.4.0": "Introduce Quadlet"); the rootless search
+path `~/.config/containers/systemd/` is in `podman-systemd.unit(5)`.
+
+## Tool audit
+
+The table is in `slurm/README.md`, section 10. Evidence: tools call `sbatch`, `squeue`, `sinfo`, `sacct` by name and inherit the
+environment (`gpu_jobs.run_slurm`, `submit.py`), so PATH, `SLURM_SACK_SOCKET` and `GPUJOBS_SITE` in the shell file are all
+they need. Changed: `job_wrapper.foreign_gpu_processes` / `card_is_free` (a job with no slurm cgroup looks only at the cards of
+CUDA_VISIBLE_DEVICES: without device fencing `nvidia-smi` shows every job's processes, so each job found the others on "its" card
+and waited), `resume.py --node` (no sudo in user mode). Not changed, stated: cgroup memory and CPU measurement, `--mem auto` peaks,
+the agent (levels, idle notices, memory guard), `audit.py`, `memory_guard.py`, the health check: they are cgroup- or root-based and are
+not installed in user mode.
+
+## Tests and mutations
+
+`python3 -m pytest tests/slurm/test_install_system_golden.py tests/slurm/test_user_mode_render.py tests/slurm/test_user_build.py
+tests/slurm/test_user_mode_apply.py` (run with `uv run --no-project --with pytest python -m pytest ...`, README). Whole
+`tests/slurm` (without `test_gpu_lease_keeper.py`, which needs the absent module `localmodels`): 566 passed, 1 failed
+(`test_fetch_record.py::test_records_are_saved_privately...`, which fails the same on the unmodified branch: this session's `/tmp` gives
+directories the setgid bit).
+
+Mutations, each seen red (the test that caught it in the mutation log of the final commit): processes tracked by cgroup in user
+mode; sackd without RuntimeDirectory; wrong socket name; user mode accepted without `[slurm]`; one repository query per package;
+libjwt not forced in configure; HTTP parser dropped from the inventory; host check stops at the first file; cache ignores the plan;
+preflight stops at the first failure; re-apply refused by its own daemons; accounting records after slurmctld; password regenerated;
+smoke stops at its first failure; card check ignores the held cards; resume always sudo; root gets a user-mode draft; munge not
+refused; cgroup keys case-sensitive; client environment without the socket; wrong account not refused; user mode gets every
+component; the container script reports only the first missing package; reports only the first missing config.h macro; the
+golden digests catch a changed byte in a system-mode file (MpiDefault=none to pmi2).
+
+## Unresolved (not verifiable without a real node)
+
+- The container script has not been run against a real AlmaLinux container (no real build was allowed). Its shell logic is run
+  under bash with stubs; `dnf -q repoquery --available --qf '%{name}\n' <names>` returning one name per line for names that exist
+  in an enabled repository is dnf's documented behaviour but was not run here.
+- `-Wl,-rpath` via `LDFLAGS` reaching every plugin link (so `ldd` finds `libjwt` without `LD_LIBRARY_PATH`): configure's own
+  rpath handling (`auxdir/slurm.m4` X_AC_RPATH) is on, and the host `ldd` check refuses a build where it did not work.
+- The shared partitions, preemption, epilog and `AccountingStorageEnforce=associations` were not part of the hand-proven node
+  config (decision 3). `NodeName=... Boards=1 SocketsPerBoard=1 CoresPerSocket=<cpus>` is the root install's form; the node's
+  real socket layout is not known here.
+- Docker as the runtime; other OS families; aarch64 package names.

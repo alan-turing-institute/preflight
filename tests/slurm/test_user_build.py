@@ -58,7 +58,9 @@ def test_an_os_without_a_verified_package_index_is_refused_naming_what_was_verif
 def test_the_build_script_resolves_every_package_in_one_query_after_enabling_the_repositories():
     plan = user_build.plan_for(SITE, CONF, "almalinux9")
     script = user_build.build_script(LAYOUT, plan, jobs=32)
-    assert script.count("repoquery") == 1 and script.count("dnf -y -q install $wanted") == 1  # one query, one install
+    query = [ln for ln in script.splitlines() if "repoquery" in ln]
+    assert len(query) == 1 and query[0].endswith("$wanted | sort -u)") and "for " not in query[0]  # one query for the whole list
+    assert script.count("dnf -y -q install $wanted") == 1  # and one install
     for package in ALL_PACKAGES:
         assert f"{package}" in script.split("found=")[0], package  # every package is in the list the query checks
     order = [script.index(s) for s in ("install epel-release dnf-plugins-core", "--set-enabled crb", "repoquery",
@@ -162,3 +164,44 @@ def test_a_wrong_tarball_digest_and_an_unverified_os_stop_before_any_build(tmp_p
     calls.clear()
     with pytest.raises(user_build.UserBuildRefused, match="fedora45"):
         user_build.build(site, layout, user_mode.conf_texts(site)[:2], lambda argv: done('ID="fedora"\nVERSION_ID="45"\n'), jobs=4, download=download)
+
+
+def run_script(tmp_path, *, repo_has: list[str], configure_defines: list[str], libs: list[str]) -> subprocess.CompletedProcess[str]:
+    """The real build script under bash, with `dnf`, `tar`, `make` and slurm's `configure` replaced by stubs."""
+    site = site_config.parse({**tomllib.loads((Path(__file__).parent / "fixtures/user_mode/site_gpu01.toml").read_text()),
+                              "user": {"account": "slurm-user", "uid": 1009, "home": str(tmp_path / "home"), "root": str(tmp_path / "root")}})
+    layout = layouts.layout_for(site)
+    plan = user_build.plan_for(site, user_mode.conf_texts(site), "almalinux9")
+    for folder in (layout.src, layout.deps, layout.log, tmp_path / "lib64", tmp_path / "bin"):
+        folder.mkdir(parents=True, exist_ok=True)
+    for lib in libs:
+        (tmp_path / "lib64" / lib).write_text("")
+    stubs = {
+        "dnf": f'#!/bin/sh\nif [ "$2" = "repoquery" ] || [ "$3" = "repoquery" ]; then printf "%s\\n" {" ".join(repo_has)}; fi\nexit 0\n',
+        "tar": "#!/bin/sh\nmkdir -p slurm-26.05.6\ncat > slurm-26.05.6/configure <<'EOS'\n#!/bin/sh\n"
+               + "".join(f'echo "#define {d} 1" >> config.h\n' for d in configure_defines)
+               + 'echo "configure: WARNING: unable to locate a library"\n: > config.h.touch\nEOS\nchmod +x slurm-26.05.6/configure\n',
+        "make": "#!/bin/sh\nexit 0\n",
+    }
+    for name, text in stubs.items():
+        (tmp_path / "bin" / name).write_text(text)
+        (tmp_path / "bin" / name).chmod(0o755)
+    script = user_build.build_script(layout, plan, jobs=2).replace(user_build.CONTAINER_LIB, str(tmp_path / "lib64"))
+    return subprocess.run(["bash", "-c", script], cwd=layout.src, capture_output=True, text=True, check=False,
+                          env={"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin"})
+
+
+def test_the_build_script_under_bash_lists_every_missing_package_every_configure_gap_and_every_bundle_gap(tmp_path):
+    plan_packages = user_build.plan_for(SITE, CONF, "almalinux9").packages
+    short = run_script(tmp_path / "a", repo_has=[p for p in plan_packages if p not in ("libjwt-devel", "http-parser-devel", "json-c-devel")],
+                       configure_defines=[], libs=[])
+    lacking = " ".join(p for p in plan_packages if p in ("json-c-devel", "libjwt-devel", "http-parser-devel"))  # in the plan's order
+    assert short.returncode == 3 and short.stdout.strip() == f"MISSING-PACKAGES: {lacking}"
+    gap = run_script(tmp_path / "b", repo_has=list(plan_packages), configure_defines=["HAVE_JSON", "HAVE_LZ4"], libs=["libmariadb.so.3"])
+    assert gap.returncode == 4 and "CONFIGURE-MISSING: HAVE_JWT HAVE_MYSQL HAVE_HTTP_PARSER" in gap.stdout and "WARNING" in gap.stdout
+    every = ["HAVE_JSON", "HAVE_JWT", "HAVE_MYSQL", "HAVE_HTTP_PARSER", "HAVE_LZ4"]
+    bundle = run_script(tmp_path / "c", repo_has=list(plan_packages), configure_defines=every, libs=["libmariadb.so.3"])
+    assert bundle.returncode == 5 and bundle.stdout.strip().endswith("BUNDLE-MISSING: libjwt.so.[0-9]* libhttp_parser.so.[0-9]*")
+    ok = run_script(tmp_path / "d", repo_has=list(plan_packages), configure_defines=every,
+                    libs=["libmariadb.so.3", "libjwt.so.1", "libhttp_parser.so.2"])
+    assert ok.returncode == 0 and ok.stdout.strip().endswith("BUILD-OK"), ok.stdout + ok.stderr
