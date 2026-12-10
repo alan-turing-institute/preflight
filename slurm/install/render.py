@@ -252,10 +252,11 @@ def slurm_values(site: Site, extra: dict[str, str], layout) -> dict[str, str]:
 def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
     import layouts  # here, not at the top: the agent's installed copy of this file has no layouts.py beside it
 
-    if getattr(site, "mode", "system") != "system":  # InstallMode.SYSTEM; compared by value, site_config is imported only for typing here
+    layout = layouts.layout_for(site)
+    if layout.user_mode:
         raise ValueError(f"render.render writes a root install's files, and this site's mode is {site.mode!r}: "
                          "user_mode.files renders the user-space install")
-    values = slurm_values(site, extra, layouts.layout_for(site))
+    values = slurm_values(site, extra, layout)
     out = {
         "/etc/slurm/slurm.conf": FileSpec(template("slurm", "slurm.conf").substitute(values), FILE_MODE, "root"),
         "/etc/slurm/cgroup.conf": FileSpec(template("slurm", "cgroup.conf").substitute(values), FILE_MODE, "root"),

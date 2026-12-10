@@ -31,7 +31,7 @@ import layouts
 import render
 import site_config
 import user_build
-from site_config import ContainerRuntime, UserAuth
+from site_config import ContainerRuntime, MetricsMode, PortalMode, UserAuth
 
 if TYPE_CHECKING:
     from layouts import Layout
@@ -198,8 +198,8 @@ def site_refusals(site: Site) -> list[str]:
     gaps = [f"[[nodes]] {n.name}: part_time (another person's machine needs root to open and close it)"
             for n in site.nodes if n.part_time]
     gaps += [f"[{table}]" for table in NOT_IN_USER_MODE if getattr(site, table)]
-    gaps += [f"[{name}] mode = {getattr(site, name).mode.value!r}" for name in ("metrics", "portal")
-             if getattr(site, name).mode.value != "off"]
+    gaps += [f"[{name}] mode = {mode.value!r}" for name, mode, off in (("metrics", site.metrics.mode, MetricsMode.OFF),
+                                                                       ("portal", site.portal.mode, PortalMode.OFF)) if mode is not off]
     if gaps:
         out.append("the site file asks for something user mode does not install (it installs the slurm component only): "
                    + "; ".join(gaps) + "; remove them from this site file")

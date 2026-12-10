@@ -149,6 +149,18 @@ class Layout:
                 # keeps its python under /opt/conda/bin must still find it by name
                 "--env-merge", f"PATH={self.bin}:${{PATH}}"]
 
+    def files(self, site: Site, extra: dict[str, str]) -> dict:
+        """Every file of the slurm component for `site`, by absolute path: the mode decides which renderer writes them, here and
+        nowhere else (a root install's templates under /etc/slurm, or the account's own folders). The renderers import this
+        module, so they are imported when asked."""
+        if self.user_mode:
+            import user_mode
+
+            return user_mode.files(site, extra)
+        import render
+
+        return render.render(site, "slurm", extra=extra)
+
     def slurm_values(self, site: Site) -> dict[str, str]:
         """The placeholders of `templates/slurm/slurm.conf` that depend on the install mode."""
         values = {

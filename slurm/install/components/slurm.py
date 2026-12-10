@@ -12,9 +12,9 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import layouts
 import render
 import slurm_build
-import user_mode
 
 import components
 
@@ -44,9 +44,7 @@ def enabled(site) -> bool:
 
 def files(site) -> dict[str, render.FileSpec]:
     extra = {"slurm_conf": components.slurm_conf_extra(site)}
-    if components.in_user_mode(site):
-        return user_mode.files(site, extra)
-    return render.render(site, NAME, extra=extra)
+    return layouts.layout_for(site).files(site, extra)
 
 
 def packages(site) -> list[str]:

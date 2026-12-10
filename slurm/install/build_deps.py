@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 
@@ -28,9 +29,13 @@ class UnsupportedOs(Exception):
 #: The OSes whose package names were read from their own repository index (10 Dec 2026): AlmaLinux 9 (BaseOS, AppStream, CRB,
 #: extras and EPEL 9, x86_64) and Ubuntu 24.04 (noble and noble-updates, main and universe, amd64; file names from
 #: `Contents-amd64`). The key is `ID` plus the major `VERSION_ID` of os-release.
-ALMALINUX9 = "almalinux9"
-UBUNTU24 = "ubuntu24"
-VERIFIED_OS = (ALMALINUX9, UBUNTU24)
+class BuildOs(StrEnum):
+    ALMALINUX9 = "almalinux9"
+    UBUNTU24 = "ubuntu24"
+
+
+ALMALINUX9, UBUNTU24 = BuildOs.ALMALINUX9, BuildOs.UBUNTU24
+VERIFIED_OS = tuple(BuildOs)
 
 
 @dataclass(frozen=True)
@@ -43,7 +48,7 @@ class FamilySteps:
     lib_dir: str  # shell expression for the folder holding shared libraries; read AFTER `install`, so it may call a tool the install brings (gcc)
 
 
-FAMILIES: dict[str, FamilySteps] = {
+FAMILIES: dict[BuildOs, FamilySteps] = {
     # EPEL (libjwt) and CRB (json-c-devel, http-parser-devel) are off in a fresh container.
     ALMALINUX9: FamilySteps(
         prepare=("dnf -y -q install epel-release dnf-plugins-core", "dnf config-manager --set-enabled crb"),
@@ -70,7 +75,7 @@ class Dependency:
     key: str
     needed_for: str  # what in the settings makes it necessary, with the source file that says so
     triggers: tuple[str, ...]  # plugin files (or the pseudo-plugins above) that make it required
-    packages: Mapping[str, tuple[str, ...]]  # os key -> build-time packages
+    packages: Mapping[BuildOs, tuple[str, ...]]  # os -> build-time packages
     configure_flag: str = ""  # makes configure fail where it would otherwise silently drop the feature
     defines: tuple[str, ...] = ()  # config.h macros that prove configure found it
     plugin_files: tuple[str, ...] = ()  # files that exist only when it was found
