@@ -72,13 +72,20 @@ def plan_for(site: Site, conf_texts: tuple[str, ...], os_key: str) -> BuildPlan:
                      tuple(build_deps.bundle_patterns(deps, site.user.bundle_libraries)))
 
 
+def build_mounts(layout: Layout) -> tuple[Path, ...]:
+    """The folders the build writes, and no others: the tarball and its unpacked tree, the prefix, the bundled libraries and
+    the logs. The build runs the package scripts of an internet repository with network access, so the secrets (`etc/`)
+    and the database (`mariadb/`, `state/`) are not mounted and not relabelled."""
+    return (layout.src, layout.prefix, layout.deps, layout.log)
+
+
 def container_command(site: Site, layout: Layout, script: str, image: str | None = None, *extra: str) -> list[str]:
-    """`podman run` (or docker) of `script` in the build image, with the install root mounted at the same path. The mount
-    is labelled `:z` (shared), never `:Z`: a private label (one pair of SELinux categories) kept every other container from
-    reading or running slurm's binaries (measured 10 Dec on an enforcing node: 'Permission denied')."""
+    """`podman run` (or docker) of `script` in the build image, with the folders of `build_mounts` mounted at the same
+    paths. Each mount is labelled `:z` (shared), never `:Z`: a private label (one pair of SELinux categories) kept every
+    other container from reading or running slurm's binaries (measured 10 Dec on an enforcing node: 'Permission denied')."""
+    mounts = [arg for folder in build_mounts(layout) for arg in ("-v", f"{folder}:{folder}:z")]
     return [site.user.container_runtime.value, "run", "--rm", "--label", "lifecycle=ephemeral", "--name", CONTAINER_NAME,
-            "-v", f"{layout.root}:{layout.root}:z", "-w", str(layout.src), *extra, image or site.user.build_image,
-            "bash", "-c", script]
+            *mounts, "-w", str(layout.src), *extra, image or site.user.build_image, "bash", "-c", script]
 
 
 def build_script(layout: Layout, plan: BuildPlan, jobs: int) -> str:
@@ -95,7 +102,6 @@ def build_script(layout: Layout, plan: BuildPlan, jobs: int) -> str:
     defines = " ".join(plan.defines)
     patterns = " ".join(q(p) for p in plan.bundle)
     return f"""set -euo pipefail
-libdir="{family.lib_dir}"
 {repos}
 wanted="{wanted}"
 found=$({family.offered} | sort -u)
@@ -103,6 +109,7 @@ missing=""
 for p in $wanted; do printf '%s\\n' "$found" | grep -qx -- "$p" || missing="$missing $p"; done
 if [ -n "$missing" ]; then echo "{MISSING_PACKAGES}$missing"; exit 3; fi
 {family.install}
+libdir="{family.lib_dir}"
 rm -rf {q(src)}
 tar xjf {q(f"{src}.tar.bz2")} --no-same-owner
 cd {q(src)}
@@ -125,7 +132,7 @@ echo {BUILD_OK}
 """
 
 
-def _container_problems(done: subprocess.CompletedProcess[str], plan: BuildPlan) -> list[str]:
+def _container_problems(done: subprocess.CompletedProcess[str], plan: BuildPlan, log: Path) -> list[str]:
     text = (done.stdout or "") + (done.stderr or "")
     out = []
     for line in text.splitlines():
@@ -142,7 +149,8 @@ def _container_problems(done: subprocess.CompletedProcess[str], plan: BuildPlan)
         elif line.startswith(CONFIGURE_FAILED):
             out.append("configure failed; its last lines are in the container output")
     if done.returncode != 0 and not out:
-        out.append(f"the build container exited {done.returncode}: {text.strip()[-400:]}")
+        out.append(f"the build container exited {done.returncode}: {text.strip()[-400:]} (a compile failure is in {log / 'make.log'}, "
+                   f"an install failure in {log / 'install.log'})")
     return out
 
 
@@ -173,7 +181,7 @@ def build(site: Site, layout: Layout, conf_texts: tuple[str, ...], run: Run, *, 
     except build_deps.UnsupportedOs as error:
         raise UserBuildRefused([str(error)]) from None
     tarball = layout.src / Path(slurm_build.tarball_url(version)).name
-    for folder in (layout.src, layout.deps, layout.log):
+    for folder in build_mounts(layout):  # a bind mount needs its source to exist
         folder.mkdir(parents=True, exist_ok=True)
     if not _cached(layout, plan):
         if not tarball.exists():
@@ -182,7 +190,7 @@ def build(site: Site, layout: Layout, conf_texts: tuple[str, ...], run: Run, *, 
             tarball.unlink()
             raise UserBuildRefused([f"{tarball.name} has sha256 {got}, not the {sha256} the site file names; nothing was built"])
         done = run(container_command(site, layout, build_script(layout, plan, jobs)))
-        if problems := _container_problems(done, plan):
+        if problems := _container_problems(done, plan, layout.log):
             raise UserBuildRefused(problems)
     plugins = build_deps.required_plugin_files(*conf_texts)
     problems = [*build_deps.build_problems(layout.prefix, plugins, Path.exists),

@@ -40,7 +40,7 @@ class FamilySteps:
     prepare: tuple[str, ...]  # run first: switch on the repositories the packages come from
     offered: str  # prints, one per line, the names among $wanted that the repositories offer (ONE command)
     install: str  # installs $wanted
-    lib_dir: str  # shell expression for the folder holding shared libraries
+    lib_dir: str  # shell expression for the folder holding shared libraries; read AFTER `install`, so it may call a tool the install brings (gcc)
 
 
 FAMILIES: dict[str, FamilySteps] = {
