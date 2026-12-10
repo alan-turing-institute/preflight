@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -64,7 +65,22 @@ def test_a_job_with_no_gpu_may_not_ask_for_one_and_nothing_starts_outside_slurm(
     assert "--device" not in plan(IMAGE, JOB, no_gpu=True)  # a job may start a container without its cards
 
 
-def test_the_press_case_a_container_that_also_calls_slurm_gets_every_option_measured_to_be_needed():
+def test_options_that_show_the_container_other_cards_or_relabel_it_are_refused_together_with_their_remedies():
+    every_escape = ["--privileged", "-v", "/dev:/dev", "--volume=/dev/nvidia0:/x", "--mount", "type=bind,src=/dev/dri,dst=/dev/dri",
+                    "--device", "/dev/nvidia3:/dev/nvidia3:rwm", "--label", "slurm-job=999", "-l=slurm-job", *IMAGE]
+    with pytest.raises(gpu_container.Refused) as refused:
+        plan(every_escape)
+    problems = " | ".join(refused.value.problems)
+    assert len(refused.value.problems) == 4  # privileged, the mounts, the device node, the label: one reason each, all at once
+    for named in ("--privileged", "/dev, /dev/dri, /dev/nvidia0", "--device /dev/nvidia3:/dev/nvidia3:rwm", "slurm-job label of your own"):
+        assert named in problems, named
+    for form in (["--privileged=true"], ["-v/dev:/dev"], ["--volume", "/dev/nvidiactl:/dev/nvidiactl:ro"], ["--device=/dev"]):
+        with pytest.raises(gpu_container.Refused):
+            plan([*form, *IMAGE])
+    assert plan(["-v", "/dev/shm:/dev/shm", "-l", "team=a", "--label=slurm-jobs=1", "-v", "/data:/dev-data", *IMAGE])[-4:] == IMAGE  # not cards
+
+
+def test_the_press_case_a_container_that_also_calls_slurm_gets_every_option_measured_to_be_needed(monkeypatch):
     args = ["--ipc", "host", "-v", "/scratch:/scratch", "-e", "SLURM*", "-w", "/work", *IMAGE]
     command = plan(args, JOB, slurm=True, share_host=True)
     options = " ".join(command)
@@ -73,8 +89,14 @@ def test_the_press_case_a_container_that_also_calls_slurm_gets_every_option_meas
                    "LD_LIBRARY_PATH=/home/slurm-user/slurm/deps", "SLURM_CONF=/home/slurm-user/slurm/etc/slurm.conf", "--pid host"):
         assert needed in options, needed
     assert command[-len(args):] == args and ":Z" not in options  # the caller's own options and image come last, unchanged
+    # slurm's commands come in FRONT of the image's own PATH: the pytorch image keeps its python in /opt/conda/bin
+    merge = command.index("--env-merge")
+    assert command[merge + 1] == "PATH=/home/slurm-user/slurm/26.05.6/bin:${PATH}" and "-e PATH=" not in options
     with pytest.raises(gpu_container.Refused, match="proven with rootless podman only"):
         plan(IMAGE, JOB, DOCKER, slurm=True)
+    monkeypatch.setattr(gpu_container, "layout_for", lambda site: (_ for _ in ()).throw(ModuleNotFoundError("layouts")))
+    with pytest.raises(gpu_container.Refused, match="--slurm is for a user-mode install"):  # a root install's tools have no layout module
+        plan(IMAGE, JOB, slurm=True)
 
 
 def test_main_prints_the_command_refuses_with_status_1_and_hands_the_run_to_the_runtime(capsys, monkeypatch):
@@ -82,6 +104,10 @@ def test_main_prints_the_command_refuses_with_status_1_and_hands_the_run_to_the_
     assert gpu_container.main(["--dry-run", "--", *IMAGE], JOB) == 0
     assert capsys.readouterr().out.startswith("podman run --rm --label slurm-job=77")
     assert gpu_container.main(["--", *IMAGE], {}) == 1 and "REFUSED" in capsys.readouterr().err
+    root = site_config.parse({**tomllib.loads(FIXTURE.read_text()), "mode": "system", "slurm": {}, "constrain_devices": True})
+    monkeypatch.setattr(gpu_container.gpu_jobs, "load_site", lambda: root)  # a root site's containers are docker's, whatever [user] says
+    assert gpu_container.main(["--dry-run", "--", *IMAGE], JOB) == 0 and capsys.readouterr().out.startswith("docker run --rm --label slurm-job=77")
+    monkeypatch.setattr(gpu_container.gpu_jobs, "load_site", lambda: SITE)
     started = []
     assert gpu_container.main(["--", *IMAGE], JOB, execute=lambda program, argv: started.append((program, argv))) == 0
     assert started[0][0] == "podman" and started[0][1][0] == "podman"

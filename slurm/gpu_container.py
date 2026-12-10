@@ -10,8 +10,10 @@ container those cards and no others (podman: `--device nvidia.com/gpu=<i>`, CDI;
 container's own `CUDA_VISIBLE_DEVICES` to the cards' numbers inside it, and labels it `slurm-job=<id>` so the epilog stops it when
 the job ends (rootless podman's conmon keeps a container outside the job's process tree, so slurm's own kill never reaches it).
 
-It refuses: to run outside a slurm job; a job that holds no GPU but asks for one (`--device nvidia.com/gpu=...`, `--gpus`,
-NVIDIA_VISIBLE_DEVICES); a hand-given device list that differs from the job's.
+It refuses, all reasons together: to run outside a slurm job; a job that holds no GPU but asks for one (`--device
+nvidia.com/gpu=...`, `--gpus`, NVIDIA_VISIBLE_DEVICES); a hand-given device list that differs from the job's; and what would
+give the container cards the job does not hold or relabel it away from its job: `--privileged`, a mount of `/dev` (except
+`/dev/shm`), `--device /dev/nvidia*`, and a `slurm-job` label of the caller's own.
 
 `--slurm` adds what a container needs to call this slurm's commands (the press's barrier runs `squeue` inside its image):
 `Layout.container_slurm_options`, with its SELinux reason. `--share-host` adds `--ipc host --pid host` (NCCL between a job's tasks).
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -37,8 +40,12 @@ from site_config import ContainerRuntime  # noqa: E402
 GPU_OPTIONS = ("--device", "--gpus")
 GPU_VARIABLES = ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
 _CDI_GPU = re.compile(r"nvidia\.com/gpu=(.+)")
-_DEV_NODE = re.compile(r"/dev/nvidia(\d+)")
 ALL = "all"
+#: The device folder and the host's GPU device nodes: a container given either sees cards other than the job's. A fact of Linux.
+DEV = "/dev"
+DEV_GPU_PREFIX = "/dev/nvidia"
+#: Under /dev but not a card: shared memory (`-v /dev/shm:/dev/shm`), which a container may share.
+DEV_ALLOWED = ("/dev/shm",)
 
 
 class Refused(Exception):
@@ -60,10 +67,9 @@ def held_gpus(environ: Mapping[str, str], node: site_config.Node | None) -> list
     for name in ("SLURM_STEP_GPUS", "SLURM_JOB_GPUS"):
         if environ.get(name, "").strip():
             return _ids(environ[name].strip())
-    wanted = [item.strip() for item in environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if item.strip()]
     by_uuid = {gpu.uuid: gpu.index for gpu in (node.gpus if node else ())}
     out = []
-    for item in wanted:
+    for item in gpu_jobs.cuda_visible_items(environ):
         if item.isdigit():
             out.append(int(item))
         elif item in by_uuid:
@@ -75,8 +81,8 @@ def held_gpus(environ: Mapping[str, str], node: site_config.Node | None) -> list
 
 def given_by_hand(args: Sequence[str]) -> tuple[list[tuple[str, set[int] | None]], list[str]]:
     """The GPU requests among the container's own options, as (the option, the cards it names; None = all), and the options
-    left once those are taken out. Recognised: `--device nvidia.com/gpu=...`, `--device /dev/nvidiaN`, `--gpus ...`, and
-    `-e/--env NVIDIA_VISIBLE_DEVICES=...` / `CUDA_VISIBLE_DEVICES=...`."""
+    left once those are taken out. Recognised: `--device nvidia.com/gpu=...`, `--gpus ...`, and
+    `-e/--env NVIDIA_VISIBLE_DEVICES=...` / `CUDA_VISIBLE_DEVICES=...` (a `--device /dev/nvidia*` is refused by `escapes`)."""
     asked: list[tuple[str, set[int] | None]] = []
     kept: list[str] = []
     rest = list(args)
@@ -92,7 +98,7 @@ def given_by_hand(args: Sequence[str]) -> tuple[list[tuple[str, set[int] | None]
                 kept += [arg, value] if not equals else [f"--env={value}"]
         elif name in GPU_OPTIONS:
             value = inline if equals else (rest.pop(0) if rest else "")
-            if name == "--gpus" or _CDI_GPU.fullmatch(value) or _DEV_NODE.fullmatch(value):
+            if name == "--gpus" or _CDI_GPU.fullmatch(value):
                 counted = name == "--gpus" and value.strip("'\"").isdigit()  # `--gpus 2` is a count: it names no card
                 asked.append((f"{name} {value}", None if counted else _cards(value)))
             else:
@@ -105,13 +111,60 @@ def given_by_hand(args: Sequence[str]) -> tuple[list[tuple[str, set[int] | None]
 def _cards(spec: str) -> set[int] | None:
     """The card numbers a GPU request names; None for all (or a count, which names no card)."""
     spec = spec.strip().strip("'\"")
-    for pattern in (_CDI_GPU, _DEV_NODE):
-        if found := pattern.fullmatch(spec):
-            spec = found[1]
+    if found := _CDI_GPU.fullmatch(spec):
+        spec = found[1]
     spec = re.sub(r"^device=", "", spec)
     if spec.lower() in (ALL, "") or not re.fullmatch(r"[\d,\- ]+", spec):
         return None
     return set(_ids(spec.replace(" ", "")))
+
+
+def option_values(args: Sequence[str], long: str, short: str = "") -> list[str]:
+    """Every value the container's options give the option `long` (and `short`): `--volume X`, `--volume=X`, `-v X`, `-vX`, `-v=X`."""
+    out = []
+    rest = list(args)
+    while rest:
+        arg = rest.pop(0)
+        if arg == long or (short and arg == short):
+            out.append(rest.pop(0) if rest else "")
+        elif arg.startswith(f"{long}="):
+            out.append(arg.partition("=")[2])
+        elif short and arg.startswith(short) and not arg.startswith("--"):
+            out.append(arg[len(short):].removeprefix("="))
+    return out
+
+
+def _under(path: str, folder: str) -> bool:
+    path = posixpath.normpath(path)
+    return path == folder or path.startswith(folder + "/")
+
+
+def _mount_source(spec: str) -> str:
+    """The host path of a `--mount type=bind,src=...,dst=...` value."""
+    fields = dict(part.partition("=")[::2] for part in spec.split(",") if "=" in part)
+    return fields.get("source") or fields.get("src") or ""
+
+
+def escapes(args: Sequence[str]) -> list[str]:
+    """The container options that hand it cards the job does not hold, or take its job label away: a container that sees
+    every card makes the renumbered `CUDA_VISIBLE_DEVICES` point at a host card another job may hold. Every reason, each
+    with what to do instead."""
+    out = []
+    if any(a == "--privileged" or a.startswith("--privileged=") for a in args):
+        out.append("--privileged: a privileged container sees every card, so CUDA_VISIBLE_DEVICES would select a card another job "
+                   "may hold; leave it out (the GPUs slurm gave the job are handed over without it)")
+    sources = [v.partition(":")[0] for v in option_values(args, "--volume", "-v")] + [_mount_source(v) for v in option_values(args, "--mount")]
+    if bad := sorted({src for src in sources if _under(src, DEV) and not any(_under(src, ok) for ok in DEV_ALLOWED)}):
+        out.append(f"a mount of {', '.join(bad)}: the host's device folder holds every card; leave it out "
+                   "(`--ipc host` or `--shm-size` gives shared memory; /dev/shm itself may be mounted)")
+    devices = [v for v in option_values(args, "--device") if (host := v.partition(":")[0]) == DEV or host.startswith(DEV_GPU_PREFIX)]
+    if devices:
+        out.append(f"--device {', '.join(sorted(set(devices)))}: a GPU device node is not handed over by hand; leave it out, this "
+                   "helper gives the container the job's cards through CDI")
+    if any(v.partition("=")[0] == gpu_jobs.JOB_LABEL for v in option_values(args, "--label", "-l")):
+        out.append(f"a {gpu_jobs.JOB_LABEL} label of your own: the helper labels the container with this job so the end-of-job "
+                   "script stops it; leave the label out")
+    return out
 
 
 def gpu_flags(runtime: ContainerRuntime, cards: Sequence[int]) -> list[str]:
@@ -142,9 +195,14 @@ def plan(args: Sequence[str], environ: Mapping[str, str], site: site_config.Site
     elif asked and set().union(*(every if cards is None else cards for _, cards in asked)) != set(held):
         problems.append(f"{', '.join(what for what, _ in asked)} differs from the job's GPUs {','.join(map(str, held))}: leave GPU options "
                         "out, this helper hands the container exactly the GPUs slurm gave the job")
+    problems += escapes(args)
+    slurm_options: list[str] = []
     if slurm:
         try:
-            _ = layout_for(site).container_slurm_options(runtime)
+            slurm_options = layout_for(site).container_slurm_options(runtime)
+        except ModuleNotFoundError:  # a root install's tools are copied without the installer's layout module
+            problems.append("--slurm is for a user-mode install (credentials through a socket folder); this machine's tools "
+                            "are installed for a root install")
         except ValueError as error:
             problems.append(str(error))
     if problems:
@@ -153,7 +211,7 @@ def plan(args: Sequence[str], environ: Mapping[str, str], site: site_config.Site
     command = [runtime.value, "run", *([] if "--rm" in rest else ["--rm"]), "--label", f"{gpu_jobs.JOB_LABEL}={job}",
                *([] if any(a.startswith("lifecycle=") for a in rest) else ["--label", "lifecycle=ephemeral"]),
                *(gpu_flags(runtime, cards) if cards else []), *(["-e", "CUDA_VISIBLE_DEVICES=" + ",".join(map(str, range(len(cards))))] if cards else []),
-               *(layout_for(site).container_slurm_options(runtime) if slurm else []),
+               *slurm_options,
                *(["--ipc", "host", "--pid", "host"] if share_host else []), *rest]
     return command
 
@@ -177,7 +235,7 @@ def main(argv: list[str] | None = None, environ: Mapping[str, str] | None = None
     if not tail:
         parser.error("give the container's run options, the image and its command after --")
     site = gpu_jobs.load_site()
-    runtime = ContainerRuntime(arguments.runtime) if arguments.runtime else site.user.container_runtime
+    runtime = ContainerRuntime(arguments.runtime) if arguments.runtime else site.job_container_runtime
     try:
         command = plan(tail, os.environ if environ is None else environ, site, runtime, slurm=arguments.slurm,
                        share_host=arguments.share_host, no_gpu=arguments.no_gpu)

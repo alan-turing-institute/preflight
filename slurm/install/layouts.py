@@ -145,7 +145,9 @@ class Layout:
                 "-v", f"{self.etc / 'slurm.conf'}:{self.etc / 'slurm.conf'}:ro", "-e", f"SLURM_CONF={self.etc / 'slurm.conf'}",
                 "-v", f"{self.runtime_folder}:{self.runtime_folder}", "-e", f"SLURM_SACK_SOCKET={self.sack_socket}",
                 "-e", f"LD_LIBRARY_PATH={self.deps}",
-                "-e", f"PATH={self.bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+                # in front of the IMAGE's own PATH (podman 4.3.0 added --env-merge; the quadlet minimum is 4.4): an image that
+                # keeps its python under /opt/conda/bin must still find it by name
+                "--env-merge", f"PATH={self.bin}:${{PATH}}"]
 
     def slurm_values(self, site: Site) -> dict[str, str]:
         """The placeholders of `templates/slurm/slurm.conf` that depend on the install mode."""

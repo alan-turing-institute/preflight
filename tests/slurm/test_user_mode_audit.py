@@ -86,7 +86,7 @@ def test_podman_containers_are_listed_with_their_creation_time_as_a_number(tmp_p
             return subprocess.CompletedProcess(argv, 0, cid + "\n", "")
         return subprocess.CompletedProcess(argv, 0, f'{cid}|1796938230|0|{json.dumps({"slurm-job": "5"})}\n', "")
 
-    found = gpu_jobs.job_containers(run=run, proc=tmp_path, runtime="podman")
+    found = gpu_jobs.job_containers(run=run, proc=tmp_path, runtime=site_config.ContainerRuntime.PODMAN)
     assert [(c.job_id, c.created) for c in found] == [("5", 1796938230.0)]
     assert calls[0][0] == "podman" and "{{.Created.Unix}}" in calls[1][3]
     assert gpu_jobs.container_runtime(USER_SITE) == "podman"

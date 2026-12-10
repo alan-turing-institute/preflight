@@ -1323,14 +1323,14 @@ class JobContainer:
         return self.job_id == job.job_id and self.created >= job.start
 
 
-def container_runtime(site: site_config.Site | None = None) -> str:
-    """The command that lists this machine's job containers: `docker`, or the account's own `podman` in a user-mode install
-    (rootless podman containers are the account's, so only that account sees them)."""
+def container_runtime(site: site_config.Site | None = None) -> site_config.ContainerRuntime:
+    """The runtime that lists this machine's job containers: docker, or the account's own podman in a user-mode install
+    (rootless podman containers are the account's, so only that account sees them); docker when no site file is found."""
     try:
         site = site or site_config.load()
     except site_config.SiteError:
-        return "docker"
-    return site.user.container_runtime.value if site.mode is site_config.InstallMode.USER else "docker"
+        return site_config.ContainerRuntime.DOCKER
+    return site.job_container_runtime
 
 
 def _created_epoch(text: str) -> float:
@@ -1342,7 +1342,7 @@ def _created_epoch(text: str) -> float:
 
 
 def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callable[..., subprocess.CompletedProcess] | None = None,
-                   proc: Path = Path("/proc"), runtime: str | None = None) -> list[JobContainer] | None:
+                   proc: Path = Path("/proc"), runtime: site_config.ContainerRuntime | None = None) -> list[JobContainer] | None:
     """The containers labelled `slurm-job` (`= job_id` when given) created at or after `since`; None when the runtime is
     absent, refuses (no permission) or does not answer, so a caller counts and excuses nothing rather than guess."""
     run = run or subprocess.run
@@ -1351,7 +1351,7 @@ def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callab
     # the labels come last and as JSON: their values are whatever the container's creator chose, and JSON escapes a
     # newline or "|" that would otherwise forge a line for another container
     fmt = "{{.Id}}|{{.Created}}|{{.State.Pid}}|{{json .Config.Labels}}"
-    if runtime == "podman":  # podman's .Created is a Go time, which prints in no ISO form; its Unix method is a number
+    if runtime is site_config.ContainerRuntime.PODMAN:  # podman's .Created is a Go time, which prints in no ISO form; its Unix method is a number
         fmt = fmt.replace("{{.Created}}", "{{.Created.Unix}}")
     try:
         listed = run([runtime, "ps", "-aq", "--no-trunc", "--filter", f"label={label}"], capture_output=True, text=True,
@@ -1597,11 +1597,17 @@ def gpu_usage(timeout: float = 30.0) -> dict[int, float] | None:
     return usage
 
 
+def cuda_visible_items(environ: Mapping[str, str]) -> list[str]:
+    """The entries of `CUDA_VISIBLE_DEVICES` (slurm sets it to a job's GPUs, as indices or uuids); empty when unset or blank.
+    The one parse of that variable: `held_gpu_uuids` and `gpu_container.held_gpus` each map the entries as they need."""
+    return [item.strip() for item in environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if item.strip()]
+
+
 def held_gpu_uuids(environ: Mapping[str, str], listing: str | None = None) -> set[str] | None:
     """The uuids of the GPUs `CUDA_VISIBLE_DEVICES` names (slurm sets it to the job's GPUs, by index or by uuid); None
     when it is unset or empty, or when nvidia-smi does not list the cards. Where no cgroup fences the devices (a user-mode
     install, `constrain_devices = false`) `nvidia-smi` shows every job's processes, and this is how a job finds its own."""
-    wanted = [item.strip() for item in environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if item.strip()]
+    wanted = cuda_visible_items(environ)
     if not wanted:
         return None
     if listing is None:

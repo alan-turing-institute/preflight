@@ -420,6 +420,27 @@ class Site:
     def full_nodes(self) -> tuple[Node, ...]:
         return tuple(n for n in self.nodes if not n.part_time)
 
+    # What the install mode means for the tools that run after the install. The tools are copied to the machine without
+    # `slurm/install/layouts.py`, so these three facts are read here, from the site file the tools already load, and nowhere
+    # else: no tool compares the mode itself.
+    @property
+    def admin_command_prefix(self) -> list[str]:
+        """The prefix of a command that changes slurm's own state: `sudo` for a root install, none where the account that
+        runs the tools is slurm's own SlurmUser (a user-mode install)."""
+        return [] if self.mode is InstallMode.USER else ["sudo"]
+
+    @property
+    def job_container_runtime(self) -> ContainerRuntime:
+        """The runtime of the containers a job starts: docker on a root install, the account's own (`[user]
+        container_runtime`) in user mode, where rootless containers belong to that account alone."""
+        return self.user.container_runtime if self.mode is InstallMode.USER else ContainerRuntime.DOCKER
+
+    @property
+    def cooperative_gpus(self) -> bool:
+        """Whether a job's cards are only what slurm puts in its environment (a user-mode install has no cgroup device fencing),
+        so work on a card the job was not given is told by comparing cards, not by the job's cgroup."""
+        return self.mode is InstallMode.USER
+
 
 def gpu_node(site: Site) -> Node | None:
     """The node holding the GPUs (one-GPU-node sites, D44); None without GPUs."""
