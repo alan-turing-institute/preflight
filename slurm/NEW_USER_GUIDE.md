@@ -128,15 +128,21 @@ restarts by itself from its checkpoint. Urgent work (administrators only) may re
 
 ## 6. The jobs page
 
-If your access sheet says the page is offered over ssh, add to your **own computer's** `~/.ssh/config`, in the
-machine's `Host` block:
+Your access sheet gives the page's address and how you reach it. Usually it is a web address on the site's private
+network (for example over Tailscale), with a sign-in page:
 
-    LocalForward 18080 /run/gpujobs-portal.sock
+- **Email address:** your account name at the site, as your administrator gives it (for example `alice@site.local`;
+  it is not your real email address).
+- **Password:** handed to you privately by your administrator. Ask them to change it if it is ever shown to
+  anyone else.
 
-and, while an `ssh` session to the machine is open, open http://localhost:18080. Your ssh login is your sign-in: the
-page shows every unfinished job, and pause, resume and kill buttons on your own jobs. Views: Jobs, History, Use per
-project, and a page per job with its command, log (with an errors-only filter), usage and events. If your access sheet
-gives a web address instead, use that.
+One sign-in lasts for many days on the same browser, through restarts. The page shows every unfinished job, and
+pause, resume and kill buttons on your own jobs only. Views: Jobs, History, Use per project, and a page per job with
+its command, log (with an errors-only filter), usage and events.
+
+Some sites offer the page over ssh instead, with no sign-in page: add to your **own computer's** `~/.ssh/config`, in
+the machine's `Host` block, `LocalForward 18080 /run/gpujobs-portal.sock`, and, while an `ssh` session to the machine
+is open, open http://localhost:18080. Your access sheet says which applies.
 
 ## 7. Rules for your coding agent
 
