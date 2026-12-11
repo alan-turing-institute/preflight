@@ -9,6 +9,7 @@
     sudo install.py upgrade-slurm               # step the running slurm up to the site file's [slurm] release
     sudo install.py user add|remove USER          # let USER submit (slurm accounting: the site's account)
     sudo install.py admin add|remove USER
+    sudo install.py user check USER               # changes nothing: PASS/FAIL lines on whether USER can submit
     sudo install.py part-time-user add|remove USER  # let USER use the part-time machines (site file part_time_group)
     sudo install.py migrate-state --from DIR    # copy job records from an older state directory
 
@@ -77,6 +78,7 @@ OS_RELEASE = Path("/etc/os-release")
 class Action(StrEnum):
     ADD = "add"
     REMOVE = "remove"
+    CHECK = "check"  # `user check` only: changes nothing
 
 
 def _chown(path: Path, owner: str) -> None:
@@ -457,6 +459,8 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
 
 
 def cmd_user(site, args, modules) -> int:
+    if args.action is Action.CHECK:
+        return cmd_user_check(site, args, modules)
     if args.action is Action.ADD:
         _run_all(components.accounting_adds(site, args.user))
     else:
@@ -464,6 +468,61 @@ def cmd_user(site, args, modules) -> int:
                    f"cluster={site.cluster_name}"]])
     print(f"{args.user}: {args.action} user (slurm account {site.account} on cluster {site.cluster_name})")
     return 0
+
+
+#: Seconds each as-the-user command of `user check` may take; `timeout` ends one that hangs (exit 124).
+USER_CHECK_TIMEOUT_S = 60
+
+
+def cmd_user_check(site, args, modules) -> int:
+    """Whether a user added with `user add` can use the cluster: one PASS or FAIL line per check, exit 1 on any FAIL.
+
+    Changes nothing: the tools run as the user with `runuser`, `submit.py` only with `--dry-run`, and the state
+    folders are tested for writing, never written."""
+    user, tools = args.user, Path(site.install_dir) / "slurm"
+    results: list[tuple[str, bool, str]] = []  # (what, passed, remedy)
+
+    def as_user(argv: list[str]) -> tuple[bool, str]:
+        done = components.run(["timeout", str(USER_CHECK_TIMEOUT_S), "runuser", "-u", user, "--", *argv])
+        lines = (done.stderr or "").strip().splitlines()
+        return done.returncode == 0, lines[-1] if lines else ""
+
+    try:
+        entry = pwd.getpwnam(user)
+        results.append((f"Unix user {user} exists (uid {entry.pw_uid})", True, ""))
+    except KeyError:
+        results.append((f"Unix user {user} exists", False, f"create the account on this machine (useradd {user})"))
+    known = components.run(["sacctmgr", "-n", "-P", "show", "assoc", "where", f"cluster={site.cluster_name}",
+                            f"account={site.account}", f"user={user}", "format=user"])
+    results.append((f"slurm knows {user} in account {site.account}", known.returncode == 0 and bool(known.stdout.strip()),
+                    f"run: sudo install.py user add {user}"))
+    if results[0][1]:
+        gpu = ["--gpu"] if site_config.gpu_node(site) else []
+        runs = [
+            ("squeue reaches slurmctld as the user", ["squeue", "-h", "-u", user], "start slurmctld, or check munge"),
+            ("sacct reaches slurmdbd as the user", ["sacct", "-n", "-X", "-S", "now"], "start slurmdbd, or check munge"),
+            ("status.py runs as the user", [str(tools / "status.py")], f"check that {tools} is readable by the user"),
+            ("submit.py --dry-run accepts a job from the user",
+             [sys.executable, str(tools / "submit.py"), "--project", "usercheck", "--what", "user check", "--class", "restart",
+              *gpu, "--no-check", "readiness check", "--dry-run", "--", "true"],
+             f"check that {tools} is readable and the user is in account {site.account}"),
+        ]
+        for what, argv, remedy in runs:
+            ok, why = as_user(argv)
+            results.append((what, ok, f"{remedy} ({why})" if why else remedy))
+        for folder in agent_component.STICKY:
+            path = Path(site.state_dir) / folder
+            ok, _ = as_user(["test", "-w", str(path)])
+            results.append((f"{path} is writable by the user", ok, "fix its owner or mode (apply --component agent recreates it)"))
+    for what, ok, remedy in results:
+        print(f"PASS {what}" if ok else f"FAIL {what} -- {remedy}")
+    if site.part_time_nodes:
+        if site_config.may_use_part_time(site, user):
+            print(f"INFO {user} may use the part-time machines: the user needs the same uid on each part-time node")
+        else:
+            print(f"INFO {user} is not in {site.part_time_group}, so jobs stay on the full machines "
+                  f"(sudo install.py part-time-user add {user} to allow them)")
+    return 0 if all(ok for _, ok, _ in results) else 1
 
 
 def cmd_admin(site, args, modules) -> int:
@@ -582,7 +641,7 @@ def parser() -> argparse.ArgumentParser:
     away.add_argument("node")
     for name in ("user", "admin", "service", "part-time-user"):
         who = sub.add_parser(name, parents=[shared])
-        who.add_argument("action", type=Action, choices=list(Action))
+        who.add_argument("action", type=Action, choices=list(Action) if name == "user" else [Action.ADD, Action.REMOVE])
         who.add_argument("user")
     sub.add_parser("migrate-state", parents=[shared]).add_argument("--from", type=Path, required=True, dest="source")
     return ap

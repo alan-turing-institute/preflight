@@ -253,6 +253,29 @@ def test_part_time_user_joins_the_group_that_limits_the_part_time_partition(env)
     assert ["groupadd", "-f", "lent"] in importlib.import_module("components.agent").post_install(cli.site_config.load(site))
 
 
+def test_user_check_names_the_failing_as_the_user_command_and_changes_nothing(env, capsys):
+    tmp, site, fake = env
+    fake.known = {f"assoc where cluster=t account=gpujobs user={USER} format=user"}
+    assert run(site, tmp, "user", "check", USER) == 0
+    out = capsys.readouterr().out
+    assert out.count("PASS") == 2 + 4 + len(cli.agent_component.STICKY) and "FAIL" not in out
+    ran = [c for c in fake.calls if c[:3] == ["timeout", "60", "runuser"]]
+    assert ["timeout", "60", "runuser", "-u", USER, "--", "sacct", "-n", "-X", "-S", "now"] in ran
+    submit = next(c for c in ran if c[-1] == "true")
+    assert "--dry-run" in submit and "--gpu" not in submit  # this site has no GPU node; never a real job
+    assert not any(c[0] in ("sacctmgr",) and c[1] == "-i" for c in fake.calls)  # nothing added
+
+    real = fake  # the same recorder, wrapped: sacct as the user now fails
+    components.set_runner(lambda argv: subprocess.CompletedProcess(argv, 1 if "sacct" in argv else 0, "", "no route\n")
+                          if argv[:3] == ["timeout", "60", "runuser"] else real(argv))
+    assert run(site, tmp, "user", "check", USER) == 1
+    out = capsys.readouterr().out
+    assert "FAIL sacct reaches slurmdbd as the user -- start slurmdbd, or check munge (no route)" in out
+    assert out.count("FAIL") == 1
+    assert run(site, tmp, "user", "check", "no-such-user-xyz") == 1
+    assert "FAIL Unix user no-such-user-xyz exists" in capsys.readouterr().out
+
+
 def test_migrate_keeps_owner_and_mode_and_never_overwrites(env, monkeypatch):
     tmp, site, _ = env
     chowned = []

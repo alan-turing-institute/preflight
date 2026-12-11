@@ -139,7 +139,9 @@ and pass `--site` each time.
 
    This adds USER to the site's `account` on the cluster (and the cluster and account themselves, if missing); a
    user already there is left alone, and a user slurm already knows from another account keeps that default account.
-   `user remove USER` takes the user out of that account.
+   `user remove USER` takes the user out of that account. `user check USER` then changes nothing and prints one
+   `PASS` or `FAIL what -- remedy` line per check (the account exists, slurm knows the user, the tools and the state
+   folders work as that user), exiting 1 on any `FAIL`.
 
 7. **Make someone an administrator** (section 6):
 
@@ -513,6 +515,8 @@ written. In both modes our page is linked at `/var/www/ood/apps/sys/gpujobs`.
 
 ## 6. Users and admins
 
+- **Is a new user ready?** `sudo install.py user check USER` runs the tools as that user and says what is missing
+  (section 3, step 6).
 - **Owners** pause, resume and kill their own jobs.
 - **Admins** act on anyone's jobs, and **only admins may submit urgent work** (`urgent.py` refuses everyone
   else and prints how to be added). An admin is a member of `admin_group` (as a listed member or as that
