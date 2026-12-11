@@ -54,6 +54,7 @@ def _site_dirs(site: site_config.Site) -> tuple[Path, Path | None]:
 
 _SITE = load_site()
 _STATE, _LEASE = _site_dirs(_SITE)
+KEEPER_USER: str | None = _SITE.lease.keeper_user if _SITE.lease else None  # who owns the keeper's state file
 #: The site's tunable numbers (`[tuning]`), read once on import like the folders: every sizing figure below comes from it.
 TUNING = _SITE.tuning
 #: Where the tools keep their records (sidecars, events, footprints, the keeper's state). Overridable for tests.
@@ -461,6 +462,14 @@ def read_json(path: Path, user: str | None = None) -> dict[str, object] | None:
     return data if isinstance(data, dict) else None
 
 
+class Phase(StrEnum):
+    """Where the keeper is in taking the GPU lease for slurm (`keeper.json`'s `phase`; written by gpu_lease_keeper.py)."""
+
+    NONE = "none"
+    WAITING = "waiting"
+    ADMITTED = "admitted"
+
+
 def keeper_state_path() -> Path:
     """The lease keeper's state and heartbeat, in a directory of its own: the keeper runs as the site's keeper user, and
     the state directory itself is root's (the lease component makes `keeper/` that user's)."""
@@ -769,8 +778,10 @@ def pid_alive(pid: object) -> bool:
 
 def lease_pids(lease_dir: Path, *, holding: bool = False) -> dict[int, str]:
     """Live lease records' pids and projects; `holding` leaves out waiters (a record with `requested_at`), which the
-    lease protocol has not admitted yet."""
-    pids = {}
+    lease protocol has not admitted yet. A folder this user cannot read holds no record it can see: {}."""
+    pids: dict[int, str] = {}
+    if not lease_folder_readable(lease_dir):
+        return pids
     for path in lease_dir.glob("*.json"):
         record = read_json(path) or {}
         pid = record.get("pid")
@@ -779,11 +790,40 @@ def lease_pids(lease_dir: Path, *, holding: bool = False) -> dict[int, str]:
     return pids
 
 
-def slurm_lease_admitted(lease_dir: Path | None = None) -> bool:
-    """Whether the keeper holds the GPU lease for slurm: a live pid and no outstanding request."""
+def lease_folder_readable(lease_dir: Path) -> bool:
+    """Whether this process can list the lease folder. A folder that does not exist is readable (nothing in it); one
+    this user cannot search, or whose parent it cannot search (the lease folder in a home directory of mode 750), is
+    not: the lease protocol's files cannot be seen from here at all."""
+    try:
+        with os.scandir(lease_dir):
+            return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+
+
+def lease_source(lease_dir: Path | None = None) -> str:
+    """Where `slurm_lease_admitted` reads the lease from, for the job log and the waiting reason."""
     lease_dir = lease_dir or LEASE_DIR
-    record = read_json(lease_dir / f"{LEASE_PROJECT}.json") if lease_dir else None
-    return bool(record) and record.get("requested_at") is None and pid_alive(record.get("pid"))
+    if not lease_dir or lease_folder_readable(lease_dir):
+        return "the lease file"
+    return f"the keeper's state ({keeper_state_path()}): the lease folder {lease_dir} is not readable by {current_user()}"
+
+
+def slurm_lease_admitted(lease_dir: Path | None = None) -> bool:
+    """Whether the keeper holds the GPU lease for slurm: a live pid and no outstanding request.
+
+    Read from the lease file; a user who cannot search the lease folder reads the keeper's own state instead (its
+    phase is admitted and its pid lives), a file only the site's keeper user may have written."""
+    lease_dir = lease_dir or LEASE_DIR
+    if not lease_dir:
+        return False
+    if lease_folder_readable(lease_dir):
+        record = read_json(lease_dir / f"{LEASE_PROJECT}.json")
+        return bool(record) and record.get("requested_at") is None and pid_alive(record.get("pid"))
+    state = read_json(keeper_state_path(), user=KEEPER_USER) if KEEPER_USER else None
+    return bool(state) and state.get("phase") == Phase.ADMITTED and pid_alive(state.get("keeper_pid"))
 
 
 def boot_time() -> float:
@@ -1645,7 +1685,7 @@ def card_reading(lease_dir: Path | None = None, timeout: float = 10.0) -> CardRe
     if usage is None:
         return None
     lease_dir = lease_dir or LEASE_DIR
-    services = set(lease_pids(lease_dir, holding=True).values()) - {LEASE_PROJECT} if lease_dir else set()
+    services = set(lease_pids(lease_dir, holding=True).values()) - {LEASE_PROJECT} if lease_dir else set()  # {} if unreadable
     watts = gpu_numbers("power.draw", timeout)
     return CardReading(len(usage), len(services), sum(watts) if watts else None)
 

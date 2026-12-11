@@ -34,20 +34,14 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from enum import StrEnum
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs  # noqa: E402 - path set just above
+from gpu_jobs import Phase  # noqa: E402 - the keeper writes it, every reader compares it
 
 from localmodels.lease import FreezeError, GpuLease, GpuLeaseClient, LeaseRecord  # noqa: E402
-
-
-class Phase(StrEnum):
-    NONE = "none"
-    WAITING = "waiting"
-    ADMITTED = "admitted"
 
 
 class Keeper:

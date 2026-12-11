@@ -13,7 +13,7 @@ import signal
 import subprocess
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -460,6 +460,54 @@ def test_the_card_verdict_comes_from_holders_never_from_gpu_util(tmp_path: Path,
     assert status.card_lines([paused], "box", None, None, {}, [])[0].startswith("[card] HELD by slurm job 5")
     monkeypatch.setattr(gpu_jobs, "gpu_usage", lambda _timeout=0: None)
     assert status.gpu_lines([])[0].startswith("[card] UNKNOWN")  # unanswered is never free
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_a_user_who_cannot_read_the_lease_folder_reads_the_keepers_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    """The lease folder lives in its owner's home (mode 750): another slurm user's GPU job would wait its whole limit
+    for a lease it could not see, and `status.py` crashed on the folder."""
+    home = tmp_path / "home"  # the folder is readable itself; its parent is what the other user cannot search
+    lease = home / "lease"
+    lease.mkdir(parents=True)
+    (lease / f"{gpu_jobs.LEASE_PROJECT}.json").write_text(json.dumps({"pid": os.getpid()}))
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(gpu_jobs, "KEEPER_USER", gpu_jobs.current_user())
+
+    def keeper(phase: gpu_jobs.Phase, pid: int = os.getpid()) -> None:
+        gpu_jobs.write_json(gpu_jobs.keeper_state_path(), {"phase": str(phase), "keeper_pid": pid, "updated_at": 1})
+
+    keeper(gpu_jobs.Phase.NONE)  # readable folder: the lease file decides, whatever the keeper's state says
+    assert gpu_jobs.slurm_lease_admitted(lease) and gpu_jobs.lease_source(lease) == "the lease file"
+    home.chmod(0)
+    try:
+        assert "not readable by " + gpu_jobs.current_user() in gpu_jobs.lease_source(lease)
+        assert not gpu_jobs.slurm_lease_admitted(lease)  # keeper phase none
+        keeper(gpu_jobs.Phase.WAITING)
+        assert not gpu_jobs.slurm_lease_admitted(lease)
+        keeper(gpu_jobs.Phase.ADMITTED, pid=2**31 - 2)  # a keeper that died leaving "admitted" behind
+        assert not gpu_jobs.slurm_lease_admitted(lease)
+        keeper(gpu_jobs.Phase.ADMITTED)
+        assert gpu_jobs.slurm_lease_admitted(lease)
+        monkeypatch.setattr(gpu_jobs, "KEEPER_USER", "someone-else")  # the owner is the identity, not the content
+        assert not gpu_jobs.slurm_lease_admitted(lease)
+        # status and the audit say what they cannot see instead of raising or calling services' work unregistered
+        monkeypatch.setattr(gpu_jobs, "LEASE_DIR", lease)
+        monkeypatch.setattr(status.shutil, "which", lambda _name: "/usr/bin/nvidia-smi")
+        monkeypatch.setattr(gpu_jobs, "gpu_usage", lambda _timeout=0: {})
+        monkeypatch.setattr(gpu_jobs, "gpu_numbers", lambda _field, _timeout=0: [17.0])
+        monkeypatch.setattr(gpu_jobs, "this_host", lambda: "box")
+        lines = status.gpu_lines([])
+        assert "services' GPU leases are unknown" in lines[0] and lines[0].startswith("[card] FREE")
+        assert lines[-1] == (f"[audit] the lease folder {lease} is not readable by {gpu_jobs.current_user()}, so services' "
+                             "GPU work cannot be told apart from unregistered work")
+        def refuse(self: Path, pattern: str) -> Iterator[Path]:  # python 3.12's glob raises here; newer ones return nothing
+            raise PermissionError(13, "Permission denied", str(self))
+
+        monkeypatch.setattr(Path, "glob", refuse)
+        assert gpu_jobs.lease_pids(lease) == {} and audit.unregistered({5: 1.0}) == [] and gpu_jobs.card_reading() == gpu_jobs.CardReading(0, 0, 17.0)
+    finally:
+        home.chmod(0o755)
 
 
 def part_time_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ran: dict[str, tuple[str, str]]) -> Path:

@@ -111,6 +111,8 @@ def unregistered(
     usage = gpu_mib_by_pid() if usage is None else usage
     containers, queue = containers or gpu_jobs.known_containers, queue or gpu_jobs.read_queue  # looked up when called
     lease_dir = lease_dir or gpu_jobs.LEASE_DIR
+    if lease_dir and not gpu_jobs.lease_folder_readable(lease_dir):
+        return []  # services' work cannot be told from unregistered work (`report` says so)
     leases = gpu_jobs.lease_pids(lease_dir) if lease_dir else {}
     lease_cgroups = {cgroup_of(pid, proc) for pid in leases} - {""}
     found = []
@@ -161,7 +163,11 @@ def leftover_containers(containers: list[gpu_jobs.JobContainer] | None, queue: l
             f"{'running' if c.cgroup else 'stopped'}: its job's current run is not on this node" for c in stale]
 
 
-def report(found: list[Stray]) -> list[str]:
+def report(found: list[Stray], lease_dir: Path | None = None) -> list[str]:
+    lease_dir = lease_dir or gpu_jobs.LEASE_DIR
+    if lease_dir and not gpu_jobs.lease_folder_readable(lease_dir):
+        return [(f"[audit] the lease folder {lease_dir} is not readable by {gpu_jobs.current_user()}, so services' GPU work "
+                 "cannot be told apart from unregistered work")]
     if not found:
         return ["[audit] no GPU work outside slurm and the lease protocol"]
     lines = ["[audit] GPU work outside slurm and outside the lease protocol (unregistered):"]

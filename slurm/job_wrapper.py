@@ -173,6 +173,7 @@ def wait_for_card(
     limit_s: float,
     poll_s: float,
     lease_admitted=gpu_jobs.slurm_lease_admitted,
+    lease_source: str = "the lease file",
     card_free=card_is_free,
     clock=time.monotonic,
     sleep=time.sleep,
@@ -181,7 +182,8 @@ def wait_for_card(
     start = clock()
     while True:
         if needs_lease and not lease_admitted():
-            reason = "the keeper does not hold slurm's GPU lease yet (a service or another project has the card)"
+            reason = ("the keeper does not hold slurm's GPU lease yet (a service or another project has the card; "
+                      f"read from {lease_source})")
         else:
             free, detail = card_free()
             if free:
@@ -730,8 +732,12 @@ def main() -> int:
     site = gpu_jobs.load_site()
     cgroup = job_cgroup()
     if arguments.needs_lease or arguments.needs_card:
+        source = gpu_jobs.lease_source()
+        if arguments.needs_lease and site.lease is not None:
+            print(f"[job] waiting for slurm's GPU lease, read from {source}", flush=True)
         ok, reason = wait_for_card(
             needs_lease=arguments.needs_lease and site.lease is not None,
+            lease_source=source,
             limit_s=arguments.wait_limit,
             poll_s=arguments.poll,
             card_free=(

@@ -90,17 +90,20 @@ def gpu_lines(queue: list[gpu_jobs.QueuedJob]) -> list[str]:
     strays = audit.unregistered(usage) if usage is not None else []
     out = []
     if has_card:
+        readable = gpu_jobs.LEASE_DIR and gpu_jobs.lease_folder_readable(gpu_jobs.LEASE_DIR)  # else the audit line says so
         leases = gpu_jobs.lease_pids(gpu_jobs.LEASE_DIR, holding=True) if gpu_jobs.LEASE_DIR else {}
-        out += card_lines(queue, gpu_jobs.this_host(), usage, gpu_jobs.gpu_numbers("power.draw"), leases, strays)
+        out += card_lines(queue, gpu_jobs.this_host(), usage, gpu_jobs.gpu_numbers("power.draw"), leases, strays,
+                          leases_known=bool(readable) or not gpu_jobs.LEASE_DIR)
     return out + (audit.report(strays) if usage is not None else [])  # unknown is said once, by the card line
 
 
 def card_lines(queue: list[gpu_jobs.QueuedJob], here: str, usage: dict[int, float] | None, watts: list[float] | None,
-               leases: dict[int, str], strays: list[audit.Stray]) -> list[str]:
+               leases: dict[int, str], strays: list[audit.Stray], leases_known: bool = True) -> list[str]:
     """This machine's card, by `gpu_jobs.card_state` (the page's rule too), and who holds it: the slurm jobs here that
     hold a GPU or shards, the services holding a GPU lease (not waiting for one; the keeper's own lease stands for
     slurm's jobs), the compute processes outside both. The power draw and the compute processes are the evidence;
-    nvidia-smi's GPU-Util never is (it reads about 96% on an idle GB10)."""
+    nvidia-smi's GPU-Util never is (it reads about 96% on an idle GB10). `leases_known` is False when this user cannot
+    read the lease folder: the services' leases are then unknown, which the verdict says."""
     jobs = [job for job in queue if job.uses_card and job.node == here and job.state in gpu_jobs.ACTIVE_STATES]
     services = sorted(set(leases.values()) - {gpu_jobs.LEASE_PROJECT})
     reading = None if usage is None else gpu_jobs.CardReading(len(usage), len(services), sum(watts) if watts else None)
@@ -111,6 +114,8 @@ def card_lines(queue: list[gpu_jobs.QueuedJob], here: str, usage: dict[int, floa
         power = f"{sum(watts):.0f} W" if watts else "power unknown"
         card = gpu_jobs.size_text(gpu_jobs.card_bytes(usage, usage))
         evidence = f"{power}, {len(usage)} compute process(es) holding {card} of card memory; GPU-Util is not a test of this"
+    if not leases_known:
+        evidence += "; services' GPU leases are unknown: the lease folder is not readable by this user"
     if state == gpu_jobs.CardState.UNKNOWN:
         return [f"[card] {state.upper()}: {evidence}; do not treat the card as free"]
     if state == gpu_jobs.CardState.HELD:

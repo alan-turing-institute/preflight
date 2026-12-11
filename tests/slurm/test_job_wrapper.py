@@ -43,6 +43,15 @@ def test_gives_up_at_the_limit_saying_it_waited_for_the_lease() -> None:
     assert "lease" in reason
 
 
+def test_the_waiting_reason_names_where_the_lease_was_read() -> None:
+    clock, sleep = fake_clock()
+    _, reason = job_wrapper.wait_for_card(
+        needs_lease=True, limit_s=30, poll_s=30, lease_admitted=lambda: False, lease_source="the keeper's state",
+        card_free=lambda: (True, ""), clock=clock, sleep=sleep,
+    )
+    assert "read from the keeper's state" in reason
+
+
 def test_waits_for_a_busy_card_and_names_what_holds_it() -> None:
     clock, sleep = fake_clock()
     ok, reason = job_wrapper.wait_for_card(
