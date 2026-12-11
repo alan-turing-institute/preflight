@@ -600,9 +600,8 @@ def _write_secret_for_caller(path_text: str, text: str) -> None:
     """Write `text` to a new file only its owner can read, owned by the user who ran sudo (SUDO_UID/SUDO_GID), so a
     script that adds accounts keeps the password without it passing through any terminal or log."""
     path = Path(path_text)  # its folder must exist: one made here would be root's, not the caller's
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as out:
-        os.fchmod(out.fileno(), 0o600)  # an existing file keeps its old mode under O_CREAT
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)  # never an existing file: root
+    with os.fdopen(fd, "w") as out:                                                  # would overwrite or delete it
         out.write(text)
         if os.environ.get("SUDO_UID"):
             os.fchown(out.fileno(), int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "-1")))
@@ -618,6 +617,8 @@ def cmd_portal_user(site, args, modules) -> int:
               "set portal.auth = \"dex-local\" and portal.auth_settings.users_file first", file=sys.stderr)
         return 1
     path = Path(site.portal.auth_settings["users_file"])
+    if args.action is Action.LIST:  # reads only: no folder, no lock file
+        return _portal_user_locked(site, args, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.parent / f".{path.name}.lock", "a") as lock:  # one change at a time: each rewrites the whole file
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -656,7 +657,7 @@ def _portal_user_locked(site, args, path: Path) -> int:
             print(f"REFUSED: {args.user} has no Unix account here; the page runs as that account (create it first)",
                   file=sys.stderr)
             return 1
-        password = sys.stdin.read().rstrip("\n") if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
+        password = sys.stdin.read().rstrip("\r\n") if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
         if not password or len(password.encode()) > BCRYPT_MAX_BYTES:
             print(f"REFUSED: the password on stdin must be 1 to {BCRYPT_MAX_BYTES} bytes (bcrypt reads no more)", file=sys.stderr)
             return 1
@@ -675,22 +676,25 @@ def _portal_user_locked(site, args, path: Path) -> int:
         try:
             _write_secret_for_caller(args.password_file, password + "\n")
         except OSError as exc:
-            print(f"REFUSED: cannot write {args.password_file} ({exc}); nothing was changed", file=sys.stderr)
+            print(f"REFUSED: cannot create {args.password_file} ({exc}; it must be a new file in an existing folder); "
+                  "nothing was changed", file=sys.stderr)
             return 1
+    stored = False
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w") as out:  # mkstemp makes it 0600, owned by the installer's user: root-only
             json.dump(updated, out, indent=1)
         problems = portal_component.page_users_problems(Path(temp))
         if problems:
-            if password is not None and args.password_file:
-                os.unlink(args.password_file)
             print("REFUSED: " + "; ".join(problems), file=sys.stderr)
             return 1
         os.replace(temp, path)
+        stored = True
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
+        if not stored and password is not None and args.password_file:
+            os.unlink(args.password_file)  # created by this run (O_EXCL): a password that was never stored
     if password is not None and args.password_file:
         print(f"password for {args.user} written to {args.password_file} (0600, the sudo caller's); it is not shown")
     elif password is not None and not args.stdin:

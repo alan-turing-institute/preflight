@@ -877,6 +877,12 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
     monkeypatch.setattr(sys, "stdin", io.StringIO("x" * 73))
     assert run(dex, tmp, "portal-user", "add", USER, "--stdin") == 1  # bcrypt would read only 72 bytes of it
     capsys.readouterr()
+    taken = tmp / "taken.pw"
+    taken.write_text("someone else's file")
+    before = users.read_text()
+    assert run(dex, tmp, "portal-user", "add", USER, "--password-file", str(taken)) == 1  # never overwritten
+    assert taken.read_text() == "someone else's file" and users.read_text() == before
+    capsys.readouterr()
     secret = tmp / "root.pw"
     assert run(dex, tmp, "portal-user", "add", "root", "--password-file", str(secret)) == 0
     shown = capsys.readouterr().out

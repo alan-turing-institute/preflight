@@ -523,7 +523,11 @@ def _provider_reachable(site: Site, problems: list[str]) -> None:
         addresses = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)} if host else set()
     except (OSError, ValueError):
         return  # it does not resolve here: nothing to judge (the sign-in itself reports a provider it cannot reach)
-    networks = [ipaddress.ip_network(n, strict=False) for n in site.portal.allow_from]
+    try:
+        networks = [ipaddress.ip_network(n, strict=False) for n in site.portal.allow_from]
+    except ValueError as exc:
+        problems.append(f"portal.allow_from has an entry that is not an IP network: {exc}")
+        return
     blocked = sorted(str(a) for a in addresses if not a.is_loopback and not any(a in n for n in networks))
     if blocked:  # one blocked address is enough: the HTTP client may try it first and time out (error 500)
         problems.append(f"Apache cannot reach its sign-in provider at {host} by {', '.join(blocked)}: portal.allow_from "
