@@ -811,6 +811,15 @@ def lease_source(lease_dir: Path | None = None) -> str:
     return f"the keeper's state ({keeper_state_path()}): the lease folder {lease_dir} is not readable by {current_user()}"
 
 
+def lease_visible(lease_dir: Path | None = None) -> bool:
+    """Whether this user can tell if slurm holds the GPU lease: no lease on this site, a lease folder it can read, or
+    the keeper's own state readable and written by the keeper's user (`slurm_lease_admitted` reads one of the two)."""
+    lease_dir = lease_dir or LEASE_DIR
+    if not lease_dir or lease_folder_readable(lease_dir):
+        return True
+    return bool(KEEPER_USER) and read_json(keeper_state_path(), user=KEEPER_USER) is not None
+
+
 def slurm_lease_admitted(lease_dir: Path | None = None) -> bool:
     """Whether the keeper holds the GPU lease for slurm: a live pid and no outstanding request.
 

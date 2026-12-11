@@ -258,7 +258,8 @@ def test_user_check_names_the_failing_as_the_user_command_and_changes_nothing(en
     fake.known = {f"assoc where cluster=t account=gpujobs user={USER} format=user"}
     assert run(site, tmp, "user", "check", USER) == 0
     out = capsys.readouterr().out
-    assert out.count("PASS") == 2 + 4 + len(cli.agent_component.STICKY) and "FAIL" not in out
+    assert out.count("PASS") == 2 + 4 + 1 + len(cli.agent_component.STICKY) and "FAIL" not in out  # +1: this site has a lease
+    assert "PASS the user's GPU jobs can see whether slurm holds the GPU lease" in out
     ran = [c for c in fake.calls if c[:3] == ["timeout", "60", "runuser"]]
     assert ["timeout", "60", "runuser", "-u", USER, "--", "sacct", "-n", "-X", "-S", "now"] in ran
     submit = next(c for c in ran if c[-1] == "true")

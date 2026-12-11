@@ -501,12 +501,17 @@ def cmd_user_check(site, args, modules) -> int:
         runs = [
             ("squeue reaches slurmctld as the user", ["squeue", "-h", "-u", user], "start slurmctld, or check munge"),
             ("sacct reaches slurmdbd as the user", ["sacct", "-n", "-X", "-S", "now"], "start slurmdbd, or check munge"),
-            ("status.py runs as the user", [str(tools / "status.py")], f"check that {tools} is readable by the user"),
+            ("status.py runs as the user", [sys.executable, str(tools / "status.py")], f"check that {tools} is readable by the user"),
             ("submit.py --dry-run accepts a job from the user",
              [sys.executable, str(tools / "submit.py"), "--project", "usercheck", "--what", "user check", "--class", "restart",
               *gpu, "--no-check", "readiness check", "--dry-run", "--", "true"],
              f"check that {tools} is readable and the user is in account {site.account}"),
         ]
+        if site.lease:
+            probe = f"import sys; sys.path.insert(0, {str(tools)!r}); import gpu_jobs; sys.exit(0 if gpu_jobs.lease_visible() else 1)"
+            runs.append(("the user's GPU jobs can see whether slurm holds the GPU lease", [sys.executable, "-c", probe],
+                         f"the lease folder and {site.state_dir}/keeper/keeper.json are both unreadable by the user: "
+                         "reinstall the lease component (apply --component lease)"))
         for what, argv, remedy in runs:
             ok, why = as_user(argv)
             results.append((what, ok, f"{remedy} ({why})" if why else remedy))

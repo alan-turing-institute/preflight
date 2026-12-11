@@ -488,9 +488,10 @@ def test_a_user_who_cannot_read_the_lease_folder_reads_the_keepers_state(tmp_pat
         keeper(gpu_jobs.Phase.ADMITTED, pid=2**31 - 2)  # a keeper that died leaving "admitted" behind
         assert not gpu_jobs.slurm_lease_admitted(lease)
         keeper(gpu_jobs.Phase.ADMITTED)
-        assert gpu_jobs.slurm_lease_admitted(lease)
+        assert gpu_jobs.slurm_lease_admitted(lease) and gpu_jobs.lease_visible(lease)
         monkeypatch.setattr(gpu_jobs, "KEEPER_USER", "someone-else")  # the owner is the identity, not the content
         assert not gpu_jobs.slurm_lease_admitted(lease)
+        assert not gpu_jobs.lease_visible(lease)  # `install.py user check` fails this user: neither source is trusted
         # status and the audit say what they cannot see instead of raising or calling services' work unregistered
         monkeypatch.setattr(gpu_jobs, "LEASE_DIR", lease)
         monkeypatch.setattr(status.shutil, "which", lambda _name: "/usr/bin/nvidia-smi")
