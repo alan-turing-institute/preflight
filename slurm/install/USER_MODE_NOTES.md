@@ -170,13 +170,7 @@ the build, the libraries, the units, the database, the shell file and the smoke 
 
 ## Still to test on the node (needs a container on a GPU)
 
-Numbers are those of the original list (items 1, 2, 4, 5, 6, 8-15 are under 'Checked on the node, 10-11 Dec').
-
-3. The container's own numbering: the helper sets the container's `CUDA_VISIBLE_DEVICES` to `0..n-1` because a CDI device
-   `nvidia.com/gpu=2` appears as the container's only card; not run here.
-7. That CDI's `nvidia.com/gpu=N`, nvidia-smi's index N and slurm's GRES index N (gres.conf order, `/dev/nvidiaN`) name the same card:
-   the helper, `held_gpu_uuids` and the audit's card comparison all assume it. Also that `squeue --json` lists `gres_detail` with
-   `gpu:1(IDX:N)` for a running job (the audit compares cards from it; `scontrol show job -d N` shows the same `GRES=` text). The GPU half of this item is open; the `scontrol show job -d` text half is checked below.
+None: items 3 and 7, the two left here, were checked on 11 Dec (below, under 'Checked on the node').
 
 ## Checked on the node, 10-11 Dec (turing-gpu01, AlmaLinux 9.8, installed from `slurm-user-mode` at 923dfae; no GPU compute)
 
@@ -202,8 +196,15 @@ layout file (item 1) was shipped and applied again, and the smoke passed again. 
 6. Every package name resolved: the build container printed `BUILD-OK` (`$ROOT/log/build.out`), the same run's log
    also shows EPEL's key import (libjwt-devel came from EPEL). After the install the home folder holds, new since the brief, only `gpujobs-site.toml`,
    `preflight` and the backup; nothing the build wrote is outside `~/slurm`, the unit folders and `~/.bashrc.d/slurm.sh` (the build container's mounts).
-7. Half: `scontrol show job -d 28` printed `GRES=gpu:nvidia-a100-80gb-pcie:1(IDX:0)` for the job whose script printed `CUDA_VISIBLE_DEVICES=0`
-   (job 28's `scontrol show job -d` only; `squeue --json` was not read). The CDI-index half is open (item 7 above).
+7. `scontrol show job -d 28` printed `GRES=gpu:nvidia-a100-80gb-pcie:1(IDX:0)` for the job whose script printed `CUDA_VISIBLE_DEVICES=0`.
+   The GPU half, 11 Dec ~00:20 UTC, with item 3: four one-GPU jobs at once (32-35, script `~/farhan/gpumap_check/check.sbatch` on the node,
+   `nvidia-smi` queries only, no GPU compute) through `gpu_container.py` (same sha256 as this branch). Job N-32 printed
+   `SLURM_JOB_GPUS=N`, `GRES=...:1(IDX:N)` from `scontrol show job -d`, `GRES_DETAIL ['gpu:nvidia-a100-80gb-pcie:1(IDX:N)']` from
+   `squeue --json`, the helper's command `podman run ... --device nvidia.com/gpu=N -e CUDA_VISIBLE_DEVICES=0 ...`, and inside the container
+   `IN_CVD=0` and one card, `0, <uuid>`, whose uuid equals the host's `nvidia-smi` index N, for N = 0, 1, 2, 3 (e.g. N=2: both
+   `GPU-5f81f02a-2310-5ecd-ed94-616d3df08139`). So slurm's index, CDI's `nvidia.com/gpu=N` and nvidia-smi's index N name one card (item 7), and
+   the container numbers its one card 0 (item 3). The host's `python3` is 3.9 (no `StrEnum`); the helper ran under the account's
+   `~/.local/bin/python3.12`, as `USER_MODE_USE.md`'s `PY` check requires.
 8. `podman run --rm --env-merge 'PATH=/x:${PATH}' docker.io/library/almalinux:9 printenv PATH` printed
    `/x:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, the image's own PATH without the option being the part after `/x:`.
 9. `ls /usr/share/containers/oci/hooks.d/`: no such folder; `/etc/containers/oci/hooks.d/` exists and is empty. No legacy NVIDIA hook,
