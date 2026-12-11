@@ -255,6 +255,25 @@ def _users(path_text: str, problems: list[str]) -> list[dict[str, str]]:
     return users
 
 
+def with_page_user(entries: list[dict[str, str]], user: str, domain: str, password_hash: str | None) -> list[dict[str, str]]:
+    """The Dex local users with `user`'s entry set to `password_hash`, or removed when it is None. A user already listed
+    keeps their userID (Dex's subject), so a new password is the same person. The email is `user@domain`: Dex's email
+    claim maps to the Linux user by the part before `@` (see `_local_block`)."""
+    email = f"{user}@{domain}"
+    kept = [e for e in entries if e.get("email", "").lower() != email.lower()]
+    if password_hash is None:
+        return kept
+    old = next((e for e in entries if e.get("email", "").lower() == email.lower()), {})
+    return [*kept, {"username": user, "email": email, "hash": password_hash, "userID": old.get("userID") or str(uuid.uuid4())}]
+
+
+def page_users_problems(path: Path) -> list[str]:
+    """Why the Dex users file at `path` could not be applied (the checks `files` makes), empty when it can."""
+    problems: list[str] = []
+    _users(str(path), problems)
+    return problems
+
+
 def _check_keys(site: Site, problems: list[str]) -> None:
     required, optional = _AUTH_KEYS[site.portal.auth]
     given = set(site.portal.auth_settings)

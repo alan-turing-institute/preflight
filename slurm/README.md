@@ -158,6 +158,16 @@ and pass `--site` each time.
 
    `part-time-user remove USER` takes the group away. Both are refused while the site file has no `part_time_group`.
 
+   When the jobs page keeps its own accounts (`portal.auth = "dex-local"`), each person who may sign in gets one:
+
+       sudo python3 slurm/install/install.py --site site.toml portal-user add USER
+
+   This makes a password, prints it once, and stores only its bcrypt hash in the `users_file`; `--stdin` takes a
+   password from standard input instead and never prints it. Running `add` again for a listed user sets a new
+   password and keeps the same identity; `portal-user remove USER` takes the account away (the last one is refused,
+   since Dex would fall back to its default account). The page reads the file at the next
+   `apply --component portal`. A Unix account must exist first: the page runs as it.
+
 8. **A machine that ran the earlier, per-user version** of these tools keeps its job records in an older state
    directory. Copy the job records, footprints and events into the new one (existing files are left alone):
 
@@ -523,6 +533,9 @@ written. In both modes our page is linked at `/var/www/ood/apps/sys/gpujobs`.
   primary group) and has slurm's administrator level Operator; `install.py admin add USER` sets both.
 - The rules are slurm's: the tools run `scontrol` and `scancel` as the user and print slurm's own refusal. The
   `urgent` partition also limits who may submit to it by group.
+- **Signing in to the page** with `dex-local`: one account per person, `install.py portal-user add USER` (section 3,
+  step 7). Removing an account stops new sign-ins; a session already open lasts until `session_days` runs out,
+  unless the Unix account is removed or the cookie passphrase is changed (which signs everyone out).
 - **Part-time machines** can be limited to a group: with `part_time_group` in the site file, only its members and
   the admins run there (`install.py part-time-user add|remove USER`); everyone else's jobs stay on the full machines.
 

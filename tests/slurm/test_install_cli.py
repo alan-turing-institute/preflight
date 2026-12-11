@@ -1,4 +1,6 @@
 import getpass
+import json
+import io
 import importlib.util
 import os
 import shlex
@@ -837,3 +839,35 @@ def test_a_site_with_a_remote_gets_the_fetch_timer_at_its_pace():
     assert "OnUnitActiveSec=120s" in units["/etc/systemd/user/gpujobs-fetch.timer"].content
     assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/fetch_back.py run" in units["/etc/systemd/user/gpujobs-fetch.service"].content
     assert components.load(SimpleNamespace(remotes={}), ["fetch"]) == []
+
+
+def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_cannot_use(env, monkeypatch, capsys):
+    tmp, site, _ = env
+    bcrypt = pytest.importorskip("bcrypt")
+    users = tmp / "portal" / "users.json"
+    assert run(site, tmp, "portal-user", "add", USER) == 1  # this site's page has no Dex accounts
+    assert "does not keep Dex's own accounts" in capsys.readouterr().err
+    dex = tmp / "dex.toml"
+    dex.write_text(site.read_text() + f'\n[portal]\nmode = "install"\nauth = "dex-local"\nserver_name = "ood.example.org"\n'
+                   f'[portal.auth_settings]\nusers_file = "{users}"\n')
+    name = tomllib.loads(dex.read_text())["name"]
+
+    assert run(dex, tmp, "portal-user", "add", USER) == 0
+    password = capsys.readouterr().out.split("hand it over privately): ")[1].split()[0]
+    first = json.loads(users.read_text())
+    assert stat.S_IMODE(users.stat().st_mode) == 0o600 and len(first) == 1
+    assert first[0]["email"] == f"{USER}@{name}.local" and password not in users.read_text()
+    assert bcrypt.checkpw(password.encode(), first[0]["hash"].encode())
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("chosen-by-the-user\n"))
+    assert run(dex, tmp, "portal-user", "add", USER, "--stdin") == 0
+    assert "shown once" not in capsys.readouterr().out  # a password the user typed is never echoed
+    again = json.loads(users.read_text())
+    assert again[0]["userID"] == first[0]["userID"] and bcrypt.checkpw(b"chosen-by-the-user", again[0]["hash"].encode())
+
+    assert run(dex, tmp, "portal-user", "add", "no-such-user-xyz") == 1  # the page runs as a Unix account
+    assert run(dex, tmp, "portal-user", "remove", USER) == 1  # the last account: Dex would fall back to its default
+    assert "non-empty" in capsys.readouterr().err and json.loads(users.read_text()) == again
+    assert run(dex, tmp, "portal-user", "add", "root") == 0
+    assert run(dex, tmp, "portal-user", "remove", USER) == 0
+    assert [u["username"] for u in json.loads(users.read_text())] == ["root"]

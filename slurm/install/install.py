@@ -11,6 +11,7 @@
     sudo install.py admin add|remove USER
     sudo install.py user check USER               # changes nothing: PASS/FAIL lines on whether USER can submit
     sudo install.py part-time-user add|remove USER  # let USER use the part-time machines (site file part_time_group)
+    sudo install.py portal-user add|remove USER [--stdin]  # a jobs-page sign-in (auth dex-local): password shown once
     sudo install.py migrate-state --from DIR    # copy job records from an older state directory
 
 `--site PATH` names the site file (default /etc/gpujobs/site.toml or $GPUJOBS_SITE); `--root PATH` is the filesystem
@@ -21,10 +22,12 @@ from __future__ import annotations
 
 import argparse
 import grp
+import json
 import os
 import platform
 import pwd
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -46,6 +49,7 @@ import components  # noqa: E402 - paths set just above
 import cores  # noqa: E402
 import components.agent as agent_component  # noqa: E402
 import components.part_time as part_time  # noqa: E402
+import components.portal as portal_component  # noqa: E402
 import components.slurm as slurm_component  # noqa: E402
 import detect  # noqa: E402
 import render  # noqa: E402
@@ -56,6 +60,8 @@ from install_earlyoom import differing, install  # noqa: E402
 
 #: slurmdbd's output while it converts the accounting database, kept beside the backup
 CONVERSION_LOG = "slurmdbd-conversion.log"
+#: Random bytes in a generated page password (secrets.token_urlsafe: 18 bytes are 24 characters, 144 bits)
+PASSWORD_BYTES = 18
 MIGRATED = ("jobs", "footprints", "events")
 OPERATOR = "Operator"
 #: slurmctld caches who is in a partition's AllowGroups for GroupUpdateTime (600 s by default); a reconfigure reloads it
@@ -586,6 +592,57 @@ def cmd_part_time_user(site, args, modules) -> int:
     return 0
 
 
+def cmd_portal_user(site, args, modules) -> int:
+    """Who may sign in to the jobs page when Dex holds the accounts (`portal.auth = "dex-local"`): an entry in the
+    root-only users file with a bcrypt hash, never the password. `add` makes a password (shown once) or takes one on
+    stdin (`--stdin`); a user already listed gets the new password and keeps their identity. The page reads the file
+    at the next `apply --component portal`."""
+    if site.portal.auth is not site_config.AuthMode.DEX_LOCAL or "users_file" not in site.portal.auth_settings:
+        print(f"REFUSED: the jobs page does not keep Dex's own accounts here (portal.auth = {site.portal.auth}); "
+              "set portal.auth = \"dex-local\" and portal.auth_settings.users_file first", file=sys.stderr)
+        return 1
+    path = Path(site.portal.auth_settings["users_file"])
+    try:
+        pwd.getpwnam(args.user)
+    except KeyError:
+        print(f"REFUSED: {args.user} has no Unix account here; the page runs as that account (create it first)", file=sys.stderr)
+        return 1
+    entries = json.loads(path.read_text()) if path.exists() else []
+    password = None
+    if args.action is Action.ADD:
+        password = sys.stdin.read().strip() if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
+        if not password:
+            print("REFUSED: no password on stdin", file=sys.stderr)
+            return 1
+        try:
+            import bcrypt  # noqa: PLC0415 - only this command needs it
+        except ImportError:
+            print("REFUSED: the bcrypt module is missing for this python; install it (apt install python3-bcrypt)",
+                  file=sys.stderr)
+            return 1
+        password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    else:
+        password_hash = None
+    updated = portal_component.with_page_user(entries, args.user, f"{site.name}.local", password_hash)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as out:  # mkstemp makes it 0600, owned by the installer's user: root-only
+            json.dump(updated, out, indent=1)
+        problems = portal_component.page_users_problems(Path(temp))
+        if problems:
+            print("REFUSED: " + "; ".join(problems), file=sys.stderr)
+            return 1
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+    if password is not None and not args.stdin:
+        print(f"password for {args.user} (shown once; hand it over privately): {password}")
+    print(f"{args.user}: {args.action} page user ({path}); the page takes it at: sudo install.py apply --component portal")
+    return 0
+
+
 def cmd_service(site, args, modules) -> int:
     """Who may submit to the service partition (D20): membership of its Unix group, which slurm's AllowGroups reads."""
     if site.service is None:
@@ -645,10 +702,12 @@ def parser() -> argparse.ArgumentParser:
     away = sub.add_parser("part-time", parents=[shared])
     away.add_argument("action", type=part_time.PartTimeAction, choices=list(part_time.PartTimeAction))
     away.add_argument("node")
-    for name in ("user", "admin", "service", "part-time-user"):
+    for name in ("user", "admin", "service", "part-time-user", "portal-user"):
         who = sub.add_parser(name, parents=[shared])
         who.add_argument("action", type=Action, choices=list(Action) if name == "user" else [Action.ADD, Action.REMOVE])
         who.add_argument("user")
+        if name == "portal-user":
+            who.add_argument("--stdin", action="store_true", help="read the password from stdin instead of making one")
     sub.add_parser("migrate-state", parents=[shared]).add_argument("--from", type=Path, required=True, dest="source")
     return ap
 
@@ -660,6 +719,7 @@ COMMANDS = {
     "admin": cmd_admin,
     "service": cmd_service,
     "part-time-user": cmd_part_time_user,
+    "portal-user": cmd_portal_user,
     "part-time": cmd_part_time,
     "migrate-state": cmd_migrate,
 }
