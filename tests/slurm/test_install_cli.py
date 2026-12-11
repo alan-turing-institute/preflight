@@ -222,6 +222,7 @@ def test_user_and_admin_argv(env):
     assert run(site, tmp, "admin", "remove", "alice") == 0
     assert run(site, tmp, "user", "remove", "alice") == 0
     assert run(site, tmp, "service", "add", "alice") == 1  # no [service] table: refused, nothing run
+    assert run(site, tmp, "part-time-user", "add", "alice") == 1  # no part_time_group: every user may already, nothing run
     low = ["sacctmgr", "-i", "add", "qos", "low"]  # the missing level, each time (this fake never learns it)
     assert [a for a in fake.calls if "show" not in a] == [
         low,
@@ -235,6 +236,21 @@ def test_user_and_admin_argv(env):
         ["scontrol", "reconfigure"],
         ["sacctmgr", "-i", "delete", "user", "name=alice", "account=gpujobs", "cluster=t"],
     ]
+
+
+def test_part_time_user_joins_the_group_that_limits_the_part_time_partition(env):
+    tmp, site, fake = env
+    site.write_text("part_time_group = 'lent'\n" + PART_TIME_SITE)
+    fake.known = {"cluster where cluster=t format=cluster", "assoc where cluster=t account=gpujobs format=account",
+                  "assoc where cluster=t account=gpujobs user=bob format=user", "qos where name=normal format=name",
+                  "qos where name=high format=name", "qos where name=low format=name"}
+    assert run(site, tmp, "part-time-user", "add", "bob") == 0
+    assert run(site, tmp, "part-time-user", "remove", "bob") == 0
+    assert [a for a in fake.calls if "show" not in a] == [
+        ["usermod", "-aG", "lent", "bob"], ["scontrol", "reconfigure"],
+        ["gpasswd", "-d", "bob", "lent"], ["scontrol", "reconfigure"],
+    ]
+    assert ["groupadd", "-f", "lent"] in importlib.import_module("components.agent").post_install(cli.site_config.load(site))
 
 
 def test_migrate_keeps_owner_and_mode_and_never_overwrites(env, monkeypatch):

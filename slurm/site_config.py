@@ -346,6 +346,7 @@ class Site:
     require_check: Policy = Policy.RECOMMEND  # every submission states --check or --no-check REASON (D47)
     idle_alternative: str = ""  # a `[remote.NAME]` a local GPU job that cannot start now is refused for while it is idle; "" = none
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
+    part_time_group: str = ""  # Unix group (and admins) allowed on the part_time partition (AllowGroups); "" = every user
 
     @property
     def cpu_job_cap(self) -> int | None:
@@ -733,6 +734,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "memory_from_size": Policy.RECOMMEND.value,
             "require_check": Policy.RECOMMEND.value,
             "idle_alternative": "",
+            "part_time_group": "",
             "hostguard": False,
             "dgx_gate": False,
             "constrain_devices": True,
@@ -783,6 +785,7 @@ def parse(raw: dict[str, Any]) -> Site:
     nodes = tuple(_parse_node(n, i) for i, n in enumerate(top["nodes"]))
     if nodes and not any(not n.part_time for n in nodes):
         raise SiteError("site file: every node is part_time; slurmctld runs on a full node, so list at least one")
+    _check_part_time_group(top["part_time_group"], nodes)
     slurm = _parse_slurm(top["slurm"]) if top["slurm"] is not None else (None, ())
     return Site(
         name=top["name"],
@@ -834,7 +837,16 @@ def parse(raw: dict[str, Any]) -> Site:
         require_check=_enum(Policy, top["require_check"], "require_check"),
         idle_alternative=_idle_alternative(top["idle_alternative"], remotes),
         tuning=_parse_tuning(top["tuning"]),
+        part_time_group=top["part_time_group"],
     )
+
+
+def _check_part_time_group(group: object, nodes: tuple[Node, ...]) -> None:
+    if not isinstance(group, str):
+        raise SiteError(f"site file: part_time_group = {group!r}; expected the name of a Unix group, or \"\" for every user")
+    if group and not any(n.part_time for n in nodes):
+        raise SiteError(f"site file: part_time_group = {group!r} but no node is part_time; "
+                        "remove the key or list a part-time machine as a [[nodes]] entry with part_time = true")
 
 
 def load(path: Path | None = None) -> Site:
@@ -861,6 +873,11 @@ def is_admin(site: Site, user: str) -> bool:
 def may_submit_service(site: Site, user: str) -> bool:
     """True when `user` may use the service partition (D20): its group or the admin group, as its AllowGroups."""
     return site.service is not None and (in_group(site.service.group, user) or is_admin(site, user))
+
+
+def may_use_part_time(site: Site, user: str) -> bool:
+    """True when `user` may use the part_time partition: any user without `part_time_group`, else its group or the admin group."""
+    return not site.part_time_group or in_group(site.part_time_group, user) or is_admin(site, user)
 
 
 def in_group(name: str, user: str) -> bool:

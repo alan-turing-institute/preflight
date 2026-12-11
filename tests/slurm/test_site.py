@@ -228,6 +228,8 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[health_check]\nreopen_after = 0\n", "health_check.reopen_after = 0"),
         (MINIMAL + "[health_check]\npushes_before_exclude = 1.5\n", "health_check.pushes_before_exclude = 1.5"),
         (MINIMAL + "[service]\ncores = 0\n", "service.cores = 0"),
+        ("part_time_group = 'lent'\n" + MINIMAL, "no node is part_time"),  # a group that limits nothing would hide a typo
+        ("part_time_group = 5\n" + MINIMAL + PART_TIME + "address = 'a'\n", "expected the name of a Unix group"),
         (MINIMAL + "[remote.t]\nhost = 'h'\n", "[remote.t] is missing root"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = '../x'\n", "no '..'"),
         (MINIMAL + "[remote.t]\nhost = ' '\nroot = 'r'\n", "remote.t.host = ' '"),

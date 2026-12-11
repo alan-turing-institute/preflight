@@ -9,6 +9,7 @@
     sudo install.py upgrade-slurm               # step the running slurm up to the site file's [slurm] release
     sudo install.py user add|remove USER          # let USER submit (slurm accounting: the site's account)
     sudo install.py admin add|remove USER
+    sudo install.py part-time-user add|remove USER  # let USER use the part-time machines (site file part_time_group)
     sudo install.py migrate-state --from DIR    # copy job records from an older state directory
 
 `--site PATH` names the site file (default /etc/gpujobs/site.toml or $GPUJOBS_SITE); `--root PATH` is the filesystem
@@ -505,6 +506,21 @@ def _copy_keeping(src: Path, dest: Path) -> bool:
     return True
 
 
+def cmd_part_time_user(site, args, modules) -> int:
+    """Who may use the part_time partition when the site limits it: membership of `part_time_group`, which slurm's AllowGroups reads."""
+    if not site.part_time_group:
+        print("REFUSED: the site file has no part_time_group, so every user may already use the part-time machines; "
+              "set part_time_group first", file=sys.stderr)
+        return 1
+    if args.action is Action.ADD:
+        _run_all([*components.accounting_adds(site, args.user), ["usermod", "-aG", site.part_time_group, args.user],
+                  RELOAD_GROUPS])
+    else:
+        _run_all([["gpasswd", "-d", args.user, site.part_time_group], RELOAD_GROUPS])
+    print(f"{args.user}: {args.action} part-time users ({site.part_time_group})")
+    return 0
+
+
 def cmd_service(site, args, modules) -> int:
     """Who may submit to the service partition (D20): membership of its Unix group, which slurm's AllowGroups reads."""
     if site.service is None:
@@ -564,7 +580,7 @@ def parser() -> argparse.ArgumentParser:
     away = sub.add_parser("part-time", parents=[shared])
     away.add_argument("action", type=part_time.PartTimeAction, choices=list(part_time.PartTimeAction))
     away.add_argument("node")
-    for name in ("user", "admin", "service"):
+    for name in ("user", "admin", "service", "part-time-user"):
         who = sub.add_parser(name, parents=[shared])
         who.add_argument("action", type=Action, choices=list(Action))
         who.add_argument("user")
@@ -578,6 +594,7 @@ COMMANDS = {
     "user": cmd_user,
     "admin": cmd_admin,
     "service": cmd_service,
+    "part-time-user": cmd_part_time_user,
     "part-time": cmd_part_time,
     "migrate-state": cmd_migrate,
 }

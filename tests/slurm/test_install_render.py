@@ -247,6 +247,9 @@ def test_part_time_node_and_health_check():
         "Include part_time_nodes.conf",
         "PartitionName=part_time Nodes=lap PriorityTier=1 PreemptMode=OFF MaxTime=INFINITE State=UP",
     ]
+    limited = site_config.parse({**raw, "part_time_group": "lent", "admin_group": "ops"})  # AllowGroups, as the service partition has
+    assert ("PartitionName=part_time Nodes=lap PriorityTier=1 PreemptMode=OFF MaxTime=INFINITE State=UP AllowGroups=lent,ops"
+            in render.render(limited, "slurm")["/etc/slurm/slurm.conf"].content)
     pinned = site_config.parse({**raw, "health_check": {"interval_s": 45}, "slurm": {"version": "26.05.5", "sha256": "0" * 64}})
     assert "HealthCheckTimeout=40" in render.render(pinned, "slurm")["/etc/slurm/slurm.conf"].content  # below the interval
     # the part-time node's line is in its own file, owned by SlurmUser so the agent can rewrite it; slurm.conf has no copy

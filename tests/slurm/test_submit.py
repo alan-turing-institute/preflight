@@ -28,14 +28,15 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               node_python: str = "/usr/bin/python3", sharing_memory_fraction: float | None = None,
               cpus_from_history: site_config.Policy = site_config.Policy.OFF,
               memory_from_size: site_config.Policy = site_config.Policy.RECOMMEND,
-              require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "",
+              require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "", part_time_group: str = "",
               remotes: dict | None = None) -> None:
     """`load` returns just the fields submit.py reads."""
     site = SimpleNamespace(lease=lease, dgx_gate=dgx_gate, nodes=nodes, cpu_job_cap=cpu_job_cap, service=service,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
                            memory_from_size=memory_from_size, require_check=require_check,
-                           idle_alternative=idle_alternative, remotes=remotes or {})
+                           idle_alternative=idle_alternative, part_time_group=part_time_group,
+                           admin_group="admins", remotes=remotes or {})
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -137,6 +138,23 @@ def test_part_time_is_in_the_partition_list_of_an_eligible_job_only(
     assert ("--require" in script) == (checked is True)  # only a checked job carries what the wrapper re-checks
     # the machine has no copy of the submitter's venv: the wrapper runs with the site's node_python, and only there
     assert (f"exec /usr/bin/python3 {submit.HERE / 'job_wrapper.py'}" in script) == ("part_time" in partition)
+
+
+def test_a_user_outside_part_time_group_stays_on_the_full_machines(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    members: set[str] = set()
+    monkeypatch.setattr(site_config, "in_group", lambda name, user: user in members and name in {"lent", "admins"})
+    fake_site(monkeypatch, lease=None, dgx_gate=False, part_time_nodes=(pt_node(),), part_time_group="lent")
+    calls = fake_decide(monkeypatch, portability.Verdict("fedora", None))
+    me = submit.pwd.getpwuid(submit.os.getuid()).pw_name
+    assert "part_time" not in dry(*RESUME, "--", "x") and calls == []  # no node is even asked
+    assert f"[submit] part_time: {me} is not in group lent, so this job stays on the full machines" in capsys.readouterr().out
+    with pytest.raises(submit.Refused, match=r"part-time-user add USER.*same\s+user id") as refused:
+        dry(*RESUME, "--anywhere", "--", "x")
+    assert "lent" in str(refused.value)
+    members.add(me)  # a member's job is placed as before
+    assert f"{DIRECTIVE} --partition=cpu_fill,part_time\n" in dry(*RESUME, "--", "x")
 
 
 def test_a_node_that_fails_is_barred_by_name_and_every_decision_is_printed(

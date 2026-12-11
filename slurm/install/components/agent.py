@@ -77,6 +77,7 @@ def post_install(site) -> list[list[str]]:
     return [
         ["groupadd", "-f", site.admin_group],
         *([["groupadd", "-f", site.service.group]] if site.service else []),
+        *([["groupadd", "-f", site.part_time_group]] if site.part_time_group else []),
         *state_dir_commands(site),
         ["systemctl", "daemon-reload"],
         ["systemctl", "enable", UNIT],

@@ -512,6 +512,14 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
     if not gpu_jobs.part_time_eligible(gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service,
                                        no_anywhere=arguments.no_anywhere):
         return None
+    user = pwd.getpwuid(os.getuid()).pw_name
+    if not site_config.may_use_part_time(site, user):
+        if arguments.anywhere:
+            raise Refused(f"--anywhere: only members of {site.part_time_group} may use the part-time machines; an admin adds you "
+                          "with: sudo slurm/install/install.py part-time-user add USER, and you need an account with the same "
+                          "user id on those machines")
+        print(f"[submit] part_time: {user} is not in group {site.part_time_group}, so this job stays on the full machines")
+        return None
     nodes = [n for n in site.part_time_nodes if arguments.anywhere or n.default_jobs]
     try:
         memory_mb = None if mem is None else gpu_jobs.mem_mb(mem)

@@ -170,8 +170,9 @@ def _part_time_partition(site: Site) -> str:
     if not site.part_time_nodes:
         return ""
     names = ",".join(n.name for n in site.part_time_nodes)
+    groups = f" AllowGroups={site.part_time_group},{site.admin_group}" if site.part_time_group else ""
     return ("# part_time: other people's machines, lent when idle (submit.py --anywhere); node_check.py closes them.\n"
-            f"PartitionName=part_time Nodes={names} PriorityTier=1 PreemptMode=OFF MaxTime=INFINITE State=UP\n")
+            f"PartitionName=part_time Nodes={names} PriorityTier=1 PreemptMode=OFF MaxTime=INFINITE State=UP{groups}\n")
 
 
 def node_check_json(site: Site) -> str:

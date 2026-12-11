@@ -149,6 +149,13 @@ and pass `--site` each time.
    `admin_group` and sets their slurm administrator level to Operator. `admin remove USER` takes the group and the
    level away; the user can still submit.
 
+   When the site file sets `part_time_group` (section 8, "Part-time machines"), a user who may run on the part-time
+   machines is added to that group as well:
+
+       sudo python3 slurm/install/install.py --site site.toml part-time-user add USER
+
+   `part-time-user remove USER` takes the group away. Both are refused while the site file has no `part_time_group`.
+
 8. **A machine that ran the earlier, per-user version** of these tools keeps its job records in an older state
    directory. Copy the job records, footprints and events into the new one (existing files are left alone):
 
@@ -183,6 +190,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
 | `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) and the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`. Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
+| `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
 | `nodes` | required | One `[[nodes]]` table per compute node; at least one. |
 | `lease` | absent | Optional table; leave it out when no other service shares the GPU through the lease. Without it the `lease` component is not installed. |
 | `metrics` | all defaults below | Table. |
@@ -511,6 +519,8 @@ written. In both modes our page is linked at `/var/www/ood/apps/sys/gpujobs`.
   primary group) and has slurm's administrator level Operator; `install.py admin add USER` sets both.
 - The rules are slurm's: the tools run `scontrol` and `scancel` as the user and print slurm's own refusal. The
   `urgent` partition also limits who may submit to it by group.
+- **Part-time machines** can be limited to a group: with `part_time_group` in the site file, only its members and
+  the admins run there (`install.py part-time-user add|remove USER`); everyone else's jobs stay on the full machines.
 
 **The web page.** Open OnDemand logs the person in and runs our page as that person, so the page shows every
 unfinished GPU job to everybody, and shows the pause, resume and kill buttons only on jobs the viewer owns, or
@@ -1039,6 +1049,11 @@ shows when it last worked. A copied file counts only for a job that slurm's acco
 belongs to the user accounting names for it (copies lose their owner). If the machines mount the controller's `state_dir`
 (one shared filesystem), set `shared_state = true` and nothing is copied. `node_python` (default `/usr/bin/python3`) is
 the interpreter a part-time job's wrapper runs with there, never the submitter's own.
+
+**Who may use them.** A job runs on a part-time machine as its submitter, so that user must exist there with the same
+user id as on the controller. A site where only some users do sets `part_time_group` (section 4): the `part_time`
+partition then takes only that group and the admins, and a job of anyone else is placed on the full machines, with
+one line saying so.
 
 **What goes to a part-time machine (D25).** A CPU-only `resume` job (no GPUs, not `--service`, not `urgent.py`) is submitted
 to `cpu_fill,part_time` when a part-time node passes the checks at submission, so the scheduler uses an idle part-time
