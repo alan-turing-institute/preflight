@@ -497,14 +497,15 @@ def cmd_user_check(site, args, modules) -> int:
     results.append((f"slurm knows {user} in account {site.account}", known.returncode == 0 and bool(known.stdout.strip()),
                     f"run: sudo install.py user add {user}"))
     if results[0][1]:
-        gpu = ["--gpu"] if site_config.gpu_node(site) else []
+        # a CPU-only dry run: a GPU one can be refused for the card's state or another site being idle (submit's
+        # turing-first rule), which says nothing about the user; the lease line below covers what GPU jobs need
         runs = [
             ("squeue reaches slurmctld as the user", ["squeue", "-h", "-u", user], "start slurmctld, or check munge"),
             ("sacct reaches slurmdbd as the user", ["sacct", "-n", "-X", "-S", "now"], "start slurmdbd, or check munge"),
             ("status.py runs as the user", [sys.executable, str(tools / "status.py")], f"check that {tools} is readable by the user"),
             ("submit.py --dry-run accepts a job from the user",
              [sys.executable, str(tools / "submit.py"), "--project", "usercheck", "--what", "user check", "--class", "restart",
-              *gpu, "--no-check", "readiness check", "--dry-run", "--", "true"],
+              "--cpus", "1", "--mem", "1G", "--no-check", "readiness check", "--dry-run", "--", "true"],
              f"check that {tools} is readable and the user is in account {site.account}"),
         ]
         if site.lease:
