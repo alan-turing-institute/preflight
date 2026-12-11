@@ -883,14 +883,20 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
     assert run(dex, tmp, "portal-user", "add", USER, "--password-file", str(taken)) == 1  # never overwritten
     assert taken.read_text() == "someone else's file" and users.read_text() == before
     capsys.readouterr()
-    secret = tmp / "root.pw"
-    assert run(dex, tmp, "portal-user", "add", "root", "--password-file", str(secret)) == 0
+    real = cli.pwd.getpwnam
+    monkeypatch.setattr(cli.pwd, "getpwnam", lambda n: SimpleNamespace(pw_uid=1500) if n == "alice" else real(n))
+    assert run(dex, tmp, "portal-user", "add", "root") == 1  # the page would run as root
+    assert "system account (uid 0" in capsys.readouterr().err
+    assert run(dex, tmp, "portal-user", "remove", USER, "--stdin") == 1  # add's options are not silently ignored
+    capsys.readouterr()
+    secret = tmp / "alice.pw"
+    assert run(dex, tmp, "portal-user", "add", "alice", "--password-file", str(secret)) == 0
     shown = capsys.readouterr().out
     made = secret.read_text().strip()
     assert stat.S_IMODE(secret.stat().st_mode) == 0o600 and made not in shown and "it is not shown" in shown
-    assert bcrypt.checkpw(made.encode(), next(u for u in json.loads(users.read_text()) if u["username"] == "root")["hash"].encode())
+    assert bcrypt.checkpw(made.encode(), next(u for u in json.loads(users.read_text()) if u["username"] == "alice")["hash"].encode())
     assert run(dex, tmp, "portal-user", "list") == 0
-    assert capsys.readouterr().out.split() == [USER, f"{USER}@{name}.local", "root", f"root@{name}.local"]
+    assert capsys.readouterr().out.split() == [USER, f"{USER}@{name}.local", "alice", f"alice@{name}.local"]
     assert run(dex, tmp, "portal-user", "remove", "no-such-user-xyz") == 1  # a typo is not a removal
     assert "has no page sign-in" in capsys.readouterr().err
     hand = json.loads(users.read_text()) + [{**again[0], "username": "gone-xyz", "email": "gone-xyz@elsewhere.org",
@@ -899,6 +905,6 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
     assert run(dex, tmp, "portal-user", "remove", "gone-xyz") == 0  # no Unix account needed to take a sign-in away
     assert "stays signed in until it expires" in capsys.readouterr().out
     assert run(dex, tmp, "portal-user", "remove", USER) == 0
-    assert [u["username"] for u in json.loads(users.read_text())] == ["root"]
+    assert [u["username"] for u in json.loads(users.read_text())] == ["alice"]
     users.write_text("{broken")
     assert run(dex, tmp, "portal-user", "list") == 1 and "not a JSON list" in capsys.readouterr().err

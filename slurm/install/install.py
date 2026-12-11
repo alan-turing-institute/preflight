@@ -65,6 +65,8 @@ CONVERSION_LOG = "slurmdbd-conversion.log"
 PASSWORD_BYTES = 18
 #: bcrypt uses at most the first 72 bytes of a password (a fact of the algorithm; newer bcrypt refuses longer ones)
 BCRYPT_MAX_BYTES = 72
+LOGIN_DEFS = Path("/etc/login.defs")  # where the system says which uids are people's (shadow-utils)
+DEFAULT_UID_MIN = 1000  # shadow-utils' UID_MIN when login.defs does not set it (a fact of the tool, not a choice)
 MIGRATED = ("jobs", "footprints", "events")
 OPERATOR = "Operator"
 #: slurmctld caches who is in a partition's AllowGroups for GroupUpdateTime (600 s by default); a reconfigure reloads it
@@ -607,6 +609,18 @@ def _write_secret_for_caller(path_text: str, text: str) -> None:
             os.fchown(out.fileno(), int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "-1")))
 
 
+def first_person_uid(defs: Path | None = None) -> int:
+    """The lowest uid of a person's account: UID_MIN in login.defs (shadow-utils' default, 1000, when unset)."""
+    try:
+        for line in (defs or LOGIN_DEFS).read_text().splitlines():
+            words = line.split()
+            if len(words) == 2 and words[0] == "UID_MIN" and words[1].isdigit():  # noqa: PLR2004 - key and value
+                return int(words[1])
+    except OSError:
+        pass
+    return DEFAULT_UID_MIN
+
+
 def cmd_portal_user(site, args, modules) -> int:
     """Who may sign in to the jobs page when Dex holds the accounts (`portal.auth = "dex-local"`): an entry in the
     root-only users file with a bcrypt hash, never the password. `add` makes a password (shown once) or takes one on
@@ -641,6 +655,9 @@ def _portal_user_locked(site, args, path: Path) -> int:
     if not args.user:
         print(f"REFUSED: portal-user {args.action} needs the user's name", file=sys.stderr)
         return 1
+    if args.action is not Action.ADD and (args.stdin or args.password_file):
+        print(f"REFUSED: --stdin and --password-file belong to add, not {args.action}", file=sys.stderr)
+        return 1
     domain = f"{site.name}.local"
     listed = any(e.get("username") == args.user or str(e.get("email") or "").lower() == f"{args.user}@{domain}".lower()
                  for e in entries)
@@ -652,9 +669,14 @@ def _portal_user_locked(site, args, path: Path) -> int:
         password_hash = None
     else:
         try:
-            pwd.getpwnam(args.user)
+            uid = pwd.getpwnam(args.user).pw_uid
         except KeyError:
             print(f"REFUSED: {args.user} has no Unix account here; the page runs as that account (create it first)",
+                  file=sys.stderr)
+            return 1
+        if uid < first_person_uid():
+            print(f"REFUSED: {args.user} is a system account (uid {uid}, below UID_MIN {first_person_uid()} in "
+                  f"{LOGIN_DEFS}); the page runs as the account it signs in, so only people's accounts get one",
                   file=sys.stderr)
             return 1
         password = sys.stdin.read().rstrip("\r\n") if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
