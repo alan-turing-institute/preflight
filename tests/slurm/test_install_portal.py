@@ -19,6 +19,14 @@ portal = importlib.util.module_from_spec(spec)
 sys.modules["portal"] = portal
 spec.loader.exec_module(portal)
 
+@pytest.fixture(autouse=True)
+def _no_live_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """refusals() resolves the sign-in provider; a test that needs an answer sets one."""
+    def unresolvable(host: str, _port: object) -> list[object]:
+        raise OSError(f"no lookups in tests: {host}")
+    monkeypatch.setattr(portal.socket, "getaddrinfo", unresolvable)
+
+
 SECRET = "s3cr3t-client-value"
 KEY = "k" * 32
 HASH = "$2a$12$iKLecAIN9MrxOZ0UltRb.OQOms/bgQbs5F.qCehq15oc3CvGFYzLy"
@@ -369,9 +377,14 @@ def test_a_sign_in_whose_provider_allow_from_blocks_is_refused(tmp_path: Path, m
     resolved = {"ood.example.org": "100.64.0.9"}
     monkeypatch.setattr(portal.socket, "getaddrinfo", lambda host, _port: [(2, 1, 6, "", (resolved[host], 0))])
     site = make_site(tmp_path, portal_extra={"allow_from": ["192.0.2.8/32"]})
-    assert any("cannot reach its sign-in provider at ood.example.org (100.64.0.9)" in p for p in portal.refusals(site))
+    assert any("cannot reach its sign-in provider at ood.example.org by 100.64.0.9" in p for p in portal.refusals(site))
     site = make_site(tmp_path, portal_extra={"allow_from": ["192.0.2.8/32", "100.64.0.9/32"]})
     assert not any("sign-in provider" in p for p in portal.refusals(site))
+    monkeypatch.setattr(portal.socket, "getaddrinfo", lambda host, _port: [(2, 1, 6, "", ("100.64.0.9", 0)),
+                                                                            (10, 1, 6, "", ("fd7a::9", 0, 0, 0))])
+    site = make_site(tmp_path, portal_extra={"allow_from": ["100.64.0.9/32"]})
+    assert any("by fd7a::9" in p for p in portal.refusals(site))  # one blocked address is enough: tried first, it times out
+    monkeypatch.setattr(portal.socket, "getaddrinfo", lambda host, _port: [(2, 1, 6, "", (resolved[host], 0))])
     resolved["ood.example.org"] = "127.0.1.1"  # this host itself: always reachable
     site = make_site(tmp_path, portal_extra={"allow_from": ["192.0.2.8/32"]})
     assert not any("sign-in provider" in p for p in portal.refusals(site))

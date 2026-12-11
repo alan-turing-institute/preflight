@@ -11,7 +11,7 @@
     sudo install.py admin add|remove USER
     sudo install.py user check USER               # changes nothing: PASS/FAIL lines on whether USER can submit
     sudo install.py part-time-user add|remove USER  # let USER use the part-time machines (site file part_time_group)
-    sudo install.py portal-user add|remove USER [--stdin]  # a jobs-page sign-in (auth dex-local): password shown once
+    sudo install.py portal-user add|remove USER [--stdin | --password-file PATH] | list  # a jobs-page sign-in (dex-local)
     sudo install.py migrate-state --from DIR    # copy job records from an older state directory
 
 `--site PATH` names the site file (default /etc/gpujobs/site.toml or $GPUJOBS_SITE); `--root PATH` is the filesystem
@@ -85,6 +85,7 @@ class Action(StrEnum):
     ADD = "add"
     REMOVE = "remove"
     CHECK = "check"  # `user check` only: changes nothing
+    LIST = "list"  # `portal-user list` only: changes nothing
 
 
 def _chown(path: Path, owner: str) -> None:
@@ -592,24 +593,59 @@ def cmd_part_time_user(site, args, modules) -> int:
     return 0
 
 
+def _write_secret_for_caller(path_text: str, text: str) -> None:
+    """Write `text` to a new file only its owner can read, owned by the user who ran sudo (SUDO_UID/SUDO_GID), so a
+    script that adds accounts keeps the password without it passing through any terminal or log."""
+    path = Path(path_text)  # its folder must exist: one made here would be root's, not the caller's
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as out:
+        os.fchmod(out.fileno(), 0o600)  # an existing file keeps its old mode under O_CREAT
+        out.write(text)
+        if os.environ.get("SUDO_UID"):
+            os.fchown(out.fileno(), int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "-1")))
+
+
 def cmd_portal_user(site, args, modules) -> int:
     """Who may sign in to the jobs page when Dex holds the accounts (`portal.auth = "dex-local"`): an entry in the
     root-only users file with a bcrypt hash, never the password. `add` makes a password (shown once) or takes one on
-    stdin (`--stdin`); a user already listed gets the new password and keeps their identity. The page reads the file
-    at the next `apply --component portal`."""
+    stdin (`--stdin`); a user already listed gets the new password and keeps their identity. `remove` works after the
+    Unix account is gone; `list` names who may sign in. The page reads the file at the next `apply --component portal`."""
     if site.portal.auth is not site_config.AuthMode.DEX_LOCAL or "users_file" not in site.portal.auth_settings:
         print(f"REFUSED: the jobs page does not keep Dex's own accounts here (portal.auth = {site.portal.auth}); "
               "set portal.auth = \"dex-local\" and portal.auth_settings.users_file first", file=sys.stderr)
         return 1
     path = Path(site.portal.auth_settings["users_file"])
     try:
-        pwd.getpwnam(args.user)
-    except KeyError:
-        print(f"REFUSED: {args.user} has no Unix account here; the page runs as that account (create it first)", file=sys.stderr)
+        entries = json.loads(path.read_text()) if path.exists() else []
+    except (OSError, ValueError) as exc:
+        entries = exc
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        print(f"REFUSED: {path} is not a JSON list of accounts ({entries if isinstance(entries, Exception) else 'wrong shape'}); "
+              "fix or move it, then add the accounts again", file=sys.stderr)
         return 1
-    entries = json.loads(path.read_text()) if path.exists() else []
+    if args.action is Action.LIST:
+        for entry in entries:
+            print(f"{entry.get('username', '?')}  {entry.get('email', '?')}")
+        return 0
+    if not args.user:
+        print(f"REFUSED: portal-user {args.action} needs the user's name", file=sys.stderr)
+        return 1
+    domain = f"{site.name}.local"
+    listed = any(e.get("username") == args.user or e.get("email", "").lower() == f"{args.user}@{domain}".lower()
+                 for e in entries)
     password = None
-    if args.action is Action.ADD:
+    if args.action is Action.REMOVE:
+        if not listed:
+            print(f"REFUSED: {args.user} has no page sign-in in {path} (portal-user list shows who has)", file=sys.stderr)
+            return 1
+        password_hash = None
+    else:
+        try:
+            pwd.getpwnam(args.user)
+        except KeyError:
+            print(f"REFUSED: {args.user} has no Unix account here; the page runs as that account (create it first)",
+                  file=sys.stderr)
+            return 1
         password = sys.stdin.read().strip() if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
         if not password:
             print("REFUSED: no password on stdin", file=sys.stderr)
@@ -621,9 +657,7 @@ def cmd_portal_user(site, args, modules) -> int:
                   file=sys.stderr)
             return 1
         password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
-    else:
-        password_hash = None
-    updated = portal_component.with_page_user(entries, args.user, f"{site.name}.local", password_hash)
+    updated = portal_component.with_page_user(entries, args.user, domain, password_hash)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -637,7 +671,10 @@ def cmd_portal_user(site, args, modules) -> int:
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
-    if password is not None and not args.stdin:
+    if password is not None and args.password_file:
+        _write_secret_for_caller(args.password_file, password + "\n")
+        print(f"password for {args.user} written to {args.password_file} (0600, the sudo caller's); it is not shown")
+    elif password is not None and not args.stdin:
         print(f"password for {args.user} (shown once; hand it over privately): {password}")
     print(f"{args.user}: {args.action} page user ({path}); the page takes it at: sudo install.py apply --component portal")
     return 0
@@ -704,10 +741,14 @@ def parser() -> argparse.ArgumentParser:
     away.add_argument("node")
     for name in ("user", "admin", "service", "part-time-user", "portal-user"):
         who = sub.add_parser(name, parents=[shared])
-        who.add_argument("action", type=Action, choices=list(Action) if name == "user" else [Action.ADD, Action.REMOVE])
-        who.add_argument("user")
+        actions = {"user": [Action.ADD, Action.REMOVE, Action.CHECK], "portal-user": [Action.ADD, Action.REMOVE, Action.LIST]}
+        who.add_argument("action", type=Action, choices=actions.get(name, [Action.ADD, Action.REMOVE]))
+        who.add_argument("user", nargs="?" if name == "portal-user" else None)  # `portal-user list` takes none
         if name == "portal-user":
-            who.add_argument("--stdin", action="store_true", help="read the password from stdin instead of making one")
+            given = who.add_mutually_exclusive_group()
+            given.add_argument("--stdin", action="store_true", help="read the password from stdin instead of making one")
+            given.add_argument("--password-file", metavar="PATH",
+                               help="write the made password to PATH (0600, the sudo caller's) instead of printing it")
     sub.add_parser("migrate-state", parents=[shared]).add_argument("--from", type=Path, required=True, dest="source")
     return ap
 

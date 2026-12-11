@@ -262,10 +262,13 @@ def with_page_user(entries: list[dict[str, str]], user: str, domain: str, passwo
     keeps their userID (Dex's subject), so a new password is the same person. The email is `user@domain`: Dex's email
     claim maps to the Linux user by the part before `@` (see `_local_block`)."""
     email = f"{user}@{domain}"
-    kept = [e for e in entries if e.get("email", "").lower() != email.lower()]
+    def mine(entry: dict[str, str]) -> bool:  # by email or by name: one account per person, however it was written
+        return entry.get("email", "").lower() == email.lower() or entry.get("username") == user
+
+    kept = [e for e in entries if not mine(e)]
     if password_hash is None:
         return kept
-    old = next((e for e in entries if e.get("email", "").lower() == email.lower()), {})
+    old = next((e for e in entries if mine(e)), {})
     return [*kept, {"username": user, "email": email, "hash": password_hash, "userID": old.get("userID") or str(uuid.uuid4())}]
 
 
@@ -522,9 +525,9 @@ def _provider_reachable(site: Site, problems: list[str]) -> None:
         return  # it does not resolve here: nothing to judge (the sign-in itself reports a provider it cannot reach)
     networks = [ipaddress.ip_network(n, strict=False) for n in site.portal.allow_from]
     blocked = sorted(str(a) for a in addresses if not a.is_loopback and not any(a in n for n in networks))
-    if blocked and len(blocked) == len(addresses):
-        problems.append(f"Apache cannot reach its sign-in provider at {host} ({', '.join(blocked)}): portal.allow_from "
-                        "also limits where Apache connects to; add that address to allow_from")
+    if blocked:  # one blocked address is enough: the HTTP client may try it first and time out (error 500)
+        problems.append(f"Apache cannot reach its sign-in provider at {host} by {', '.join(blocked)}: portal.allow_from "
+                        "also limits where Apache connects to; add each such address to allow_from")
 
 
 def _build_portal_yml(site: Site) -> tuple[str, list[str]]:

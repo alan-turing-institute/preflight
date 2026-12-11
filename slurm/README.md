@@ -163,10 +163,12 @@ and pass `--site` each time.
        sudo python3 slurm/install/install.py --site site.toml portal-user add USER
 
    This makes a password, prints it once, and stores only its bcrypt hash in the `users_file`; `--stdin` takes a
-   password from standard input instead and never prints it. Running `add` again for a listed user sets a new
-   password and keeps the same identity; `portal-user remove USER` takes the account away (the last one is refused,
-   since Dex would fall back to its default account). The page reads the file at the next
-   `apply --component portal`. A Unix account must exist first: the page runs as it.
+   password from standard input instead and never prints it, and `--password-file PATH` writes the made password to
+   PATH (0600, owned by the user who ran sudo; its folder must exist) instead of printing it, for scripts. Running
+   `add` again for a listed user sets a new password and keeps the same identity. `portal-user remove USER` takes
+   the account away, also after the Unix account is gone (an unlisted name and the last account are refused: Dex
+   would fall back to its default account); `portal-user list` names who may sign in. The page reads the file at the
+   next `apply --component portal`. `add` needs the Unix account first: the page runs as it.
 
 8. **A machine that ran the earlier, per-user version** of these tools keeps its job records in an older state
    directory. Copy the job records, footprints and events into the new one (existing files are left alone):

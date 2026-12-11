@@ -868,6 +868,21 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
     assert run(dex, tmp, "portal-user", "add", "no-such-user-xyz") == 1  # the page runs as a Unix account
     assert run(dex, tmp, "portal-user", "remove", USER) == 1  # the last account: Dex would fall back to its default
     assert "non-empty" in capsys.readouterr().err and json.loads(users.read_text()) == again
-    assert run(dex, tmp, "portal-user", "add", "root") == 0
+    secret = tmp / "root.pw"
+    assert run(dex, tmp, "portal-user", "add", "root", "--password-file", str(secret)) == 0
+    shown = capsys.readouterr().out
+    made = secret.read_text().strip()
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600 and made not in shown and "it is not shown" in shown
+    assert bcrypt.checkpw(made.encode(), next(u for u in json.loads(users.read_text()) if u["username"] == "root")["hash"].encode())
+    assert run(dex, tmp, "portal-user", "list") == 0
+    assert capsys.readouterr().out.split() == [USER, f"{USER}@{name}.local", "root", f"root@{name}.local"]
+    assert run(dex, tmp, "portal-user", "remove", "no-such-user-xyz") == 1  # a typo is not a removal
+    assert "has no page sign-in" in capsys.readouterr().err
+    hand = json.loads(users.read_text()) + [{**again[0], "username": "gone-xyz", "email": "gone-xyz@elsewhere.org",
+                                            "userID": "6c1f3a44-0a52-4e8d-9d55-1f2b8c3d4e5f"}]
+    users.write_text(json.dumps(hand))  # an entry written by hand for an account since deleted
+    assert run(dex, tmp, "portal-user", "remove", "gone-xyz") == 0  # no Unix account needed to take a sign-in away
     assert run(dex, tmp, "portal-user", "remove", USER) == 0
     assert [u["username"] for u in json.loads(users.read_text())] == ["root"]
+    users.write_text("{broken")
+    assert run(dex, tmp, "portal-user", "list") == 1 and "not a JSON list" in capsys.readouterr().err
