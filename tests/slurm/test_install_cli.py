@@ -887,6 +887,8 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
     monkeypatch.setattr(cli.pwd, "getpwnam", lambda n: SimpleNamespace(pw_uid=1500) if n == "alice" else real(n))
     assert run(dex, tmp, "portal-user", "add", "root") == 1  # the page would run as root
     assert "system account (uid 0" in capsys.readouterr().err
+    assert run(dex, tmp, "portal-user", "add", "nobody") == 1  # a high system uid (65534) is no person either
+    assert "system account (uid 65534" in capsys.readouterr().err
     assert run(dex, tmp, "portal-user", "remove", USER, "--stdin") == 1  # add's options are not silently ignored
     capsys.readouterr()
     secret = tmp / "alice.pw"

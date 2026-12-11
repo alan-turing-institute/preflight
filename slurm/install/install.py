@@ -67,6 +67,7 @@ PASSWORD_BYTES = 18
 BCRYPT_MAX_BYTES = 72
 LOGIN_DEFS = Path("/etc/login.defs")  # where the system says which uids are people's (shadow-utils)
 DEFAULT_UID_MIN = 1000  # shadow-utils' UID_MIN when login.defs does not set it (a fact of the tool, not a choice)
+DEFAULT_UID_MAX = 60000  # shadow-utils' UID_MAX when login.defs does not set it (likewise)
 MIGRATED = ("jobs", "footprints", "events")
 OPERATOR = "Operator"
 #: slurmctld caches who is in a partition's AllowGroups for GroupUpdateTime (600 s by default); a reconfigure reloads it
@@ -609,16 +610,18 @@ def _write_secret_for_caller(path_text: str, text: str) -> None:
             os.fchown(out.fileno(), int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", "-1")))
 
 
-def first_person_uid(defs: Path | None = None) -> int:
-    """The lowest uid of a person's account: UID_MIN in login.defs (shadow-utils' default, 1000, when unset)."""
+def person_uids(defs: Path | None = None) -> range:
+    """The uids of people's accounts: UID_MIN to UID_MAX in login.defs (shadow-utils' 1000 and 60000 when unset), so
+    root and both low system accounts and high ones such as nobody (65534) are outside it."""
+    found = {"UID_MIN": DEFAULT_UID_MIN, "UID_MAX": DEFAULT_UID_MAX}
     try:
         for line in (defs or LOGIN_DEFS).read_text().splitlines():
             words = line.split()
-            if len(words) == 2 and words[0] == "UID_MIN" and words[1].isdigit():  # noqa: PLR2004 - key and value
-                return int(words[1])
+            if len(words) == 2 and words[0] in found and words[1].isdigit():  # noqa: PLR2004 - key and value
+                found[words[0]] = int(words[1])
     except OSError:
         pass
-    return DEFAULT_UID_MIN
+    return range(found["UID_MIN"], found["UID_MAX"] + 1)
 
 
 def cmd_portal_user(site, args, modules) -> int:
@@ -674,10 +677,11 @@ def _portal_user_locked(site, args, path: Path) -> int:
             print(f"REFUSED: {args.user} has no Unix account here; the page runs as that account (create it first)",
                   file=sys.stderr)
             return 1
-        if uid < first_person_uid():
-            print(f"REFUSED: {args.user} is a system account (uid {uid}, below UID_MIN {first_person_uid()} in "
-                  f"{LOGIN_DEFS}); the page runs as the account it signs in, so only people's accounts get one",
-                  file=sys.stderr)
+        people = person_uids()
+        if uid not in people:
+            print(f"REFUSED: {args.user} is a system account (uid {uid}, outside UID_MIN..UID_MAX {people.start}.."
+                  f"{people.stop - 1} in {LOGIN_DEFS}); the page runs as the account it signs in, so only people's "
+                  "accounts get one", file=sys.stderr)
             return 1
         password = sys.stdin.read().rstrip("\r\n") if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
         if not password or len(password.encode()) > BCRYPT_MAX_BYTES:
@@ -701,9 +705,9 @@ def _portal_user_locked(site, args, path: Path) -> int:
             print(f"REFUSED: cannot create {args.password_file} ({exc}; it must be a new file in an existing folder); "
                   "nothing was changed", file=sys.stderr)
             return 1
-    stored = False
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    stored, temp = False, ""
     try:
+        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
         with os.fdopen(fd, "w") as out:  # mkstemp makes it 0600, owned by the installer's user: root-only
             json.dump(updated, out, indent=1)
         problems = portal_component.page_users_problems(Path(temp))
@@ -713,7 +717,7 @@ def _portal_user_locked(site, args, path: Path) -> int:
         os.replace(temp, path)
         stored = True
     finally:
-        if os.path.exists(temp):
+        if temp and os.path.exists(temp):
             os.unlink(temp)
         if not stored and password is not None and args.password_file:
             os.unlink(args.password_file)  # created by this run (O_EXCL): a password that was never stored
