@@ -868,6 +868,15 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
     assert run(dex, tmp, "portal-user", "add", "no-such-user-xyz") == 1  # the page runs as a Unix account
     assert run(dex, tmp, "portal-user", "remove", USER) == 1  # the last account: Dex would fall back to its default
     assert "non-empty" in capsys.readouterr().err and json.loads(users.read_text()) == again
+    before = users.read_text()
+    assert run(dex, tmp, "portal-user", "add", USER, "--password-file", str(tmp / "no-such-dir" / "pw")) == 1
+    assert "nothing was changed" in capsys.readouterr().err and users.read_text() == before  # no lost password
+    monkeypatch.setattr(sys, "stdin", io.StringIO(" spaced pass \n"))
+    assert run(dex, tmp, "portal-user", "add", USER, "--stdin") == 0
+    assert bcrypt.checkpw(b" spaced pass ", json.loads(users.read_text())[0]["hash"].encode())  # only the newline goes
+    monkeypatch.setattr(sys, "stdin", io.StringIO("x" * 73))
+    assert run(dex, tmp, "portal-user", "add", USER, "--stdin") == 1  # bcrypt would read only 72 bytes of it
+    capsys.readouterr()
     secret = tmp / "root.pw"
     assert run(dex, tmp, "portal-user", "add", "root", "--password-file", str(secret)) == 0
     shown = capsys.readouterr().out
@@ -882,6 +891,7 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
                                             "userID": "6c1f3a44-0a52-4e8d-9d55-1f2b8c3d4e5f"}]
     users.write_text(json.dumps(hand))  # an entry written by hand for an account since deleted
     assert run(dex, tmp, "portal-user", "remove", "gone-xyz") == 0  # no Unix account needed to take a sign-in away
+    assert "stays signed in until it expires" in capsys.readouterr().out
     assert run(dex, tmp, "portal-user", "remove", USER) == 0
     assert [u["username"] for u in json.loads(users.read_text())] == ["root"]
     users.write_text("{broken")

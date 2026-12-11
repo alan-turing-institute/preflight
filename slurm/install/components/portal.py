@@ -263,7 +263,7 @@ def with_page_user(entries: list[dict[str, str]], user: str, domain: str, passwo
     claim maps to the Linux user by the part before `@` (see `_local_block`)."""
     email = f"{user}@{domain}"
     def mine(entry: dict[str, str]) -> bool:  # by email or by name: one account per person, however it was written
-        return entry.get("email", "").lower() == email.lower() or entry.get("username") == user
+        return str(entry.get("email") or "").lower() == email.lower() or entry.get("username") == user
 
     kept = [e for e in entries if not mine(e)]
     if password_hash is None:

@@ -21,6 +21,7 @@ root the files are written to (default /, for tests).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import grp
 import json
 import os
@@ -62,6 +63,8 @@ from install_earlyoom import differing, install  # noqa: E402
 CONVERSION_LOG = "slurmdbd-conversion.log"
 #: Random bytes in a generated page password (secrets.token_urlsafe: 18 bytes are 24 characters, 144 bits)
 PASSWORD_BYTES = 18
+#: bcrypt uses at most the first 72 bytes of a password (a fact of the algorithm; newer bcrypt refuses longer ones)
+BCRYPT_MAX_BYTES = 72
 MIGRATED = ("jobs", "footprints", "events")
 OPERATOR = "Operator"
 #: slurmctld caches who is in a partition's AllowGroups for GroupUpdateTime (600 s by default); a reconfigure reloads it
@@ -615,6 +618,13 @@ def cmd_portal_user(site, args, modules) -> int:
               "set portal.auth = \"dex-local\" and portal.auth_settings.users_file first", file=sys.stderr)
         return 1
     path = Path(site.portal.auth_settings["users_file"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.parent / f".{path.name}.lock", "a") as lock:  # one change at a time: each rewrites the whole file
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _portal_user_locked(site, args, path)
+
+
+def _portal_user_locked(site, args, path: Path) -> int:
     try:
         entries = json.loads(path.read_text()) if path.exists() else []
     except (OSError, ValueError) as exc:
@@ -631,7 +641,7 @@ def cmd_portal_user(site, args, modules) -> int:
         print(f"REFUSED: portal-user {args.action} needs the user's name", file=sys.stderr)
         return 1
     domain = f"{site.name}.local"
-    listed = any(e.get("username") == args.user or e.get("email", "").lower() == f"{args.user}@{domain}".lower()
+    listed = any(e.get("username") == args.user or str(e.get("email") or "").lower() == f"{args.user}@{domain}".lower()
                  for e in entries)
     password = None
     if args.action is Action.REMOVE:
@@ -646,9 +656,9 @@ def cmd_portal_user(site, args, modules) -> int:
             print(f"REFUSED: {args.user} has no Unix account here; the page runs as that account (create it first)",
                   file=sys.stderr)
             return 1
-        password = sys.stdin.read().strip() if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
-        if not password:
-            print("REFUSED: no password on stdin", file=sys.stderr)
+        password = sys.stdin.read().rstrip("\n") if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
+        if not password or len(password.encode()) > BCRYPT_MAX_BYTES:
+            print(f"REFUSED: the password on stdin must be 1 to {BCRYPT_MAX_BYTES} bytes (bcrypt reads no more)", file=sys.stderr)
             return 1
         try:
             import bcrypt  # noqa: PLC0415 - only this command needs it
@@ -659,12 +669,22 @@ def cmd_portal_user(site, args, modules) -> int:
         password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
     updated = portal_component.with_page_user(entries, args.user, domain, password_hash)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # the made password reaches its file before the account changes: a failed write must not leave a new password
+    # that nobody has; it is taken back if the account change is then refused
+    if password is not None and args.password_file:
+        try:
+            _write_secret_for_caller(args.password_file, password + "\n")
+        except OSError as exc:
+            print(f"REFUSED: cannot write {args.password_file} ({exc}); nothing was changed", file=sys.stderr)
+            return 1
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w") as out:  # mkstemp makes it 0600, owned by the installer's user: root-only
             json.dump(updated, out, indent=1)
         problems = portal_component.page_users_problems(Path(temp))
         if problems:
+            if password is not None and args.password_file:
+                os.unlink(args.password_file)
             print("REFUSED: " + "; ".join(problems), file=sys.stderr)
             return 1
         os.replace(temp, path)
@@ -672,10 +692,12 @@ def cmd_portal_user(site, args, modules) -> int:
         if os.path.exists(temp):
             os.unlink(temp)
     if password is not None and args.password_file:
-        _write_secret_for_caller(args.password_file, password + "\n")
         print(f"password for {args.user} written to {args.password_file} (0600, the sudo caller's); it is not shown")
     elif password is not None and not args.stdin:
         print(f"password for {args.user} (shown once; hand it over privately): {password}")
+    if args.action is Action.REMOVE:
+        print(f"{args.user}: a session already open stays signed in until it expires (portal session_days); remove "
+              "the Unix account, or change the cookie passphrase (signs everyone out), to end it now")
     print(f"{args.user}: {args.action} page user ({path}); the page takes it at: sudo install.py apply --component portal")
     return 0
 
