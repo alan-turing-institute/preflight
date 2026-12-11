@@ -18,9 +18,11 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import stat
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 from string import Template
 from typing import TYPE_CHECKING, Any
 
@@ -506,12 +508,32 @@ def _session_lines(site: Site) -> str:
             'oidc_settings:\n  OIDCSessionType: "client-cookie:persistent"\n')
 
 
+def _provider_reachable(site: Site, problems: list[str]) -> None:
+    """The sign-in provider must be reachable from Apache itself: mod_auth_openidc fetches its metadata and exchanges
+    codes from Apache's own process, which `allow_from` confines in both directions (render.ip_filter_lines). Dex is
+    reached at the portal's own server name, which can resolve to the proxy in front rather than to this host."""
+    if site.portal.auth in (AuthMode.PROXY, AuthMode.SSH) or not site.portal.allow_from:
+        return
+    host = (urlparse(site.portal.auth_settings.get("issuer", "")).hostname if site.portal.auth is AuthMode.OIDC
+            else site.portal.server_name)
+    try:
+        addresses = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)} if host else set()
+    except (OSError, ValueError):
+        return  # it does not resolve here: nothing to judge (the sign-in itself reports a provider it cannot reach)
+    networks = [ipaddress.ip_network(n, strict=False) for n in site.portal.allow_from]
+    blocked = sorted(str(a) for a in addresses if not a.is_loopback and not any(a in n for n in networks))
+    if blocked and len(blocked) == len(addresses):
+        problems.append(f"Apache cannot reach its sign-in provider at {host} ({', '.join(blocked)}): portal.allow_from "
+                        "also limits where Apache connects to; add that address to allow_from")
+
+
 def _build_portal_yml(site: Site) -> tuple[str, list[str]]:
     """The ood_portal.yml text and every reason it cannot be applied."""
     problems: list[str] = []
     servername = _server_name(site, problems)
     cert, key = _tls(site, problems)
     _check_keys(site, problems)
+    _provider_reachable(site, problems)
     login_lines = _login_lines(site, problems)
     builders = {AuthMode.OIDC: _oidc_block, AuthMode.DEX_LDAP: _ldap_block, AuthMode.DEX_LOCAL: _local_block}
     auth_lines = builders[site.portal.auth](site, problems) if site.portal.auth in builders else []

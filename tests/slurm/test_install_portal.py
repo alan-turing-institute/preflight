@@ -361,3 +361,17 @@ def test_install_links_our_app_after_the_restart_and_ships_the_repo_keys(tmp_pat
     (apt / "sources.list.d" / "gpujobs-ondemand-web.list").write_text("ours, from an earlier apply\n")
     monkeypatch.setattr(portal, "APT_DIR", apt)
     assert sorted(portal.apt_sources(site)) == sorted([portal.OOD_KEYRING, portal.OOD_LIST])
+
+
+def test_a_sign_in_whose_provider_allow_from_blocks_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """allow_from confines Apache's own connections too: Dex at a server name that resolves to the proxy in front
+    (not this host) left every sign-in at error 500 until that address was allowed."""
+    resolved = {"ood.example.org": "100.64.0.9"}
+    monkeypatch.setattr(portal.socket, "getaddrinfo", lambda host, _port: [(2, 1, 6, "", (resolved[host], 0))])
+    site = make_site(tmp_path, portal_extra={"allow_from": ["192.0.2.8/32"]})
+    assert any("cannot reach its sign-in provider at ood.example.org (100.64.0.9)" in p for p in portal.refusals(site))
+    site = make_site(tmp_path, portal_extra={"allow_from": ["192.0.2.8/32", "100.64.0.9/32"]})
+    assert not any("sign-in provider" in p for p in portal.refusals(site))
+    resolved["ood.example.org"] = "127.0.1.1"  # this host itself: always reachable
+    site = make_site(tmp_path, portal_extra={"allow_from": ["192.0.2.8/32"]})
+    assert not any("sign-in provider" in p for p in portal.refusals(site))
