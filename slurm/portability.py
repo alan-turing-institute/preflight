@@ -121,12 +121,15 @@ def tools_digest(folder: str) -> str:
 
 
 def probe(paths: Iterable[str], mountinfo: str | None = None) -> dict[str, object]:
-    """What this machine says about `paths`: {"machine": arch, "paths": {path: info}}. Each path is `os.stat`ed first,
-    because a mount that is not yet mounted (autofs) shows as `autofs` until something touches it."""
+    """What this machine says about `paths`: {"machine": arch, "paths": {path: info}}. Each path is touched first,
+    because a mount that is not yet mounted (autofs) shows as `autofs` until something touches it. `stat` of the mount
+    point itself does not mount it (Linux 4.11 on, stat(2): AT_NO_AUTOMOUNT is implied), so a folder is entered too
+    (`path/.`): a working folder that IS the mount point was otherwise judged not shared while its mount slept."""
     paths = list(paths)
     for path in paths:
-        with contextlib.suppress(OSError):
-            os.stat(path)
+        for wake in (path, os.path.join(path, ".")):  # a file's `/.` fails harmlessly: its parents were walked already
+            with contextlib.suppress(OSError):
+                os.stat(wake)
     if mountinfo is None:
         mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
     mounts = read_mounts(mountinfo)

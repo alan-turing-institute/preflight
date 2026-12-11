@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -98,7 +99,13 @@ def test_size_is_judged_first_without_asking_the_node_and_one_of_two_nodes_can_f
     assert vouched.included == ["fedora"] and vouched.requirements == ()  # nothing asked, nothing to re-check
 
 
-def test_the_probe_reads_elf_headers_shebangs_and_network_mounts(tmp_path: Path) -> None:
+def test_the_probe_reads_elf_headers_shebangs_and_network_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    touched: list[str] = []
+    real_stat = portability.os.stat
+    monkeypatch.setattr(portability.os, "stat", lambda p, *a, **k: touched.append(str(p)) or real_stat(p, *a, **k))
+    portability.probe([str(tmp_path)], mountinfo="")
+    assert os.path.join(tmp_path, ".") in touched  # stat of a mount point does not mount it (Linux 4.11+): the folder is entered
+    monkeypatch.undo()
     (tmp_path / "x86").write_bytes(ELF_X86)
     (tmp_path / "arm").write_bytes(ELF_ARM)
     (tmp_path / "script").write_bytes(f"#!{tmp_path}/arm\nprint(1)\n".encode())
