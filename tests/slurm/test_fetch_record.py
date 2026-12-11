@@ -91,7 +91,7 @@ def test_records_are_saved_privately_and_atomically_and_an_unreadable_one_is_ski
     moved = fr.advance(record(then="python3 score.py"), answer("COMPLETED", "COMPLETED"), NOW, POLICY)
     path = fr.save(moved, folder)
     assert stat.S_IMODE(path.stat().st_mode) == fr.PRIVATE_FILE
-    assert stat.S_IMODE(folder.stat().st_mode) == fr.PRIVATE_DIR
+    assert folder.stat().st_mode & 0o777 == fr.PRIVATE_DIR  # permission bits only: a set-group-id parent passes its bit down
     (folder / "7.json").write_text('{"schema": 99}')
     (folder / "8.json").write_text("not json")
     assert fr.load_all(folder) == [moved]
