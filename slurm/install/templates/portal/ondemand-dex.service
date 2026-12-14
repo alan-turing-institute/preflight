@@ -1,0 +1,19 @@
+# Rendered from the site file by slurm/install/components/portal.py; do not edit by hand.
+# Overrides /usr/lib/systemd/system/ondemand-dex.service (systemd.unit(5): After= cannot be cleared in a drop-in):
+# upstream orders Dex behind late-boot targets while Apache already serves HTTP 500, and sets no Restart= policy.
+[Unit]
+Description=OnDemand Dex - A federated OpenID Connect provider packaged for OnDemand
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+SyslogIdentifier=ondemand-dex
+WorkingDirectory=/usr/share/ondemand-dex
+${pre_start}ExecStart=/usr/sbin/ondemand-dex serve /etc/ood/dex/config.yaml
+User=ondemand-dex
+Group=ondemand-dex
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

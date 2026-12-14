@@ -113,7 +113,17 @@ def test_dex_local_renders_users_and_runs_update_with_insecure(tmp_path):
     update = next(c for c in portal.post_install(site) if c[0] == portal.UPDATE_OOD_PORTAL)
     assert update == [portal.UPDATE_OOD_PORTAL, "--force", "--insecure"]
     assert ["systemctl", "restart", "ondemand-dex"] in portal.post_install(site)
-    assert "oidc_session" not in spec_.content and not any(".service.d/" in f for f in portal.files(site))  # defaults
+    assert "oidc_session" not in spec_.content
+    assert not any(f.endswith("10-gpujobs.conf") for f in portal.files(site))  # no allow_from by default
+    dex_unit = portal.files(site)[portal.DEX_SERVICE_FILE].content
+    assert "After=network-online.target\n" in dex_unit and "multi-user.target" not in dex_unit.split("[Service]")[0]
+    assert "Restart=on-failure\n" in dex_unit
+    assert f"ExecStartPre=+{portal.UPDATE_OOD_PORTAL} --rpm --insecure\n" in dex_unit
+    apache_dex = portal.files(site)[portal.APACHE_DEX_DROPIN].content
+    assert Path(portal.APACHE_DEX_DROPIN).name > "ood-portal.conf"  # must override ondemand's drop-in
+    assert "Wants=ondemand-dex.service\nAfter=ondemand-dex.service\n" in apache_dex
+    assert "ExecStartPre=-\n" not in apache_dex and f"ExecStartPre=-{portal.UPDATE_OOD_PORTAL} --rpm --insecure\n" in apache_dex
+    assert f"ExecReload=-{portal.UPDATE_OOD_PORTAL} --rpm --insecure\n" in apache_dex
     # one sign-in for a year, in an encrypted cookie that outlives Apache restarts; only the listed networks get in
     long = make_site(tmp_path, portal_extra={"session_days": 365, "allow_from": ["100.64.0.0/10"]})
     text = portal.files(long)[portal.PORTAL_YML].content
@@ -138,6 +148,10 @@ def test_dex_ldap_renders_connector_and_never_uses_insecure(tmp_path):
     assert "static_passwords" not in text
     update = next(c for c in portal.post_install(site) if c[0] == portal.UPDATE_OOD_PORTAL)
     assert "--insecure" not in update
+    dex_unit = portal.files(site)[portal.DEX_SERVICE_FILE].content
+    apache_dex = portal.files(site)[portal.APACHE_DEX_DROPIN].content
+    assert "Restart=on-failure\n" in dex_unit and "--insecure" not in dex_unit
+    assert "Wants=ondemand-dex.service\n" in apache_dex and "--insecure" not in apache_dex and "[Service]" not in apache_dex
 
 
 def test_oidc_renders_with_secret_only_in_the_root_only_file(tmp_path):
@@ -153,7 +167,12 @@ def test_oidc_renders_with_secret_only_in_the_root_only_file(tmp_path):
     others += [s.content for s in portal.apt_sources(site).values()]
     assert not any(SECRET in c for c in others)
     assert "libapache2-mod-auth-openidc" in portal.packages(site) and "ondemand-dex" not in portal.packages(site)
-    assert ["a2enmod", "auth_openidc"] in portal.post_install(site)
+    assert portal.DEX_SERVICE_FILE not in out and portal.APACHE_DEX_DROPIN not in out
+    steps = portal.post_install(site)
+    assert ["a2enmod", "auth_openidc"] in steps
+    assert steps.index(["rm", "-f", portal.DEX_SERVICE_FILE, portal.APACHE_DEX_DROPIN]) < steps.index(
+        ["systemctl", "daemon-reload"]
+    )
     # a secret written straight into the site file is not an accepted setting
     inline = make_site(tmp_path, auth="oidc", client_secret=SECRET)
     assert any("unknown key" in r and "client_secret" in r for r in portal.refusals(inline))

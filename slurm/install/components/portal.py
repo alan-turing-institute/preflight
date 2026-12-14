@@ -22,9 +22,9 @@ import socket
 import stat
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
 from string import Template
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import render
 from render import FILE_MODE, SECRET_MODE, TEMPLATES, FileSpec
@@ -49,6 +49,9 @@ APP_SOURCE = Path("slurm") / "ood_app"  # under site.install_dir; the tools comp
 UPDATE_OOD_PORTAL = "/opt/ood/ood-portal-generator/sbin/update_ood_portal"  # ondemand-dex postinst, line 3
 NGINX_STAGE = "/opt/ood/nginx_stage/sbin/nginx_stage"
 DEX_UNIT = "ondemand-dex"
+DEX_SERVICE_FILE = f"/etc/systemd/system/{DEX_UNIT}.service"
+# Sorted after ondemand's /etc/systemd/system/apache2.service.d/ood-portal.conf ('z' > 'o' in systemd.unit(5) order).
+APACHE_DEX_DROPIN = "/etc/systemd/system/apache2.service.d/zz-gpujobs-dex.conf"
 SECRET_FILE_MODE_MASK = stat.S_IRWXG | stat.S_IRWXO
 
 # Sign-in mode `proxy`: the shared key the trusted reverse proxy adds to every request, and the Apache variable that
@@ -601,6 +604,48 @@ def refusals(site: Site) -> list[str]:
     return problems
 
 
+def _dex_systemd_files(site: Site) -> dict[str, FileSpec]:
+    """The Dex unit override and Apache drop-in that keep Dex up across reboots, reloads and apt upgrades.
+
+    Two upstream packaging defects in OOD 4.2 otherwise break multi-user Dex sign-in after a reboot or reload:
+    1. `/usr/lib/systemd/system/ondemand-dex.service` orders Dex `After=multi-user.target` (which drop-ins cannot
+       clear, `man systemd.unit`) with no `Restart=`: any hung late-boot job (e.g. `plymouth-quit-wait.service`) holds
+       Dex in `start waiting` while Apache already serves HTTP 500.
+    2. `ondemand` ships `/etc/systemd/system/apache2.service.d/ood-portal.conf`, which runs `update_ood_portal --rpm`
+       (without `--insecure`) on every Apache start and reload (`ondemand-dex.postinst` runs the same on apt upgrade);
+       `application.rb:246-260` has no checksum guard on `/etc/ood/dex/config.yaml`, so for `dex-local` it wipes
+       `enablePasswordDB: true` and `staticPasswords` from disk, leaving Dex unable to start (`no connectors specified`).
+    """
+    local = site.portal.auth is AuthMode.DEX_LOCAL
+    # `+` runs ExecStartPre as root (systemd.service(5)) so update_ood_portal can read 0600 ood_portal.yml and repair
+    # /etc/ood/dex/config.yaml even if ondemand-dex.postinst clobbered it during an apt upgrade.
+    pre_start = (
+        f"# Repair /etc/ood/dex/config.yaml if ondemand-dex.postinst ran without --insecure.\n"
+        f"ExecStartPre=+{UPDATE_OOD_PORTAL} --rpm --insecure\n"
+        if local
+        else ""
+    )
+    dex_unit = Template((TEMPLATE_DIR / f"{DEX_UNIT}.service").read_text()).substitute(pre_start=pre_start)
+    apache_lines = [
+        "# Rendered from the site file by slurm/install/components/portal.py; do not edit by hand.",
+        f"[Unit]\nWants={DEX_UNIT}.service\nAfter={DEX_UNIT}.service",
+    ]
+    if local:
+        apache_lines.append(
+            "[Service]\n"
+            "# Override ood-portal.conf so Apache start/reload keeps staticPasswords enabled for dex-local.\n"
+            "ExecStartPre=\n"
+            f"ExecStartPre=-{UPDATE_OOD_PORTAL} --rpm --insecure\n"
+            "ExecReload=\n"
+            f"ExecReload=-{UPDATE_OOD_PORTAL} --rpm --insecure\n"
+            "ExecReload=/usr/sbin/apachectl graceful"
+        )
+    return {
+        DEX_SERVICE_FILE: FileSpec(dex_unit, FILE_MODE, "root"),
+        APACHE_DEX_DROPIN: FileSpec("\n".join(apache_lines) + "\n", FILE_MODE, "root"),
+    }
+
+
 def files(site: Site) -> dict[str, FileSpec]:
     if not enabled(site):
         return {}
@@ -611,6 +656,8 @@ def files(site: Site) -> dict[str, FileSpec]:
         text, problems = _build_portal_yml(site)
         if not problems:  # never write a config that is missing a secret, whatever the caller checked
             out[PORTAL_YML] = FileSpec(text, SECRET_MODE, "root")
+        if _dex(site):
+            out.update(_dex_systemd_files(site))
         if filtered := render.ip_filter_lines(site.portal.allow_from):
             # Apache serves the portal; Dex (behind it) also has a metrics port on every address.
             dropin = f"# Rendered from the site file by slurm/install/components/portal.py: [portal] allow_from.\n[Service]\n{filtered}"
@@ -705,7 +752,10 @@ def post_install(site: Site) -> list[list[str]]:
     # local-users mode, and `files`/`refusals` have already guaranteed the default account is not in the list.
     update = [UPDATE_OOD_PORTAL, "--force"]
     steps.append([*update, "--insecure"] if site.portal.auth is AuthMode.DEX_LOCAL else update)
-    steps.append(["systemctl", "daemon-reload"])  # the allow_from drop-ins
+    if not _dex(site):
+        # Clean up our Dex unit override and Apache drop-in if the machine was previously configured for Dex.
+        steps.append(["rm", "-f", DEX_SERVICE_FILE, APACHE_DEX_DROPIN])
+    steps.append(["systemctl", "daemon-reload"])  # unit overrides and drop-ins
     if _dex(site):
         steps += [["systemctl", "enable", DEX_UNIT], ["systemctl", "restart", DEX_UNIT]]
     elif site.portal.auth in (AuthMode.PROXY, AuthMode.SSH):

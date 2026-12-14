@@ -519,7 +519,9 @@ The three exporters listen on all interfaces without authentication, because Pro
 **`portal`** (when `portal.mode` is `install` or `existing`). With `install`: Open OnDemand 4.2 and its NodeSource
 and OnDemand apt repositories, `python-is-python3`, plus `ondemand-dex` (Dex modes), `libapache2-mod-auth-openidc`
 (`oidc`) and `openssl` (self-signed certificate); the Apache modules `ssl` and `auth_openidc`; `/etc/ood/config/ood_portal.yml`
-(0600, holds secrets); the cluster file `/etc/ood/config/clusters.d/CLUSTER_NAME.yml`; services `ondemand-dex`
+(0600, holds secrets); the cluster file `/etc/ood/config/clusters.d/CLUSTER_NAME.yml`; in Dex modes, the unit override
+`/etc/systemd/system/ondemand-dex.service` and Apache drop-in `/etc/systemd/system/apache2.service.d/zz-gpujobs-dex.conf`;
+when `portal.allow_from` is set, `/etc/systemd/system/{apache2,ondemand-dex}.service.d/10-gpujobs.conf`; services `ondemand-dex`
 (Dex modes) and `apache2`. The portal's web ports are Open OnDemand's own; this
 installer does not set them. A self-signed pair is created at `/etc/ood/ssl/portal.{crt,key}`
 (valid 365 days; an existing pair is kept) and trusted by the host. With `existing`, only the cluster file is
@@ -846,9 +848,13 @@ A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetc
   With the portal in `install` mode, both commands also print one warning that the files needing the portal's
   secrets (`/etc/ood/config/ood_portal.yml`) are left out, so the output is incomplete. Run both with `sudo` for a
   site with the portal on.
-- **An `ondemand-dex` package upgrade turns logins off.** The package regenerates the login configuration
-  without our users, so nobody can sign in until you run
-  `sudo python3 slurm/install/install.py --site site.toml apply --component portal`.
+- **`ondemand-dex` package upgrades and Apache reloads keep `dex-local` sign-in working.** Open OnDemand's
+  `ondemand` package runs `update_ood_portal --rpm` (without `--insecure`) on every Apache start and reload, and
+  `ondemand-dex.postinst` runs the same on package upgrade, which would otherwise turn off Dex's local password
+  database; upstream `ondemand-dex.service` also orders itself `After=multi-user.target` with no `Restart=` policy.
+  Our `/etc/systemd/system/ondemand-dex.service` override and `/etc/systemd/system/apache2.service.d/zz-gpujobs-dex.conf`
+  drop-in remove the late-boot wait, add `Restart=on-failure`, couple Apache to Dex, and pass `--insecure` for
+  `dex-local` so `/etc/ood/dex/config.yaml` is preserved and self-repaired before Dex starts.
 - **A self-signed certificate turns off strict transport security.** With `tls_cert` and `tls_key` empty the
   rendered `ood_portal.yml` sets `security_strict_transport: false`; with your own certificate it is `true`.
   Browsers warn about a self-signed certificate; give the portal a real one for regular use.
