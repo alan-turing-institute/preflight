@@ -39,7 +39,7 @@ BASE_SITE = "/src/tests/integration/harness.site.toml"
 SLURM_PIN = (os.environ.get("SLURM_VERSION", ""), os.environ.get("SLURM_SHA256", ""))
 #: What a run records for later use, on the host running e2e.py; never the repository, whose checkout a run may be testing
 #: (the nightly release test runs from the live one).
-RESULTS = Path.home() / "cache" / "preflight" / "e2e"
+RESULT_DIR = Path.home() / "cache" / "preflight" / "e2e"
 SITE = os.environ.get("E2E_SITE") or ("/tmp/harness.site.slurm.toml" if all(SLURM_PIN) else BASE_SITE)
 INSTALL = "python3 /src/slurm/install/install.py"
 #: The proxy key is checked twice in the portal's Apache config: Open OnDemand's `auth` and a `<Location "/">` (portal.py).
@@ -1516,7 +1516,7 @@ def stage_sharing() -> None:
           f"{jobinfo(fourth).get('Reason') if fourth else ''}; TresPerNode={held}; node: {nodes_alloc()[-300:]}")
     shown = sh(f"squeue --json -j {','.join(j for j in jobs if j)}")
     # the unit tests' copy, tests/slurm/fixtures/squeue_shard.json, is replaced from this by hand when the site's slurm changes
-    recorded = RESULTS / f"squeue_shard.{SLURM_PIN[0] or 'distro'}.json"
+    recorded = RESULT_DIR / f"squeue_shard.{SLURM_PIN[0] or 'distro'}.json"
     recorded.parent.mkdir(parents=True, exist_ok=True)
     recorded.write_text(shown.out)
     try:  # slurm's JSON escapes the slash (`gres\/shard:2`), so compare the parsed value, not the text
@@ -1761,7 +1761,7 @@ def stage_fast_cores() -> None:
 # -- stage: memory_guard ---------------------------------------------------------------------------------------
 
 GUARD_SITE = "/tmp/memory_guard.site.toml"
-GUARD_RESULT = RESULTS / "memory_guard.last"
+GUARD_RESULT = RESULT_DIR / "memory_guard.last"
 GUARD_LEVEL_GB = 99_999  # above any free memory: the one-shot pass acts as if the node were short
 CARD_MIB = 1500  # fake card memory per process of a job made to be over its 200M ask
 STOP_S = 2  # memory_guard.ACK_S: a wrapper acts within it
