@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import itertools
 import json
 import math
 import os
@@ -666,6 +667,11 @@ class Room:
 PAUSABLE_PARTITIONS = frozenset({Partition.CPU, Partition.CPU_FILL})
 
 
+#: The pause rule tries at most this many sets of jobs of one size (site file `[tuning]`): every set is tried below it,
+#: the largest first above it, as slurm bounds its own victim search (`PreemptParameters=reorder_count`).
+ROOM_SEARCH_SETS = TUNING.room_search_sets
+
+
 def _fewest_jobs(
     pool: list[QueuedJob], amount: Callable[[QueuedJob], int], need: int, covers: Callable[[tuple[QueuedJob, ...]], bool],
     shape: Callable[[QueuedJob], Hashable], fast: Callable[[tuple[QueuedJob, ...]], int],
@@ -677,32 +683,37 @@ def _fewest_jobs(
     Jobs of one `shape` are alike to `covers`, `fast` and `amount`, so of each shape only its newest n are tried: they win
     the last tie-break against any other n of that shape. The search then grows with the ways to split a count over the
     shapes, not with the sets of jobs (20 one-core jobs of which 10 are needed: 184,756 sets, measured 26 s, where an
-    agent step is 5 s)."""
+    agent step is 5 s). Jobs whose shapes all differ (each asked its own memory) still give that many, so at most
+    `ROOM_SEARCH_SETS` sets of one size are tried, those holding the most `amount` first: the first is then the biggest
+    jobs, which cover a need of `amount` alone whenever any set of that size does."""
     if not covers(tuple(pool)):
         return None
     kinds: dict[Hashable, list[QueuedJob]] = {}
-    for job in sorted(pool, key=lambda j: int(j.job_id), reverse=True):
+    for job in sorted(pool, key=lambda j: (-amount(j), -int(j.job_id))):
         kinds.setdefault(shape(job), []).append(job)
     total, fewest = 0, 0
     for size in sorted((amount(j) for j in pool), reverse=True):
         if total >= need:
             break
         total, fewest = total + size, fewest + 1
+    groups = list(kinds.values())
     for count in range(max(fewest, 1), len(pool) + 1):
-        found = [c for c in _picks(list(kinds.values()), count) if covers(c)]
+        found = [c for c in itertools.islice(_picks(groups, count), ROOM_SEARCH_SETS) if covers(c)]
         if found:
             return min(found, key=lambda c: (-fast(c), sum(amount(j) for j in c), _newest(c)))
     return None
 
 
 def _picks(kinds: list[list[QueuedJob]], count: int) -> Iterator[tuple[QueuedJob, ...]]:
-    """Every way to take `count` jobs from `kinds`, the first n of each."""
+    """Every way to take `count` jobs from `kinds`, the first n of each, taking the most of the earlier kinds first."""
+    left = sum(len(kind) for kind in kinds)
+    if count > left:
+        return
     if not kinds:
-        if count == 0:
-            yield ()
+        yield ()
         return
     first, rest = kinds[0], kinds[1:]
-    for taken in range(min(count, len(first)) + 1):
+    for taken in range(min(count, len(first)), max(0, count - (left - len(first))) - 1, -1):
         for tail in _picks(rest, count - taken):
             yield (*first[:taken], *tail)
 

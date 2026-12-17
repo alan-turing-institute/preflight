@@ -991,11 +991,15 @@ def test_priority_users_lifts_a_low_job_to_a_beneficiary_and_out_of_the_way() ->
     assert room_for([*full, normal], floors={"alice": NORMAL}).suspend == ("2",)  # not a victim of an equal level
 
 
-def test_memory_short_requeues_a_resume_class_cpu_fill_job_and_never_a_restart_one() -> None:
+def test_memory_short_requeues_a_resume_class_cpu_fill_job_and_never_a_restart_one(monkeypatch: pytest.MonkeyPatch) -> None:
     wait = lq("9", NORMAL, "", "PENDING", cpus=1, mem=500, reason="Resources")
     jobs = [lq("1", LOW, "0,1", mem=450), lq("2", LOW, "2,3", mem=450)]  # 100 MB free, 4 cores free
     room = room_for([*jobs, wait])
     assert (room.requeue, room.suspend, room.memory_short) == (("2",), (), 400)
+    # a bounded search tries the biggest jobs first, so even one set tried still finds the fewest that cover
+    monkeypatch.setattr(gpu_jobs, "ROOM_SEARCH_SETS", 1)
+    odd = [lq(str(n), LOW, str(n), cpus=1, mem=100 + n) for n in range(8)]  # every job a shape of its own
+    assert set(room_for([*odd, lq("9", NORMAL, "", "PENDING", cpus=1, mem=330, reason="Resources")]).requeue) == {"6", "7"}
     restart = [lq("1", LOW, "0,1", mem=450, partition="cpu", kind="restart"), lq("2", LOW, "2,3", mem=450, partition="cpu", kind="restart")]
     assert room_for([*restart, wait]).unhelped == (("9", "no resume-class lower-level job frees 400 MB"),)
     assert room_for([*restart, wait]).requeue == ()
