@@ -966,8 +966,8 @@ def test_a_higher_level_pauses_the_fewest_lower_jobs_fast_cores_first_and_never_
     big = [lq("1", LOW, "0,1,2,3", cpus=4), lq("2", LOW, "4,5"), lq("3", LOW, "6,7")]
     assert room_for([*big, lq("9", NORMAL, state="PENDING", cpus=4, reason="Resources")]).suspend == ("1",)
     # smallest enough among the fast: a 1-core job wants 1 fast core, so the 1-core fast job, not the 3-core one
-    tight = [lq("1", LOW, "0,1,2,3", cpus=4), lq("2", LOW, "4,5,6", cpus=3), lq("3", LOW, "7", cpus=1)]
-    assert room_for([*tight, lq("9", NORMAL, state="PENDING", cpus=1, reason="Resources")]).suspend == ("3",)
+    tight = [lq("1", LOW, "0,1,2,3", cpus=4), lq("3", LOW, "4,5,6", cpus=3), lq("2", LOW, "7", cpus=1)]  # not the newest
+    assert room_for([*tight, lq("9", NORMAL, state="PENDING", cpus=1, reason="Resources")]).suspend == ("2",)
     # the `cpu` partition's cap counts only `cpu` jobs: a cpu_fill job paused would not make room under it
     capped = [lq("1", LOW, "0,1,2,3", partition="cpu", cpus=4), lq("2", LOW, "4,5", partition="cpu_fill")]
     assert room_for([*capped, lq("9", NORMAL, state="PENDING", partition="cpu", reason="Resources")], cap=4).suspend == ("1",)
@@ -991,6 +991,9 @@ def test_memory_short_requeues_a_resume_class_cpu_fill_job_and_never_a_restart_o
     restart = [lq("1", LOW, "0,1", mem=450, partition="cpu", kind="restart"), lq("2", LOW, "2,3", mem=450, partition="cpu", kind="restart")]
     assert room_for([*restart, wait]).unhelped == (("9", "no resume-class lower-level job frees 400 MB"),)
     assert room_for([*restart, wait]).requeue == ()
+    for part, kind in (("cpu_fill", "restart"), ("cpu", "resume")):  # a restart-class job, or a job in `cpu`: never requeued
+        odd = [lq("1", LOW, "0,1", mem=450, partition=part, kind=kind), lq("2", LOW, "2,3", mem=450, partition=part, kind=kind)]
+        assert room_for([*odd, wait]).requeue == ()
     hog = [lq("1", NORMAL, "0,1", mem=800), lq("2", LOW, "2,3", mem=100)]  # the memory is held at the same level
     assert room_for([*hog, wait]).unhelped == (("9", "no resume-class lower-level job frees 400 MB"),)
     # the cores still short after a requeue are paused for
