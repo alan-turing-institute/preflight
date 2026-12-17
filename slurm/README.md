@@ -10,7 +10,9 @@ adds:
   queue held, and resumed by releasing it. A job that cannot continue (a "steady" job) says so before it is paused.
 - **Levels for waiting jobs.** Each job waits at a level, `low`, `normal` (the default) or `high`, open to everyone;
   within a level, the earlier job goes first, and keeps its place after a pause, a pre-emption or a slurm restart.
-  A level orders the waiting line only: it never stops a running job (section 7).
+  A level orders the waiting line, and on a site with `pause_lower_levels` (section 4) a waiting CPU job also gets room
+  from running CPU jobs of a lower level, which are paused (section 4, "The pause rule"). Otherwise it never stops a
+  running job (section 7).
 - **Urgent work.** An administrator can run an urgent job now. Jobs in its way are paused, and background services
   that share the GPU through the lease (see section 5) step aside.
 - **A web page** (Open OnDemand, our own page inside it) listing every GPU job with its waiting reason, log,
@@ -205,10 +207,40 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
 | `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) and the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`. Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
+| `pause_lower_levels` | `false` | The pause rule (below): a waiting CPU job of a higher level gets room from running CPU jobs of a lower level, which the agent pauses (or, for memory, requeues). Must be `true` or `false`; `true` only with one full (not `part_time`) node. |
+| `priority_users` | `{}` | Table `[priority_users]`, `unix_user = "level"`: the lowest level (`low`, `normal` or `high`) that user's jobs count at for placing, for the pause rule and for resuming. A job counts at the higher of its own level and its user's. Delete the line to remove the exception. The key is a Unix login name (lower case letters, digits, `_` and `-`, at most 32 characters; the account is not checked), the value one of the three levels. |
 | `nodes` | required | One `[[nodes]]` table per compute node; at least one. |
 | `lease` | absent | Optional table; leave it out when no other service shares the GPU through the lease. Without it the `lease` component is not installed. |
 | `metrics` | all defaults below | Table. |
 | `portal` | all defaults below | Table. |
+
+### The pause rule (`pause_lower_levels`)
+
+Off by default. With it on, the agent (step 3b) helps a waiting CPU job (`cpu` or `cpu_fill`, no GPU or shards, waiting
+for `Resources`, its memory known and within the node's) of a level above some running CPU job: highest level first,
+then the older job, one job per agent step. A job counts at its effective level: its own, or its user's `priority_users`
+floor if higher. Nothing is done for a job of the lowest level, nor for an equal level.
+
+- **Pause.** It pauses (`scontrol suspend`: the cores go back to slurm, the memory stays held, nothing is lost) running
+  `cpu` and `cpu_fill` jobs of a strictly lower level: the fewest jobs whose cores cover the shortfall (and, for a job
+  that may run in `cpu`, the `cpu` partition's cap), among them the most fast cores (D46, counted up to the helped job's
+  cores), then the fewest cores freed, then the newest. GPU, urgent, service, steady and part-time jobs are never paused.
+- **Requeue for memory.** Pausing frees no memory. When memory is short it requeues the fewest running `cpu_fill` jobs of
+  the `resume` class and a lower level that cover it (they continue from their checkpoint); a `restart` job (`cpu`) is
+  never requeued, and nothing is done when no set covers the shortfall. The job says so in the agent's log: `not helped:`
+  with the cause.
+- **Holds.** Before anything changes, every waiting CPU-only job of a level below the helped one (every one, for a
+  service job) is held, one at a time, so none takes the freed cores. Holds are worked out afresh every step and
+  released once nothing waits above those jobs.
+- **Resume.** A paused job resumes when its own cores are free, highest level first, then the oldest; not while a
+  helped job that fits the free room waits for slurm to start it (it is given back after 60 s, as for a service job).
+- **Seen.** Each pause, requeue, hold, release and resume is an `[agent]` line, and the job paused, requeued or resumed
+  gets a `gave_way` event (the job's timeline, `gpujobs-wait`).
+
+Accepted costs: (a) cores freed beyond the helped job's need stay idle while it runs, since the paused job needs its
+own cores back, and fast-first can leave more idle than smallest-first; (b) a waiting GPU job is never held, so it can
+take a paused job's fast cores and the paused job then waits for it; (c) a helped job in `cpu_fill` on fast cores can
+still be requeued by a GPU job of any level (partition tiers ignore levels).
 
 ### `[[nodes]]`
 

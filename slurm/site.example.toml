@@ -30,6 +30,10 @@ state_dir = "/var/lib/gpujobs"
 # run there instead; `--local-reason 'why'` keeps a job here. A site that does not answer lets the job through.
 # Default: "" (no alternative; every GPU job queues here as before)
 # idle_alternative = "turing"
+# The pause rule (README, 'The pause rule'): a waiting CPU job of a higher level gets room from running CPU jobs of a
+# lower level, which the agent pauses (fast cores first; memory short: it requeues resume-class jobs). Only on a site of
+# one full node. Default: false
+# pause_lower_levels = false
 # Where the code is installed. Default: /opt/gpujobs
 install_dir = "/opt/gpujobs"
 # Unix group of admins: they may act on anyone's jobs and submit urgent work. Default: gpujobs-admin
@@ -137,6 +141,11 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # auth_expired_text = ""              # text in ssh's error when the login there has expired; "" = never checked
 # renew_hint = ""                     # what to tell the user to run when it has
 # A remote this site only fetches from (its jobs are queued another way): submit_command = ""
+
+# Optional. Users whose jobs count at least at a level, for placing and the pause rule: `unix_user = "level"` (low, normal
+# or high). A job counts at the higher of its own level and its user's. Delete the line to remove the exception.
+# [priority_users]
+# someuser = "normal"
 
 # Optional. A `service` partition for background services' CPU stand-ins (submit.py --service): started at once by
 # suspending CPU-only jobs, never touching GPU jobs. Leave the table out when no service has one.

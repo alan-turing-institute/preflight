@@ -975,7 +975,7 @@ def service_room(site: site_config.Site, cpus: int, memory_mb: int, consent: fro
     node, service = site.nodes[0], site.service
     asking = gpu_jobs.QueuedJob(_ASKING, gpu_jobs.Partition.SERVICE, gpu_jobs.State.PENDING, gpu_jobs.Reason.RESOURCES,
                                 "asking", priority=2**32, cpus=cpus, mem_mb=memory_mb)
-    room = gpu_jobs.plan_room([*queue, asking], set(), node.cpus, node.jobs_mb, service.cores, {_ASKING: consent})
+    room = gpu_jobs.plan_room([*queue, asking], set(), gpu_jobs.RoomRules(node, service.cores), {_ASKING: consent})
     by_id = {job.job_id: job for job in queue}
     if room.helping == _ASKING:
         return {"starts": "after_suspending", "why": "cores are short; these cpu jobs are suspended until it has gone",

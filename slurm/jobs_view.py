@@ -23,7 +23,7 @@ from enum import StrEnum
 
 import gpu_jobs
 import site_config
-from gpu_jobs import Event, EventAction, QueuedJob, Reason, State
+from gpu_jobs import Event, EventAction, QueuedJob, Reason, State, fast_cores_held
 
 #: Runs a command line and returns what it printed; "" when slurm does not answer.
 Runner = Callable[[list[str]], str]
@@ -91,12 +91,6 @@ def holder(job: QueuedJob, amount: str, now: float = 0.0, tiers: Mapping[str, gp
         own = tiers.get(job.partition)
         moves = bool(own and own.requeues and any(p in tiers and tiers[p].tier > own.tier for p in for_partitions.split(",")))
     return Holder(job.job_id, project_of(job.name), amount, cls.value if cls else "unknown class", movable, running, moves)
-
-
-def fast_cores_held(job: QueuedJob, node: site_config.Node) -> int:
-    """How many of `node`'s fast cores (D46) `job` holds."""
-    fast = f"{node.name}:{node.fast_socket}:"
-    return sum(1 for core in job.cores if core.startswith(fast))
 
 
 def free_fast_cores(queue: Iterable[QueuedJob], node: site_config.Node) -> int:

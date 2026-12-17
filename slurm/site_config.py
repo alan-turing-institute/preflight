@@ -20,6 +20,8 @@ from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any
 
+import levels
+
 SITE_FILE = Path(os.environ.get("GPUJOBS_SITE", "/etc/gpujobs/site.toml"))
 MB_PER_GB = 1000  # site-file sizes are decimal gigabytes
 SLURM_MB_PER_GB = 1e9 / 2**20  # slurm's "MB" (`real_memory_mb`, MemSpecLimit) is 2^20 bytes: a decimal GB is 953.67 of them
@@ -347,6 +349,8 @@ class Site:
     idle_alternative: str = ""  # a `[remote.NAME]` a local GPU job that cannot start now is refused for while it is idle; "" = none
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
     part_time_group: str = ""  # Unix group (and admins) allowed on the part_time partition (AllowGroups); "" = every user
+    pause_lower_levels: bool = False  # the agent pauses lower-level CPU jobs for a waiting higher-level one (one full node)
+    priority_users: dict[str, levels.Level] = field(default_factory=dict)  # Unix user -> the lowest level their jobs count at
 
     @property
     def cpu_job_cap(self) -> int | None:
@@ -735,6 +739,8 @@ def parse(raw: dict[str, Any]) -> Site:
             "require_check": Policy.RECOMMEND.value,
             "idle_alternative": "",
             "part_time_group": "",
+            "pause_lower_levels": False,
+            "priority_users": {},
             "hostguard": False,
             "dgx_gate": False,
             "constrain_devices": True,
@@ -786,6 +792,8 @@ def parse(raw: dict[str, Any]) -> Site:
     if nodes and not any(not n.part_time for n in nodes):
         raise SiteError("site file: every node is part_time; slurmctld runs on a full node, so list at least one")
     _check_part_time_group(top["part_time_group"], nodes)
+    pause_lower = _pause_lower_levels(top["pause_lower_levels"], nodes)
+    floors = _parse_priority_users(top["priority_users"])
     slurm = _parse_slurm(top["slurm"]) if top["slurm"] is not None else (None, ())
     return Site(
         name=top["name"],
@@ -838,7 +846,36 @@ def parse(raw: dict[str, Any]) -> Site:
         idle_alternative=_idle_alternative(top["idle_alternative"], remotes),
         tuning=_parse_tuning(top["tuning"]),
         part_time_group=top["part_time_group"],
+        pause_lower_levels=pause_lower,
+        priority_users=floors,
     )
+
+
+#: A plausible Unix user name (a fact of useradd's convention): `priority_users` keys are checked against it, not
+#: against the system's accounts, so a file can name a user before the account exists.
+_UNIX_USER = re.compile(r"[a-z_][a-z0-9_-]*\$?")
+_UNIX_USER_MAX = 32  # useradd's own limit on a user name's length
+
+
+def _pause_lower_levels(value: object, nodes: tuple[Node, ...]) -> bool:
+    if type(value) is not bool:
+        raise SiteError(f"site file: pause_lower_levels = {value!r}; expected true or false")
+    if value and sum(1 for n in nodes if not n.part_time) > 1:
+        raise SiteError("site file: the pause rule runs on a site with one full node; remove pause_lower_levels or "
+                        "list one full node")
+    return value
+
+
+def _parse_priority_users(raw: object) -> dict[str, levels.Level]:
+    if not isinstance(raw, dict):
+        raise SiteError("site file: [priority_users] must be a table of user = \"level\" lines")
+    floors = {}
+    for user, level in raw.items():
+        if len(user) > _UNIX_USER_MAX or not _UNIX_USER.fullmatch(user):
+            raise SiteError(f"site file: [priority_users] {user!r} is not a Unix user name; use the login name, "
+                            "lower case letters, digits, '_' and '-'")
+        floors[user] = _enum(levels.Level, level, f"priority_users.{user}")
+    return floors
 
 
 def _check_part_time_group(group: object, nodes: tuple[Node, ...]) -> None:
