@@ -226,16 +226,28 @@ floor if higher. Nothing is done for a job of the lowest level, nor for an equal
   that may run in `cpu`, the `cpu` partition's cap), among them the most fast cores (D46, counted up to the helped job's
   cores), then the fewest cores freed, then the newest. GPU, urgent, service, steady and part-time jobs are never paused.
 - **Requeue for memory.** Pausing frees no memory. When memory is short it requeues the fewest running `cpu_fill` jobs of
-  the `resume` class and a lower level that cover it (they continue from their checkpoint); a `restart` job (`cpu`) is
-  never requeued, and nothing is done when no set covers the shortfall. The job says so in the agent's log: `not helped:`
-  with the cause.
+  the `resume` class and a lower level that cover it (they continue from their checkpoint), held as they go back
+  (`scontrol requeuehold`) and released with the other holds; a `restart` job (`cpu`) is never requeued, and nothing is
+  done when no set covers the shortfall. The job says so in the agent's log: `not helped:` with the cause. Jobs that each
+  asked their own memory are searched largest first, at most `[tuning] room_search_sets` sets of one size.
 - **Holds.** Before anything changes, every waiting CPU-only job of a level below the helped one (every one, for a
-  service job) is held, one at a time, so none takes the freed cores. Holds are worked out afresh every step and
-  released once nothing waits above those jobs.
-- **Resume.** A paused job resumes when its own cores are free, highest level first, then the oldest; not while a
-  helped job that fits the free room waits for slurm to start it (it is given back after 60 s, as for a service job).
-- **Seen.** Each pause, requeue, hold, release and resume is an `[agent]` line, and the job paused, requeued or resumed
-  gets a `gave_way` event (the job's timeline, `gpujobs-wait`).
+  service job) is held, one at a time, so none takes the freed cores; a job below that level is held, never helped, in
+  the meantime. Holds are worked out afresh every step and released once nothing waits above those jobs; the page says
+  why a job is held (a `gave_way` event). Every hold, suspend and requeue is recorded before it is made, and kept when the
+  call fails (a timed-out call may have worked): the next step goes by what slurm shows. A paused job that slurm's own
+  pre-emption requeues comes back held (priority 0) and joins these holds.
+- **One thing at a time.** Nothing new is planned, and nothing resumed, while a helped job still waits for slurm to
+  start it or a job on the node is completing (a requeued job keeps its cores and memory while it saves, up to
+  KillWait): planning on would pause or requeue more jobs for the same need. The 60 s wait before a helped job's room
+  goes back counts from the end of such a completing job. Jobs the memory guard is stopping are never paused or
+  requeued.
+- **Resume.** A paused job resumes when its own cores are free, highest level first, then the oldest, and a `cpu` job
+  only within the `cpu` partition's cap (slurm checks neither on a resume); not while a helped job waits for slurm to
+  start it (it is given back after 60 s, as for a service job).
+- **Seen.** Each pause, requeue, hold, release and resume is an `[agent]` line, and the job paused, requeued, held or
+  resumed gets a `gave_way` event (the job's timeline, `gpujobs-wait`), whose sentence names no level (every user sees it,
+  and a priority user's floor is not shown). The page and `status.py` mark running jobs that may give way by the level
+  they asked for, for the same reason.
 
 Accepted costs: (a) cores freed beyond the helped job's need stay idle while it runs, since the paused job needs its
 own cores back, and fast-first can leave more idle than smallest-first; (b) a waiting GPU job is never held, so it can
