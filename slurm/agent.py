@@ -878,23 +878,33 @@ class Agent:
         """Step 3b. Every change is saved first: a suspended job the state forgot would never be resumed."""
         s = self.state
         jobs = {job.job_id: job for job in queue}
+        for job_id in s.suspended:  # requeued while paused (slurm's own pre-emption): slurm keeps its priority 0, a hold
+            job = jobs.get(job_id)  # nobody else would release, so it joins the agent's holds and goes in order
+            if job is not None and job.state != gpu_jobs.State.SUSPENDED and job.held:
+                s.held.setdefault(job_id, time.time_ns())
         s.suspended = [j for j in s.suspended if j in jobs and jobs[j].state == gpu_jobs.State.SUSPENDED]
         s.paused_for = {j: entry for j, entry in s.paused_for.items() if j in s.suspended}
         s.given_up = {j: at for j, at in s.given_up.items() if j in jobs and now - at < ROOM_RETRY_S}
+        node = self._rules().node.name
+        completing = any(j.state == gpu_jobs.State.COMPLETING and j.node in {node, ""} for j in queue)
         for job_id, since in list(s.helping.items()):
             job = jobs.get(job_id)
             if job is None or job.state in gpu_jobs.ON_CORES:
                 del s.helping[job_id]  # started, or gone
+            elif completing:
+                s.helping[job_id] = now  # a requeued job still saving holds the room: the wait counts from its end
             elif now - since > ROOM_WAIT_S:
                 del s.helping[job_id]
                 s.given_up[job_id] = now
                 kind = "service job" if job.partition == gpu_jobs.Partition.SERVICE else "job"
                 print(f"[agent] {kind} {job_id} did not start {ROOM_WAIT_S:.0f} s after room was made; "
                       "giving its room back", flush=True)
+        bar = self._bar(jobs)
         room = gpu_jobs.plan_room(
             queue, set(s.suspended), self._rules(),
             {j.job_id: may_suspend(j) for j in queue if j.partition == gpu_jobs.Partition.SERVICE},
             frozenset(s.given_up), {j: self._paused_level(j) for j in s.suspended},
+            gpu_jobs.Underway(frozenset(s.helping), bar.rank if bar is not None else None, self._stopping()),
         )
         self._tell_unhelped(room, jobs)
         held_now: set[str] = set()  # held in this step: the queue read does not show it yet
@@ -904,7 +914,7 @@ class Agent:
             if call(self.scontrol, ["scontrol", "resume", job_id]).returncode:
                 errors.append(f"resuming job {job_id} failed; will retry")
                 continue
-            for_job = bar.by if (bar := s.paused_for.pop(job_id, None)) is not None else None
+            for_job = paused.by if (paused := s.paused_for.pop(job_id, None)) is not None else None
             s.suspended.remove(job_id)
             self._save_state()
             self._gave_way(job_id, gpu_jobs.GaveWay.RESUMED, for_job, f"job {job_id} resumed: its cores are free", errors)
@@ -916,6 +926,13 @@ class Agent:
         if s.suspended and not any(j.partition == gpu_jobs.Partition.SERVICE and (j.active or j.waiting) for j in queue):
             self.note = f"suspended jobs {sorted(s.suspended)} wait for their own cores to be free"
         self._reconcile_holds(queue, jobs, None, errors, held_now)
+
+    def _stopping(self) -> frozenset[str]:
+        """The jobs the memory guard asked to stop and that have not ended: never paused or requeued for room."""
+        guard = self.guard
+        if guard is None:
+            return frozenset()
+        return frozenset(request.job for request in guard.actuator.requests(guard.log) if request.ended is None)
 
     def _tell_unhelped(self, room: gpu_jobs.Room, jobs: dict[str, gpu_jobs.QueuedJob]) -> None:
         """Log each beneficiary the planner did not help, once while the cause lasts."""
@@ -951,11 +968,16 @@ class Agent:
         self._save_state()
         node = self.site.full_nodes[0]
         above = f"level {room.level} > " if room.level is not None else ""
-        for job_id in room.requeue:
+        for job_id in room.requeue:  # held as it goes back to the queue, so it cannot take the room back; released in order
             victim = jobs[job_id]
-            if call(self.scontrol, ["scontrol", "requeue", job_id]).returncode:
+            s.held[job_id] = time.time_ns()  # write-ahead: a hold the agent forgot would never be released
+            held_now.add(job_id)
+            self._save_state()
+            if call(self.scontrol, ["scontrol", "requeuehold", job_id]).returncode:
                 errors.append(f"requeueing job {job_id} for job {helped} failed; will retry")
-                continue
+                del s.helping[helped]  # the memory is still short: pausing would not let it start; planned again next step
+                self._save_state()
+                return
             short = f"{room.memory_short} MB memory short; it resumes from its checkpoint"
             self._gave_way(job_id, gpu_jobs.GaveWay.REQUEUED, helped,
                            f"job {job_id} requeued for job {helped} ({above}{self._level_of(victim)}, {short})", errors,
@@ -965,10 +987,8 @@ class Agent:
             s.suspended.append(job_id)  # write-ahead: a failed suspend is pruned at the next step
             s.paused_for[job_id] = HoldBar(helped, room.level)
             self._save_state()
-            if call(self.scontrol, ["scontrol", "suspend", job_id]).returncode:
-                s.suspended.remove(job_id)
-                del s.paused_for[job_id]
-                errors.append(f"suspending job {job_id} for job {helped} failed; will retry")
+            if call(self.scontrol, ["scontrol", "suspend", job_id]).returncode:  # kept: a timed-out call may have worked
+                errors.append(f"suspending job {job_id} for job {helped} failed; checked again at the next step")
                 continue
             cores = f"{victim.cpus} cores"
             if room.level is None:  # a service job: today's wording
@@ -1009,15 +1029,17 @@ class Agent:
         for job in queue:
             if not job.waiting or job.job_id in done or not self._holdable(job, bar, exempt):
                 continue
+            self.state.held[job.job_id] = time.time_ns()  # write-ahead: a hold the agent forgot would never be released
+            done.add(job.job_id)  # kept this step even if the call fails: a timed-out hold may have been applied
+            self._save_state()
             if call(self.scontrol, ["scontrol", "hold", job.job_id]).returncode:
                 errors.append(f"holding job {job.job_id} while job {bar.by} waits for room failed; will retry")
                 ok = False
                 continue
-            self.state.held[job.job_id] = time.time_ns()
-            done.add(job.job_id)
-            self._save_state()
             why = f"level {self._level_of(job)} < {bar.level}" if bar.level is not None else "every level waits for it"
-            print(f"[agent] job {job.job_id} held while job {bar.by} waits for room ({why})", flush=True)
+            self._gave_way(job.job_id, gpu_jobs.GaveWay.HELD, bar.by, f"job {job.job_id} held for job {bar.by} ({why})",
+                           errors, f"job {job.job_id} held so job {bar.by}, which ranks above it, keeps its room; "
+                           "released automatically")
         return ok
 
     def _reconcile_holds(self, queue: list[gpu_jobs.QueuedJob], jobs: dict[str, gpu_jobs.QueuedJob],
@@ -1050,7 +1072,8 @@ class Agent:
             errors.append("releasing the held jobs failed in part; will retry")
             return
         for job_id in going:
-            print(f"[agent] job {job_id} released: nothing waits above it", flush=True)
+            done = "handed back to its owner's pause" if job_id in paused else "released"
+            print(f"[agent] job {job_id} {done}: nothing waits above it", flush=True)
         s.held = {j: at for j, at in s.held.items() if (j in mine or j in fresh) and j not in going}
         self._save_state()
 

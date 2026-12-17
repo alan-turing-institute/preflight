@@ -313,6 +313,14 @@ class Bucket(StrEnum):
 
 _PAUSE_ACTIONS = {EventAction.PAUSE, EventAction.URGENT_HOLD}
 _HOLD_ACTIONS = _PAUSE_ACTIONS | {EventAction.RESUME, EventAction.RELEASE}  # the newest says whether a hold is urgent's
+#: How the agent holds a job for the pause rule (D59): held, or requeued and held (`scontrol requeuehold`).
+_ROOM_HOLDS = frozenset({gpu_jobs.GaveWay.HELD, gpu_jobs.GaveWay.REQUEUED})
+
+
+def _held_for_room(event: Event) -> bool:
+    """An agent-written `gave_way` event that holds the job (anyone else's is a forgery: `is_agent_notice`)."""
+    return (gpu_jobs.is_agent_notice(event, frozenset({EventAction.GAVE_WAY}))
+            and event.fields.get("how") in _ROOM_HOLDS)
 
 
 @dataclass(frozen=True)
@@ -441,7 +449,10 @@ def waiting_reason(
         by = f" by {paused[-1].actor} at {_when(paused[-1].at)}" if paused else ""
         return f"paused{by}; resume: resume.py {job.job_id}"
     if reason == Reason.HELD_ADMIN:
-        holds = [e for e in events if e.job == job.job_id and e.action in _HOLD_ACTIONS]
+        holds = [e for e in events if e.job == job.job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
+        if holds and _held_for_room(holds[-1]):
+            return (f"held since {_when(holds[-1].at)} so a job that ranks above it keeps the room made for it (levels pause "
+                    "lower CPU jobs); released automatically")
         if holds and holds[-1].action == EventAction.URGENT_HOLD:
             urgent = str(holds[-1].fields.get("urgent") or "").split(": ", 1)[0]  # older holds also carry its description
             work = f" ({urgent})" if urgent else ""

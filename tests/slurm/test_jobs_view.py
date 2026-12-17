@@ -76,6 +76,8 @@ def test_waiting_reason_sentences() -> None:
     other = Event("301", EventAction.PAUSE, "someone", 1_792_500_000 * 10**9)
     urgent = Event("300", EventAction.URGENT_HOLD, "root", 1_792_500_000 * 10**9, {"urgent": "timing: time 3 models"})
     released = Event("300", EventAction.RELEASE, "slurm", 1_792_600_000 * 10**9)
+    room_hold = Event("300", EventAction.GAVE_WAY, gpu_jobs.SLURM_USER, 1_792_600_000 * 10**9,
+                      {"how": "held", "for_job": "9", "message": "job 300 held so job 9, which ranks above it, keeps its room"})
     jobs = (
         queued("Priority", job_id="1", priority=9, name="a"),
         queued("Priority", job_id="2", priority=5, name="b"),
@@ -91,6 +93,8 @@ def test_waiting_reason_sentences() -> None:
         "admin": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, []),
         "urgent": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, [pause, urgent, other]),
         "released": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, [urgent, released]),
+        "for room": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, [urgent, room_hold]),
+        "forged": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, [dataclasses.replace(room_hold, actor="user1")]),
         "resources": jobs_view.waiting_reason(queued("Resources", gpus=1), {}, records, []),
         # slurm's request wins over the record submit.py wrote (`scontrol update MinMemoryNode=` changes only slurm's)
         "updated": jobs_view.waiting_reason(queued("Resources", gpus=1, mem_mb=61440), {}, records, []),
@@ -110,6 +114,9 @@ def test_waiting_reason_sentences() -> None:
         "urgent": "held since 2026-10-20 12:40 UTC while urgent work (timing) runs, so the jobs it "
                   "pushed out start first; released automatically",
         "released": "held by an admin (requeue limit or admin hold)",  # an old urgent hold, released since
+        "for room": "held since 2026-10-21 16:26 UTC so a job that ranks above it keeps the room made for it (levels pause "
+                    "lower CPU jobs); released automatically",
+        "forged": "held by an admin (requeue limit or admin hold)",  # a gave_way event anyone else wrote does not count
         "resources": "waiting for 1 GPU(s) / 104.9 GB memory to free",
         "updated": "waiting for 1 GPU(s) / 64.4 GB memory to free",
         "whole": "waiting for all of the box's memory to free",

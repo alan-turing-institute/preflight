@@ -1863,10 +1863,11 @@ def _levels_note(backend: Backend) -> str:
                 if floors else "")
     return ('<section class="card" aria-labelledby="h-levels"><div class="card-head"><h2 id="h-levels">Levels pause lower '
             "CPU jobs</h2></div><p>A waiting CPU-only job takes the cores it needs from running CPU-only jobs of a lower "
-            "level: they are paused (they keep their memory and lose no work) and resume when it has finished, fast cores "
-            "first. If memory is short instead, a lower-level job that continues from its checkpoint is requeued. GPU, "
-            f"urgent and service jobs are never paused, and GPU jobs wait for the card as before.{esc(priority)} Running "
-            "jobs that give way are marked in the Level column.</p></section>")
+            "level: they are paused (they keep their memory and lose no work), fast cores first, and resume once it has "
+            "finished and their own cores are free again. If memory is short instead, a lower-level job that continues "
+            "from its checkpoint is requeued. Waiting lower-level CPU jobs are held meanwhile and released automatically. "
+            f"GPU, urgent and service jobs are never paused, and GPU jobs wait for the card as before.{esc(priority)} "
+            "Running jobs that give way are marked in the Level column.</p></section>")
 
 
 def _maintenance_card(backend: Backend) -> str:
