@@ -119,9 +119,9 @@ def free_local_major(proc_devices: Path) -> int:
     /proc/devices). The placeholders register nothing, so the choice stays the same from one install to the next."""
     taken: set[int] = set()
     for line in proc_devices.read_text().split("Block devices:")[0].splitlines():
-        number = line.split()[0] if line.split() else ""
-        if number.isdigit():
-            taken.add(int(number))
+        fields = line.split()
+        if fields and fields[0].isdigit():
+            taken.add(int(fields[0]))
     for major in LOCAL_CHAR_MAJORS:
         if major not in taken:
             return major

@@ -1851,10 +1851,11 @@ def fill_part_time() -> None:
     full = submit("bob", "f8-full", 600, "--cpus", str(HOST_CPUS))  # every core of the full node, so the next job goes to pt1
     wait_state(full, "RUNNING", 60)
     away = anywhere("f8-anywhere")
+    ran, info, gres = runs_on(away, PT, "part_time"), jobinfo(away), node_gres(PT)
     check("F8h: a portable fill job asks for the resource and runs on the part-time node, which carries it as a bare count",
-          runs_on(away, PT, "part_time") and jobinfo(away).get("TresPerNode") == "gres/nic:1" and f"nic:{PT_CORES}" in node_gres(PT),
-          f"{PT} Gres={node_gres(PT)}; job {away} {state(away)} on {jobinfo(away).get('BatchHost')} "
-          f"TresPerNode={jobinfo(away).get('TresPerNode')}; full {full} {state(full)}")
+          ran and info.get("TresPerNode") == "gres/nic:1" and f"nic:{PT_CORES}" in gres,
+          f"{PT} Gres={gres}; job {away} {info.get('JobState')} on {info.get('BatchHost')} TresPerNode={info.get('TresPerNode')}; "
+          f"full {full} {state(full)}")
     clear_queue()
 
 
