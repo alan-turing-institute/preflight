@@ -95,6 +95,8 @@ def test_waiting_reason_sentences() -> None:
         "released": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, [urgent, released]),
         "for room": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, [urgent, room_hold]),
         "forged": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, [dataclasses.replace(room_hold, actor="user1")]),
+        "requeued for room": jobs_view.waiting_reason(queued("job requeued in held state"), {}, records,
+                                                      [pause, dataclasses.replace(room_hold, fields={**room_hold.fields, "how": "requeued"})]),
         "resources": jobs_view.waiting_reason(queued("Resources", gpus=1), {}, records, []),
         # slurm's request wins over the record submit.py wrote (`scontrol update MinMemoryNode=` changes only slurm's)
         "updated": jobs_view.waiting_reason(queued("Resources", gpus=1, mem_mb=61440), {}, records, []),
@@ -117,6 +119,8 @@ def test_waiting_reason_sentences() -> None:
         "for room": "held since 2026-10-21 16:26 UTC so a job that ranks above it keeps the room made for it (levels pause "
                     "lower CPU jobs); released automatically",
         "forged": "held by an admin (requeue limit or admin hold)",  # a gave_way event anyone else wrote does not count
+        "requeued for room": "held since 2026-10-21 16:26 UTC so a job that ranks above it keeps the room made for it "
+                             "(levels pause lower CPU jobs); released automatically",  # requeuehold, not its owner's pause
         "resources": "waiting for 1 GPU(s) / 104.9 GB memory to free",
         "updated": "waiting for 1 GPU(s) / 64.4 GB memory to free",
         "whole": "waiting for all of the box's memory to free",

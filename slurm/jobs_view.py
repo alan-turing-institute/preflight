@@ -444,15 +444,16 @@ def waiting_reason(
     if reason == Reason.DEPENDENCY:
         waits = " and ".join(_describe(dep, queue, records) for dep in job.depends_on)
         return f"waits for {waits} to finish" if waits else "waits for a job it depends on"
+    held = [e for e in events if e.job == job.job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
+    if reason in {Reason.HELD_REQUEUE, Reason.HELD_ADMIN} and held and _held_for_room(held[-1]):
+        return (f"held since {_when(held[-1].at)} so a job that ranks above it keeps the room made for it (levels pause "
+                "lower CPU jobs); released automatically")
     if reason in {Reason.HELD_USER, Reason.HELD_REQUEUE}:
         paused = [e for e in events if e.job == job.job_id and e.action in _PAUSE_ACTIONS]
         by = f" by {paused[-1].actor} at {_when(paused[-1].at)}" if paused else ""
         return f"paused{by}; resume: resume.py {job.job_id}"
     if reason == Reason.HELD_ADMIN:
-        holds = [e for e in events if e.job == job.job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
-        if holds and _held_for_room(holds[-1]):
-            return (f"held since {_when(holds[-1].at)} so a job that ranks above it keeps the room made for it (levels pause "
-                    "lower CPU jobs); released automatically")
+        holds = [e for e in held if e.action in _HOLD_ACTIONS]
         if holds and holds[-1].action == EventAction.URGENT_HOLD:
             urgent = str(holds[-1].fields.get("urgent") or "").split(": ", 1)[0]  # older holds also carry its description
             work = f" ({urgent})" if urgent else ""
