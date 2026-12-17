@@ -7,6 +7,7 @@ accounting) can import it where `gpu_jobs`, which reads the site file on import,
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import StrEnum
 
 
@@ -31,6 +32,17 @@ BAND = {Level.HIGH: _HIGHEST, Level.NORMAL: _HIGHEST - SPAN, Level.LOW: _HIGHEST
 def level_of(qos: str) -> Level:
     """A job's level from its QOS; an admin's own QOS counts as normal."""
     return Level(qos) if qos in set(Level) else Level.NORMAL
+
+
+def above(a: Level, b: Level) -> bool:
+    """Whether level `a` ranks strictly above `b` (by the order of the bands)."""
+    return BAND[a] > BAND[b]
+
+
+def effective(level: Level, user: str, floors: Mapping[str, Level]) -> Level:
+    """The level a job counts at: its own, or its user's floor in the site's `priority_users` when that is higher."""
+    floor = floors.get(user)
+    return floor if floor is not None and above(floor, level) else level
 
 
 def priority_for(level: Level, job_id: str, base: int) -> int:

@@ -618,7 +618,8 @@ def q(job_id: str, partition: str, state: str = "RUNNING", cpus: int = 2, mem: i
 
 def plan(queue: list, suspended: set, cpus: int = 8, cap: int = 8, consent: dict | None = None,
          given_up: frozenset = frozenset()) -> tuple:
-    room = gpu_jobs.plan_room(queue, suspended, cpus, 1000, cap, consent, given_up)
+    rules = gpu_jobs.RoomRules(site_config.Node("n", cpus, 1000, ()), cap)
+    room = gpu_jobs.plan_room(queue, suspended, rules, consent, given_up)
     return list(room.suspend), list(room.resume)
 
 
@@ -928,3 +929,144 @@ def test_idle_findings_count_an_idle_gpu_or_cores_idled_by_the_cap_only() -> Non
         "2 jobs (#7, #6) wait for cores with the GPU unreserved; held by #5 q holds 8 cores (restart, cannot be moved)"]
     assert agent_module.idle_summary([{"waiting": "1", "rule": "cores", "idle": "x", "holders": []}]) == [
         "Job #1 waits for cores with x; held by nobody"]
+
+
+# -- the pause rule (D59): a higher level gets room from lower-level CPU jobs ---------------------------------------
+
+NODE8 = site_config.Node("n1", 8, 1000, (), fast_cpus="4-7")  # 8 cores, 4-7 the fast kind (socket 1), 1000 MB
+LOW, NORMAL, HIGH = levels.Level.LOW, levels.Level.NORMAL, levels.Level.HIGH
+
+
+def lq(job_id: str, level: levels.Level, cores: str = "", state: str = "RUNNING", partition: str = "cpu_fill", user: str = "bob",
+       cpus: int = 2, mem: int = 100, kind: str = "resume", node: str = "", reason: str = "None") -> gpu_jobs.QueuedJob:
+    """A CPU job. `cores` lists core numbers 0-7: 0-3 are slow (socket 0), 4-7 fast (socket 1)."""
+    held = frozenset(f"n1:{int(c) // 4}:{c}" for c in cores.split(",") if c)
+    return gpu_jobs.QueuedJob(job_id, partition, state, reason, f"p:{kind}:{job_id}", user=user, priority=1, cpus=cpus,
+                              level=level, mem_mb=mem, cores=held, node=node)
+
+
+def room_for(queue: list, suspended: frozenset = frozenset(), floors: dict | None = None, pause: bool = True,
+             cap: int | None = None, paused_level: dict | None = None) -> gpu_jobs.Room:
+    rules = gpu_jobs.RoomRules(NODE8, pause_lower=pause, cpu_cap=cap, floors=floors or {})
+    return gpu_jobs.plan_room(queue, set(suspended), rules, paused_level=paused_level)
+
+
+def test_a_higher_level_pauses_the_fewest_lower_jobs_fast_cores_first_and_never_an_equal_one() -> None:
+    wait = lq("9", NORMAL, state="PENDING", reason="Resources")
+    full = [lq("1", LOW, "0,1"), lq("2", LOW, "4,5"), lq("3", LOW, "2,3"), lq("4", LOW, "6,7")]
+    room = room_for([*full, wait])
+    assert (room.suspend, room.helping, room.level, room.requeue) == (("4",), "9", NORMAL, ())  # fast, then the newest
+    wide = lq("9", NORMAL, state="PENDING", cpus=4, reason="Resources")
+    assert room_for([*full[:3], lq("4", LOW, "6,7", node="lap"), wide]).suspend == ("2",)  # a job on another node holds none here
+    assert room_for([*full, wait], pause=False).suspend == ()  # the switch is off
+    assert room_for([*full, lq("9", LOW, state="PENDING", reason="Resources")]).helping is None  # nothing is below low
+    equal = [lq(j.job_id, NORMAL, ",".join(sorted(c.split(":")[2] for c in j.cores))) for j in full]
+    assert room_for([*equal, wait]).unhelped == (("9", "no lower-level CPU job runs"),)  # an equal level is never paused
+    # fewest jobs first: one 4-core job beats two fast 2-core ones; most fast cores, up to what the job can use
+    big = [lq("1", LOW, "0,1,2,3", cpus=4), lq("2", LOW, "4,5"), lq("3", LOW, "6,7")]
+    assert room_for([*big, lq("9", NORMAL, state="PENDING", cpus=4, reason="Resources")]).suspend == ("1",)
+    # smallest enough among the fast: a 1-core job wants 1 fast core, so the 1-core fast job, not the 3-core one
+    tight = [lq("1", LOW, "0,1,2,3", cpus=4), lq("3", LOW, "4,5,6", cpus=3), lq("2", LOW, "7", cpus=1)]  # not the newest
+    assert room_for([*tight, lq("9", NORMAL, state="PENDING", cpus=1, reason="Resources")]).suspend == ("2",)
+    # the `cpu` partition's cap counts only `cpu` jobs: a cpu_fill job paused would not make room under it
+    capped = [lq("1", LOW, "0,1,2,3", partition="cpu", cpus=4), lq("2", LOW, "4,5", partition="cpu_fill")]
+    assert room_for([*capped, lq("9", NORMAL, state="PENDING", partition="cpu", reason="Resources")], cap=4).suspend == ("1",)
+
+
+def test_priority_users_lifts_a_low_job_to_a_beneficiary_and_out_of_the_way() -> None:
+    full = [lq("1", LOW, "0,1,2,3", user="alice", cpus=4), lq("2", LOW, "4,5,6,7", cpus=4)]
+    wait = lq("9", LOW, state="PENDING", user="alice", reason="Resources")
+    assert room_for([*full, wait]).helping is None  # absent: nothing changes
+    lifted = room_for([*full, wait], floors={"alice": NORMAL})
+    assert (lifted.helping, lifted.suspend, lifted.level) == ("9", ("2",), NORMAL)  # bob's job, never her own
+    normal = lq("8", NORMAL, state="PENDING", user="bob", reason="Resources")
+    assert room_for([*full, normal], floors={"alice": NORMAL}).suspend == ("2",)  # not a victim of an equal level
+
+
+def test_memory_short_requeues_a_resume_class_cpu_fill_job_and_never_a_restart_one() -> None:
+    wait = lq("9", NORMAL, "", "PENDING", cpus=1, mem=500, reason="Resources")
+    jobs = [lq("1", LOW, "0,1", mem=450), lq("2", LOW, "2,3", mem=450)]  # 100 MB free, 4 cores free
+    room = room_for([*jobs, wait])
+    assert (room.requeue, room.suspend, room.memory_short) == (("2",), (), 400)
+    restart = [lq("1", LOW, "0,1", mem=450, partition="cpu", kind="restart"), lq("2", LOW, "2,3", mem=450, partition="cpu", kind="restart")]
+    assert room_for([*restart, wait]).unhelped == (("9", "no resume-class lower-level job frees 400 MB"),)
+    assert room_for([*restart, wait]).requeue == ()
+    for part, kind in (("cpu_fill", "restart"), ("cpu", "resume")):  # a restart-class job, or a job in `cpu`: never requeued
+        odd = [lq("1", LOW, "0,1", mem=450, partition=part, kind=kind), lq("2", LOW, "2,3", mem=450, partition=part, kind=kind)]
+        assert room_for([*odd, wait]).requeue == ()
+    hog = [lq("1", NORMAL, "0,1", mem=800), lq("2", LOW, "2,3", mem=100)]  # the memory is held at the same level
+    assert room_for([*hog, wait]).unhelped == (("9", "no resume-class lower-level job frees 400 MB"),)
+    # the cores still short after a requeue are paused for
+    both = [lq("1", LOW, "0,1,2,3", cpus=4, mem=450), lq("2", NORMAL, "4,5,6,7", cpus=4, mem=450)]
+    asked = room_for([*both, lq("9", HIGH, "", "PENDING", cpus=3, mem=500, reason="Resources")])
+    assert (asked.requeue, asked.suspend) == (("2",), ())  # the normal job covers memory (450 >= 400) and frees 4 cores
+
+
+def test_suspended_jobs_resume_highest_level_first_and_only_on_free_cores() -> None:
+    low, high = lq("1", LOW, "0,1", "SUSPENDED"), lq("2", HIGH, "2,3", "SUSPENDED")
+    assert room_for([low, high], frozenset({"1", "2"})).resume == ("2", "1")
+    busy = lq("5", NORMAL, "1,6")
+    assert room_for([low, high, busy], frozenset({"1", "2"})).resume == ("2",)  # job 1's core 1 is held by job 5
+    fits = lq("9", NORMAL, "", "PENDING", cpus=1, reason="Resources")
+    assert room_for([low, high, fits], frozenset({"1", "2"})).fits == "9"  # waits for slurm: nothing is resumed
+    assert room_for([low, high, fits], frozenset({"1", "2"})).resume == ()
+
+
+@pytest.fixture
+def pause_world(world: World) -> World:
+    """The world with the 8-core node, the pause rule on and no GPU job."""
+    world.agent.site = dataclasses.replace(world.agent.site, nodes=(NODE8,), pause_lower_levels=True)
+    return world
+
+
+def test_the_agent_holds_below_the_helped_level_then_pauses_and_gives_back_in_order(
+    pause_world: World, capsys: pytest.CaptureFixture[str],
+) -> None:
+    world = pause_world
+    acts = lambda: [w for w in world.writes if w[0] in {"hold", "suspend", "requeue", "resume", "release"}]
+    full = [lq("1", LOW, "0,1,2,3", cpus=4), lq("2", LOW, "4,5,6,7", cpus=4)]
+    waiting = [lq("7", LOW, state="PENDING", reason="Resources"), lq("9", NORMAL, state="PENDING", reason="Resources"),
+               lq("10", NORMAL, state="PENDING", reason="Resources")]
+    world.queue = [*full, *waiting]
+    world.agent.site = dataclasses.replace(world.agent.site, pause_lower_levels=False)
+    world.step()
+    assert acts() == []  # the switch is off
+    world.agent.site = dataclasses.replace(world.agent.site, pause_lower_levels=True)
+    world.step()
+    assert acts() == [["hold", "7"], ["suspend", "2"]]  # the low job is held first; the normal job 10 is not below 9
+    saved = json.loads((world.dir / "agent" / "state.json").read_text())
+    assert saved["paused_for"] == {"2": {"job": "9", "level": "normal"}} and saved["helping"].keys() == {"9"}
+    out = capsys.readouterr().out
+    assert "[agent] job 7 held while job 9 waits for room (level low < normal)" in out
+    assert "[agent] job 2 paused for job 9 (level normal > low, 4 cores, 4 of them fast)" in out
+    assert "job 10 (level normal) waits for room" not in out  # not a failure: it is next in line
+    world.writes.clear()
+    held = lq("7", LOW, state="PENDING", reason="JobHeldAdmin")
+    world.queue = [full[0], lq("2", LOW, "4,5,6,7", "SUSPENDED", cpus=4), lq("9", NORMAL, "4,5,6,7"), held]
+    world.step()
+    assert acts() == []  # job 9 runs on the freed cores: the pause and the hold stay
+    world.queue = [full[0], lq("2", LOW, "4,5,6,7", "SUSPENDED", cpus=4), held]  # job 9 has ended
+    world.step()
+    assert acts() == [["resume", "2"], ["release", "7"]]
+    assert json.loads((world.dir / "agent" / "state.json").read_text())["paused_for"] == {}
+    out = capsys.readouterr().out
+    assert "job 2 resumed: its cores are free" in out and "job 7 released: nothing waits above it" in out
+    moves = [(e.job, e.fields["how"], e.fields["for_job"]) for e in gpu_jobs.events() if e.action == gpu_jobs.EventAction.GAVE_WAY]
+    assert moves == [("2", "paused", "9"), ("2", "resumed", "9")]
+
+
+def test_the_agent_requeues_for_memory_and_a_suspended_job_with_no_record_holds_every_level(pause_world: World) -> None:
+    world = pause_world
+    jobs = [lq("1", LOW, "0,1", mem=450), lq("2", LOW, "2,3", mem=450)]
+    world.queue = [*jobs, lq("9", NORMAL, state="PENDING", cpus=1, mem=500, reason="Resources")]
+    world.step()
+    assert [w for w in world.writes if w[0] in {"hold", "requeue", "suspend"}] == [["requeue", "2"]]
+    event = next(e for e in gpu_jobs.events("2") if e.action == gpu_jobs.EventAction.GAVE_WAY)
+    assert event.fields["how"] == "requeued" and "400 MB memory short" in str(event.fields["message"])
+    # a state from before the pause rule: a suspended job without a paused_for entry is a service job's, so every level waits
+    world.writes.clear()
+    world.agent.state.suspended, world.agent.state.paused_for = ["1"], {}
+    world.queue = [lq("1", LOW, "0,1", "SUSPENDED"), lq("3", HIGH, "1,2,3,4,5,6", cpus=6),  # on a core the suspended job needs
+                   lq("5", HIGH, state="PENDING", cpus=4, reason="Resources")]  # nothing below it to pause
+    world.step()
+    assert ["hold", "5"] in world.writes

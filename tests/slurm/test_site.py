@@ -55,6 +55,14 @@ def test_the_idle_alternative_defaults_to_none_and_names_a_remote_that_takes_job
     assert (named.idle_alternative, named.remotes["t"].status_timeout_s) == ("t", 5.0)
 
 
+def test_the_pause_rule_and_priority_users_default_off_and_are_read(tmp_path: Path) -> None:
+    plain = gpujobs_site.load(write(tmp_path, MINIMAL))
+    assert (plain.pause_lower_levels, plain.priority_users) == (False, {})
+    both = gpujobs_site.load(write(tmp_path, "pause_lower_levels = true\n" + MINIMAL
+                                   + PART_TIME + "address = 'a'\n[priority_users]\nalice = 'normal'\n_svc = 'high'\n"))
+    assert both.pause_lower_levels and both.priority_users == {"alice": "normal", "_svc": "high"}  # a part-time node is not a full one
+
+
 def test_fixture_site_file_loads(tmp_path: Path) -> None:
     site = gpujobs_site.load(ROOT / "tests/slurm/fixtures/site.toml")
     assert (site.name, site.cluster_name, site.account) == ("gpu-node-1", "spark", "local") and site.unified_memory and site.hostguard and site.dgx_gate
@@ -228,6 +236,11 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[health_check]\nreopen_after = 0\n", "health_check.reopen_after = 0"),
         (MINIMAL + "[health_check]\npushes_before_exclude = 1.5\n", "health_check.pushes_before_exclude = 1.5"),
         (MINIMAL + "[service]\ncores = 0\n", "service.cores = 0"),
+        (MINIMAL + "[priority_users]\nalice = 'urgent'\n", "priority_users.alice = 'urgent'"),  # not one of the levels
+        (MINIMAL + "[priority_users]\n'Bad Name' = 'normal'\n", "'Bad Name' is not a Unix user name"),
+        ("pause_lower_levels = 'yes'\n" + MINIMAL, "pause_lower_levels = 'yes'"),  # a string is truthy: refused
+        ("pause_lower_levels = true\n" + MINIMAL + "[[nodes]]\nname = 'm'\ncpus = 2\nreal_memory_mb = 1000\n",
+         "the pause rule runs on a site with one full node"),
         ("part_time_group = 'lent'\n" + MINIMAL, "no node is part_time"),  # a group that limits nothing would hide a typo
         ("part_time_group = 5\n" + MINIMAL + PART_TIME + "address = 'a'\n", "expected the name of a Unix group"),
         (MINIMAL + "[remote.t]\nhost = 'h'\n", "[remote.t] is missing root"),

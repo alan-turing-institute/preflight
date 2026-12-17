@@ -1290,6 +1290,7 @@ EVENT_WORDS = {
     gpu_jobs.EventAction.FAILED: "Failed",
     gpu_jobs.EventAction.PUSH_BACK: "Pushed back",
     gpu_jobs.EventAction.IDLE: "Idle finding",
+    gpu_jobs.EventAction.GAVE_WAY: "Gave way",
     gpu_jobs.EventAction.OVER_ASK: "Over its ask",
     gpu_jobs.EventAction.MEMORY_STOP: "Stopped for memory",
 }

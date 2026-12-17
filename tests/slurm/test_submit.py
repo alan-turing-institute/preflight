@@ -586,7 +586,7 @@ def test_the_service_dry_run_names_the_jobs_it_would_suspend_with_their_owners_c
 ) -> None:
     monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
     monkeypatch.setattr(site_config, "may_submit_service", lambda _site, _user: True)
-    node = SimpleNamespace(cpus=8, real_memory_mb=40000, jobs_mb=40000, gpus=())  # 32,000 MB free beside the two jobs
+    node = SimpleNamespace(name="n1", cpus=8, real_memory_mb=40000, jobs_mb=40000, gpus=())  # 32,000 MB free beside the two jobs
     fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(node,), service=SimpleNamespace(cores=4, group="s"))
     me = gpu_jobs.current_user()  # a record counts only when the job's own user wrote it
     queue = [gpu_jobs.QueuedJob("1", "normal", "RUNNING", "None", "r:resume:gpu", user=me, gpus=1, cpus=6, mem_mb=4000),

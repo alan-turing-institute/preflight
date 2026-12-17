@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import itertools
 import json
 import math
 import os
@@ -25,11 +26,12 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 
+import levels
 import site_config
 from levels import Level, level_of  # noqa: F401 - re-exported for the tools
 from host_memory import KB_BYTES, MEMINFO, SLURM_MB, meminfo, meminfo_text  # noqa: F401 - re-exported for the tools
@@ -618,68 +620,238 @@ def free_room(queue: list[QueuedJob], cpus: int, memory_mb: int) -> tuple[int, i
     return cpus - sum(job.cpus for job in active if job.state in ON_CORES), free_mb
 
 
+def fast_cores_held(job: QueuedJob, node: site_config.Node) -> int:
+    """How many of `node`'s fast cores (D46) `job` holds."""
+    fast = f"{node.name}:{node.fast_socket}:"
+    return sum(1 for core in job.cores if core.startswith(fast))
+
+
+@dataclass(frozen=True)
+class RoomRules:
+    """What `plan_room` needs to know of the site: the one full node and the switches that shape the plan."""
+
+    node: site_config.Node
+    service_cores: int = 0  # `[service]` cores; 0: no service partition
+    pause_lower: bool = False  # the site's `pause_lower_levels`
+    cpu_cap: int | None = None  # the `cpu` partition's MaxCPUsPerNode (`Site.cpu_job_cap`)
+    floors: Mapping[str, Level] = field(default_factory=dict)  # the site's `priority_users`
+
+
 @dataclass(frozen=True)
 class Room:
-    """What `plan_room` decides: jobs to suspend for `helping`, suspended jobs to resume."""
+    """What `plan_room` decides: jobs to suspend (pause) or requeue for `helping`, suspended jobs to resume.
+
+    `level` is the helped job's effective level (None for a service job); `fits` names a beneficiary that already fits the
+    free room and waits for slurm; `unhelped` lists (job, cause in plain words) for each level beneficiary looked at
+    this step and not helped."""
 
     suspend: tuple[str, ...] = ()
     resume: tuple[str, ...] = ()
     helping: str | None = None
+    requeue: tuple[str, ...] = ()
+    level: Level | None = None
+    fits: str | None = None
+    unhelped: tuple[tuple[str, str], ...] = ()
+    memory_short: int = 0  # MB of memory the requeued jobs make room for, for the log line
 
 
-def plan_room(
-    queue: list[QueuedJob], suspended: set[str], cpus: int, memory_mb: int, service_cores: int,
-    may_suspend: dict[str, frozenset[str] | None] | None = None, given_up: frozenset[str] = frozenset(),
-) -> Room:
-    """Room for service jobs on a one-node site of `cpus` cores and `memory_mb` (D20; the agent's step 3b, and
-    `submit.py --service --dry-run`).
+#: Partitions a level beneficiary may wait in, and whose running jobs a higher level may pause (a fact of the design:
+#: GPU, urgent, service, steady and part-time jobs are never touched).
+_CPU_PARTITIONS = frozenset({Partition.CPU, Partition.CPU_FILL})
 
-    Who gets it: the first service job (by priority, then id) waiting for `Resources` only (another reason, such as a
-    drained node or a limit, is not cores), not in `given_up`, that fits in the free memory (suspending frees none)
-    and in the partition's `service_cores`. Room comes from running cpu jobs, newest first, among those
-    `may_suspend[job]` allows (absent or None: any; empty: none, the owner's consent, D9), and only when they cover the
-    whole shortfall. Otherwise a suspended job is resumed, oldest first, once none of ITS cores is held by another job:
-    slurm resumes a job on the cores it had and does not check them (23.11 `_job_resume_test`; `job_resources.c`:
-    "resumed and it's allocated resources are already in use by some other job"); while a running job's cores are
-    unknown nothing is resumed. With memory unknown nobody is given room.
-    """
-    allowed = may_suspend or {}
-    free_cores, free_mb = free_room(queue, cpus, memory_mb)
+
+def _smallest_sets[T](
+    pool: list[T], size: Callable[[T], int], need: int, covers: Callable[[tuple[T, ...]], bool],
+    rank: Callable[[tuple[T, ...]], tuple],
+) -> tuple[T, ...] | None:
+    """The best set of `pool` that `covers` the need, by `rank` (smaller is better), among those of the fewest members.
+    Every member holds at least one core, so a pool is at most the node's cores and sets are tried by size: from the
+    fewest members that could add up to `need` (the biggest first), to the first size with any set that covers."""
+    if not covers(tuple(pool)):
+        return None
+    total, fewest = 0, 0
+    for member_size in sorted((size(m) for m in pool), reverse=True):
+        if total >= need:
+            break
+        total, fewest = total + member_size, fewest + 1
+    for count in range(max(fewest, 1), len(pool) + 1):
+        found = [c for c in itertools.combinations(pool, count) if covers(c)]
+        if found:
+            return min(found, key=rank)
+    return None
+
+
+def _newest(jobs: tuple[QueuedJob, ...]) -> tuple[int, ...]:
+    """Sort key putting the set holding the newest jobs first."""
+    return tuple(-int(j.job_id) for j in sorted(jobs, key=lambda j: int(j.job_id), reverse=True))
+
+
+def _service_room(
+    here: list[QueuedJob], rules: RoomRules, free_cores: int, free_mb: int | None, allowed: Mapping[str, frozenset[str] | None],
+    given_up: frozenset[str],
+) -> Room | None:
+    """Room for the first waiting service job (D20): from running `cpu` jobs its owner agreed to, newest first, only when
+    they cover the whole shortfall. None when there is no such job or it cannot be helped."""
     service = Partition.SERVICE
-    service_free = service_cores - sum(j.cpus for j in queue if j.partition == service and j.state in ON_CORES)
+    service_free = rules.service_cores - sum(j.cpus for j in here if j.partition == service and j.state in ON_CORES)
     waiting = sorted(
-        (j for j in queue if j.partition == service and j.waiting and j.reason == Reason.RESOURCES
+        (j for j in here if j.partition == service and j.waiting and j.reason == Reason.RESOURCES
          and j.job_id not in given_up and j.cpus <= service_free
          and free_mb is not None and j.mem_mb and j.mem_mb <= free_mb),
         key=lambda j: (-j.priority, int(j.job_id)),
     )
-    if waiting:
-        job = waiting[0]
-        short = job.cpus - free_cores
-        if short <= 0:
-            return Room()  # it fits: slurm starts it
-        consent = allowed.get(job.job_id)
-        running = sorted((j for j in queue if j.partition == Partition.CPU and j.state == State.RUNNING
-                          and (consent is None or j.job_id in consent)), key=lambda j: int(j.job_id), reverse=True)
-        picked, freed = [], 0
-        for victim in running:
-            if freed >= short:
-                break
-            picked.append(victim.job_id)
-            freed += victim.cpus
+    if not waiting:
+        return None
+    job = waiting[0]
+    short = job.cpus - free_cores
+    if short <= 0:
+        return Room(fits=job.job_id)  # it fits: slurm starts it
+    consent = allowed.get(job.job_id)
+    running = sorted((j for j in here if j.partition == Partition.CPU and j.state == State.RUNNING
+                      and (consent is None or j.job_id in consent)), key=lambda j: int(j.job_id), reverse=True)
+    picked, freed = [], 0
+    for victim in running:
         if freed >= short:
-            return Room(suspend=tuple(picked), helping=job.job_id)
-        # cannot be covered: what is suspended goes back (it would only add to the shortfall if kept)
-    on_cores = [j for j in queue if j.state in ON_CORES]
+            break
+        picked.append(victim.job_id)
+        freed += victim.cpus
+    return Room(suspend=tuple(picked), helping=job.job_id) if freed >= short else None
+
+
+def _level_beneficiaries(
+    here: list[QueuedJob], rules: RoomRules, given_up: frozenset[str],
+) -> list[tuple[QueuedJob, Level]]:
+    """The waiting jobs a higher level may make room for (plan D59, Decision 3), best first: waiting for `Resources`, no
+    GPU or shards, listing `cpu` or `cpu_fill`, not given up, a memory ask known, above 0 and within the node's. The
+    lowest level is left out: nothing runs below it."""
+    ranked = [
+        (j, levels.effective(j.level, j.user, rules.floors)) for j in here
+        if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and j.job_id not in given_up
+        and _CPU_PARTITIONS & set(j.partition.split(",")) and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
+    ]
+    return sorted((r for r in ranked if any(levels.above(r[1], other) for other in Level)),
+                  key=lambda r: (-levels.BAND[r[1]], int(r[0].job_id)))
+
+
+@dataclass(frozen=True)
+class Shortfall:
+    """What a beneficiary lacks on the node now: cores, room under the `cpu` partition's cap, memory in MB."""
+
+    cores: int
+    cap: int
+    memory: int
+
+    def __bool__(self) -> bool:
+        return bool(self.cores or self.cap or self.memory)
+
+
+def _shortfall(job: QueuedJob, here: list[QueuedJob], rules: RoomRules, free_cores: int, free_mb: int) -> Shortfall:
+    """The cores, cap room (only for a job that may run in `cpu`; a suspended job is not counted against the cap: slurm
+    26.05 `select_cons_tres.c`, see the plan) and memory `job` lacks."""
+    cap_room = None if rules.cpu_cap is None else rules.cpu_cap - sum(
+        j.cpus for j in here if j.partition == Partition.CPU and j.state in ON_CORES)
+    cap = max(0, job.cpus - cap_room) if cap_room is not None and Partition.CPU in job.partition.split(",") else 0
+    return Shortfall(max(0, job.cpus - free_cores), cap, max(0, (job.mem_mb or 0) - free_mb))
+
+
+def _level_room(job: QueuedJob, level: Level, here: list[QueuedJob], rules: RoomRules, short: Shortfall) -> Room | str:
+    """Room for one level beneficiary from running CPU jobs of a lower level (Decisions 4-6): first the memory short,
+    by requeueing the fewest `resume`-class `cpu_fill` jobs, then the cores still short (and the `cpu` cap's, when the job
+    may run in `cpu`), by pausing the fewest jobs, the most fast cores among them. The cause in words when it cannot."""
+    node = rules.node
+    lower = [j for j in here if j.state == State.RUNNING and j.partition in _CPU_PARTITIONS and not j.uses_card
+             and levels.above(level, levels.effective(j.level, j.user, rules.floors))]
+    if not lower:
+        return "no lower-level CPU job runs"
+    core_short, cap_short, mem_short = short.cores, short.cap, short.memory
+
+    def fast(jobs: tuple[QueuedJob, ...]) -> int:  # fast cores a set frees, up to what the beneficiary can use
+        return min(sum(fast_cores_held(j, node) for j in jobs), job.cpus)
+
+    requeued: tuple[QueuedJob, ...] = ()
+    if mem_short:
+        pool = [j for j in lower if j.partition == Partition.CPU_FILL and j.job_class is JobClass.RESUME and j.mem_mb]
+        found = _smallest_sets(
+            pool, lambda j: j.mem_mb or 0, mem_short, lambda c: sum(j.mem_mb or 0 for j in c) >= mem_short,
+            lambda c: (-fast(c), sum(j.mem_mb or 0 for j in c), _newest(c)))
+        if found is None:
+            return f"no resume-class lower-level job frees {mem_short} MB"
+        requeued, core_short = found, max(0, core_short - sum(j.cpus for j in found))
+    paused: tuple[QueuedJob, ...] = ()
+    if core_short or cap_short:
+        pool = [j for j in lower if j not in requeued]
+        found = _smallest_sets(
+            pool, lambda j: j.cpus, max(core_short, cap_short),
+            lambda c: sum(j.cpus for j in c) >= core_short
+            and sum(j.cpus for j in c if j.partition == Partition.CPU) >= cap_short,
+            lambda c: (-fast(c), sum(j.cpus for j in c), _newest(c)))
+        if found is None:
+            return f"lower-level CPU jobs cannot free {max(core_short, cap_short)} cores"
+        paused = found
+    return Room(suspend=tuple(j.job_id for j in paused), requeue=tuple(j.job_id for j in requeued),
+                helping=job.job_id, level=level, memory_short=mem_short)
+
+
+def _resume_room(
+    here: list[QueuedJob], suspended: set[str], rules: RoomRules, paused_level: Mapping[str, Level | None],
+) -> Room:
+    """Suspended jobs to resume: highest level first, then the one paused for the higher level, then oldest, each once none of ITS
+    cores is held by another job: slurm resumes a job on the cores it had and does not check them (23.11
+    `_job_resume_test`; `job_resources.c`: "resumed and it's allocated resources are already in use by some other job");
+    while a running job's cores are unknown nothing is resumed."""
+    on_cores = [j for j in here if j.state in ON_CORES]
     if any(not j.cores for j in on_cores):
         return Room()  # whose cores a running job holds is unknown: resuming could land on them
     busy = set().union(*(j.cores for j in on_cores))
+
+    def order(j: QueuedJob) -> tuple[int, int, int]:
+        asked = paused_level.get(j.job_id)  # None: a service job, or unknown: it outranks every level
+        return (-levels.BAND[levels.effective(j.level, j.user, rules.floors)],
+                -(levels.BAND[asked] if asked is not None else levels.BAND[Level.HIGH]), int(j.job_id))
+
     resume = []
-    for job in sorted((j for j in queue if j.job_id in suspended), key=lambda j: int(j.job_id)):
+    for job in sorted((j for j in here if j.job_id in suspended), key=order):
         if job.cores and not job.cores & busy:
             resume.append(job.job_id)
             busy |= job.cores
     return Room(resume=tuple(resume))
+
+
+def plan_room(
+    queue: list[QueuedJob], suspended: set[str], rules: RoomRules,
+    may_suspend: Mapping[str, frozenset[str] | None] | None = None, given_up: frozenset[str] = frozenset(),
+    paused_level: Mapping[str, Level | None] | None = None,
+) -> Room:
+    """Room for a waiting job on the one full node (D20 service jobs; D59 higher levels; the agent's step 3b, and
+    `submit.py --service --dry-run`).
+
+    Only jobs pending, or active on `rules.node` (or where slurm names no node), count: a job on a part-time machine
+    holds none of this node's cores or memory. Beneficiaries are looked at in order, and the first that can be helped is:
+    the first service job (by priority, then id) waiting for `Resources` only (another reason, such as a drained node or
+    a limit, is not cores), not in `given_up`, that fits in the free memory and in `service_cores` (room from the `cpu`
+    jobs `may_suspend[job]` allows: absent or None: any; empty: none, the owner's consent, D9; suspending frees no
+    memory); then, when `rules.pause_lower`, the level beneficiaries (`_level_beneficiaries`) by effective level then id.
+    A beneficiary that already fits is `Room.fits`: slurm starts it. With nobody to help, suspended jobs are resumed
+    (`_resume_room`). With memory unknown nobody is given room. `paused_level[job]` is the level a suspended job was
+    paused for (None: a service job, or unknown)."""
+    here = [j for j in queue if j.state == State.PENDING or (j.active and j.node in {rules.node.name, ""})]
+    free_cores, free_mb = free_room(here, rules.node.cpus, rules.node.jobs_mb)
+    room = _service_room(here, rules, free_cores, free_mb, may_suspend or {}, given_up)
+    if room is not None:
+        return room
+    unhelped: list[tuple[str, str]] = []
+    for job, level in _level_beneficiaries(here, rules, given_up) if rules.pause_lower else []:
+        if free_mb is None:
+            unhelped.append((job.job_id, "memory in use is unknown"))
+            continue
+        short = _shortfall(job, here, rules, free_cores, free_mb)
+        if not short:
+            return Room(fits=job.job_id, unhelped=tuple(unhelped))
+        made = _level_room(job, level, here, rules, short)
+        if isinstance(made, Room):
+            return replace(made, unhelped=tuple(unhelped))
+        unhelped.append((job.job_id, made))
+    return replace(_resume_room(here, suspended, rules, paused_level or {}), unhelped=tuple(unhelped))
 
 
 def read_sidecar(job_id: str, user: str | None = None) -> dict[str, object] | None:
@@ -1224,6 +1396,15 @@ class EventAction(StrEnum):
     IDLE = "idle"  # the agent found this job on one side of a waste finding (D40): waiting beside, or holding what is needed
     OVER_ASK = "over_ask"  # the agent found this job holding more memory than it asked for
     MEMORY_STOP = "memory_stop"  # the agent stopped this job because the host was out of memory
+    GAVE_WAY = "gave_way"  # the agent paused, requeued or resumed this job for a higher-level one (D59)
+
+
+class GaveWay(StrEnum):
+    """How a job gave way (the `how` field of a `gave_way` event)."""
+
+    PAUSED = "paused"
+    REQUEUED = "requeued"
+    RESUMED = "resumed"
 
 
 @dataclass(frozen=True)
@@ -1237,7 +1418,7 @@ class Event:
     fields: dict[str, object] = field(default_factory=dict)
 
 
-AGENT_NOTICES = frozenset({EventAction.IDLE, EventAction.OVER_ASK, EventAction.MEMORY_STOP})
+AGENT_NOTICES = frozenset({EventAction.IDLE, EventAction.OVER_ASK, EventAction.MEMORY_STOP, EventAction.GAVE_WAY})
 
 
 def is_agent_notice(event: Event, kinds: frozenset[EventAction]) -> bool:
