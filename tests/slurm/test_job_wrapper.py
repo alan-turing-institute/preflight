@@ -587,8 +587,10 @@ def test_the_end_of_run_report_measures_from_the_cgroup_and_advises_the_next_req
     assert ", reaching" not in job_wrapper.usage_lines(dataclasses.replace(waited, cap_hits=0), gpu_job=True, cores_cap=8, most_mb=most_mb)[0]
     on_cpus = dataclasses.replace(contained, containers_bytes=0, cpus="5-6,15")
     assert job_wrapper.usage_lines(on_cpus, gpu_job=True, cores_cap=8, most_mb=most_mb, by_speed={"2808": 1, "3900": 2})[0].endswith(
-        "; cores 1.7 on average of 8 held (21%) on CPUs 5-6,15 (1 at 2808 MHz, 2 at 3900 MHz)")  # which cores, by top speed
-    assert job_wrapper.usage_lines(on_cpus, gpu_job=True, cores_cap=8, most_mb=most_mb)[0].endswith("held (21%) on CPUs 5-6,15")
+        "; cores 1.7 on average of 8 held (21%), 1 at 2808 MHz, 2 at 3900 MHz; on CPUs 5-6,15")  # which cores, by top speed
+    killed = dataclasses.replace(on_cpus, guard_killed=True)  # the list comes last: a reader that cuts long lines keeps the rest
+    assert job_wrapper.usage_lines(killed, gpu_job=True, cores_cap=8, most_mb=most_mb)[0].endswith(
+        "held (21%); killed to free the host's memory; on CPUs 5-6,15")
     record = job_wrapper.usage_record(u, ["[job] x"])
     assert record == {"mem_asked_bytes": 40 * gib, "mem_peak_bytes": 4 * 10**9 + gib, "cores_held": u.cores_held,
                       "cores_avg": 1.0, "mem_wait_some": 0.25, "mem_wait_full": 0.1, "mem_cap_hits": 5,

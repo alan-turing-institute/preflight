@@ -925,11 +925,14 @@ class Agent:
             print(f"[agent] job {job_id} (level {self._level_of(jobs[job_id])}) waits for room; not helped: {cause}", flush=True)
         self._unhelped_told |= current
 
-    def _gave_way(self, job_id: str, how: gpu_jobs.GaveWay, for_job: str | None, text: str, errors: list[str]) -> None:
-        """One `[agent]` line, and the same sentence as the job's `gave_way` event (the page timeline, gpujobs-wait)."""
+    def _gave_way(self, job_id: str, how: gpu_jobs.GaveWay, for_job: str | None, text: str, errors: list[str],
+                  shown: str | None = None) -> None:
+        """One `[agent]` line (`text`), and the job's `gave_way` event (the page timeline, gpujobs-wait), whose sentence is
+        `shown` when given: every user sees it, so it names no level a priority user's floor sets."""
         print(f"[agent] {text}", flush=True)
         try:
-            gpu_jobs.write_event(job_id, gpu_jobs.EventAction.GAVE_WAY, how=str(how), for_job=for_job, message=text)
+            gpu_jobs.write_event(job_id, gpu_jobs.EventAction.GAVE_WAY, how=str(how), for_job=for_job,
+                                 message=shown if shown is not None else text)
         except OSError as error:
             errors.append(f"job {job_id}'s history misses its gave_way event ({error})")
 
@@ -953,9 +956,10 @@ class Agent:
             if call(self.scontrol, ["scontrol", "requeue", job_id]).returncode:
                 errors.append(f"requeueing job {job_id} for job {helped} failed; will retry")
                 continue
+            short = f"{room.memory_short} MB memory short; it resumes from its checkpoint"
             self._gave_way(job_id, gpu_jobs.GaveWay.REQUEUED, helped,
-                           f"job {job_id} requeued for job {helped} ({above}{self._level_of(victim)}, "
-                           f"{room.memory_short} MB memory short; it resumes from its checkpoint)", errors)
+                           f"job {job_id} requeued for job {helped} ({above}{self._level_of(victim)}, {short})", errors,
+                           f"job {job_id} requeued for job {helped}, which ranks above it ({short})")
         for job_id in room.suspend:
             victim = jobs[job_id]
             s.suspended.append(job_id)  # write-ahead: a failed suspend is pruned at the next step
@@ -968,11 +972,12 @@ class Agent:
                 continue
             cores = f"{victim.cpus} cores"
             if room.level is None:  # a service job: today's wording
-                text = f"job {job_id} suspended to make room for service job {helped} ({cores})"
+                text = shown = f"job {job_id} suspended to make room for service job {helped} ({cores})"
             else:
-                text = (f"job {job_id} paused for job {helped} (level {room.level} > {self._level_of(victim)}, {cores}, "
-                        f"{gpu_jobs.fast_cores_held(victim, node)} of them fast)")
-            self._gave_way(job_id, gpu_jobs.GaveWay.PAUSED, helped, text, errors)
+                cores += f", {gpu_jobs.fast_cores_held(victim, node)} of them fast"
+                text = f"job {job_id} paused for job {helped} (level {room.level} > {self._level_of(victim)}, {cores})"
+                shown = f"job {job_id} paused for job {helped}, which ranks above it ({cores})"
+            self._gave_way(job_id, gpu_jobs.GaveWay.PAUSED, helped, text, errors, shown)
 
     def _bar(self, jobs: dict[str, gpu_jobs.QueuedJob], extra: HoldBar | None = None) -> HoldBar | None:
         """The highest level waiting jobs are held for (plan D59, Decision 7): over the helped jobs still waiting and the

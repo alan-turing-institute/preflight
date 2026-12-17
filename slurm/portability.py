@@ -188,19 +188,24 @@ def _under_system(path: str) -> bool:
 
 def named_paths(command: Sequence[str], workdir: str | Path, repo: str | Path | None = None) -> list[Need]:
     """The paths a job depends on: its working folder, the program (the first word, or the word after a leading `env`
-    and its options and NAME=VALUE words: `command_words.program_index`; searched on PATH when bare), `repo`, and every
-    other token that is an absolute path or exists relative to the working folder (`--opt=PATH` counts as PATH). A token
-    naming a file that does not exist yet stands for its nearest existing folder. Raises ValueError, naming the remedy,
-    when the program cannot be told from the words (env's `-S`)."""
+    and its options and NAME=VALUE words: `command_words.read`; searched on PATH when bare), `repo`, every path in the
+    values env sets (`PYTHONPATH=/a:/b` names /a and /b), and every other token that is an absolute path or exists
+    relative to the working folder (`--opt=PATH` counts as PATH). A token naming a file that does not exist yet stands
+    for its nearest existing folder. Raises ValueError, naming the remedy, when the program cannot be told from the words
+    (`command_words.read`), or is a bare name env looks up on another PATH than this one."""
     import command_words  # noqa: PLC0415 - here, not at the top: this file is piped alone to a node's python (`probe`)
 
     work = os.path.abspath(workdir)
-    index = command_words.program_index(command)
-    first = command[index]
+    words = command_words.read(command)
+    first = command[words.program]
+    if os.sep not in first and words.path_changed:
+        raise ValueError(f"env changes PATH before running {first!r}, so it is not the program found here; "
+                         "give the program's path")
     program = shutil.which(first) if os.sep not in first else None
     needs = [Need(Role.WORKDIR, work), Need(Role.PROGRAM, os.path.abspath(os.path.join(work, program or first)))]
     extra = [str(repo)] if repo else []
-    for token in [*command[1:index], *command[index + 1:]]:  # the first word is env, a system file, when index > 0
+    values = [part for word in words.assignments for part in word.partition("=")[2].split(os.pathsep)]
+    for token in [*values, *command[words.program + 1:]]:  # env's own words are system files or option names
         value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
         if value and (os.path.isabs(value) or os.path.exists(os.path.join(work, value))):
             extra.append(value)

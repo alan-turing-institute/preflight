@@ -890,7 +890,7 @@ def submit(argv: list[str]) -> str:
     partition = gpu_jobs.partition_for(
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )
-    told = priority_line(site, pwd.getpwuid(os.getuid()).pw_name, cpu_only=not arguments.gpus and not arguments.service)
+    told = None if arguments.service else priority_line(site, pwd.getpwuid(os.getuid()).pw_name, cpu_only=not arguments.gpus)
     if told:
         print(told)
     barred = (f"--exclude={','.join(placed.excluded)}",) if included and placed.excluded else ()

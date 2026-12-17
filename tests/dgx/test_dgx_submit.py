@@ -80,8 +80,13 @@ INSTALL_PTH = GATE.parent.parent / "hostguard" / "install_pth.py"
         (["env", "CUDA_VISIBLE_DEVICES=", ".venv/bin/python", "-I", "run.py"], "leg 4/4: OK (the command runs the venv python", 0),
         (["env", "CUDA_VISIBLE_DEVICES=", "python3", "run.py"], "REFUSED by leg 4: the command carries no hostguard", LEG_4_REFUSED),
         (["env", "-S", ".venv/bin/python run.py"], "REFUSED by leg 4: the command's program cannot be told", LEG_4_REFUSED),
+        (["env", ".venv/bin/python3=1", "/bin/bash", "-c", "true"], "REFUSED by leg 4: the command carries no hostguard", LEG_4_REFUSED),
+        (["env", "-C", "/tmp", ".venv/bin/python", "run.py"], "REFUSED by leg 4: the command's program cannot be told", LEG_4_REFUSED),
+        (["env", "PYTHONHOME=/usr", ".venv/bin/python", "run.py"], "REFUSED by leg 4: the command carries no hostguard", LEG_4_REFUSED),
+        ([".venv/bin/python", "-W", "ignore", "-S", "run.py"], "REFUSED by leg 4: the command carries no hostguard", LEG_4_REFUSED),
     ],
-    ids=["env-led venv python", "env-led bare python", "env -S"],
+    ids=["env-led venv python", "env-led bare python", "env -S", "an assignment named like the venv python", "env -C",
+         "PYTHONHOME away from the venv", "-S after an option's argument"],
 )
 def test_leg_4_reads_the_program_after_a_leading_env(tmp_path: Path, command: list[str], shown: str, code: int) -> None:
     """Caught by: a leg 4 that takes the command's first word (`env`) as its interpreter (a project's report, 29 Oct 2026)."""

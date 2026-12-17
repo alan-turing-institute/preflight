@@ -853,16 +853,18 @@ def parse(raw: dict[str, Any]) -> Site:
 
 #: A plausible Unix user name (a fact of useradd's convention): `priority_users` keys are checked against it, not
 #: against the system's accounts, so a file can name a user before the account exists.
-_UNIX_USER = re.compile(r"[a-z_][a-z0-9_-]*\$?")
+#: A user name of POSIX's portable set (letters, digits, '.', '_', '-', not '-' first), which useradd accepts; a
+#: trailing '$' (a Samba machine account) is allowed as useradd allows it. A fact of the systems, not a choice.
+_UNIX_USER = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*\$?")
 _UNIX_USER_MAX = 32  # useradd's own limit on a user name's length
 
 
 def _pause_lower_levels(value: object, nodes: tuple[Node, ...]) -> bool:
     if type(value) is not bool:
         raise SiteError(f"site file: pause_lower_levels = {value!r}; expected true or false")
-    if value and sum(1 for n in nodes if not n.part_time) > 1:
-        raise SiteError("site file: the pause rule runs on a site with one full node; remove pause_lower_levels or "
-                        "list one full node")
+    if value and sum(1 for n in nodes if not n.part_time) != 1:
+        raise SiteError("site file: the pause rule runs on a site with exactly one full node; remove pause_lower_levels "
+                        "or list one full node")
     return value
 
 
@@ -871,10 +873,13 @@ def _parse_priority_users(raw: object) -> dict[str, levels.Level]:
         raise SiteError("site file: [priority_users] must be a table of user = \"level\" lines")
     floors = {}
     for user, level in raw.items():
-        if len(user) > _UNIX_USER_MAX or not _UNIX_USER.fullmatch(user):
-            raise SiteError(f"site file: [priority_users] {user!r} is not a Unix user name; use the login name, "
-                            "lower case letters, digits, '_' and '-'")
+        if not isinstance(user, str) or len(user) > _UNIX_USER_MAX or not _UNIX_USER.fullmatch(user):
+            raise SiteError(f"site file: [priority_users] {user!r} is not a Unix user name; use the login name "
+                            "(letters, digits, '.', '_' and '-', not '-' first)")
         floors[user] = _enum(levels.Level, level, f"priority_users.{user}")
+        if not levels.has_lower(floors[user]):
+            raise SiteError(f"site file: [priority_users] {user} = {level!r} lifts nothing (no level is lower); "
+                            "remove the line or give a higher level")
     return floors
 
 

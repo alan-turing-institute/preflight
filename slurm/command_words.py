@@ -10,78 +10,124 @@ asks here: the part-time path checks (`portability.named_paths`), the remote imp
 the DGX gate's hostguard leg (`dgx/dgx_submit.sh`, through the command line above).
 
 Stdlib only and nothing done on import, so the shell script and the tools on any machine can use it. GNU env's options
-(coreutils `env --help`): `-i`/`--ignore-environment`, `-0`/`--null`, `-u`/`--unset NAME`, `-C`/`--chdir DIR`,
-`-v`/`--debug`, `--block-signal[=SIG]`, `--default-signal[=SIG]`, `--ignore-signal[=SIG]`, `--list-signal-handling`,
-a lone `-` (same as `-i`) and `--` (end of options); then `NAME=VALUE` words. `-S`/`--split-string` makes more words
-out of one, so the program cannot be told from the words: refused, as is anything else.
+(coreutils `env --help`, `env.c`): `-i`/`--ignore-environment`, `-u`/`--unset NAME`, `-v`/`--debug`,
+`--block-signal[=SIG]`, `--default-signal[=SIG]`, `--ignore-signal[=SIG]`, `--list-signal-handling` and `--` (end of
+options); a lone `-` is `-i` and also ends the options; then every word holding `=` sets a variable (env tests for an `=`
+anywhere, not for a shell name), and the next word is the program, itself perhaps an env again. Refused, naming the
+remedy: `-S`/`--split-string` (it makes more words out of one), `-C`/`--chdir` (the program and its files are then found
+from another folder than the one a check looks in), `-0`/`--null` (env refuses it with a command), and any option not
+listed. Only `env` on PATH, `/usr/bin/env` and `/bin/env` count as env: a file of the job's own named env is its program.
 """
 
 from __future__ import annotations
 
-import os
-import re
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 
-ENV = "env"
-#: env's short options that take no argument, and those whose argument is the rest of the word or the next word.
-_SHORT_FLAGS = frozenset("i0v")
-_SHORT_WITH_ARGUMENT = frozenset("uC")
-#: env's long options that take no argument, one that must be given (`--unset NAME` or `--unset=NAME`), and one that
-#: may only be attached (`--block-signal=SIG`).
-_LONG_FLAGS = frozenset({"--ignore-environment", "--null", "--debug", "--list-signal-handling"})
-_LONG_WITH_ARGUMENT = frozenset({"--unset", "--chdir"})
+#: The words that run the system's env; any other path ending in `env` is a file of the job's own.
+SYSTEM_ENV = frozenset({"env", "/usr/bin/env", "/bin/env"})
+#: env's short options that take no argument, the one whose argument is the rest of the word or the next word, and the
+#: one that empties the environment.
+_SHORT_FLAGS = frozenset("iv")
+_SHORT_UNSET, _SHORT_CLEAR = "u", "i"
+#: env's long options that take no argument, the one that must be given one (`--unset NAME` or `--unset=NAME`), and
+#: those that may only be attached (`--block-signal=SIG`).
+_LONG_FLAGS = frozenset({"--ignore-environment", "--debug", "--list-signal-handling"})
+_LONG_UNSET, _LONG_CLEAR = "--unset", "--ignore-environment"
 _LONG_OPTIONAL_ATTACHED = frozenset({"--block-signal", "--default-signal", "--ignore-signal"})
-_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _REMEDY = "write the command without env's {word}, or give the program as its first word"
+_WHY = {"-S": "", "--split-string": "", "-C": " (the program and its files would be found from another folder)",
+        "--chdir": " (the program and its files would be found from another folder)", "-0": " (env refuses it with a command)",
+        "--null": " (env refuses it with a command)"}
+_PATH = "PATH"
 
 
-def _after_option(command: Sequence[str], at: int) -> int | None:
-    """The index after the env option at `at`; None when `command[at]` is not an env option (options have ended)."""
+@dataclass(frozen=True)
+class EnvWords:
+    """What a command's leading env does before its program runs: which word the program is, the variables it sets
+    (`NAME=VALUE` words, in order) and whether the program is looked up on another PATH than the caller's."""
+
+    program: int
+    assignments: tuple[str, ...] = ()
+    path_changed: bool = False
+
+
+@dataclass(frozen=True)
+class _Option:
+    after: int  # the index after the option and its argument
+    clears: bool = False  # empties the environment (PATH included)
+    unsets: str = ""  # the variable it removes
+
+
+def _refused(word: str, name: str) -> ValueError:
+    return ValueError(f"env option {word!r} is not one a check can read past{_WHY.get(name, '')}; "
+                      + _REMEDY.format(word=name))
+
+
+def _option(command: Sequence[str], at: int) -> _Option | None:
+    """The env option at `at`; None when `command[at]` is not one (options have ended)."""
     word = command[at]
-    if word == "-":  # a lone dash is -i
-        return at + 1
     if word.startswith("--"):
-        name, attached, _ = word.partition("=")
-        if name in _LONG_FLAGS and not attached:
-            return at + 1
-        if name in _LONG_WITH_ARGUMENT:
-            return at + 1 if attached else at + 2
+        name, equals, value = word.partition("=")
+        if name in _LONG_FLAGS and not equals:
+            return _Option(at + 1, clears=name == _LONG_CLEAR)
+        if name == _LONG_UNSET:
+            return _Option(at + 1, unsets=value) if equals else _Option(at + 2, unsets=_word(command, at + 1))
         if name in _LONG_OPTIONAL_ATTACHED:
-            return at + 1
-        raise ValueError(f"env option {word!r} is not one a check can read past; " + _REMEDY.format(word=name))
-    if word.startswith("-"):
+            return _Option(at + 1)
+        raise _refused(word, name)
+    if word.startswith("-") and word != "-":
+        clears = False
         for position, letter in enumerate(word[1:], start=1):
-            if letter in _SHORT_WITH_ARGUMENT:
-                return at + 1 if position < len(word) - 1 else at + 2  # -uNAME, or -u NAME
+            if letter == _SHORT_UNSET:
+                rest = word[position + 1:]
+                return (_Option(at + 1, clears, rest) if rest else _Option(at + 2, clears, _word(command, at + 1)))
             if letter not in _SHORT_FLAGS:
-                raise ValueError(f"env option -{letter} (in {word!r}) is not one a check can read past; "
-                                 + _REMEDY.format(word=f"-{letter}"))
-        return at + 1
+                raise _refused(word, f"-{letter}")
+            clears = clears or letter == _SHORT_CLEAR
+        return _Option(at + 1, clears)
     return None
 
 
-def program_index(command: Sequence[str]) -> int:
-    """The index of the word `command` runs as its program: 0, or the first word after a leading `env`, its options and
-    its NAME=VALUE words. Raises ValueError naming the word and the remedy when that word cannot be told."""
+def _word(command: Sequence[str], at: int) -> str:
+    return command[at] if at < len(command) else ""
+
+
+def read(command: Sequence[str]) -> EnvWords:
+    """What `command`'s leading env, if any, does (several envs in a row are read through). Raises ValueError naming the
+    word and the remedy when the program cannot be told."""
     if not command:
         raise ValueError("the command is empty; give the program as its first word")
-    if os.path.basename(command[0]) != ENV:
-        return 0
-    at = 1
+    if command[0] not in SYSTEM_ENV:
+        return EnvWords(0)
+    at, changed = 1, False
     while at < len(command):
         if command[at] == "--":
             at += 1
             break
-        after = _after_option(command, at)
-        if after is None:
+        if command[at] == "-":  # a lone dash is -i, and env reads no option after it
+            at, changed = at + 1, True
             break
-        at = after
-    while at < len(command) and _ASSIGNMENT.fullmatch(command[at]):
+        option = _option(command, at)
+        if option is None:
+            break
+        at, changed = option.after, changed or option.clears or option.unsets == _PATH
+    first = at
+    while at < len(command) and "=" in command[at]:
         at += 1
     if at >= len(command):
         raise ValueError(f"{' '.join(command)!r} names no program after env; give the program as its first word")
-    return at
+    assignments = tuple(command[first:at])
+    changed = changed or any(word.partition("=")[0] == _PATH for word in assignments)
+    inner = read(command[at:])
+    return EnvWords(at + inner.program, assignments + inner.assignments, changed or inner.path_changed)
+
+
+def program_index(command: Sequence[str]) -> int:
+    """The index of the word `command` runs as its program: 0, or the first word after a leading env, its options and
+    its NAME=VALUE words (`read`). Raises ValueError naming the word and the remedy when that word cannot be told."""
+    return read(command).program
 
 
 def main(argv: Sequence[str]) -> int:

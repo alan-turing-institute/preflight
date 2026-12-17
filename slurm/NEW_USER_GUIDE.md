@@ -104,7 +104,7 @@ One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job nu
   first run of a new job an explicit `--mem`; after that, leave it out or follow the advice in the log.
 - **Every log ends with what the run used** and a suggestion for next time:
 
-      [job] used: memory peak 9.4 GB of 42.9 GB asked (22%), ...; cores 1.7 on average of 8 held (21%) on CPUs 0-7
+      [job] used: memory peak 9.4 GB of 42.9 GB asked (22%), ...; cores 1.7 on average of 8 held (21%); on CPUs 0-7
       [job] for the same work next time: --mem 10G --cpus 3
 
   Ask for what the job needs: an over-ask keeps other people's jobs waiting.

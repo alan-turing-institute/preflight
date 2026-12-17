@@ -586,11 +586,11 @@ def usage_lines(u: Usage, *, gpu_job: bool, cores_cap: int | None, most_mb: int 
         cores = f"cores {u.cores_avg:.1f} on average of {u.cores_held} held ({round(100 * u.cores_avg / u.cores_held)}%)"
     else:
         cores = f"cores {u.cores_avg:.1f} on average"
-    if u.cpus:  # which CPUs: on a host of fast and slow cores the same work runs several times slower on the slow ones
-        split = ", ".join(f"{n} at {mhz} MHz" for mhz, n in (by_speed or {}).items())
-        cores += f" on CPUs {u.cpus}" + (f" ({split})" if split else "")
+    if by_speed:  # on a host of fast and slow cores the same work runs several times slower on the slow ones
+        cores += ", " + ", ".join(f"{n} at {mhz} MHz" for mhz, n in by_speed.items())
     note = ("; the memory cap killed a process" if u.cap_killed else "") + ("; killed to free the host's memory" if u.guard_killed else "")
-    lines = [f"[job] used: {memory}; {cores}{note}"]
+    held = f"; on CPUs {u.cpus}" if u.cpus else ""  # last: a reader that cuts long lines cuts only the list
+    lines = [f"[job] used: {memory}; {cores}{note}{held}"]
     flags = []
     asked_mb = u.mem_asked_bytes / SLURM_MB if u.mem_asked_bytes else None
     if u.cap_killed or u.guard_killed:

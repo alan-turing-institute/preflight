@@ -1061,6 +1061,8 @@ def test_the_agent_holds_below_the_helped_level_then_pauses_and_gives_back_in_or
     assert "job 2 resumed: its cores are free" in out and "job 7 released: nothing waits above it" in out
     moves = [(e.job, e.fields["how"], e.fields["for_job"]) for e in gpu_jobs.events() if e.action == gpu_jobs.EventAction.GAVE_WAY]
     assert moves == [("2", "paused", "9"), ("2", "resumed", "9")]
+    shown = next(e for e in gpu_jobs.events("2") if e.fields.get("how") == "paused").fields["message"]
+    assert shown == "job 2 paused for job 9, which ranks above it (4 cores, 4 of them fast)"  # every user sees it: no floor shows
 
 
 def test_the_agent_requeues_for_memory_and_a_suspended_job_with_no_record_holds_every_level(pause_world: World) -> None:

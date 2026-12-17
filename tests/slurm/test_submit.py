@@ -163,7 +163,7 @@ def test_a_command_whose_program_cannot_be_told_stays_on_the_full_machines(
     fake_site(monkeypatch, lease=None, dgx_gate=False, part_time_nodes=(pt_node(),))
     calls = fake_decide(monkeypatch, portability.Verdict("fedora", None))
     assert f"{DIRECTIVE} --partition=cpu_fill\n" in dry(*RESUME, "--", "env", "-S", "python x.py") and calls == []
-    assert "env option -S" in capsys.readouterr().out
+    assert "env option '-S'" in capsys.readouterr().out
     vouched = dry(*RESUME, "--anywhere", "--", "env", "-S", "python x.py")  # the submitter vouches: paths not checked
     assert f"{DIRECTIVE} --partition=cpu_fill,part_time\n" in vouched and calls[-1]["check_paths"] is False
 

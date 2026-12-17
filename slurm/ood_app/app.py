@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import agent
 import gpu_jobs
 import jobs_view
+import levels
 import node_check
 import site_config
 from gpu_jobs import QueuedJob
@@ -1857,7 +1858,7 @@ def _levels_note(backend: Backend) -> str:
     site = backend.site()
     if site is None or not site.pause_lower_levels:
         return ""
-    floors = sorted({str(level) for level in site.priority_users.values()})
+    floors = [str(level) for level in sorted(set(site.priority_users.values()), key=levels.BAND.__getitem__)]
     priority = (f" Jobs of the site's priority users count as at least {' or '.join(floors)}, whatever level they asked for."
                 if floors else "")
     return ('<section class="card" aria-labelledby="h-levels"><div class="card-head"><h2 id="h-levels">Levels pause lower '

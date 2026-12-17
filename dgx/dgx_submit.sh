@@ -249,11 +249,21 @@ else
     first="${cmd[$program_at]}"
     [[ "$first" == /* ]] || first="$REMOTE_ROOT/$first"
     venv_python=0
-    if [[ "$first" == "$REMOTE_ROOT/.venv/bin/python" || "$first" == "$REMOTE_ROOT"/.venv/bin/python3* ]]; then
+    if [[ "$first" =~ ^"$REMOTE_ROOT"/\.venv/bin/python(3(\.[0-9]+)?)?$ ]]; then
         venv_python=1
+        # env setting PYTHONHOME points the interpreter away from the venv's site-packages, the guard's .pth with it
+        for word in "${cmd[@]:0:$program_at}"; do
+            [[ "$word" == PYTHONHOME=* ]] && venv_python=0
+        done
+        # python's options before its script: -S (alone or among letters) drops site-packages; -W and -X (ending a
+        # group of letters) and --check-hash-based-pycs take the next word; -c, -m, -, -- or the script end them
+        skip=0
         for arg in "${cmd[@]:$((program_at + 1))}"; do
-            [[ "$arg" == -* ]] || break
+            if [[ $skip -eq 1 ]]; then skip=0; continue; fi
+            [[ "$arg" == -* && "$arg" != - && "$arg" != -- ]] || break
             [[ "$arg" == -S || "$arg" =~ ^-[a-zA-Z]*S ]] && venv_python=0
+            [[ "$arg" =~ ^-[a-zA-Z]*[WX]$ || "$arg" == --check-hash-based-pycs ]] && skip=1
+            [[ "$arg" =~ ^-[a-zA-Z]*[cm] ]] && break
         done
     fi
     if [[ ! "${cmd[*]}" =~ hostguard && $venv_python -eq 0 ]]; then

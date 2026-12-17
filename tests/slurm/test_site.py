@@ -59,8 +59,8 @@ def test_the_pause_rule_and_priority_users_default_off_and_are_read(tmp_path: Pa
     plain = gpujobs_site.load(write(tmp_path, MINIMAL))
     assert (plain.pause_lower_levels, plain.priority_users) == (False, {})
     both = gpujobs_site.load(write(tmp_path, "pause_lower_levels = true\n" + MINIMAL
-                                   + PART_TIME + "address = 'a'\n[priority_users]\nalice = 'normal'\n_svc = 'high'\n"))
-    assert both.pause_lower_levels and both.priority_users == {"alice": "normal", "_svc": "high"}  # a part-time node is not a full one
+                                   + PART_TIME + "address = 'a'\n[priority_users]\nalice = 'normal'\n_svc = 'high'\n'J.Smith' = 'normal'\n"))
+    assert both.pause_lower_levels and both.priority_users == {"alice": "normal", "_svc": "high", "J.Smith": "normal"}  # a part-time node is not a full one
 
 
 def test_fixture_site_file_loads(tmp_path: Path) -> None:
@@ -238,9 +238,12 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[service]\ncores = 0\n", "service.cores = 0"),
         (MINIMAL + "[priority_users]\nalice = 'urgent'\n", "priority_users.alice = 'urgent'"),  # not one of the levels
         (MINIMAL + "[priority_users]\n'Bad Name' = 'normal'\n", "'Bad Name' is not a Unix user name"),
+        (MINIMAL + "[priority_users]\n'-x' = 'normal'\n", "'-x' is not a Unix user name"),
+        (MINIMAL + "[priority_users]\nalice = 'low'\n", "lifts nothing"),  # the lowest level is no floor
         ("pause_lower_levels = 'yes'\n" + MINIMAL, "pause_lower_levels = 'yes'"),  # a string is truthy: refused
         ("pause_lower_levels = true\n" + MINIMAL + "[[nodes]]\nname = 'm'\ncpus = 2\nreal_memory_mb = 1000\n",
-         "the pause rule runs on a site with one full node"),
+         "the pause rule runs on a site with exactly one full node"),
+        ("pause_lower_levels = true\nname = 'x'\nnodes = []\n", "exactly one full node"),  # no full node: the agent needs one
         ("part_time_group = 'lent'\n" + MINIMAL, "no node is part_time"),  # a group that limits nothing would hide a typo
         ("part_time_group = 5\n" + MINIMAL + PART_TIME + "address = 'a'\n", "expected the name of a Unix group"),
         (MINIMAL + "[remote.t]\nhost = 'h'\n", "[remote.t] is missing root"),

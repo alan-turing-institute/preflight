@@ -329,7 +329,7 @@ def test_a_running_cpu_job_a_higher_level_may_pause_is_marked_so_a_full_machine_
     low = running(gpu_jobs.Level.LOW)
     assert jobs_view.pauses_for(low, site) == "pauses for higher-level or priority jobs"
     assert jobs_view.pauses_for(running(gpu_jobs.Level.NORMAL, "cpu"), site) == "pauses for higher-level jobs"
-    assert jobs_view.pauses_for(running(gpu_jobs.Level.LOW, user="guest"), site) == "pauses for higher-level jobs"  # counts as normal
+    assert jobs_view.pauses_for(running(gpu_jobs.Level.LOW, user="guest"), site) == jobs_view.pauses_for(low, site)  # names no one
     for never in (running(gpu_jobs.Level.HIGH), running(gpu_jobs.Level.LOW, "normal", gpus=1), running(gpu_jobs.Level.LOW, "service"),
                   dataclasses.replace(low, state="PENDING"), dataclasses.replace(low, node="laptop")):
         assert jobs_view.pauses_for(never, site) == "", never

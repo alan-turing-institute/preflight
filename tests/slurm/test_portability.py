@@ -135,8 +135,12 @@ def test_named_paths_take_the_workdir_program_repo_and_path_arguments(tmp_path: 
     [
         (["python3", "x.py"], 0),
         (["env", "A=1", "B=", "/v/bin/python", "-m", "p"], 3),
-        (["/usr/bin/env", "-i", "-u", "X", "--chdir=/w", "-C", "/w", "-uY", "-iv", "--", "A=1", "py"], 11),
+        (["/usr/bin/env", "-i", "-u", "X", "-uY", "-iv", "--", "A=1", "py"], 8),
         (["env", "--unset", "X", "--block-signal", "-", "py", "B=2"], 5),
+        (["env", "A.B=1", ".venv/bin/python3=1", "/bin/bash"], 3),  # env sets any word holding '=', as coreutils does
+        (["env", "A=1", "env", "B=2", "/p/python"], 4),  # an env run by env is read through
+        (["env", "-", "-u", "X", "py"], 2),  # a lone dash ends env's options: it runs a program named -u
+        (["./env", "x"], 0),  # a file of the job's own named env is its program
     ],
 )
 def test_the_program_is_the_word_after_env_its_options_and_assignments(command: list[str], program: int) -> None:
@@ -146,7 +150,9 @@ def test_the_program_is_the_word_after_env_its_options_and_assignments(command: 
 @pytest.mark.parametrize(
     ("command", "shown"),
     [(["env", "-S", "python x.py"], "-S"), (["env", "--split-string=py x"], "--split-string"), (["env", "-iS", "py"], "-S"),
-     (["env", "A=1"], "names no program"), (["env", "-u"], "names no program"), ([], "empty")],
+     (["env", "-C", "/w", "py"], "another folder"), (["env", "--chdir=/w", "py"], "--chdir"), (["env", "-0", "py"], "-0"),
+     (["env", "env", "-S", "py x"], "-S"), (["env", "A=1"], "names no program"), (["env", "-u"], "names no program"),
+     ([], "empty")],
 )
 def test_a_command_whose_program_cannot_be_told_is_refused_with_the_remedy(command: list[str], shown: str) -> None:
     with pytest.raises(ValueError, match="first word") as refused:
@@ -159,9 +165,16 @@ def test_an_env_led_command_is_judged_by_its_own_interpreter_not_by_env(tmp_path
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.write_bytes(ELF_ARM)
-    needs = portability.named_paths(["env", "DEVICE=cpu", str(python), "-m", "pkg"], tmp_path)
+    (tmp_path / "shared").mkdir()
+    lib = tmp_path / "shared" / "lib"
+    needs = portability.named_paths(["env", "DEVICE=cpu", f"PYTHONPATH={lib}:/nonexistent", str(python), "-m", "pkg"], tmp_path)
     assert [n.path for n in needs if n.role is Role.PROGRAM] == [str(python)]
     assert not any(n.path.endswith("/env") for n in needs)
+    assert str(lib.parent) in {n.path for n in needs if n.role is Role.FILE}  # a path env sets counts (its nearest folder)
+    for moved in (["env", "PATH=/elsewhere", "python3"], ["env", "-i", "python3"], ["env", "-uPATH", "python3"]):
+        with pytest.raises(ValueError, match="give the program's path"):  # a bare name env finds on another PATH
+            portability.named_paths(moved, tmp_path)
+    assert portability.named_paths(["env", "PATH=/elsewhere", str(python)], tmp_path)[1].path == str(python)
 
 
 def test_a_probe_answer_is_read_from_its_sentinel_line_and_anything_else_is_nothing() -> None:
