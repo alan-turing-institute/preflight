@@ -64,7 +64,7 @@ def _node_line(node: Node, fill: bool) -> str:
     # gres.conf(5) / slurm.conf(5) typed form: Gres=gpu:<type>:<count> (slurm.conf(5) example "Gres=gpu:tesla:1").
     kinds = [f"gpu:{node.gpus[0].type}:{len(node.gpus)}"] if node.gpus else []
     kinds += [f"shard:{node.shards}"] if node.shards else []  # the node's shards, summed over its sharing cards
-    kinds += [f"{FILL_GRES}:no_consume:1"] if fill else []  # fill_fast_cores: one slot no job uses up (FILL_GRES_REQUEST)
+    kinds += [f"{FILL_GRES}:{node.fill_slots}"] if fill else []  # fill_fast_cores (Node.fill_slots)
     gres = f" Gres={','.join(kinds)}" if kinds else ""
     address = f" NodeAddr={node.address}" if node.part_time else ""
     spec = f" CpuSpecList={node.keep_cpus}" if node.keep_cpus else ""
@@ -91,9 +91,9 @@ def _gres_lines(site: Site) -> str:
     return lines + (_fill_gres_lines(site) if site.fill_fast_cores else "")
 
 
-#: The placeholder device behind the fill resource: slurm binds a resource to cores only when it has a device file
-#: (gres_filter.c skips count-only ones), and needs nothing more of it than to be a character device.
-FILL_DEVICE = "/dev/gpujobs_fill0"
+#: The placeholder devices behind the fill resource, one per slot: slurm binds a resource to cores only when it has device
+#: files (gres_filter.c skips count-only ones), and needs nothing more of them than to be character devices.
+FILL_DEVICE = "/dev/gpujobs_fill"
 FILL_TMPFILES = "/etc/tmpfiles.d/gpujobs-fill.conf"
 PROC_DEVICES = Path("/proc/devices")
 #: Character majors the kernel keeps for local use (Documentation/admin-guide/devices.txt: "60-63 char LOCAL/EXPERIMENTAL
@@ -110,7 +110,7 @@ def _fill_gres_lines(site: Site) -> str:
     lines = "# Fill jobs take the fast cores first: a resource bound to them that fill jobs ask for (fill_fast_cores).\n"
     for n in site.full_nodes:
         if n.fast_cpus:
-            lines += f"NodeName={n.name} Name={FILL_GRES} File={FILL_DEVICE} Cores={n.fast_socket_cores}\n"
+            lines += f"NodeName={n.name} Name={FILL_GRES} File={FILL_DEVICE}[0-{n.fill_slots - 1}] Cores={n.fast_socket_cores}\n"
     return lines
 
 
@@ -133,11 +133,15 @@ def free_local_major(proc_devices: Path) -> int:
                      f"({proc_devices}); fill_fast_cores needs one for its placeholder device: remove fill_fast_cores")
 
 
-def fill_tmpfiles() -> str:
-    """The tmpfiles.d line that creates the fill resource's placeholder device at boot (`c+!`: at boot only, replacing
-    whatever is at the path, as tmpfiles.d(5) advises for static device nodes), mode 0600 so no one can open it."""
-    return ("# Placeholder device for the fill resource (fill_fast_cores); slurm only checks it exists. Rendered.\n"
-            f"c+! {FILL_DEVICE} 0600 root root - {free_local_major(PROC_DEVICES)}:0\n")
+def fill_tmpfiles(site: Site) -> str:
+    """tmpfiles.d lines that create the fill resource's placeholder devices at boot (`c+!`: at boot only, replacing
+    whatever is at the path, as tmpfiles.d(5) advises for static device nodes), mode 0600 so no one can open them."""
+    major = free_local_major(PROC_DEVICES)
+    lines = "# Placeholder devices for the fill resource (fill_fast_cores); slurm only checks they exist. Rendered.\n"
+    for n in site.full_nodes:
+        if n.fast_cpus:
+            lines += "".join(f"c+! {FILL_DEVICE}{i} 0600 root root - {major}:{i}\n" for i in range(n.fill_slots))
+    return lines
 
 
 #: The hwloc layout slurmd reads on a node with `fast_cpus` (D46), and the slurmd drop-in that points it there.
@@ -318,7 +322,7 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         if node.fast_cpus:
             out[CORE_KINDS_XML] = FileSpec(core_kinds_xml(node), FILE_MODE, "root")
     if site.fill_fast_cores:
-        out[FILL_TMPFILES] = FileSpec(fill_tmpfiles(), FILE_MODE, "root")
+        out[FILL_TMPFILES] = FileSpec(fill_tmpfiles(site), FILE_MODE, "root")
     if site.part_time_nodes:  # owned by SlurmUser: the agent, which runs as it, rewrites the file in place
         out[PART_TIME_CONF_PATH] = FileSpec(part_time_nodes_conf(site), FILE_MODE, SLURM_USER)
     dropin = _template("slurm", DROPIN).substitute(values)

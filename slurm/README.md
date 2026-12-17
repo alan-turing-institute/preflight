@@ -1112,11 +1112,13 @@ to 92% busy. Two ways to make sure of it, chosen by the site file:
 
   **Fill jobs on the fast cores (`fill_fast_cores`).** Without it CPU jobs take the slow cores first even when the card is idle and the fast
   ones sit free. With it, a `cpu_fill` job asks for slurm's stock `nic` resource (`--gres=nic:1`), which `gres.conf` binds to the fast
-  socket through one placeholder device file (`/dev/gpujobs_fill0`: a character major the kernel keeps for local use that no driver here
-  holds, mode 0600, made at boot by `/etc/tmpfiles.d/gpujobs-fill.conf`; slurm binds a resource to cores only when it has a device file,
-  and checks no more of it than that it exists). The binding is soft: a fill job gets fast cores while enough are free and slow ones when
-  not, and never waits for them (container proof, slurm 26.05.6). The node declares the resource `no_consume`, so any number of jobs hold
-  it at once: a job the pause rule suspends keeps its resources, cores apart, and a counted slot could run out. A GPU job bound to the
+  socket through placeholder device files (`/dev/gpujobs_fill<N>`, one per slot: a character major the kernel keeps for local use that no
+  driver here holds, mode 0600, made at boot by `/etc/tmpfiles.d/gpujobs-fill.conf`; slurm binds a resource to cores only when it has
+  device files, and checks no more of them than that they exist). The binding is soft: a fill job gets fast cores while enough are free and
+  slow ones when not, and never waits for them (container proof, slurm 26.05.6). Slots: one per core per job level (60 here). A job the
+  pause rule suspends keeps its slot (slurm suspends cores only), so the slots cover every core paused once at each lower level; deeper
+  stacking would make a fill job wait for a slot, never lose work. (`no_consume` did not lift the count for this resource: tried, a second
+  fill job waited.) A GPU job bound to the
   fast cores takes them back by requeueing only the fill jobs on them (`PreemptParameters=reorder_count`, rendered as the cores jobs can
   hold, so slurm keeps trimming its list of victims until no needless one is left; with slurm's default of 1 it also requeued jobs on slow
   cores). Not asked for: `cpu` (restart) jobs, which slurm can never move, so they keep slow cores first and stay out of a GPU job's way;

@@ -216,10 +216,10 @@ def test_sharing_card_renders_shard_lines_and_the_unshared_site_has_none():
 
 
 
-def test_fill_fast_cores_binds_one_unconsumed_slot_to_the_fast_cores_of_the_full_node_only(tmp_path, monkeypatch):
-    """fill_fast_cores: the full node carries one `no_consume` fill slot bound to its fast socket through a placeholder
-    device (so paused jobs never use it up), the part-time node none (gres.conf(5): File on every node that has it); the
-    device takes a local-use major no driver holds here, and is made before slurmd restarts."""
+def test_fill_fast_cores_binds_fill_slots_to_the_fast_cores_of_the_full_node_only(tmp_path, monkeypatch):
+    """fill_fast_cores: the full node carries one fill slot per core per job level (a paused job keeps its slot), bound to
+    its fast socket through placeholder devices; the part-time node none (gres.conf(5): File on every node that has it);
+    the devices take a local-use major no driver holds here, and are made before slurmd restarts."""
     devices = tmp_path / "devices"  # 120 and 121 taken by drivers; a block device 122 does not count
     devices.write_text("Character devices:\n  1 mem\n120 a\n121 b\n\nBlock devices:\n122 c\n")
     monkeypatch.setattr(render, "PROC_DEVICES", devices)
@@ -230,13 +230,14 @@ def test_fill_fast_cores_binds_one_unconsumed_slot_to_the_fast_cores_of_the_full
     site = site_config.parse(raw)
     files = render.render(site, "slurm")
     conf, gres = files["/etc/slurm/slurm.conf"].content, files["/etc/slurm/gres.conf"].content
-    assert "\nGresTypes=gpu,shard,nic\n" in conf and " Gres=gpu:gb10:1,shard:12,nic:no_consume:1 " in conf
+    assert "\nGresTypes=gpu,shard,nic\n" in conf and " Gres=gpu:gb10:1,shard:12,nic:60 " in conf  # 20 cores x 3 levels
     assert "\nAccountingStorageTRES=gres/gpu,gres/shard\n" in conf  # never accounted (container proof g)
-    assert [ln for ln in gres.splitlines() if "Name=nic" in ln] == ["NodeName=n1 Name=nic File=/dev/gpujobs_fill0 Cores=10-19"]
+    assert [ln for ln in gres.splitlines() if "Name=nic" in ln] == ["NodeName=n1 Name=nic File=/dev/gpujobs_fill[0-59] Cores=10-19"]
     assert "nic" not in files[render.PART_TIME_CONF_PATH].content
-    assert files[render.FILL_TMPFILES].content.splitlines()[1:] == ["c+! /dev/gpujobs_fill0 0600 root root - 122:0"]
+    made_lines = files[render.FILL_TMPFILES].content.splitlines()[1:]
+    assert len(made_lines) == 60 and made_lines[0] == "c+! /dev/gpujobs_fill0 0600 root root - 122:0" and made_lines[-1].endswith(" 122:59")
     raw["nodes"][0]["fast_cpus"] = "0-9"  # a fast kind holding CPU 0 is socket 0
-    assert "Name=nic File=/dev/gpujobs_fill0 Cores=0-9\n" in render.render(site_config.parse(raw), "slurm")["/etc/slurm/gres.conf"].content
+    assert "Name=nic File=/dev/gpujobs_fill[0-59] Cores=0-9\n" in render.render(site_config.parse(raw), "slurm")["/etc/slurm/gres.conf"].content
     slurm_component = importlib.import_module("components.slurm")
     steps = [step for step in slurm_component.post_install(site) if isinstance(step, list)]
     made = steps.index(["systemd-tmpfiles", "--create", "--boot", render.FILL_TMPFILES])

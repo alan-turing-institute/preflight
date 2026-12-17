@@ -33,8 +33,8 @@ CORE_KINDS = 2
 #: The resource that steers `cpu_fill` jobs to the fast cores (`fill_fast_cores`): slurm's stock `nic` GRES, the one with
 #: a plugin and device files that touches neither the GPU nor accounting (container proof, 2026-12-17). A slurm fact.
 FILL_GRES = "nic"
-#: What each fill job asks for. The node declares the resource `no_consume` (slurm.conf(5) Gres), so asking never uses it
-#: up: a job paused by the agent keeps its GRES (slurm suspends cores only), and a counted slot could run out.
+#: What each fill job asks for: one of the node's slots (`fill_slots`). Each slot is used up while its job holds it, paused
+#: ones included (slurm suspends cores only); `no_consume` did not lift that for this resource (container run 4264).
 FILL_GRES_REQUEST = f"{FILL_GRES}:1"
 
 
@@ -172,6 +172,13 @@ class Node:
         """Slurm's own (abstract) numbers of the fast socket's cores, as gres.conf's `Cores=` wants them: "10-19"."""
         first = self.fast_socket * self.fast_cores
         return f"{first}-{first + self.fast_cores - 1}"
+
+    @property
+    def fill_slots(self) -> int:
+        """Slots of the fill resource (`fill_fast_cores`): one per core jobs may hold for each job level, as a paused job
+        keeps its slot and every core may hold one job paused at each level below the top plus one running. Deeper stacking
+        (rare) makes a fill job wait for a slot, never lose work."""
+        return self.cores_lent * len(levels.Level)
 
     @property
     def jobs_mb(self) -> int:

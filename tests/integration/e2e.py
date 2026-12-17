@@ -1706,9 +1706,9 @@ def site_cpu_ids(spec: str) -> list[int]:
 #: by hand edits (proof_fast_cores_for_cpu_jobs_2026-12-17); here through the installer and the tools themselves.
 FILL_SITE = "/tmp/fill_fast_cores.site.toml"
 FILL_RENDER = "/root/fill-render"
-FILL_DEVICE = "/dev/gpujobs_fill0"  # render.FILL_DEVICE
-#: The node's fill resource as `scontrol show node` lists it: one slot no job uses up, bound to socket 1 (the fast one).
-FILL_LISTED = re.compile(r"\bnic:(no_consume:)?1\(S:1\)")
+FILL_DEVICE = "/dev/gpujobs_fill0"  # render.FILL_DEVICE + the first slot
+#: The node's fill resource as `scontrol show node` lists it: its slots (Node.fill_slots), bound to socket 1 (the fast one).
+FILL_LISTED = re.compile(r"\bnic:\d+\(S:1\)")
 FILL_PARSE = """
 import sys
 sys.dont_write_bytecode = True
@@ -1751,12 +1751,12 @@ def fill_apply() -> bool:
     """F8a: the installer's own apply with `fill_fast_cores`: the placeholder devices (its tmpfiles step), the resource bound to
     the fast socket, and the pre-emption bound rendered from the node's cores."""
     clear_queue()
-    sh(f"rm -f {FILL_DEVICE}")  # F8b made it by hand: here the installer's own step must
+    sh("rm -f /dev/gpujobs_fill*")  # F8b made them by hand: here the installer's own step must
     applied = sh(f"{INSTALL} --site {FILL_SITE} apply --component slurm --component agent", timeout=900)
     up = wait_for(lambda: "State=IDLE" in nodes_alloc(), 90, 3)
     device = sh(f"stat -c '%F %a' {FILL_DEVICE}").out.strip()
     preempt = sh("scontrol show config | grep -i '^PreemptParameters'").out
-    return check("F8a: apply with fill_fast_cores makes the device (character, 0600), binds one unconsumed slot to the fast "
+    return check("F8a: apply with fill_fast_cores makes the devices (character, 0600), binds the slots to the fast "
                  f"socket and sets reorder_count to the node's {HOST_CPUS} cores",
                  applied.rc == 0 and bool(up) and device == "character special file 600"
                  and bool(FILL_LISTED.search(node_gres("testnode"))) and re.search(rf"\breorder_count={HOST_CPUS}\b", preempt) is not None,
@@ -1808,7 +1808,7 @@ def fill_placement(fast: set[int], slow: set[int]) -> None:
     last_state = cores_state(last, fast)
     last_cpus = cores_of(last)[0]
     last_runs = state(last) == "RUNNING" and len(last_cpus) == 3 and not last_cpus & fast
-    check("F8d: several fill jobs hold the one slot at once; with 8 of 10 fast cores busy, and with all 10 busy, a fill job "
+    check("F8d: with 8 of 10 fast cores busy, and with all 10 busy, a fill job "
           "still starts at once, on slow cores when no fast one is free",
           bool(blk8_cpus) and blk8_cpus <= fast and three_runs and "RUNNING" in five_state and "RUNNING" in twelve_state
           and full == fast and last_runs,
