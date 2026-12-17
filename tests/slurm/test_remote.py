@@ -175,6 +175,8 @@ def test_the_synced_names_must_load_from_the_synced_folder_before_anything_is_qu
     monkeypatch.setattr(remote.subprocess, "run", clean)
     with pytest.raises(remote.RemoteRefused, match="--remote-python"):
         remote.submit(arguments(repo, command=["uv", "run", "python", "run.py"]), site)
+    with pytest.raises(remote.RemoteRefused, match="-S.*--remote-python"):  # env -S: the program cannot be told
+        remote.submit(arguments(repo, command=["env", "-S", "python run.py"]), site)
     assert clean.calls == []  # refused before any copy
     remote.submit(arguments(repo, command=["uv", "run", "python", "run.py"], remote_python=".venv/bin/python"), site)
     assert any(c[-1].startswith("cd sync/p/. && .venv/bin/python - ") for c in clean.calls)

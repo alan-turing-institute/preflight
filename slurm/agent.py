@@ -441,7 +441,8 @@ def _paused_for(value: object) -> dict[str, HoldBar]:
     for job_id, entry in value.items():
         if isinstance(entry, dict) and isinstance(entry.get("job"), str):
             level = entry.get("level")
-            found[job_id] = HoldBar(entry["job"], levels.Level(level) if level in set(levels.Level) else None)
+            known = isinstance(level, str) and level in set(levels.Level)
+            found[job_id] = HoldBar(entry["job"], levels.Level(level) if known else None)
     return found
 
 

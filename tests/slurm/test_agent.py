@@ -442,6 +442,12 @@ def test_waiting_jobs_get_the_place_their_level_and_id_give_them_and_nothing_els
     world.step()
     first, second = (int(w[2].split("=")[1]) for w in world.writes)
     assert first > second and agent_module.gpu_jobs.read_json(world.dir / "agent" / "state.json")["base"] == 40000
+    # a user in the site's priority_users waits at least at that level, whatever the job asked (D59)
+    world.agent.site = dataclasses.replace(world.agent.site, priority_users={"carol": gpu_jobs.Level.NORMAL})
+    world.queue = [dataclasses.replace(job("40002", "PENDING", "Priority", 5, gpu_jobs.Level.LOW), user="carol")]
+    world.writes.clear()
+    world.step()
+    assert world.writes == [["update", "jobid=40002", f"priority={levels.priority_for(gpu_jobs.Level.NORMAL, '40002', 40000)}"]]
 
 
 def test_a_silent_squeue_keeps_the_state_and_acts_on_nothing(world: World) -> None:
@@ -1068,6 +1074,10 @@ def test_the_agent_requeues_for_memory_and_a_suspended_job_with_no_record_holds_
     # a state from before the pause rule: a suspended job without a paused_for entry is a service job's, so every level waits
     world.writes.clear()
     world.agent.state.suspended, world.agent.state.paused_for = ["1"], {}
+    # a state file's entries are kept only when well formed; a level that is not one holds every level
+    assert agent_module._paused_for({"1": {"job": "2", "level": []}, "3": {"level": "low"}, "4": {"job": "5", "level": "x"},
+                                     "6": {"job": "7", "level": "low"}}) == {
+        "1": agent_module.HoldBar("2", None), "4": agent_module.HoldBar("5", None), "6": agent_module.HoldBar("7", LOW)}
     world.queue = [lq("1", LOW, "0,1", "SUSPENDED"), lq("3", HIGH, "1,2,3,4,5,6", cpus=6),  # on a core the suspended job needs
                    lq("5", HIGH, state="PENDING", cpus=4, reason="Resources")]  # nothing below it to pause
     world.step()
