@@ -544,7 +544,9 @@ def test_the_end_of_run_report_measures_from_the_cgroup_and_advises_the_next_req
     assert measured(after=Counters(3_000_000, 2)).cap_killed  # the cap killed a process during this run
     (cg / "memory.max").write_text("max\n")
     assert measured().mem_asked_bytes is None  # no cap: unknown
-    assert measured(cgroup=None, before=Counters(), after=Counters()) == job_wrapper.Usage(None, None, u.cores_held, None)
+    assert measured(cgroup=None, before=Counters(), after=Counters()) == job_wrapper.Usage(None, None, u.cores_held, None,
+                                                                                        cpus=u.cpus)
+    assert u.cpus == job_wrapper.cores.cpu_list(os.sched_getaffinity(0))  # the CPUs it was allowed, as slurm prints them
 
     def lines(peak: float | None = 9.4e9, *, asked: int | None = 40 * gib, avg: float | None = 1.7, gpu: bool = False,
               cap: bool = False, guard: bool = False, cores_cap: int | None = 8) -> list[str]:
@@ -583,7 +585,11 @@ def test_the_end_of_run_report_measures_from_the_cgroup_and_advises_the_next_req
         "[job] used: memory peak 9.4 GB of 42.9 GB asked (22%), waited on memory 25.0% of the run (all work 10.0%), "
         "reaching its cap; cores 1.7 on average of 8 held (21%)")
     assert ", reaching" not in job_wrapper.usage_lines(dataclasses.replace(waited, cap_hits=0), gpu_job=True, cores_cap=8, most_mb=most_mb)[0]
+    on_cpus = dataclasses.replace(contained, containers_bytes=0, cpus="5-6,15")
+    assert job_wrapper.usage_lines(on_cpus, gpu_job=True, cores_cap=8, most_mb=most_mb, by_speed={"2808": 1, "3900": 2})[0].endswith(
+        "; cores 1.7 on average of 8 held (21%) on CPUs 5-6,15 (1 at 2808 MHz, 2 at 3900 MHz)")  # which cores, by top speed
+    assert job_wrapper.usage_lines(on_cpus, gpu_job=True, cores_cap=8, most_mb=most_mb)[0].endswith("held (21%) on CPUs 5-6,15")
     record = job_wrapper.usage_record(u, ["[job] x"])
     assert record == {"mem_asked_bytes": 40 * gib, "mem_peak_bytes": 4 * 10**9 + gib, "cores_held": u.cores_held,
                       "cores_avg": 1.0, "mem_wait_some": 0.25, "mem_wait_full": 0.1, "mem_cap_hits": 5,
-                      "memory_cap_killed": False, "lines": ["[job] x"]}
+                      "memory_cap_killed": False, "lines": ["[job] x"], "cpus": u.cpus}

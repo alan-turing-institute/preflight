@@ -54,7 +54,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -517,6 +517,7 @@ class Usage:
     guard_killed: bool = False  # the host's OOM guard killed it
     containers_bytes: int = 0  # the part of mem_peak_bytes held by the run's docker containers (outside its cgroup)
     swap_bytes: int = 0  # the part of mem_peak_bytes in swap (`memory.swap.peak`), beyond what its cap let it hold in RAM
+    cpus: str | None = None  # the CPUs the run was allowed (its cgroup's cpuset), as `cores.cpu_list` prints them: "5-9,15"
     # D51: share of the run's wall time in which some, or all, of its work waited on memory, and how often it reached its
     # cap. A cap reached with little waiting is a file read once through the page cache; much waiting is a run its cap slows.
     mem_wait_some: float | None = None
@@ -532,9 +533,9 @@ def measure_usage(cgroup: Path | None, outcome: dict[str, object], before: Count
     host = int(outcome.get("peak_mem_bytes") or 0) if cgroup else None
     card = int(float(outcome.get("peak_gpu_mib") or 0) * SLURM_MB)
     try:
-        held = len(os.sched_getaffinity(0))
+        allowed = os.sched_getaffinity(0)
     except OSError:
-        held = None
+        allowed = None
 
     def share(usec: int | None) -> float | None:  # of the run's wall time
         return usec / 1e6 / wall_s if usec is not None and wall_s > 0 else None
@@ -547,7 +548,7 @@ def measure_usage(cgroup: Path | None, outcome: dict[str, object], before: Count
     return Usage(
         mem_asked_bytes=asked,
         mem_peak_bytes=None if host is None else host + (card if unified else 0),
-        cores_held=held,
+        cores_held=None if allowed is None else len(allowed),
         cores_avg=share(grew(before.core_usec, after.core_usec)),
         cap_killed=bool(kills and kills > 0),
         guard_killed=guard_killed,
@@ -556,14 +557,17 @@ def measure_usage(cgroup: Path | None, outcome: dict[str, object], before: Count
         mem_wait_some=waited(before.wait_some_usec, after.wait_some_usec),
         mem_wait_full=waited(before.wait_full_usec, after.wait_full_usec),
         cap_hits=grew(before.cap_hits, after.cap_hits),
+        cpus=None if allowed is None else cores.cpu_list(allowed),
     )
 
 
-def usage_lines(u: Usage, *, gpu_job: bool, cores_cap: int | None, most_mb: int | None) -> list[str]:
+def usage_lines(u: Usage, *, gpu_job: bool, cores_cap: int | None, most_mb: int | None,
+                by_speed: Mapping[str, int] | None = None) -> list[str]:
     """The run's report (D37): what it used against what it asked for and, when anything is known, the request for the
     same work next time: memory at its peak plus `AUTO_MARGIN`, or after a memory kill at least `bumped_mem_mb` of what
     it was given and of its peak (the whole box, `0`, when no node gives that much, as for a run that had the whole box); cores, unless
-    `gpu_job` (`cores_advice` decides), its average times `CORES_MARGIN` within `cores_cap`."""
+    `gpu_job` (`cores_advice` decides), its average times `CORES_MARGIN` within `cores_cap`. The cores line names the CPUs
+    it held and, on a host whose cores differ, how many of each top speed (`by_speed`, MHz -> cores: `cores.received`)."""
     if u.mem_peak_bytes is None:
         memory = "memory peak unknown"
     else:
@@ -582,6 +586,9 @@ def usage_lines(u: Usage, *, gpu_job: bool, cores_cap: int | None, most_mb: int 
         cores = f"cores {u.cores_avg:.1f} on average of {u.cores_held} held ({round(100 * u.cores_avg / u.cores_held)}%)"
     else:
         cores = f"cores {u.cores_avg:.1f} on average"
+    if u.cpus:  # which CPUs: on a host of fast and slow cores the same work runs several times slower on the slow ones
+        split = ", ".join(f"{n} at {mhz} MHz" for mhz, n in (by_speed or {}).items())
+        cores += f" on CPUs {u.cpus}" + (f" ({split})" if split else "")
     note = ("; the memory cap killed a process" if u.cap_killed else "") + ("; killed to free the host's memory" if u.guard_killed else "")
     lines = [f"[job] used: {memory}; {cores}{note}"]
     flags = []
@@ -619,7 +626,7 @@ def usage_record(u: Usage, lines: list[str]) -> dict[str, object]:
 
     figures = {"mem_asked_bytes": u.mem_asked_bytes, "mem_peak_bytes": u.mem_peak_bytes, "cores_held": u.cores_held,
                "cores_avg": rounded(u.cores_avg, 3), "mem_wait_some": rounded(u.mem_wait_some, 5),
-               "mem_wait_full": rounded(u.mem_wait_full, 5), "mem_cap_hits": u.cap_hits}
+               "mem_wait_full": rounded(u.mem_wait_full, 5), "mem_cap_hits": u.cap_hits, "cpus": u.cpus}
     return {**{k: v for k, v in figures.items() if v is not None}, "memory_cap_killed": u.cap_killed, "lines": lines,
             **({"containers_bytes": u.containers_bytes} if u.containers_bytes else {})}
 
@@ -801,7 +808,9 @@ def main() -> int:
     usage = measure_usage(cgroup, outcome, before, after, wall_s, guard_killed=killed is not None, unified=site.unified_memory)
     in_service = os.environ.get("SLURM_JOB_PARTITION") == gpu_jobs.Partition.SERVICE and site.service is not None
     gpu_job, cores_cap = cores_advice(site, card=arguments.needs_card, shard=SHARDS_ENV in os.environ, service=in_service)
-    report = usage_lines(usage, gpu_job=gpu_job, cores_cap=cores_cap, most_mb=max((n.jobs_mb for n in site.nodes), default=None))
+    speeds = received.get("cores_by_max_mhz") if received else None
+    report = usage_lines(usage, gpu_job=gpu_job, cores_cap=cores_cap, most_mb=max((n.jobs_mb for n in site.nodes), default=None),
+                         by_speed=speeds if isinstance(speeds, dict) else None)
     outcome.update(leg=restart, started_at=started, ended_at=ended, **({"killed_by": killed} if killed else {}),
                    **({"cores": received} if received else {}), usage=usage_record(usage, report))
     # the local record only: legs copied back from a part-time machine must never be written into a user's own sidecar
