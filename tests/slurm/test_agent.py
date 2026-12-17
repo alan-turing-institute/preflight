@@ -1073,10 +1073,10 @@ def test_the_agent_holds_below_the_helped_level_then_pauses_and_gives_back_in_or
     held = lq("7", LOW, state="PENDING", reason="JobHeldAdmin")
     world.queue = [full[0], lq("2", LOW, "4,5,6,7", "SUSPENDED", cpus=4), lq("9", NORMAL, "4,5,6,7"), held]
     world.step()
-    assert acts() == []  # job 9 runs on the freed cores: the pause and the hold stay
-    world.queue = [full[0], lq("2", LOW, "4,5,6,7", "SUSPENDED", cpus=4), held]  # job 9 has ended
+    assert acts() == [["release", "7"]]  # job 9 runs: nothing is below the paused low job, so no core stays idle for it
+    world.queue = [full[0], lq("2", LOW, "4,5,6,7", "SUSPENDED", cpus=4)]  # job 9 has ended; job 7 runs elsewhere
     world.step()
-    assert acts() == [["resume", "2"], ["release", "7"]]
+    assert acts() == [["release", "7"], ["resume", "2"]]
     assert json.loads((world.dir / "agent" / "state.json").read_text())["paused_for"] == {}
     out = capsys.readouterr().out
     assert "job 2 resumed: its cores are free" in out and "job 7 released: nothing waits above it" in out
@@ -1084,6 +1084,14 @@ def test_the_agent_holds_below_the_helped_level_then_pauses_and_gives_back_in_or
     assert moves == [("7", "held", "9"), ("2", "paused", "9"), ("2", "resumed", "9")]  # the hold too, for the page
     shown = next(e for e in gpu_jobs.events("2") if e.fields.get("how") == "paused").fields["message"]
     assert shown == "job 2 paused for job 9, which ranks above it (4 cores, 4 of them fast)"  # every user sees it: no floor shows
+    # a paused normal job (for a high one) still keeps lower jobs off its cores once the high job runs; equal ones run
+    world.writes.clear()
+    world.agent.state.suspended = ["2"]
+    world.agent.state.paused_for = {"2": agent_module.HoldBar("9", HIGH)}
+    world.queue = [lq("2", NORMAL, "4,5,6,7", "SUSPENDED", cpus=4), lq("9", HIGH, "4,5,6,7", cpus=4),  # on its cores
+                   lq("7", LOW, state="PENDING", reason="Resources"), lq("8", NORMAL, state="PENDING", reason="Priority")]
+    world.step()
+    assert acts() == [["hold", "7"]]  # below the paused job: held; job 8 (its level) is not
 
 
 def test_the_agent_records_before_it_acts_and_takes_back_a_paused_job_slurm_requeued(pause_world: World) -> None:

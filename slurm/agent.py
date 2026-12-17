@@ -417,8 +417,8 @@ class State:
 
 @dataclass(frozen=True)
 class HoldBar:
-    """Waiting CPU-only jobs are held for job `by` while it waits for room or a job paused for it stays paused: those of a
-    level below `level`, or every one when `level` is None (a service job)."""
+    """Waiting CPU-only jobs are held for job `by`: those of a level below `level`, or every one when `level` is None (a
+    service job). As a paused job's record (`State.paused_for`), `level` is the level it was paused for."""
 
     by: str
     level: levels.Level | None
@@ -1000,15 +1000,23 @@ class Agent:
             self._gave_way(job_id, gpu_jobs.GaveWay.PAUSED, helped, text, errors, shown)
 
     def _bar(self, jobs: dict[str, gpu_jobs.QueuedJob], extra: HoldBar | None = None) -> HoldBar | None:
-        """The highest level waiting jobs are held for (plan D59, Decision 7): over the helped jobs still waiting and the
-        jobs a suspended job was paused for; a service job, or a suspended job with no recorded level, holds every level."""
+        """The highest level waiting jobs are held below (plan D59, Decision 7, narrowed after its review): a helped job
+        still waiting holds every job below its own level, so none takes its room; once it runs, a job paused for it holds
+        only the jobs below the paused job's own level, so none of them takes its cores before it resumes, while every
+        other job may use the cores still free (owner's mandate: no cores sacrificed; D23: nothing idle while jobs wait).
+        A job paused for a service job, or with no record, holds every level as D20 does."""
         s = self.state
         bars = [extra] if extra is not None else []
         for job_id in s.helping:
             job = jobs.get(job_id)
             if job is not None and job.state == gpu_jobs.State.PENDING:
                 bars.append(HoldBar(job_id, None if job.partition == gpu_jobs.Partition.SERVICE else self._level_of(job)))
-        bars += [HoldBar(bar.by or j, bar.level) if (bar := s.paused_for.get(j)) else HoldBar(j, None) for j in s.suspended]
+        for job_id in s.suspended:
+            paused = s.paused_for.get(job_id)
+            if paused is None or paused.level is None or job_id not in jobs:
+                bars.append(HoldBar(paused.by if paused is not None and paused.by else job_id, None))
+            else:
+                bars.append(HoldBar(paused.by or job_id, self._level_of(jobs[job_id])))
         return max(bars, key=lambda b: b.rank, default=None)
 
     def _holdable(self, job: gpu_jobs.QueuedJob, bar: HoldBar, exempt: set[str]) -> bool:

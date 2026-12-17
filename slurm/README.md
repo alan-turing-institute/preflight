@@ -232,7 +232,10 @@ floor if higher. Nothing is done for a job of the lowest level, nor for an equal
   asked their own memory are searched largest first, at most `[tuning] room_search_sets` sets of one size.
 - **Holds.** Before anything changes, every waiting CPU-only job of a level below the helped one (every one, for a
   service job) is held, one at a time, so none takes the freed cores; a job below that level is held, never helped, in
-  the meantime. Holds are worked out afresh every step and released once nothing waits above those jobs; the page says
+  the meantime. Once the helped job runs, a job paused for it keeps held only the jobs below its own level (so none of
+  them takes its cores before it resumes), and every other job may use the cores still free; a job paused for a service
+  job keeps every level held, as before. Holds are worked out afresh every step and released once nothing waits above
+  those jobs; the page says
   why a job is held (a `gave_way` event). Every hold, suspend and requeue is recorded before it is made, and kept when the
   call fails (a timed-out call may have worked): the next step goes by what slurm shows. A paused job that slurm's own
   pre-emption requeues comes back held (priority 0) and joins these holds.

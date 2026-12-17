@@ -1865,7 +1865,8 @@ def _levels_note(backend: Backend) -> str:
             "CPU jobs</h2></div><p>A waiting CPU-only job takes the cores it needs from running CPU-only jobs of a lower "
             "level: they are paused (they keep their memory and lose no work), fast cores first, and resume once it has "
             "finished and their own cores are free again. If memory is short instead, a lower-level job that continues "
-            "from its checkpoint is requeued. Waiting lower-level CPU jobs are held meanwhile and released automatically. "
+            "from its checkpoint is requeued. Waiting lower-level CPU jobs are held until it starts, and after that only those "
+            "below a paused job's level, and released automatically. "
             f"GPU, urgent and service jobs are never paused, and GPU jobs wait for the card as before.{esc(priority)} "
             "Running jobs that give way are marked in the Level column.</p></section>")
 
