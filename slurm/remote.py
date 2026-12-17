@@ -22,6 +22,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+import command_words
 import site_config
 
 PARITY = Path(__file__).resolve().parent.parent / "dgx" / "assert_code_parity.py"
@@ -201,10 +202,11 @@ def interpreter(arguments: argparse.Namespace) -> list[str]:
     if named:
         return [named]
     command = list(arguments.command)
-    lead = 1 if command[0] == "env" else 0
-    while lead and lead < len(command) and "=" in command[lead] and not command[lead].startswith("-"):
-        lead += 1
-    if lead < len(command) and Path(command[lead]).name.startswith(INTERPRETER_PREFIX):
+    try:
+        lead = command_words.program_index(command)
+    except ValueError as exc:
+        raise RemoteRefused(f"{exc}; or --remote-python PATH names the Python the job runs there") from None
+    if Path(command[lead]).name.startswith(INTERPRETER_PREFIX):
         return command[: lead + 1]
     raise RemoteRefused(
         f"the command starts with {shlex.join(command[:3])!r}, not a Python: --remote-python PATH names the Python the job "

@@ -157,6 +157,17 @@ def test_a_user_outside_part_time_group_stays_on_the_full_machines(
     assert f"{DIRECTIVE} --partition=cpu_fill,part_time\n" in dry(*RESUME, "--", "x")
 
 
+def test_a_command_whose_program_cannot_be_told_stays_on_the_full_machines(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_site(monkeypatch, lease=None, dgx_gate=False, part_time_nodes=(pt_node(),))
+    calls = fake_decide(monkeypatch, portability.Verdict("fedora", None))
+    assert f"{DIRECTIVE} --partition=cpu_fill\n" in dry(*RESUME, "--", "env", "-S", "python x.py") and calls == []
+    assert "env option -S" in capsys.readouterr().out
+    vouched = dry(*RESUME, "--anywhere", "--", "env", "-S", "python x.py")  # the submitter vouches: paths not checked
+    assert f"{DIRECTIVE} --partition=cpu_fill,part_time\n" in vouched and calls[-1]["check_paths"] is False
+
+
 def test_a_node_that_fails_is_barred_by_name_and_every_decision_is_printed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

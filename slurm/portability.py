@@ -187,14 +187,20 @@ def _under_system(path: str) -> bool:
 
 
 def named_paths(command: Sequence[str], workdir: str | Path, repo: str | Path | None = None) -> list[Need]:
-    """The paths a job depends on: its working folder, the program (command[0], searched on PATH when bare), `repo`,
-    and every other token that is an absolute path or exists relative to the working folder (`--opt=PATH` counts as
-    PATH). A token naming a file that does not exist yet stands for its nearest existing folder."""
+    """The paths a job depends on: its working folder, the program (the first word, or the word after a leading `env`
+    and its options and NAME=VALUE words: `command_words.program_index`; searched on PATH when bare), `repo`, and every
+    other token that is an absolute path or exists relative to the working folder (`--opt=PATH` counts as PATH). A token
+    naming a file that does not exist yet stands for its nearest existing folder. Raises ValueError, naming the remedy,
+    when the program cannot be told from the words (env's `-S`)."""
+    import command_words  # noqa: PLC0415 - here, not at the top: this file is piped alone to a node's python (`probe`)
+
     work = os.path.abspath(workdir)
-    program = shutil.which(command[0]) if os.sep not in command[0] else None
-    needs = [Need(Role.WORKDIR, work), Need(Role.PROGRAM, os.path.abspath(os.path.join(work, program or command[0])))]
+    index = command_words.program_index(command)
+    first = command[index]
+    program = shutil.which(first) if os.sep not in first else None
+    needs = [Need(Role.WORKDIR, work), Need(Role.PROGRAM, os.path.abspath(os.path.join(work, program or first)))]
     extra = [str(repo)] if repo else []
-    for token in command[1:]:
+    for token in (word for position, word in enumerate(command) if position not in {0, index}):  # env itself is a system file
         value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
         if value and (os.path.isabs(value) or os.path.exists(os.path.join(work, value))):
             extra.append(value)

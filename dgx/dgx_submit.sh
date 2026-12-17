@@ -239,12 +239,19 @@ else
     # (b) The command loads the guard: either it names hostguard (PYTHONPATH, autocast's launch), or its
     # interpreter IS the venv python that (a) just verified loads it at startup through hostguard.pth
     # (service-c's `.venv/bin/python -I ...`; -I keeps site-packages .pth files, -S would drop them).
-    first="${cmd[0]}"
+    # The program is the first word, or the word after a leading `env`, its options and NAME=value words
+    # (`env CUDA_VISIBLE_DEVICES= .venv/bin/python -I x.py` runs the venv python): one helper decides it for
+    # every check (slurm/command_words.py).
+    if ! program_at="$(python3 "$HERE/../slurm/command_words.py" -- "${cmd[@]}")"; then
+        echo "[dgx] REFUSED by leg 4: the command's program cannot be told from its words (above)." >&2
+        exit 5
+    fi
+    first="${cmd[$program_at]}"
     [[ "$first" == /* ]] || first="$REMOTE_ROOT/$first"
     venv_python=0
     if [[ "$first" == "$REMOTE_ROOT/.venv/bin/python" || "$first" == "$REMOTE_ROOT"/.venv/bin/python3* ]]; then
         venv_python=1
-        for arg in "${cmd[@]:1}"; do
+        for arg in "${cmd[@]:$((program_at + 1))}"; do
             [[ "$arg" == -* ]] || break
             [[ "$arg" == -S || "$arg" =~ ^-[a-zA-Z]*S ]] && venv_python=0
         done

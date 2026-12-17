@@ -527,10 +527,16 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
         return None
     if not nodes:
         return None
+    try:
+        named = portability.named_paths(arguments.command, arguments.workdir, arguments.repo)
+    except ValueError as exc:  # the program cannot be told from the words (env -S): its paths cannot be checked
+        if not arguments.anywhere:
+            print(gpu_jobs.printable(f"[submit] part_time: {exc}; this job stays on the full machines"))
+            return None
+        named = []  # vouched for: the paths are not checked
     decision = portability.decide(
         nodes, cpus=arguments.cpus, memory_mb=memory_mb, check_paths=not arguments.anywhere, python=site.node_python,
-        needs=[*portability.named_paths(arguments.command, arguments.workdir, arguments.repo),
-               portability.Need(portability.Role.TOOLS, str(HERE.resolve()))],  # the script runs the wrapper from here
+        needs=[*named, portability.Need(portability.Role.TOOLS, str(HERE.resolve()))],  # the script runs the wrapper from here
     )
     print("\n".join(v.line() for v in decision.verdicts))
     if arguments.anywhere:

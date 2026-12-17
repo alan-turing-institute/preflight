@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import command_words
 import portability
 import pytest
 from portability import Need, Role
@@ -127,6 +128,40 @@ def test_named_paths_take_the_workdir_program_repo_and_path_arguments(tmp_path: 
     assert paths[str(tmp_path)] is Role.WORKDIR and paths[portability.shutil.which("python3")] is Role.PROGRAM
     assert str(tmp_path / "data") in paths and len(needs) == len(paths)  # the repo and --in= name one folder: listed once
     assert "/nonexistent/dir/out.json" not in paths and not any(p in ("/", "/health") for p in paths)  # nothing exists up to /
+
+
+@pytest.mark.parametrize(
+    ("command", "program"),
+    [
+        (["python3", "x.py"], 0),
+        (["env", "A=1", "B=", "/v/bin/python", "-m", "p"], 3),
+        (["/usr/bin/env", "-i", "-u", "X", "--chdir=/w", "-C", "/w", "-uY", "-iv", "--", "A=1", "py"], 11),
+        (["env", "--unset", "X", "--block-signal", "-", "py", "B=2"], 5),
+    ],
+)
+def test_the_program_is_the_word_after_env_its_options_and_assignments(command: list[str], program: int) -> None:
+    assert command_words.program_index(command) == program
+
+
+@pytest.mark.parametrize(
+    ("command", "shown"),
+    [(["env", "-S", "python x.py"], "-S"), (["env", "--split-string=py x"], "--split-string"), (["env", "-iS", "py"], "-S"),
+     (["env", "A=1"], "names no program"), (["env", "-u"], "names no program"), ([], "empty")],
+)
+def test_a_command_whose_program_cannot_be_told_is_refused_with_the_remedy(command: list[str], shown: str) -> None:
+    with pytest.raises(ValueError, match="first word") as refused:
+        command_words.program_index(command)
+    assert shown in str(refused.value)
+
+
+def test_an_env_led_command_is_judged_by_its_own_interpreter_not_by_env(tmp_path: Path) -> None:
+    """Job 4001 (13 Dec): `env NAME=v <venv python> -m ...` passed on /usr/bin/env and died on the node with exit 127."""
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(ELF_ARM)
+    needs = portability.named_paths(["env", "DEVICE=cpu", str(python), "-m", "pkg"], tmp_path)
+    assert [n.path for n in needs if n.role is Role.PROGRAM] == [str(python)]
+    assert not any(n.path.endswith("/env") for n in needs)
 
 
 def test_a_probe_answer_is_read_from_its_sentinel_line_and_anything_else_is_nothing() -> None:
