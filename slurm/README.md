@@ -1111,16 +1111,24 @@ to 92% busy. Two ways to make sure of it, chosen by the site file:
   (the installer's apply refuses otherwise). `slurmd -C` run by hand still prints the real one-socket layout: only the slurmd service reads the file.
 
   **Fill jobs on the fast cores (`fill_fast_cores`).** Without it CPU jobs take the slow cores first even when the card is idle and the fast
-  ones sit free. With it, every `cpu_fill` job asks for one slot of slurm's stock `nic` resource (`--gres=nic:1`), which `gres.conf` binds to
-  the fast socket through placeholder device files (`/dev/gpujobs_fill<N>`, one per core, a character major the kernel keeps for local use
-  that no driver here holds, mode 0600, created at boot by `/etc/tmpfiles.d/gpujobs-fill.conf`; slurm binds a resource to cores only when it
-  has device files, and checks no more of them than that they exist). The binding is soft: a fill job gets fast cores while enough are free
-  and slow ones when not, and never waits for them (container proof, slurm 26.05.6). A GPU job bound to the fast cores takes them back by
-  requeueing only the fill jobs on them (`PreemptParameters=reorder_count`, rendered as the cores jobs can hold, so slurm keeps trimming its
-  list of victims until no needless one is left; with slurm's default of 1 it also requeued jobs on slow cores). Every other node a fill job
-  may reach, a part-time machine included, carries the same resource as a bare count, so asking for it closes no node to the job. `cpu`
-  (restart) jobs never ask: slurm can never move them, so they keep slow cores first and stay out of a GPU job's way. Slurm's accounting never
-  sees the resource (`sacct` AllocTRES, `scontrol show node` CfgTRES), and the tools ignore it.
+  ones sit free. With it, a `cpu_fill` job asks for slurm's stock `nic` resource (`--gres=nic:1`), which `gres.conf` binds to the fast
+  socket through one placeholder device file (`/dev/gpujobs_fill0`: a character major the kernel keeps for local use that no driver here
+  holds, mode 0600, made at boot by `/etc/tmpfiles.d/gpujobs-fill.conf`; slurm binds a resource to cores only when it has a device file,
+  and checks no more of it than that it exists). The binding is soft: a fill job gets fast cores while enough are free and slow ones when
+  not, and never waits for them (container proof, slurm 26.05.6). The node declares the resource `no_consume`, so any number of jobs hold
+  it at once: a job the pause rule suspends keeps its resources, cores apart, and a counted slot could run out. A GPU job bound to the
+  fast cores takes them back by requeueing only the fill jobs on them (`PreemptParameters=reorder_count`, rendered as the cores jobs can
+  hold, so slurm keeps trimming its list of victims until no needless one is left; with slurm's default of 1 it also requeued jobs on slow
+  cores). Not asked for: `cpu` (restart) jobs, which slurm can never move, so they keep slow cores first and stay out of a GPU job's way;
+  and fill jobs also offered the part-time machines (`cpu_fill,part_time`, 10 of 240 fill jobs here in the 14 days to 17 Dec 2026), as
+  those machines do not carry the resource (gres.conf(5): a resource with device files must have them on every node that declares it).
+  Only on a site of one full node with `fast_cpus`. Slurm's accounting never sees the resource, and the tools ignore it. Its plugin
+  (slurm's `gres_nic.c`) may set `SLURM_JOB_NICS` and `OMPI_MCA_btl_openib_if_include=mlx4_0` in a fill job's environment; the latter
+  names an InfiniBand device that does not exist, which matters only to a job using Open MPI's openib transport. **Turning it on** with jobs running: install the rendered
+  `gres.conf`, `slurm.conf` and tmpfiles file, run `systemd-tmpfiles --create --boot /etc/tmpfiles.d/gpujobs-fill.conf`, then `scontrol
+  reconfigure` (no restart: container check F8b), and only then the tools component, so no job asks before slurm knows the resource.
+  **Turning it off:** first the tools component without it (new jobs stop asking), then wait until no running or waiting job asks for
+  it (`squeue -h -o '%i %b' | grep nic`), then the slurm component; slurm aborts a running job whose resource disappears (gres.conf(5)).
 - **Without it, on a host whose cores differ (D33).** Slurm may give a job only slow cores, but a job holding more cores than the host has slow ones
   always has a fast one, and Linux moves the busy threads onto it. So `submit.py` and `urgent.py` raise a whole-card GPU job below `slow cores + 1`
   to that number and warn; the number comes from `slurm/cores.py` on the host (11 here, 0 where cores are alike). Not applied to a shard job, a

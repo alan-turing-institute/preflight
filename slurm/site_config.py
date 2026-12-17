@@ -33,7 +33,8 @@ CORE_KINDS = 2
 #: The resource that steers `cpu_fill` jobs to the fast cores (`fill_fast_cores`): slurm's stock `nic` GRES, the one with
 #: a plugin and device files that touches neither the GPU nor accounting (container proof, 2026-12-17). A slurm fact.
 FILL_GRES = "nic"
-#: What each fill job asks for: one of the node's slots, of which there is one per core (so they never run short).
+#: What each fill job asks for. The node declares the resource `no_consume` (slurm.conf(5) Gres), so asking never uses it
+#: up: a job paused by the agent keeps its GRES (slurm suspends cores only), and a counted slot could run out.
 FILL_GRES_REQUEST = f"{FILL_GRES}:1"
 
 
@@ -356,7 +357,7 @@ class Site:
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
     part_time_group: str = ""  # Unix group (and admins) allowed on the part_time partition (AllowGroups); "" = every user
     pause_lower_levels: bool = False  # the agent pauses lower-level CPU jobs for a waiting higher-level one (one full node)
-    # `cpu_fill` jobs take a node's fast cores first while they are free (soft binding through FILL_GRES); needs fast_cpus
+    # `cpu_fill` jobs take the full node's fast cores first while free (soft binding through FILL_GRES); needs fast_cpus
     fill_fast_cores: bool = False
     priority_users: dict[str, levels.Level] = field(default_factory=dict)  # Unix user -> the lowest level their jobs count at
 
@@ -882,9 +883,10 @@ def _pause_lower_levels(value: object, nodes: tuple[Node, ...]) -> bool:
 def _fill_fast_cores(value: object, nodes: tuple[Node, ...]) -> bool:
     if type(value) is not bool:
         raise SiteError(f"site file: fill_fast_cores = {value!r}; expected true or false")
-    if value and not any(n.fast_cpus for n in nodes):
-        raise SiteError("site file: fill_fast_cores steers fill jobs to a node's fast cores, and no node has fast_cpus; "
-                        "add fast_cpus to the GPU node (`slurm/cores.py` lists the kinds) or remove fill_fast_cores")
+    full = [n for n in nodes if not n.part_time]
+    if value and not (len(full) == 1 and full[0].fast_cpus):
+        raise SiteError("site file: fill_fast_cores steers fill jobs to the fast cores of the one full node, which needs "
+                        "fast_cpus (`slurm/cores.py` lists the kinds); add fast_cpus there, or remove fill_fast_cores")
     return value
 
 

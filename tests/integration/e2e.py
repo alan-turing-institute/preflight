@@ -1706,8 +1706,9 @@ def site_cpu_ids(spec: str) -> list[int]:
 #: by hand edits (proof_fast_cores_for_cpu_jobs_2026-12-17); here through the installer and the tools themselves.
 FILL_SITE = "/tmp/fill_fast_cores.site.toml"
 FILL_RENDER = "/root/fill-render"
-FILL_DEVICES = "/dev/gpujobs_fill"  # render.FILL_DEVICE
-PT_CORES = 2  # pt1's cpus in harness.site.toml: its bare count of fill slots
+FILL_DEVICE = "/dev/gpujobs_fill0"  # render.FILL_DEVICE
+#: The node's fill resource as `scontrol show node` lists it: one slot no job uses up, bound to socket 1 (the fast one).
+FILL_LISTED = re.compile(r"\bnic:(no_consume:)?1\(S:1\)")
 FILL_PARSE = """
 import sys
 sys.dont_write_bytecode = True
@@ -1730,16 +1731,16 @@ def fill_by_reconfigure(fast: set[int]) -> None:
     asking for it lands on fast cores. Settles whether adding it needs a restart (it did for the hand-edited proof)."""
     survivor, started = plain_running_job("f8-survivor")
     rendered = sh(f"rm -rf {FILL_RENDER} && {INSTALL} --site {FILL_SITE} render --out {FILL_RENDER}", timeout=300)
-    made = sh(f"systemd-tmpfiles --create --boot {FILL_RENDER}/etc/tmpfiles.d/gpujobs-fill.conf && ls {FILL_DEVICES}* | wc -l")
+    made = sh(f"systemd-tmpfiles --create --boot {FILL_RENDER}/etc/tmpfiles.d/gpujobs-fill.conf && stat -c %F {FILL_DEVICE}")
     copied = sh(f"cp {FILL_RENDER}/etc/slurm/slurm.conf {FILL_RENDER}/etc/slurm/gres.conf /etc/slurm/ && "
                 f"{{ test ! -f {FILL_RENDER}/etc/slurm/part_time_nodes.conf || cp {FILL_RENDER}/etc/slurm/part_time_nodes.conf /etc/slurm/; }} "
                 "&& scontrol reconfigure")
-    listed = wait_for(lambda: f"nic:{HOST_CPUS}(S:1)" in node_gres("testnode"), 60, 3)
+    listed = wait_for(lambda: FILL_LISTED.search(node_gres("testnode")), 60, 3)
     asked = submit("bob", "f8-reconf-fill3", 600, "--cpus", "3", gres="nic:1")  # the installed site file does not ask yet
     asked_cpus = cores_of(asked)[0]
     check("F8b: the resource goes live by `scontrol reconfigure` alone: bound to the fast socket, a running job untouched, "
           "a job asking for it on fast cores",
-          rendered.rc == 0 and made.rc == 0 and made.out.strip() == str(HOST_CPUS) and copied.rc == 0 and bool(listed)
+          rendered.rc == 0 and made.out.strip() == "character special file" and copied.rc == 0 and bool(listed)
           and untouched(survivor, started) and len(asked_cpus) == 3 and asked_cpus <= fast,
           f"render rc {rendered.rc}; devices {made.out.strip()!r}; reconfigure {copied.text[-120:]!r}; testnode Gres={node_gres('testnode')}; "
           f"survivor {survivor} untouched={untouched(survivor, started)}; asked {asked} on {sorted(asked_cpus)}")
@@ -1750,16 +1751,16 @@ def fill_apply() -> bool:
     """F8a: the installer's own apply with `fill_fast_cores`: the placeholder devices (its tmpfiles step), the resource bound to
     the fast socket, and the pre-emption bound rendered from the node's cores."""
     clear_queue()
-    sh(f"rm -f {FILL_DEVICES}*")  # F8b made them by hand: here the installer's own step must
+    sh(f"rm -f {FILL_DEVICE}")  # F8b made it by hand: here the installer's own step must
     applied = sh(f"{INSTALL} --site {FILL_SITE} apply --component slurm --component agent", timeout=900)
     up = wait_for(lambda: "State=IDLE" in nodes_alloc(), 90, 3)
-    devices = sh(f"ls {FILL_DEVICES}* | wc -l; stat -c '%F %a' {FILL_DEVICES}0").out.strip().splitlines()
+    device = sh(f"stat -c '%F %a' {FILL_DEVICE}").out.strip()
     preempt = sh("scontrol show config | grep -i '^PreemptParameters'").out
-    return check("F8a: apply with fill_fast_cores makes the devices (character, 0600), binds the resource to the fast socket "
-                 f"and sets reorder_count to the node's {HOST_CPUS} cores",
-                 applied.rc == 0 and bool(up) and devices == [str(HOST_CPUS), "character special file 600"]
-                 and f"nic:{HOST_CPUS}(S:1)" in node_gres("testnode") and f"reorder_count={HOST_CPUS}" in preempt,
-                 f"{applied.text[-150:]} | devices {devices} | testnode Gres={node_gres('testnode')} | {preempt.strip()} | "
+    return check("F8a: apply with fill_fast_cores makes the device (character, 0600), binds one unconsumed slot to the fast "
+                 f"socket and sets reorder_count to the node's {HOST_CPUS} cores",
+                 applied.rc == 0 and bool(up) and device == "character special file 600"
+                 and bool(FILL_LISTED.search(node_gres("testnode"))) and re.search(rf"\breorder_count={HOST_CPUS}\b", preempt) is not None,
+                 f"{applied.text[-150:]} | device {device!r} | testnode Gres={node_gres('testnode')} | {preempt.strip()} | "
                  f"gres.conf: {sh('grep Name=nic /etc/slurm/gres.conf').out.strip()}")
 
 
@@ -1805,9 +1806,12 @@ def fill_placement(fast: set[int], slow: set[int]) -> None:
     full = cores_of(blk8)[0] | cores_of(blk2)[0]
     last = submit("bob", "f8-fill3-of-0", 600, "--cpus", "3")
     last_state = cores_state(last, fast)
-    last_runs = state(last) == "RUNNING" and not cores_of(last)[0] & fast
-    check("F8d: with 8 of 10 fast cores busy, and with all 10 busy, a fill job still starts at once, on slow cores when no fast one is free",
-          bool(blk8_cpus) and blk8_cpus <= fast and three_runs and "RUNNING" in five_state and full == fast and last_runs,
+    last_cpus = cores_of(last)[0]
+    last_runs = state(last) == "RUNNING" and len(last_cpus) == 3 and not last_cpus & fast
+    check("F8d: several fill jobs hold the one slot at once; with 8 of 10 fast cores busy, and with all 10 busy, a fill job "
+          "still starts at once, on slow cores when no fast one is free",
+          bool(blk8_cpus) and blk8_cpus <= fast and three_runs and "RUNNING" in five_state and "RUNNING" in twelve_state
+          and full == fast and last_runs,
           f"8 busy: 3 cores -> {three_state}; 5 cores -> {five_state}; | all 10 busy ({sorted(full)}): 3 cores -> {last_state}")
     note(f"F8d shape: with 2 fast cores free (8 busy), a 3-core fill job was placed {three_state.split()[-1]}, a 5-core one {five_state.split()[-1]}; "
          f"a job as big as all that is left ({HOST_CPUS - 8} cores) got {twelve_state}")
@@ -1841,21 +1845,22 @@ def fill_victims(fast: set[int], slow: set[int]) -> None:
 
 
 def fill_part_time() -> None:
-    """F8h: a portable fill job (offered the part-time machines too, D25) asks for the resource and still runs on the
-    part-time node, which carries it as a bare count."""
+    """F8h: a fill job also offered the part-time machines (D25) does not ask for the resource, which they do not carry
+    (gres.conf(5): a resource with device files needs them on every node that has it), so it still runs there."""
     status = sh(f"sinfo -h -n {PT} -o %t").out.strip()
     if status not in ("idle", "mix"):
-        note(f"F8h: {PT} is {status or 'absent'}; run the part_time stage before this one to cover the bare count on a part-time node")
+        note(f"F8h: {PT} is {status or 'absent'}; run the part_time stage before this one to cover a portable fill job")
         return
     clear_queue()
     full = submit("bob", "f8-full", 600, "--cpus", str(HOST_CPUS))  # every core of the full node, so the next job goes to pt1
     wait_state(full, "RUNNING", 60)
     away = anywhere("f8-anywhere")
     ran, info, gres = runs_on(away, PT, "part_time"), jobinfo(away), node_gres(PT)
-    check("F8h: a portable fill job asks for the resource and runs on the part-time node, which carries it as a bare count",
-          ran and info.get("TresPerNode") == "gres/nic:1" and f"nic:{PT_CORES}" in gres,
+    check("F8h: a fill job also offered the part-time node does not ask for the resource and runs there; the node carries none",
+          ran and info.get("TresPerNode") in (None, "", "(null)") and "nic" not in gres
+          and jobinfo(full).get("TresPerNode") == "gres/nic:1",
           f"{PT} Gres={gres}; job {away} {info.get('JobState')} on {info.get('BatchHost')} TresPerNode={info.get('TresPerNode')}; "
-          f"full {full} {state(full)}")
+          f"full {full} {state(full)} TresPerNode={jobinfo(full).get('TresPerNode')}")
     clear_queue()
 
 

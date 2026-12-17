@@ -59,7 +59,7 @@ how it was checked, and gives the command after `--`:
 | --- | --- |
 | `--project NAME` | your project's short name (no `:`); used for grouping and usage per project |
 | `--what 'TEXT'` | one line: what the job is; shown on the jobs page |
-| `--class resume` | running the command again **continues** from its last checkpoint. The job may be stopped and requeued to make room for urgent or GPU work, and restarts later by itself. It must come with `--resume-ok`, your statement that the command really resumes. |
+| `--class resume` | running the command again **continues** from its last checkpoint. The job may be stopped and requeued to make room for urgent or GPU work, and restarts later by itself. It must come with `--resume-ok`, your statement that the command really resumes. On a machine whose cores differ in speed (where the site turns `fill_fast_cores` on), a CPU-only `resume` job takes the fast cores first while they are free, and a GPU job that needs them requeues it: saving a checkpoint when the job gets SIGTERM (it has 2 minutes) means nothing is lost. |
 | `--class restart` | running it again starts over. The job is never pre-empted; use it for work without checkpoints. |
 | `--gpu` / `--gpus N` | ask for one GPU / N GPUs; leave out for a CPU-only job |
 | `--name NAME` | the same name on every run of the same kind of job: memory is then sized from its earlier runs |

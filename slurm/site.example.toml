@@ -34,6 +34,9 @@ state_dir = "/var/lib/gpujobs"
 # lower level, which the agent pauses (fast cores first; memory short: it requeues resume-class jobs). Only on a site of
 # one full node. Default: false
 # pause_lower_levels = false
+# CPU fill jobs (`resume` class, no GPU) take the fast cores first while they are free, slow ones when not (README,
+# 'Fill jobs on the fast cores'). Only on a site of one full node with fast_cpus. Default: false
+# fill_fast_cores = false
 # Where the code is installed. Default: /opt/gpujobs
 install_dir = "/opt/gpujobs"
 # Unix group of admins: they may act on anyone's jobs and submit urgent work. Default: gpujobs-admin

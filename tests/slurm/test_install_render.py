@@ -216,38 +216,46 @@ def test_sharing_card_renders_shard_lines_and_the_unshared_site_has_none():
 
 
 
-def test_fill_fast_cores_binds_fill_slots_to_the_fast_cores_and_counts_them_elsewhere(tmp_path, monkeypatch):
-    """fill_fast_cores: one fill slot per core jobs may hold on every node, bound through placeholder devices on the node
-    with fast_cpus and a bare count on the part-time one (so asking never closes it); the devices take a local-use major
-    no driver holds here, and are created before slurmd restarts."""
+def test_fill_fast_cores_binds_one_unconsumed_slot_to_the_fast_cores_of_the_full_node_only(tmp_path, monkeypatch):
+    """fill_fast_cores: the full node carries one `no_consume` fill slot bound to its fast socket through a placeholder
+    device (so paused jobs never use it up), the part-time node none (gres.conf(5): File on every node that has it); the
+    device takes a local-use major no driver holds here, and is made before slurmd restarts."""
     devices = tmp_path / "devices"  # 120 and 121 taken by drivers; a block device 122 does not count
     devices.write_text("Character devices:\n  1 mem\n120 a\n121 b\n\nBlock devices:\n122 c\n")
     monkeypatch.setattr(render, "PROC_DEVICES", devices)
-    gpu = {"index": 0, "uuid": "GPU-0", "device": "/dev/nvidia0", "type": "gb10"}
+    gpu = {"index": 0, "uuid": "GPU-0", "device": "/dev/nvidia0", "type": "gb10", "shards": "cores"}
     raw = {"name": "f", "fill_fast_cores": True, "nodes": [
         {"name": "n1", "cpus": 20, "real_memory_mb": 100000, "cores_per_gpu": 12, "gpus": [gpu], "fast_cpus": "10-19"},
         {"name": "lap", "cpus": 16, "real_memory_mb": 33000, "part_time": True, "address": "100.64.0.2", "keep_cpus": "8-15"}]}
     site = site_config.parse(raw)
     files = render.render(site, "slurm")
     conf, gres = files["/etc/slurm/slurm.conf"].content, files["/etc/slurm/gres.conf"].content
-    assert "\nGresTypes=gpu,nic\n" in conf and " Gres=gpu:gb10:1,nic:20 " in conf
-    assert "\nAccountingStorageTRES=gres/gpu\n" in conf  # never accounted (container proof g)
-    assert "NodeName=n1 Name=nic File=/dev/gpujobs_fill[0-19] Cores=10-19\n" in gres
-    assert "NodeName=lap Name=nic Count=8\n" in gres
-    assert " Gres=nic:8 " in files[render.PART_TIME_CONF_PATH].content
-    tmpfiles = [ln for ln in files[render.FILL_TMPFILES].content.splitlines() if not ln.startswith("#")]
-    assert tmpfiles[0] == "c+! /dev/gpujobs_fill0 0600 root root - 122:0" and len(tmpfiles) == 20
-    assert tmpfiles[-1].endswith(" 122:19")
+    assert "\nGresTypes=gpu,shard,nic\n" in conf and " Gres=gpu:gb10:1,shard:12,nic:no_consume:1 " in conf
+    assert "\nAccountingStorageTRES=gres/gpu,gres/shard\n" in conf  # never accounted (container proof g)
+    assert [ln for ln in gres.splitlines() if "Name=nic" in ln] == ["NodeName=n1 Name=nic File=/dev/gpujobs_fill0 Cores=10-19"]
+    assert "nic" not in files[render.PART_TIME_CONF_PATH].content
+    assert files[render.FILL_TMPFILES].content.splitlines()[1:] == ["c+! /dev/gpujobs_fill0 0600 root root - 122:0"]
+    raw["nodes"][0]["fast_cpus"] = "0-9"  # a fast kind holding CPU 0 is socket 0
+    assert "Name=nic File=/dev/gpujobs_fill0 Cores=0-9\n" in render.render(site_config.parse(raw), "slurm")["/etc/slurm/gres.conf"].content
     slurm_component = importlib.import_module("components.slurm")
     steps = [step for step in slurm_component.post_install(site) if isinstance(step, list)]
     made = steps.index(["systemd-tmpfiles", "--create", "--boot", render.FILL_TMPFILES])
     assert made < steps.index(["systemctl", "restart", "slurmctld", "slurmd"])
-    devices.write_text("Character devices:\n" + "".join(f"{m} x\n" for m in render.LOCAL_CHAR_MAJORS))
-    with pytest.raises(ValueError, match="remove fill_fast_cores"):
-        render.render(site, "slurm")
     off = site_config.parse({**raw, "fill_fast_cores": False})
     assert ["systemd-tmpfiles", "--create", "--boot", render.FILL_TMPFILES] not in slurm_component.post_install(off)
     assert render.FILL_TMPFILES not in render.render(off, "slurm")
+
+
+def test_free_local_major_takes_the_first_free_local_one_and_names_the_remedy(tmp_path):
+    devices = tmp_path / "devices"
+    devices.write_text("Character devices:\n" + "".join(f"{m} x\n" for m in range(120, 128)) + "\nBlock devices:\n60 b\n")
+    assert render.free_local_major(devices) == 60  # 120-127 taken; a block device 60 does not count
+    devices.write_text("Character devices:\n" + "".join(f"{m} x\n" for m in (*range(120, 128), *range(60, 64))))
+    with pytest.raises(ValueError, match="remove fill_fast_cores"):
+        render.free_local_major(devices)
+    devices.write_text("")  # not Linux's /proc/devices: never a silent guess
+    with pytest.raises(ValueError, match="no 'Character devices:' section"):
+        render.free_local_major(devices)
 
 
 def test_unified_memory_full_node_reserve_and_gpu_node_elsewhere_refused():

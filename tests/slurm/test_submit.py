@@ -521,9 +521,9 @@ def test_only_a_fill_job_asks_for_a_fill_slot(
     assert (f"{DIRECTIVE} --gres=nic:1\n" in script) is asks
     assert ("fast cores first while free" in capsys.readouterr().out) is asks
     fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(node,))  # the site has not turned it on
-    assert "nic" not in dry("--project", "p", "--what", "w", "--mem", "4G", *argv, "--", "x")
-    # one also offered the part-time machines asks too: they carry the slot as a bare count (render)
-    assert submit.fill_request("cpu_fill,part_time", SimpleNamespace(fill_fast_cores=True)) == ("--gres=nic:1",)
+    assert "--gres=nic" not in dry("--project", "p", "--what", "w", "--mem", "4G", *argv, "--", "x")
+    # one also offered the part-time machines does not ask: they do not carry the resource, so asking would close them
+    assert submit.fill_request("cpu_fill,part_time", SimpleNamespace(fill_fast_cores=True)) == ()
     assert submit.fill_request("service", SimpleNamespace(fill_fast_cores=True)) == ()
 
 

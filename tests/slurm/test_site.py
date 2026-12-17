@@ -182,7 +182,10 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (EIGHT_CORES + "fast_cpus = '4-6'\n" + GPU, "exactly half of the node's 8 CPUs"),  # kinds of unequal size
         (EIGHT_CORES + "fast_cpus = '6-9'\n" + GPU, "exactly half of the node's 8 CPUs"),  # a CPU the node lacks
         (EIGHT_CORES + "fast_cpus = '5-4'\n" + GPU, "exactly half of the node's 8 CPUs"),  # a reversed range names none
-        ("fill_fast_cores = true\n" + MINIMAL, "no node has fast_cpus"),  # nothing to steer fill jobs to
+        ("fill_fast_cores = true\n" + MINIMAL, "the one full node, which needs fast_cpus"),  # nothing to steer fill jobs to
+        ("fill_fast_cores = true\n" + MINIMAL + PART_TIME + "address = 'a'\n", "the one full node, which needs fast_cpus"),
+        ("fill_fast_cores = true\n" + EIGHT_CORES + "fast_cpus = '4-7'\n" + GPU + "[[nodes]]\nname = 'm'\ncpus = 2\nreal_memory_mb = 8000\n",
+         "the one full node, which needs fast_cpus"),  # a second full node: fill jobs there could never get the resource
         ("fill_fast_cores = 'yes'\n" + MINIMAL, "fill_fast_cores = 'yes'; expected true or false"),
         (MINIMAL + "address = 'a'\n", "apply only with part_time = true"),
         (MINIMAL + "jobs_memory_gb = 9\n", "jobs_memory_gb = 9"),  # a full node's reserve is checked as a part-time one's
