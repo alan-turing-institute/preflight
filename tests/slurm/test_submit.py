@@ -29,14 +29,15 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               cpus_from_history: site_config.Policy = site_config.Policy.OFF,
               memory_from_size: site_config.Policy = site_config.Policy.RECOMMEND,
               require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "", part_time_group: str = "",
-              remotes: dict | None = None) -> None:
+              remotes: dict | None = None, fill_fast_cores: bool = False) -> None:
     """`load` returns just the fields submit.py reads."""
     site = SimpleNamespace(lease=lease, dgx_gate=dgx_gate, nodes=nodes, cpu_job_cap=cpu_job_cap, service=service,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
                            memory_from_size=memory_from_size, require_check=require_check,
                            idle_alternative=idle_alternative, part_time_group=part_time_group,
-                           admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={})
+                           admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
+                           fill_fast_cores=fill_fast_cores)
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -499,6 +500,31 @@ def test_a_gpu_job_on_a_fast_cpus_node_keeps_its_cores_and_is_bound_to_the_fast_
     assert "copies sharing the card hold 12 cores together" in capsys.readouterr().out
     fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(dataclasses.replace(node, cores_per_gpu=8),))
     assert submit.binding(3, 0, 3, site_config.load()) == submit.FAST_CORE_BINDING  # 8 held cores fit in the fast ones
+
+
+
+@pytest.mark.parametrize("argv, partition, asks", [
+    (["--class", "resume", "--resume-ok"], "cpu_fill", True),  # a fill job: fast cores first while free
+    (["--class", "restart"], "cpu", False),  # never moved by slurm, so it keeps slow cores first
+    (["--class", "resume", "--resume-ok", "--gpu"], "normal", False),  # a GPU job's cores come from its card (D46)
+])
+def test_only_a_fill_job_asks_for_a_fill_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    argv: list[str], partition: str, asks: bool,
+) -> None:
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
+    gpu = site_config.Gpu(0, "GPU-a", "/dev/nvidia0", "gb10")
+    node = site_config.Node("n", 20, 100000, (gpu,), cores_per_gpu=12, fast_cpus="10-19")
+    fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(node,), fill_fast_cores=True)
+    script = dry("--project", "p", "--what", "w", "--mem", "4G", *argv, "--", "x")
+    assert f"{DIRECTIVE} --partition={partition}\n" in script
+    assert (f"{DIRECTIVE} --gres=nic:1\n" in script) is asks
+    assert ("fast cores first while free" in capsys.readouterr().out) is asks
+    fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(node,))  # the site has not turned it on
+    assert "nic" not in dry("--project", "p", "--what", "w", "--mem", "4G", *argv, "--", "x")
+    # one also offered the part-time machines asks too: they carry the slot as a bare count (render)
+    assert submit.fill_request("cpu_fill,part_time", SimpleNamespace(fill_fast_cores=True)) == ("--gres=nic:1",)
+    assert submit.fill_request("service", SimpleNamespace(fill_fast_cores=True)) == ()
 
 
 def test_a_cpu_job_over_the_cpu_cap_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

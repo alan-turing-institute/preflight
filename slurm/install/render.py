@@ -13,6 +13,8 @@ from pathlib import Path
 from string import Template
 from typing import TYPE_CHECKING
 
+from site_config import FILL_GRES
+
 if TYPE_CHECKING:
     from site_config import Node, Site
 
@@ -58,10 +60,12 @@ def _template(component: str, name: str) -> Template:
     return Template((TEMPLATES / component / name).read_text())
 
 
-def _node_line(node: Node) -> str:
+def _node_line(node: Node, fill: bool) -> str:
     # gres.conf(5) / slurm.conf(5) typed form: Gres=gpu:<type>:<count> (slurm.conf(5) example "Gres=gpu:tesla:1").
-    gres = f" Gres=gpu:{node.gpus[0].type}:{len(node.gpus)}" if node.gpus else ""
-    gres += f",shard:{node.shards}" if node.shards else ""  # the node's shards, summed over its sharing cards
+    kinds = [f"gpu:{node.gpus[0].type}:{len(node.gpus)}"] if node.gpus else []
+    kinds += [f"shard:{node.shards}"] if node.shards else []  # the node's shards, summed over its sharing cards
+    kinds += [f"{FILL_GRES}:{node.cores_lent}"] if fill else []  # fill_fast_cores: one slot per core jobs may hold
+    gres = f" Gres={','.join(kinds)}" if kinds else ""
     address = f" NodeAddr={node.address}" if node.part_time else ""
     spec = f" CpuSpecList={node.keep_cpus}" if node.keep_cpus else ""
     spec += f" MemSpecLimit={node.mem_spec_limit_mb}" if node.mem_spec_limit_mb is not None else ""
@@ -84,6 +88,55 @@ def _gres_lines(site: Site) -> str:
             lines += f"NodeName={n.name} Name=gpu Type={g.type} File={g.device}{cores}\n"
             if g.shards:
                 lines += f"NodeName={n.name} Name=shard Count={g.shards} File={g.device}{cores}\n"
+    return lines + (_fill_gres_lines(site) if site.fill_fast_cores else "")
+
+
+#: The placeholder devices behind the fill resource on a node with `fast_cpus`: slurm binds a resource to cores only when
+#: it has device files (gres_filter.c skips count-only ones), and needs nothing more of them than to be character devices.
+FILL_DEVICE = "/dev/gpujobs_fill"
+FILL_TMPFILES = "/etc/tmpfiles.d/gpujobs-fill.conf"
+PROC_DEVICES = Path("/proc/devices")
+#: Character majors the kernel keeps for local use, never given to a driver (Documentation/admin-guide/devices.txt:
+#: "60-63 char LOCAL/EXPERIMENTAL USE", "120-127 char ..."), so the placeholders cannot reach a real device.
+LOCAL_CHAR_MAJORS = (*range(120, 128), *range(60, 64))
+
+
+def _fill_gres_lines(site: Site) -> str:
+    """fill_fast_cores: the fill resource on every node a fill job may reach, one slot per core jobs may hold. On a node
+    with `fast_cpus` it is bound to the fast socket through placeholder devices, so a fill job asking for it gets fast cores
+    while they are free and slow ones when not (never waiting); elsewhere it is a bare count, so no node is closed to it."""
+    lines = "# Fill jobs take the fast cores first: a resource bound to them that every fill job asks for (fill_fast_cores).\n"
+    for n in site.nodes:
+        if n.fast_cpus:
+            lines += f"NodeName={n.name} Name={FILL_GRES} File={FILL_DEVICE}[0-{n.cores_lent - 1}] Cores={n.fast_socket_cores}\n"
+        else:
+            lines += f"NodeName={n.name} Name={FILL_GRES} Count={n.cores_lent}\n"
+    return lines
+
+
+def free_local_major(proc_devices: Path) -> int:
+    """The first of `LOCAL_CHAR_MAJORS` that no driver on this machine has taken (the "Character devices:" part of
+    /proc/devices). The placeholders register nothing, so the choice stays the same from one install to the next."""
+    taken: set[int] = set()
+    for line in proc_devices.read_text().split("Block devices:")[0].splitlines():
+        number = line.split()[0] if line.split() else ""
+        if number.isdigit():
+            taken.add(int(number))
+    for major in LOCAL_CHAR_MAJORS:
+        if major not in taken:
+            return major
+    raise ValueError(f"every character major kept for local use ({LOCAL_CHAR_MAJORS}) is taken on this machine "
+                     f"({proc_devices}); fill_fast_cores needs one for its placeholder devices: remove fill_fast_cores")
+
+
+def fill_tmpfiles(site: Site) -> str:
+    """tmpfiles.d lines that create the fill resource's placeholder devices at boot (`c+!`: at boot only, replacing
+    whatever is at the path, as tmpfiles.d(5) advises for static device nodes), mode 0600 so no one can open them."""
+    major = free_local_major(PROC_DEVICES)
+    lines = "# Placeholder devices for the fill resource (fill_fast_cores); slurm only checks they exist. Rendered.\n"
+    for n in site.full_nodes:
+        if n.fast_cpus:
+            lines += "".join(f"c+! {FILL_DEVICE}{i} 0600 root root - {major}:{i}\n" for i in range(n.cores_lent))
     return lines
 
 
@@ -139,7 +192,7 @@ def part_time_nodes_conf(site: Site) -> str:
     if not site.part_time_nodes:
         return ""
     return ("# The part-time nodes: written by slurm/install/render.py, and by the agent when the page changes a\n"
-            "# machine's memory or kept cores.\n" + "".join(_node_line(n) for n in site.part_time_nodes))
+            "# machine's memory or kept cores.\n" + "".join(_node_line(n, site.fill_fast_cores) for n in site.part_time_nodes))
 
 
 def _part_time_include(site: Site) -> str:
@@ -231,10 +284,10 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         "cpu_job_limit": f" MaxCPUsPerNode={site.cpu_job_cap}" if site.cpu_job_cap else "",
         # a bound, not a tuning: no more pre-emption candidates than cores in the pre-emptable partitions (template comment)
         "preempt_reorder_count": sum(n.cores_lent for n in site.full_nodes),
-        "node_lines": "".join(_node_line(n) for n in site.full_nodes),
+        "node_lines": "".join(_node_line(n, site.fill_fast_cores) for n in site.full_nodes),
         "part_time_include": _part_time_include(site),
         "gres_lines": _gres_lines(site),
-        "gres_types": "gpu,shard" if site.sharing else "gpu",
+        "gres_types": ",".join(["gpu", *(["shard"] if site.sharing else []), *([FILL_GRES] if site.fill_fast_cores else [])]),
         "accounting_tres": "gres/gpu,gres/shard" if site.sharing else "gres/gpu",
         "admin_group": site.admin_group,
         "constrain_devices": "yes" if site.constrain_devices else "no",
@@ -264,6 +317,8 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
     for node in site.full_nodes:  # the one full node (the controller): the layout describes it and no other machine
         if node.fast_cpus:
             out[CORE_KINDS_XML] = FileSpec(core_kinds_xml(node), FILE_MODE, "root")
+    if site.fill_fast_cores:
+        out[FILL_TMPFILES] = FileSpec(fill_tmpfiles(site), FILE_MODE, "root")
     if site.part_time_nodes:  # owned by SlurmUser: the agent, which runs as it, rewrites the file in place
         out[PART_TIME_CONF_PATH] = FileSpec(part_time_nodes_conf(site), FILE_MODE, SLURM_USER)
     dropin = _template("slurm", DROPIN).substitute(values)

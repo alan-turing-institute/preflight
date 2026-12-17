@@ -221,6 +221,8 @@ def post_install(site) -> list:
         ["systemctl", "restart", *accounting],
         lambda: _records(site),
         ["install", "-d", "-m", "0755", "-o", "slurm", "-g", "slurm", STATE_SAVE],
+        # the fill resource's placeholder devices before slurmd checks them (at boot, systemd-tmpfiles-setup-dev does it)
+        *([["systemd-tmpfiles", "--create", "--boot", render.FILL_TMPFILES]] if site.fill_fast_cores else []),
         ["systemctl", "restart", *controller],
         *([lambda: refresh_part_time(site)] if site.part_time_nodes else []),
     ]

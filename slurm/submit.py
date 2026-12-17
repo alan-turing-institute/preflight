@@ -40,6 +40,9 @@ CORES (D35, site field `cpus_from_history`): a CPU-only job given `--name` and n
 default) only prints it, `enforce` asks for it. A `--cpus` above twice it warns. On a GPU node with `fast_cpus`
 (D46) a whole-card GPU job is offered its cores the same way, and a GPU or shard job that fits in the fast cores is
 held to them (`--ntasks=1 --gres-flags=enforce-binding`); a larger one gets the fast cores first and slow ones after.
+On a site with `fill_fast_cores` a `cpu_fill` job (a `resume` job without GPUs) asks for one slot of a resource slurm
+binds to those fast cores: it gets fast cores while they are free and slow ones when not, never waiting for them, and a
+GPU job that needs them requeues it as before. `cpu` (restart) jobs keep slow cores first.
 
 LEVEL (D18): where the job waits among the others, `normal` by default; `high` goes ahead of normal and low, `low`
 behind them. Open to everyone. It orders the waiting line; on a site with `pause_lower_levels` (D59) a waiting CPU-only
@@ -655,6 +658,16 @@ def binding(cpus: int, gpus: int, shards: int, site: site_config.Site, said: str
     return ()
 
 
+def fill_request(partition: str, site: site_config.Site, said: str = "[submit]") -> tuple[str, ...]:
+    """The directive for a `cpu_fill` job on a site with `fill_fast_cores`: one slot of the fill resource, which slurm
+    binds to the GPU node's fast cores (a soft binding: free fast cores first, slow ones when not, no waiting). Every
+    node the job may reach carries the resource, so asking never closes a node to it. None for any other job."""
+    if not site.fill_fast_cores or gpu_jobs.Partition.CPU_FILL not in partition.split(","):
+        return ()
+    print(f"{said} cores: fast cores first while free (a fill job; a GPU job that needs them requeues it)")
+    return (f"--gres={site_config.FILL_GRES_REQUEST}",)
+
+
 def cores_from_history(arguments: argparse.Namespace, named: str | None, hand_set: bool,
                        site: site_config.Site, shards: int = 0) -> dict[str, object] | None:
     """D35: the cores a CPU-only job given `--name` would ask for from its own completed runs (`gpu_jobs.measured_cores`
@@ -894,7 +907,7 @@ def submit(argv: list[str]) -> str:
     if told:
         print(told)
     barred = (f"--exclude={','.join(placed.excluded)}",) if included and placed.excluded else ()
-    barred += bound
+    barred += bound + fill_request(partition, site)
     script = sbatch_script(
         arguments, mem=mem, log=log, manifest=manifest, node_python=site.node_python, partition=partition, extra=barred,
         requirements=placed.requirements if included else (), shards=packing.shards,

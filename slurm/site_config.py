@@ -30,6 +30,11 @@ _DEFAULT_THRESHOLDS_GB = {False: (16, 10), True: (6, 2)}
 _CPU_SPEC_LIST = re.compile(r"\d+(-\d+)?(,\d+(-\d+)?)*")
 #: Core kinds on a node with `fast_cpus`: slurm is shown one socket per kind (D46), and CoresPerSocket is one number.
 CORE_KINDS = 2
+#: The resource that steers `cpu_fill` jobs to the fast cores (`fill_fast_cores`): slurm's stock `nic` GRES, the one with
+#: a plugin and device files that touches neither the GPU nor accounting (container proof, 2026-12-17). A slurm fact.
+FILL_GRES = "nic"
+#: What each fill job asks for: one of the node's slots, of which there is one per core (so they never run short).
+FILL_GRES_REQUEST = f"{FILL_GRES}:1"
 
 
 def cpu_ids(spec: str) -> list[int]:
@@ -351,6 +356,8 @@ class Site:
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
     part_time_group: str = ""  # Unix group (and admins) allowed on the part_time partition (AllowGroups); "" = every user
     pause_lower_levels: bool = False  # the agent pauses lower-level CPU jobs for a waiting higher-level one (one full node)
+    # `cpu_fill` jobs take a node's fast cores first while they are free (soft binding through FILL_GRES); needs fast_cpus
+    fill_fast_cores: bool = False
     priority_users: dict[str, levels.Level] = field(default_factory=dict)  # Unix user -> the lowest level their jobs count at
 
     @property
@@ -741,6 +748,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "idle_alternative": "",
             "part_time_group": "",
             "pause_lower_levels": False,
+            "fill_fast_cores": False,
             "priority_users": {},
             "hostguard": False,
             "dgx_gate": False,
@@ -794,6 +802,7 @@ def parse(raw: dict[str, Any]) -> Site:
         raise SiteError("site file: every node is part_time; slurmctld runs on a full node, so list at least one")
     _check_part_time_group(top["part_time_group"], nodes)
     pause_lower = _pause_lower_levels(top["pause_lower_levels"], nodes)
+    fill_fast = _fill_fast_cores(top["fill_fast_cores"], nodes)
     floors = _parse_priority_users(top["priority_users"])
     slurm = _parse_slurm(top["slurm"]) if top["slurm"] is not None else (None, ())
     return Site(
@@ -848,6 +857,7 @@ def parse(raw: dict[str, Any]) -> Site:
         tuning=_parse_tuning(top["tuning"]),
         part_time_group=top["part_time_group"],
         pause_lower_levels=pause_lower,
+        fill_fast_cores=fill_fast,
         priority_users=floors,
     )
 
@@ -866,6 +876,15 @@ def _pause_lower_levels(value: object, nodes: tuple[Node, ...]) -> bool:
     if value and sum(1 for n in nodes if not n.part_time) != 1:
         raise SiteError("site file: the pause rule runs on a site with exactly one full node; remove pause_lower_levels "
                         "or list one full node")
+    return value
+
+
+def _fill_fast_cores(value: object, nodes: tuple[Node, ...]) -> bool:
+    if type(value) is not bool:
+        raise SiteError(f"site file: fill_fast_cores = {value!r}; expected true or false")
+    if value and not any(n.fast_cpus for n in nodes):
+        raise SiteError("site file: fill_fast_cores steers fill jobs to a node's fast cores, and no node has fast_cpus; "
+                        "add fast_cpus to the GPU node (`slurm/cores.py` lists the kinds) or remove fill_fast_cores")
     return value
 
 

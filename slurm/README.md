@@ -208,6 +208,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, and the pause rule's search bound `room_search_sets`. Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
 | `pause_lower_levels` | `false` | The pause rule (below): a waiting CPU job of a higher level gets room from running CPU jobs of a lower level, which the agent pauses (or, for memory, requeues). Must be `true` or `false`; `true` only with one full (not `part_time`) node. |
+| `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
 | `priority_users` | `{}` | Table `[priority_users]`, `unix_user = "level"`: the lowest level (`low`, `normal` or `high`) that user's jobs count at for placing, for the pause rule and for resuming. A job counts at the higher of its own level and its user's. Delete the line to remove the exception. The key is a Unix login name (lower case letters, digits, `_` and `-`, at most 32 characters; the account is not checked), the value one of the three levels. |
 | `nodes` | required | One `[[nodes]]` table per compute node; at least one. |
 | `lease` | absent | Optional table; leave it out when no other service shares the GPU through the lease. Without it the `lease` component is not installed. |
@@ -1108,6 +1109,18 @@ to 92% busy. Two ways to make sure of it, chosen by the site file:
   the layout file); `install.py check` exits 1 on any refusal. The layout file carries no comment: hwloc's own reader, used where
   libhwloc-plugins is not installed, refuses one, and slurmd then stops. Turning `fast_cpus` on or off renumbers slurm's cores under running jobs, so apply it with no job running on the node
   (the installer's apply refuses otherwise). `slurmd -C` run by hand still prints the real one-socket layout: only the slurmd service reads the file.
+
+  **Fill jobs on the fast cores (`fill_fast_cores`).** Without it CPU jobs take the slow cores first even when the card is idle and the fast
+  ones sit free. With it, every `cpu_fill` job asks for one slot of slurm's stock `nic` resource (`--gres=nic:1`), which `gres.conf` binds to
+  the fast socket through placeholder device files (`/dev/gpujobs_fill<N>`, one per core, a character major the kernel keeps for local use
+  that no driver here holds, mode 0600, created at boot by `/etc/tmpfiles.d/gpujobs-fill.conf`; slurm binds a resource to cores only when it
+  has device files, and checks no more of them than that they exist). The binding is soft: a fill job gets fast cores while enough are free
+  and slow ones when not, and never waits for them (container proof, slurm 26.05.6). A GPU job bound to the fast cores takes them back by
+  requeueing only the fill jobs on them (`PreemptParameters=reorder_count`, rendered as the cores jobs can hold, so slurm keeps trimming its
+  list of victims until no needless one is left; with slurm's default of 1 it also requeued jobs on slow cores). Every other node a fill job
+  may reach, a part-time machine included, carries the same resource as a bare count, so asking for it closes no node to the job. `cpu`
+  (restart) jobs never ask: slurm can never move them, so they keep slow cores first and stay out of a GPU job's way. Slurm's accounting never
+  sees the resource (`sacct` AllocTRES, `scontrol show node` CfgTRES), and the tools ignore it.
 - **Without it, on a host whose cores differ (D33).** Slurm may give a job only slow cores, but a job holding more cores than the host has slow ones
   always has a fast one, and Linux moves the busy threads onto it. So `submit.py` and `urgent.py` raise a whole-card GPU job below `slow cores + 1`
   to that number and warn; the number comes from `slurm/cores.py` on the host (11 here, 0 where cores are alike). Not applied to a shard job, a
