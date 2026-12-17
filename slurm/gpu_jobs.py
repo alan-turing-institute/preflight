@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import itertools
 import json
 import math
 import os
@@ -25,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
@@ -228,6 +227,11 @@ class QueuedJob:
     @property
     def active(self) -> bool:
         return self.state in ACTIVE_STATES
+
+    @property
+    def partitions(self) -> frozenset[str]:
+        """The partitions it may run in (squeue lists a waiting job's as `a,b`)."""
+        return frozenset(self.partition.split(","))
 
     @property
     def waiting(self) -> bool:
@@ -662,30 +666,50 @@ class Room:
 PAUSABLE_PARTITIONS = frozenset({Partition.CPU, Partition.CPU_FILL})
 
 
-def _smallest_sets[T](
-    pool: list[T], size: Callable[[T], int], need: int, covers: Callable[[tuple[T, ...]], bool],
-    rank: Callable[[tuple[T, ...]], tuple],
-) -> tuple[T, ...] | None:
-    """The best set of `pool` that `covers` the need, by `rank` (smaller is better), among those of the fewest members.
-    Every member holds at least one core, so a pool is at most the node's cores and sets are tried by size: from the
-    fewest members that could add up to `need` (the biggest first), to the first size with any set that covers."""
+def _fewest_jobs(
+    pool: list[QueuedJob], amount: Callable[[QueuedJob], int], need: int, covers: Callable[[tuple[QueuedJob, ...]], bool],
+    shape: Callable[[QueuedJob], Hashable], fast: Callable[[tuple[QueuedJob, ...]], int],
+) -> tuple[QueuedJob, ...] | None:
+    """The set of `pool` that `covers` the need with the fewest jobs; among those the most `fast` cores, then the least
+    `amount` freed, then the newest jobs. Sets are tried by size, from the fewest jobs whose `amount` could add up to
+    `need` (the biggest first), to the first size with any set that covers.
+
+    Jobs of one `shape` are alike to `covers`, `fast` and `amount`, so of each shape only its newest n are tried: they win
+    the last tie-break against any other n of that shape. The search then grows with the ways to split a count over the
+    shapes, not with the sets of jobs (20 one-core jobs of which 10 are needed: 184,756 sets, measured 26 s, where an
+    agent step is 5 s)."""
     if not covers(tuple(pool)):
         return None
+    kinds: dict[Hashable, list[QueuedJob]] = {}
+    for job in sorted(pool, key=lambda j: int(j.job_id), reverse=True):
+        kinds.setdefault(shape(job), []).append(job)
     total, fewest = 0, 0
-    for member_size in sorted((size(m) for m in pool), reverse=True):
+    for size in sorted((amount(j) for j in pool), reverse=True):
         if total >= need:
             break
-        total, fewest = total + member_size, fewest + 1
+        total, fewest = total + size, fewest + 1
     for count in range(max(fewest, 1), len(pool) + 1):
-        found = [c for c in itertools.combinations(pool, count) if covers(c)]
+        found = [c for c in _picks(list(kinds.values()), count) if covers(c)]
         if found:
-            return min(found, key=rank)
+            return min(found, key=lambda c: (-fast(c), sum(amount(j) for j in c), _newest(c)))
     return None
+
+
+def _picks(kinds: list[list[QueuedJob]], count: int) -> Iterator[tuple[QueuedJob, ...]]:
+    """Every way to take `count` jobs from `kinds`, the first n of each."""
+    if not kinds:
+        if count == 0:
+            yield ()
+        return
+    first, rest = kinds[0], kinds[1:]
+    for taken in range(min(count, len(first)) + 1):
+        for tail in _picks(rest, count - taken):
+            yield (*first[:taken], *tail)
 
 
 def _newest(jobs: tuple[QueuedJob, ...]) -> tuple[int, ...]:
     """Sort key putting the set holding the newest jobs first."""
-    return tuple(-int(j.job_id) for j in sorted(jobs, key=lambda j: int(j.job_id), reverse=True))
+    return tuple(sorted(-int(j.job_id) for j in jobs))
 
 
 def _service_room(
@@ -729,9 +753,9 @@ def _level_beneficiaries(
     ranked = [
         (j, levels.effective(j.level, j.user, rules.floors)) for j in here
         if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and j.job_id not in given_up
-        and PAUSABLE_PARTITIONS & set(j.partition.split(",")) and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
+        and PAUSABLE_PARTITIONS & j.partitions and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
     ]
-    return sorted((r for r in ranked if any(levels.above(r[1], other) for other in Level)),
+    return sorted((r for r in ranked if levels.has_lower(r[1])),
                   key=lambda r: (-levels.BAND[r[1]], int(r[0].job_id)))
 
 
@@ -752,7 +776,7 @@ def _shortfall(job: QueuedJob, here: list[QueuedJob], rules: RoomRules, free_cor
     26.05 `select_cons_tres.c`, see the plan) and memory `job` lacks."""
     cap_room = None if rules.cpu_cap is None else rules.cpu_cap - sum(
         j.cpus for j in here if j.partition == Partition.CPU and j.state in ON_CORES)
-    cap = max(0, job.cpus - cap_room) if cap_room is not None and Partition.CPU in job.partition.split(",") else 0
+    cap = max(0, job.cpus - cap_room) if cap_room is not None and Partition.CPU in job.partitions else 0
     return Shortfall(max(0, job.cpus - free_cores), cap, max(0, (job.mem_mb or 0) - free_mb))
 
 
@@ -773,20 +797,20 @@ def _level_room(job: QueuedJob, level: Level, here: list[QueuedJob], rules: Room
     requeued: tuple[QueuedJob, ...] = ()
     if mem_short:
         pool = [j for j in lower if j.partition == Partition.CPU_FILL and j.job_class is JobClass.RESUME and j.mem_mb]
-        found = _smallest_sets(
+        found = _fewest_jobs(
             pool, lambda j: j.mem_mb or 0, mem_short, lambda c: sum(j.mem_mb or 0 for j in c) >= mem_short,
-            lambda c: (-fast(c), sum(j.mem_mb or 0 for j in c), _newest(c)))
+            lambda j: (j.mem_mb, fast_cores_held(j, node)), fast)
         if found is None:
             return f"no resume-class lower-level job frees {mem_short} MB"
         requeued, core_short = found, max(0, core_short - sum(j.cpus for j in found))
     paused: tuple[QueuedJob, ...] = ()
     if core_short or cap_short:
         pool = [j for j in lower if j not in requeued]
-        found = _smallest_sets(
+        found = _fewest_jobs(
             pool, lambda j: j.cpus, max(core_short, cap_short),
             lambda c: sum(j.cpus for j in c) >= core_short
             and sum(j.cpus for j in c if j.partition == Partition.CPU) >= cap_short,
-            lambda c: (-fast(c), sum(j.cpus for j in c), _newest(c)))
+            lambda j: (j.cpus, j.partition, fast_cores_held(j, node)), fast)
         if found is None:
             return f"lower-level CPU jobs cannot free {max(core_short, cap_short)} cores"
         paused = found
@@ -808,8 +832,7 @@ def _resume_room(
 
     def order(j: QueuedJob) -> tuple[int, int, int]:
         asked = paused_level.get(j.job_id)  # None: a service job, or unknown: it outranks every level
-        return (-levels.BAND[levels.effective(j.level, j.user, rules.floors)],
-                -(levels.BAND[asked] if asked is not None else levels.BAND[Level.HIGH]), int(j.job_id))
+        return (-levels.BAND[levels.effective(j.level, j.user, rules.floors)], -levels.rank(asked), int(j.job_id))
 
     resume = []
     for job in sorted((j for j in here if j.job_id in suspended), key=order):

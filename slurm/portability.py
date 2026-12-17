@@ -200,7 +200,7 @@ def named_paths(command: Sequence[str], workdir: str | Path, repo: str | Path | 
     program = shutil.which(first) if os.sep not in first else None
     needs = [Need(Role.WORKDIR, work), Need(Role.PROGRAM, os.path.abspath(os.path.join(work, program or first)))]
     extra = [str(repo)] if repo else []
-    for token in (word for position, word in enumerate(command) if position not in {0, index}):  # env itself is a system file
+    for token in [*command[1:index], *command[index + 1:]]:  # the first word is env, a system file, when index > 0
         value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
         if value and (os.path.isabs(value) or os.path.exists(os.path.join(work, value))):
             extra.append(value)

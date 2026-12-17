@@ -325,7 +325,7 @@ def idle_findings(queue: list[gpu_jobs.QueuedJob], total: dict[str, int], cpu_ca
         free_mem, free_cpus = mine["mem_mb"] - mine["mem_used_mb"], mine["cpus"] - mine["cpus_used"]
         gpu_idle = bool(mine["gpus"]) and not mine["gpus_used"] and not mine.get("shards_used", 0)
         need_mem = mine["mem_mb"] if job.mem_mb == 0 else job.mem_mb or 0
-        cpu_only = not job.gpus and not job.shards and gpu_jobs.Partition.CPU in job.partition.split(",")
+        cpu_only = not job.uses_card and gpu_jobs.Partition.CPU in job.partitions
         held_mem = lambda j: mine["mem_mb"] if j.mem_mb == 0 else j.mem_mb or 0  # noqa: E731
         if (job.gpus or job.shards) and gpu_idle:
             idle = "the GPU unreserved"
@@ -401,9 +401,9 @@ class State:
         default_factory=list
     )  # "<file>:<mtime_ns>" released but not deletable
     suspended: list[str] = field(default_factory=list)  # CPU jobs the agent suspended for a service or higher-level job (3b)
-    # suspended job -> {"job": the job it was paused for, "level": that job's effective level, None for a service job};
-    # a suspended job with no entry counts as paused for a service job: everything is held (a state from before is safe)
-    paused_for: dict[str, dict[str, str | None]] = field(default_factory=dict)
+    # suspended job -> the job it was paused for and that job's effective level (None for a service job); saved as
+    # {"job", "level"}; a suspended job with no entry counts as paused for a service job: everything is held
+    paused_for: dict[str, HoldBar] = field(default_factory=dict)
     held: dict[str, int] = field(default_factory=dict)  # job -> when (ns) the agent held it while one is suspended
     helping: dict[str, float] = field(default_factory=dict)  # service job -> when the agent first suspended for it
     given_up: dict[str, float] = field(default_factory=dict)  # service job -> when it did not start once room was made
@@ -425,19 +425,23 @@ class HoldBar:
 
     @property
     def rank(self) -> int:
-        """Which of two bars holds more: no level holds every job, so it outranks every level's band."""
-        return levels.BAND[self.level] if self.level is not None else max(levels.BAND.values()) + 1
+        """Which of two bars holds more (`levels.rank`: no level holds every job)."""
+        return levels.rank(self.level)
+
+    def saved(self) -> dict[str, str | None]:
+        """As the state file keeps it."""
+        return {"job": self.by, "level": self.level}
 
 
-def _paused_for(value: object) -> dict[str, dict[str, str | None]]:
+def _paused_for(value: object) -> dict[str, HoldBar]:
     """The saved `paused_for`, keeping what is well formed; a level that is not one counts as None (hold everything)."""
     if not isinstance(value, dict):
         return {}
-    found: dict[str, dict[str, str | None]] = {}
+    found: dict[str, HoldBar] = {}
     for job_id, entry in value.items():
         if isinstance(entry, dict) and isinstance(entry.get("job"), str):
             level = entry.get("level")
-            found[job_id] = {"job": entry["job"], "level": level if level in set(levels.Level) else None}
+            found[job_id] = HoldBar(entry["job"], levels.Level(level) if level in set(levels.Level) else None)
     return found
 
 
@@ -581,7 +585,7 @@ def _dicts(value: object) -> dict[str, dict[str, object]]:
 def _not_overtaken(job: gpu_jobs.QueuedJob) -> bool:
     """Whether a held job cannot take this waiting job's place: it waits only in `NOT_OVERTAKEN` partitions (a pending
     job lists every partition it asked for, `cpu_fill,part_time`)."""
-    return set(job.partition.split(",")) <= NOT_OVERTAKEN
+    return job.partitions <= NOT_OVERTAKEN
 
 
 def _strings(value: object) -> list[str]:
@@ -739,7 +743,7 @@ class Agent:
                 "ended_seen": s.ended_seen,
                 "released_requests": s.released_requests,
                 "suspended": s.suspended,
-                "paused_for": s.paused_for,
+                "paused_for": {job_id: bar.saved() for job_id, bar in s.paused_for.items()},
                 "held": s.held,
                 "helping": s.helping,
                 "given_up": s.given_up,
@@ -866,8 +870,8 @@ class Agent:
 
     def _paused_level(self, job_id: str) -> levels.Level | None:
         """The level a suspended job was paused for; None for a service job, or when the state has no entry."""
-        level = (self.state.paused_for.get(job_id) or {}).get("level")
-        return levels.Level(level) if level else None
+        bar = self.state.paused_for.get(job_id)
+        return bar.level if bar is not None else None
 
     def _make_room(self, queue: list[gpu_jobs.QueuedJob], now: float, errors: list[str]) -> None:
         """Step 3b. Every change is saved first: a suspended job the state forgot would never be resumed."""
@@ -899,7 +903,7 @@ class Agent:
             if call(self.scontrol, ["scontrol", "resume", job_id]).returncode:
                 errors.append(f"resuming job {job_id} failed; will retry")
                 continue
-            for_job = (s.paused_for.pop(job_id, None) or {}).get("job")
+            for_job = bar.by if (bar := s.paused_for.pop(job_id, None)) is not None else None
             s.suspended.remove(job_id)
             self._save_state()
             self._gave_way(job_id, gpu_jobs.GaveWay.RESUMED, for_job, f"job {job_id} resumed: its cores are free", errors)
@@ -954,7 +958,7 @@ class Agent:
         for job_id in room.suspend:
             victim = jobs[job_id]
             s.suspended.append(job_id)  # write-ahead: a failed suspend is pruned at the next step
-            s.paused_for[job_id] = {"job": helped, "level": str(room.level) if room.level is not None else None}
+            s.paused_for[job_id] = HoldBar(helped, room.level)
             self._save_state()
             if call(self.scontrol, ["scontrol", "suspend", job_id]).returncode:
                 s.suspended.remove(job_id)
@@ -978,15 +982,15 @@ class Agent:
             job = jobs.get(job_id)
             if job is not None and job.state == gpu_jobs.State.PENDING:
                 bars.append(HoldBar(job_id, None if job.partition == gpu_jobs.Partition.SERVICE else self._level_of(job)))
-        bars += [HoldBar((s.paused_for.get(j) or {}).get("job") or j, self._paused_level(j)) for j in s.suspended]
+        bars += [HoldBar(bar.by or j, bar.level) if (bar := s.paused_for.get(j)) else HoldBar(j, None) for j in s.suspended]
         return max(bars, key=lambda b: b.rank, default=None)
 
     def _holdable(self, job: gpu_jobs.QueuedJob, bar: HoldBar, exempt: set[str]) -> bool:
         """Whether `bar` holds this job: pending, CPU-only (`cpu` or `cpu_fill`, perhaps also `part_time`), not a job
         being helped, and at a level below the bar's."""
-        parts = set(job.partition.split(","))
+        parts = job.partitions
         return (job.state == gpu_jobs.State.PENDING and not job.uses_card and parts <= HOLDABLE
-                and bool(parts & {gpu_jobs.Partition.CPU, gpu_jobs.Partition.CPU_FILL})
+                and bool(parts & gpu_jobs.PAUSABLE_PARTITIONS)
                 and job.job_id not in exempt and job.job_id not in self.state.helping
                 and (bar.level is None or levels.above(bar.level, self._level_of(job))))
 

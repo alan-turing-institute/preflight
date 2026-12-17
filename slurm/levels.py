@@ -40,6 +40,17 @@ def above(a: Level, b: Level) -> bool:
     return BAND[a] > BAND[b]
 
 
+def has_lower(level: Level) -> bool:
+    """Whether some level ranks below `level`: only then can a job at it pause another (D59)."""
+    return BAND[level] > min(BAND.values())
+
+
+def rank(level: Level | None) -> int:
+    """A level's band for comparing what a job was paused or held for; None (a service job, or a pause with no recorded
+    level) holds every level, so it ranks above them all."""
+    return BAND[level] if level is not None else max(BAND.values()) + 1
+
+
 def effective(level: Level, user: str, floors: Mapping[str, Level]) -> Level:
     """The level a job counts at: its own, or its user's floor in the site's `priority_users` when that is higher."""
     floor = floors.get(user)

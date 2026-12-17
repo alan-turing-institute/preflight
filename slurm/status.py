@@ -39,7 +39,7 @@ def _pauses(job: gpu_jobs.QueuedJob) -> str:
     """`PAUSES` by partition; a `cpu` job by its class (urgent.py requeues one that resumes, never one that restarts)."""
     if job.partition == gpu_jobs.Partition.CPU:
         return PAUSES[gpu_jobs.Partition.STEADY if job.restarts else gpu_jobs.Partition.NORMAL]
-    if set(job.partition.split(",")) == {gpu_jobs.Partition.CPU_FILL, gpu_jobs.Partition.PART_TIME}:  # waiting: squeue lists both
+    if job.partitions == {gpu_jobs.Partition.CPU_FILL, gpu_jobs.Partition.PART_TIME}:  # waiting: squeue lists both
         return ANYWHERE_PAUSE
     return PAUSES.get(job.partition, job.partition)
 
