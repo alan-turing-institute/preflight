@@ -37,6 +37,9 @@ RUN = HERE / "run.sh"
 # it plus that [slurm] table into both containers at SITE, so the two never drift apart; E2E_SITE overrides either.
 BASE_SITE = "/src/tests/integration/harness.site.toml"
 SLURM_PIN = (os.environ.get("SLURM_VERSION", ""), os.environ.get("SLURM_SHA256", ""))
+#: What a run records for later use, on the host running e2e.py; never the repository, whose checkout a run may be testing
+#: (the nightly release test runs from the live one).
+RESULTS = Path.home() / "cache" / "preflight" / "e2e"
 SITE = os.environ.get("E2E_SITE") or ("/tmp/harness.site.slurm.toml" if all(SLURM_PIN) else BASE_SITE)
 INSTALL = "python3 /src/slurm/install/install.py"
 #: The proxy key is checked twice in the portal's Apache config: Open OnDemand's `auth` and a `<Location "/">` (portal.py).
@@ -1466,7 +1469,6 @@ UPGRADE_TIMEOUT_S = 4 * 3600  # two builds and two database conversions
 
 SHARD_CARD_SHARDS = 6  # `shards` of the last fake card in harness.site.toml
 SHARD_JOB_SHARDS = SHARD_CARD_SHARDS // 3  # three jobs fill the card
-SHARD_FIXTURE = REPO / "tests" / "slurm" / "fixtures" / "squeue_shard.json"
 
 
 def shard_job(name: str, shards: int) -> str:
@@ -1513,12 +1515,15 @@ def stage_sharing() -> None:
           running and waiting, f"jobs {jobs} running={running}; fourth {fourth}: {state(fourth) if fourth else ''} "
           f"{jobinfo(fourth).get('Reason') if fourth else ''}; TresPerNode={held}; node: {nodes_alloc()[-300:]}")
     shown = sh(f"squeue --json -j {','.join(j for j in jobs if j)}")
-    SHARD_FIXTURE.write_text(shown.out)  # the exact text of `tres_per_node` for a shard job, for the unit tests
+    # the unit tests' copy, tests/slurm/fixtures/squeue_shard.json, is replaced from this by hand when the site's slurm changes
+    recorded = RESULTS / f"squeue_shard.{SLURM_PIN[0] or 'distro'}.json"
+    recorded.parent.mkdir(parents=True, exist_ok=True)
+    recorded.write_text(shown.out)
     try:  # slurm's JSON escapes the slash (`gres\/shard:2`), so compare the parsed value, not the text
         requests = {str(j["job_id"]): j.get("tres_per_node") for j in json.loads(shown.out)["jobs"]}
     except (ValueError, KeyError):
         requests = {}
-    check("E2: squeue --json shows a shard job's request in tres_per_node (recorded to tests/slurm/fixtures/squeue_shard.json)",
+    check(f"E2: squeue --json shows a shard job's request in tres_per_node (recorded to {recorded})",
           shown.rc == 0 and all(requests.get(j) == f"gres/shard:{SHARD_JOB_SHARDS}" for j in jobs), f"{requests}")
     # E7: the job layer reads slurm's own text for a shard job (the lease keeper yields to whatever `needs_the_card`, so a shard
     # job must count as card use although it holds no GPU), and the status tool names its shards
@@ -1756,7 +1761,7 @@ def stage_fast_cores() -> None:
 # -- stage: memory_guard ---------------------------------------------------------------------------------------
 
 GUARD_SITE = "/tmp/memory_guard.site.toml"
-GUARD_RESULT = Path.home() / "cache" / "preflight" / "e2e" / "memory_guard.last"  # on the host running e2e.py
+GUARD_RESULT = RESULTS / "memory_guard.last"
 GUARD_LEVEL_GB = 99_999  # above any free memory: the one-shot pass acts as if the node were short
 CARD_MIB = 1500  # fake card memory per process of a job made to be over its 200M ask
 STOP_S = 2  # memory_guard.ACK_S: a wrapper acts within it
