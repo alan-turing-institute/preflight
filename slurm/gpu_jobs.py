@@ -621,7 +621,9 @@ def free_room(queue: list[QueuedJob], cpus: int, memory_mb: int) -> tuple[int, i
 
 
 def fast_cores_held(job: QueuedJob, node: site_config.Node) -> int:
-    """How many of `node`'s fast cores (D46) `job` holds."""
+    """How many of `node`'s fast cores (D46) `job` holds; 0 on a node without `fast_cpus`, whose sockets are alike."""
+    if not node.fast_cpus:
+        return 0
     fast = f"{node.name}:{node.fast_socket}:"
     return sum(1 for core in job.cores if core.startswith(fast))
 
@@ -657,7 +659,7 @@ class Room:
 
 #: Partitions a level beneficiary may wait in, and whose running jobs a higher level may pause (a fact of the design:
 #: GPU, urgent, service, steady and part-time jobs are never touched).
-_CPU_PARTITIONS = frozenset({Partition.CPU, Partition.CPU_FILL})
+PAUSABLE_PARTITIONS = frozenset({Partition.CPU, Partition.CPU_FILL})
 
 
 def _smallest_sets[T](
@@ -727,7 +729,7 @@ def _level_beneficiaries(
     ranked = [
         (j, levels.effective(j.level, j.user, rules.floors)) for j in here
         if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and j.job_id not in given_up
-        and _CPU_PARTITIONS & set(j.partition.split(",")) and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
+        and PAUSABLE_PARTITIONS & set(j.partition.split(",")) and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
     ]
     return sorted((r for r in ranked if any(levels.above(r[1], other) for other in Level)),
                   key=lambda r: (-levels.BAND[r[1]], int(r[0].job_id)))
@@ -759,7 +761,7 @@ def _level_room(job: QueuedJob, level: Level, here: list[QueuedJob], rules: Room
     by requeueing the fewest `resume`-class `cpu_fill` jobs, then the cores still short (and the `cpu` cap's, when the job
     may run in `cpu`), by pausing the fewest jobs, the most fast cores among them. The cause in words when it cannot."""
     node = rules.node
-    lower = [j for j in here if j.state == State.RUNNING and j.partition in _CPU_PARTITIONS and not j.uses_card
+    lower = [j for j in here if j.state == State.RUNNING and j.partition in PAUSABLE_PARTITIONS and not j.uses_card
              and levels.above(level, levels.effective(j.level, j.user, rules.floors))]
     if not lower:
         return "no lower-level CPU job runs"

@@ -956,6 +956,8 @@ def test_a_higher_level_pauses_the_fewest_lower_jobs_fast_cores_first_and_never_
     full = [lq("1", LOW, "0,1"), lq("2", LOW, "4,5"), lq("3", LOW, "2,3"), lq("4", LOW, "6,7")]
     room = room_for([*full, wait])
     assert (room.suspend, room.helping, room.level, room.requeue) == (("4",), "9", NORMAL, ())  # fast, then the newest
+    plain = dataclasses.replace(NODE8, fast_cpus=None)  # alike cores: socket 1 is not "fast", nothing to prefer
+    assert [gpu_jobs.fast_cores_held(j, plain) for j in full] == [0, 0, 0, 0] and gpu_jobs.fast_cores_held(full[1], NODE8) == 2
     wide = lq("9", NORMAL, state="PENDING", cpus=4, reason="Resources")
     assert room_for([*full[:3], lq("4", LOW, "6,7", node="lap"), wide]).suspend == ("2",)  # a job on another node holds none here
     assert room_for([*full, wait], pause=False).suspend == ()  # the switch is off
