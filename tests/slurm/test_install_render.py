@@ -49,6 +49,12 @@ EXPECTED_DIFF = {
         "-# which are requeued (SIGTERM to every process of the job, then SIGKILL after KillWait) and start again when resources free.",
         "+# Pre-emption by partition priority, strictly lower tiers only (accounting is through slurmdbd, below): an `urgent` job (tier 3) takes",
         "+# resources from `normal` and `cpu_fill` jobs, and a `normal` GPU job (tier 2) from `cpu_fill` jobs; they are requeued (SIGTERM to every process of the job, then SIGKILL after KillWait) and start again when resources free.",
+        # fast cores for CPU jobs (2026-12-17): fewest pre-emption victims, bounded by the cores jobs can hold
+        "+# Fewest victims: slurm drops each candidate whose requeue the waiting job does not need and tries again, reorder_count",
+        "+# times (default 1, which let a GPU job bound to the fast cores requeue CPU jobs on the slow ones as well: container proof",
+        "+# F8f, 2026-12-17). Every running job holds at least one core, so the cores jobs can hold bound the candidates; slurm stops",
+        "+# at the candidate count, so the cost follows the jobs actually running, not this number.",
+        "+PreemptParameters=reorder_count=20",
         # D45: slurm's Epilog on every site, which removes an ended job's docker containers
         "+# Slurm's own end-of-job hook, run as root on every node when a job's allocation is released (its end, a requeue, a",
         "+# pre-emption): removes the job's docker containers. No path, so slurm sends it to configless nodes too; this first",
@@ -170,6 +176,7 @@ def test_eight_gpu_site_and_extra_slot():
     assert "Gres=gpu:h100:8" in conf
     assert "AllowGroups=ops" in conf
     assert conf.count(" MaxCPUsPerNode=32\n") == 1  # 64 cores less 4 held for each of 8 GPUs, on the one cpu partition
+    assert "\nPreemptParameters=reorder_count=64\n" in conf  # the site's own cores, not a typed number
     assert conf.endswith("State=UP AllowGroups=ops\nProlog=/x\n")
     assert "PartitionName=service" not in conf  # no [service]: as before
     # with one (D20): only the service partition is added; slurm's pre-emption and every other partition stay as they are

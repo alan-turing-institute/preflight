@@ -229,6 +229,8 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         "partition_nodes": ",".join(names),
         # slurm.conf(5) MaxCPUsPerNode: a partition limited to a subset of the cores keeps the rest for GPU jobs
         "cpu_job_limit": f" MaxCPUsPerNode={site.cpu_job_cap}" if site.cpu_job_cap else "",
+        # a bound, not a tuning: no more pre-emption candidates than cores in the pre-emptable partitions (template comment)
+        "preempt_reorder_count": sum(n.cores_lent for n in site.full_nodes),
         "node_lines": "".join(_node_line(n) for n in site.full_nodes),
         "part_time_include": _part_time_include(site),
         "gres_lines": _gres_lines(site),
