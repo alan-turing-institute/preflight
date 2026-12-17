@@ -68,7 +68,7 @@ how it was checked, and gives the command after `--`:
 | `--check 'CMD'` | a fast command (seconds, at most 4 minutes, no GPU) that tries the job's steps on its real inputs; it runs before anything is queued, and a failure refuses the job |
 | `--no-check 'REASON'` | instead of `--check`, when no smaller trial exists; the reason is kept with the job |
 | `--after JOBID` | start only after that job has finished successfully |
-| `--level low\|normal\|high` | where it waits among the others (default `normal`); it never stops a running job |
+| `--level low\|normal\|high` | where it waits among the others (default `normal`); where the site turns pausing on, a waiting CPU job also pauses running CPU jobs of a lower level (section 4) |
 | `--workdir DIR` | the folder the job runs in (default: where you submit from) |
 | `--log PATH` | where its log goes |
 | `--dry-run` | print the batch script and change nothing; add `--run-check` to run the check too |
@@ -104,12 +104,21 @@ One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job nu
   first run of a new job an explicit `--mem`; after that, leave it out or follow the advice in the log.
 - **Every log ends with what the run used** and a suggestion for next time:
 
-      [job] used: memory peak 9.4 GB of 42.9 GB asked (22%), ...; cores 1.7 on average of 8 held (21%)
+      [job] used: memory peak 9.4 GB of 42.9 GB asked (22%), ...; cores 1.7 on average of 8 held (21%) on CPUs 0-7
       [job] for the same work next time: --mem 10G --cpus 3
 
   Ask for what the job needs: an over-ask keeps other people's jobs waiting.
 - **Why is my job waiting?** `gpujobs-status` (and the jobs page) explains each waiting job: free memory and cores,
   what it lacks, and which running jobs hold it. No tool estimates a start time; jobs have no time limit.
+- **Levels, pausing and priority users.** A job's level (`--level`, default `normal`) orders the waiting line. Where
+  the site turns pausing on (its site file's `pause_lower_levels`), a waiting CPU-only job also takes the cores it needs
+  from running CPU-only jobs of a lower level: the scheduler's agent pauses them (they keep their memory and lose no
+  work) and resumes them when the waiting job has finished, choosing fast cores first on a machine whose cores differ.
+  If memory rather than cores is short, it requeues a lower-level job that continues from its checkpoint instead
+  (never a `restart` job). GPU, urgent and service jobs are never paused, and a job never pauses one of its own level.
+  A site may name priority users (`priority_users`), whose jobs count as at least the level it gives them, whatever
+  they asked for. So a full machine is not always taken: `gpujobs-status` and the jobs page mark the running jobs that
+  pause for higher-level work. GPU jobs are not covered: they wait for the card as before.
 - To shrink a **waiting** job's memory without resubmitting: `scontrol update jobid=J MinMemoryNode=12288`
   (megabytes). Details in the README, section 7.
 

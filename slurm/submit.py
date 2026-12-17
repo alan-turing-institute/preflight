@@ -42,7 +42,9 @@ default) only prints it, `enforce` asks for it. A `--cpus` above twice it warns.
 held to them (`--ntasks=1 --gres-flags=enforce-binding`); a larger one gets the fast cores first and slow ones after.
 
 LEVEL (D18): where the job waits among the others, `normal` by default; `high` goes ahead of normal and low, `low`
-behind them. Open to everyone. It orders the waiting line only: a running job is never stopped for a higher level.
+behind them. Open to everyone. It orders the waiting line; on a site with `pause_lower_levels` (D59) a waiting CPU-only
+job also pauses running CPU-only jobs of a lower level (they keep their memory and resume when it ends), and the
+site's `priority_users` count as at least the level it gives them. GPU, urgent and service jobs are never paused.
 The job is submitted with that level as its QOS; it waits behind every placed job until the agent gives it its
 place, at most 5 s later.
 
@@ -548,6 +550,21 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
     return decision
 
 
+def priority_line(site: site_config.Site, user: str, *, cpu_only: bool) -> str | None:
+    """For a submitter the site lists in `priority_users` (D59): what that means for this job, in one line; None for
+    anyone else. GPU jobs get no promise: the pause rule covers CPU-only jobs, and a GPU job waits for the card."""
+    floor = site.priority_users.get(user)
+    if floor is None:
+        return None
+    line = f"[submit] priority user: this job counts as at least {floor} in the waiting line, whatever --level says"
+    if not site.pause_lower_levels:
+        return line
+    if cpu_only:
+        return line + ("; it pauses running CPU-only jobs of a lower level and starts within about a minute when they hold "
+                       "the room it needs, on fast cores where it can")
+    return line + "; the pause covers CPU-only jobs, so this one waits for the card as before"
+
+
 def resolve_packing(arguments: argparse.Namespace, named: str | None, site: site_config.Site) -> gpu_jobs.Packing:
     """Share the card with other copies of a named job, as far as its measurements allow (D27-D30). Only one card of a
     site whose card has shards is ever shared (`--gpus` above 1 never is), and only a job given `--name`: the default
@@ -701,7 +718,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--wait-limit", default="1h", help="how long the job waits in-job for the card")
     p.add_argument("--resume-ok", action="store_true", help="running the command again resumes it")
     p.add_argument("--level", choices=[level.value for level in gpu_jobs.Level], default=gpu_jobs.Level.NORMAL.value,
-                   help="where it waits among the others (default normal); never stops a running job")
+                   help="where it waits among the others (default normal); where the site pauses lower levels (pause_lower_levels), "
+                        "a waiting CPU-only job also pauses running CPU-only jobs of a lower level")
     p.add_argument(
         "--max-jobs",
         type=int,
@@ -872,6 +890,9 @@ def submit(argv: list[str]) -> str:
     partition = gpu_jobs.partition_for(
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )
+    told = priority_line(site, pwd.getpwuid(os.getuid()).pw_name, cpu_only=not arguments.gpus and not arguments.service)
+    if told:
+        print(told)
     barred = (f"--exclude={','.join(placed.excluded)}",) if included and placed.excluded else ()
     barred += bound
     script = sbatch_script(

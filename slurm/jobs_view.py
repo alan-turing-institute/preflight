@@ -22,6 +22,7 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 
 import gpu_jobs
+import levels
 import site_config
 from gpu_jobs import Event, EventAction, QueuedJob, Reason, State, fast_cores_held
 
@@ -91,6 +92,20 @@ def holder(job: QueuedJob, amount: str, now: float = 0.0, tiers: Mapping[str, gp
         own = tiers.get(job.partition)
         moves = bool(own and own.requeues and any(p in tiers and tiers[p].tier > own.tier for p in for_partitions.split(",")))
     return Holder(job.job_id, project_of(job.name), amount, cls.value if cls else "unknown class", movable, running, moves)
+
+
+def pauses_for(job: QueuedJob, site: site_config.Site) -> str:
+    """For `status.py` and the jobs page: "pauses for higher-level jobs" (or "... or priority jobs" when a priority user's
+    jobs count above this one) for a running CPU-only job the agent may pause on a site with `pause_lower_levels` (D59),
+    so a full machine does not read as taken; "" for any other job."""
+    if (not site.pause_lower_levels or job.state != State.RUNNING or job.uses_card
+            or job.partition not in gpu_jobs.PAUSABLE_PARTITIONS or job.node not in {"", *(node.name for node in site.full_nodes)}):
+        return ""
+    level = levels.effective(job.level, job.user, site.priority_users)
+    if not any(levels.above(other, level) for other in levels.Level):
+        return ""  # nothing ranks above it
+    above = any(levels.above(floor, level) for floor in site.priority_users.values())
+    return "pauses for higher-level or priority jobs" if above else "pauses for higher-level jobs"
 
 
 def free_fast_cores(queue: Iterable[QueuedJob], node: site_config.Node) -> int:

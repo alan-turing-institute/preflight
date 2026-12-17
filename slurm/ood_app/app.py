@@ -61,7 +61,7 @@ CLASS_HELP = {
     "urgent": "Submitted with urgent.py: it jumps the queue.",
 }
 LEVEL_HELP = {
-    "high": "Waits ahead of normal and low jobs. It never stops a running job.",
+    "high": "Waits ahead of normal and low jobs.",
     "normal": "The default place in line.",
     "low": "Waits behind normal and high jobs.",
 }
@@ -285,6 +285,7 @@ def job_rows(backend: Backend) -> list[dict[str, object]]:
     records = _records(backend, queue)
     events = backend.events(None)
     elapsed = backend.elapsed()
+    site = backend.site()
     rows = []
     for job in _ordered(queue):
         record = records.get(job.job_id, {})
@@ -300,6 +301,7 @@ def job_rows(backend: Backend) -> list[dict[str, object]]:
                 "submitted": job.submitted,
                 "user": job.user,
                 "level": str(job.level),
+                "gives_way": jobs_view.pauses_for(job, site) if site is not None else "",
                 "project": jobs_view.project_of(job.name),
                 "class": str(record.get("job_class") or job.partition),
                 "name": job.name,
@@ -1040,7 +1042,8 @@ def _queue_table(rows: list[dict[str, object]], root: str, now: datetime, query:
             f'<td class="lead">{_job_link(root, str(r["id"]), str(r["short"]), str(r["description"]))}</td>'
             f"<td class=\"inline\">{_project(str(r['project']))}</td>"
             f'<td class="inline state">{_badge(str(r["kind"]), str(r["state_label"]))}{why}</td>'
-            f'<td class="inline" data-k="level">{_level_pill(r["level"])}</td>'
+            f'<td class="inline" data-k="level">{_level_pill(r["level"])}'
+            + (f'<div class="why">{esc(r["gives_way"])}</div>' if r.get("gives_way") else "") + "</td>"
             + _running_cell(r)
             + _queued_cell(r, now)
             + f'<td class="hide-sm">{_class_pill(r["class"])}</td>'
@@ -1175,7 +1178,7 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
         recent_tools=RECENT_VIEW.form(recent, query, root, "Finished jobs search and filters"),
         recent=recent_table,
         part_time=_part_time_card(backend),
-        maintenance=_maintenance_card(backend),
+        maintenance=_maintenance_card(backend) + _levels_note(backend),
     )
     return _page(backend, "Queue", body, root=root, tab=Tab.QUEUE)
 
@@ -1846,6 +1849,23 @@ class MaintenanceStatus:
             return None
         detail = raw.get("detail")
         return cls(state, updated, planned, tuple(w["summary"] for w in waiting), detail if isinstance(detail, str) else "")
+
+
+def _levels_note(backend: Backend) -> str:
+    """For everyone, on a site with `pause_lower_levels` (D59): what a level does now, so a full machine does not read as
+    taken. Names no user: priority users are only said to exist."""
+    site = backend.site()
+    if site is None or not site.pause_lower_levels:
+        return ""
+    floors = sorted({str(level) for level in site.priority_users.values()})
+    priority = (f" Jobs of the site's priority users count as at least {' or '.join(floors)}, whatever level they asked for."
+                if floors else "")
+    return ('<section class="card" aria-labelledby="h-levels"><div class="card-head"><h2 id="h-levels">Levels pause lower '
+            "CPU jobs</h2></div><p>A waiting CPU-only job takes the cores it needs from running CPU-only jobs of a lower "
+            "level: they are paused (they keep their memory and lose no work) and resume when it has finished, fast cores "
+            "first. If memory is short instead, a lower-level job that continues from its checkpoint is requeued. GPU, "
+            f"urgent and service jobs are never paused, and GPU jobs wait for the card as before.{esc(priority)} Running "
+            "jobs that give way are marked in the Level column.</p></section>")
 
 
 def _maintenance_card(backend: Backend) -> str:

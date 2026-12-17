@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import gpu_jobs
 import jobs_view
 import pytest
+import site_config
 from gpu_jobs import Event, EventAction, QueuedJob
 from jobs_view import Bucket
 
@@ -315,3 +316,21 @@ def test_room_per_node_names_what_is_short_and_who_holds_it() -> None:
     assert jobs_view.room_text(fits, need, queued=True)[0].startswith("the figures show room on n3, yet slurm has not started it")
     assert jobs_view.room_text(fits, need, queued=False) == ["fits now on n3"]
     assert jobs_view.room_text([], need, queued=False) == ["no node in cpu can take it now (down, draining or excluded)"]
+
+
+def test_a_running_cpu_job_a_higher_level_may_pause_is_marked_so_a_full_machine_does_not_read_as_taken() -> None:
+    """D59: status.py and the jobs page say which running jobs give way; "" for every other job and site."""
+    site = site_config.parse({"name": "t", "nodes": [{"name": "n1", "cpus": 8, "real_memory_mb": 60000}],
+                              "pause_lower_levels": True, "priority_users": {"guest": "normal"}})
+
+    def running(level: gpu_jobs.Level, partition: str = "cpu_fill", user: str = "me", **more: object) -> QueuedJob:
+        return QueuedJob("5", partition, "RUNNING", "None", "p:resume:x", user=user, level=level, node="n1", **more)
+
+    low = running(gpu_jobs.Level.LOW)
+    assert jobs_view.pauses_for(low, site) == "pauses for higher-level or priority jobs"
+    assert jobs_view.pauses_for(running(gpu_jobs.Level.NORMAL, "cpu"), site) == "pauses for higher-level jobs"
+    assert jobs_view.pauses_for(running(gpu_jobs.Level.LOW, user="guest"), site) == "pauses for higher-level jobs"  # counts as normal
+    for never in (running(gpu_jobs.Level.HIGH), running(gpu_jobs.Level.LOW, "normal", gpus=1), running(gpu_jobs.Level.LOW, "service"),
+                  dataclasses.replace(low, state="PENDING"), dataclasses.replace(low, node="laptop")):
+        assert jobs_view.pauses_for(never, site) == "", never
+    assert jobs_view.pauses_for(low, dataclasses.replace(site, pause_lower_levels=False)) == ""

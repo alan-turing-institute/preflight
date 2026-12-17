@@ -115,7 +115,8 @@ def test_a_hostile_or_foreign_record_is_ignored_and_never_blocks(tmp_path: Path,
     holding = QueuedJob("11", "steady", "RUNNING", "None", "q:restart:m", mem_mb=20000, cpus=2, node="n1")
     monkeypatch.setattr(status.gpu_jobs, "node_capacity", lambda *_a, **_k: [row])
     monkeypatch.setattr(status.gpu_jobs, "partition_tiers", lambda *_a, **_k: None)
-    monkeypatch.setattr(status.gpu_jobs, "load_site", lambda: types.SimpleNamespace(nodes=[], cpu_job_cap=None, service=None))
+    monkeypatch.setattr(status.gpu_jobs, "load_site", lambda: types.SimpleNamespace(nodes=[], cpu_job_cap=None, service=None,
+                                                                                  pause_lower_levels=False))
     said = "\n".join(status.lines([raised, holding]))  # D48: the per-node room, naming the holder
     assert "| n1: 10.5 GB of 31.5 GB and 18 of 20 cores free; it lacks 19.6 GB memory, held by #11 q 21.0 GB" in said
     keeper = any(line.startswith("[status] keeper:") for line in status.lines([named]))

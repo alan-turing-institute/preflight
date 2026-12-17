@@ -66,14 +66,16 @@ def lines(queue: list[gpu_jobs.QueuedJob] | None) -> list[str]:
     records = all_sidecars({job.job_id: job.user for job in queue})
     by_id = {job.job_id: job for job in queue}
     events = gpu_jobs.events()
-    rooms = jobs_view.rooms_now(by_id, gpu_jobs.load_site())
+    site = gpu_jobs.load_site()
+    rooms = jobs_view.rooms_now(by_id, site)
     for job in queue:
         record = records.get(job.job_id, {})
         why = jobs_view.waiting_reason(job, by_id, records, events, rooms)
+        gives_way = jobs_view.pauses_for(job, site)
         out.append(gpu_jobs.printable(  # names and descriptions are what their submitters typed
             f"[status] {job.job_id} {job.state:<10} {job.user or '?':<10} {job.level:<6} {f'{job.shards} shards' if job.shards else f'{job.gpus} GPU'} {job.name}"
             f"{f' on {job.node}' if job.node else ''}"
-            f" | {_memory(job, record)}, {_pauses(job)}"
+            f" | {_memory(job, record)}, {_pauses(job)}{f'; {gives_way}' if gives_way else ''}"
             f" | {record.get('what', '(no sidecar)')}{f' | {why}' if why else ''}"
         ))
     out += [f"[idle] {line}" for line in agent.idle_summary(agent.read_idle())]

@@ -36,7 +36,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
                            memory_from_size=memory_from_size, require_check=require_check,
                            idle_alternative=idle_alternative, part_time_group=part_time_group,
-                           admin_group="admins", remotes=remotes or {})
+                           admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={})
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -976,3 +976,15 @@ def test_a_dry_run_runs_the_check_only_with_run_check_and_a_failing_one_is_refus
     with pytest.raises(submit.Refused, match="--run-check does not go with --site"):
         dry("--run-check", "--site", "turing", "--check", "true", *job)
 
+
+
+def test_a_priority_user_is_told_what_the_floor_means_for_this_job_and_nobody_else_is() -> None:
+    """D59, automl's request: say where a priority user would hesitate; promise nothing for a GPU job."""
+    site = site_config.parse({"name": "t", "nodes": [{"name": "n1", "cpus": 8, "real_memory_mb": 60000}],
+                              "pause_lower_levels": True, "priority_users": {"guest": "normal"}})
+    assert submit.priority_line(site, "someone", cpu_only=True) is None
+    cpu = submit.priority_line(site, "guest", cpu_only=True) or ""
+    assert cpu.startswith("[submit] priority user: this job counts as at least normal") and "within about a minute" in cpu
+    assert "waits for the card as before" in (submit.priority_line(site, "guest", cpu_only=False) or "")
+    assert (submit.priority_line(dataclasses.replace(site, pause_lower_levels=False), "guest", cpu_only=True) or "").endswith(
+        "whatever --level says")

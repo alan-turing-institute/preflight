@@ -480,3 +480,18 @@ def test_a_colour_follows_its_project_and_the_rest_share_one_grey() -> None:
     rows = [jobs_view.UsageRow(day(1), p, 1.0, 1.0, 0.0, 0.0) for p in ("old", "p1", "p2")]
     chart = app._chart(rows, [day(1)], ["old", "p1", "p2"], jobs_view.Bucket.DAY)
     assert chart.count("other projects|") == 1 and "2.00 GPU-hours" in chart and "p1" not in chart  # one grey block
+
+
+def test_a_site_that_pauses_lower_levels_says_so_to_everyone_and_marks_the_jobs_that_give_way() -> None:
+    """D59: a full machine must not read as taken; the note names no user."""
+    site = site_config.parse({"name": "t", "nodes": [{"name": "gpu-node-1", "cpus": 8, "real_memory_mb": 60000}],
+                              "pause_lower_levels": True, "priority_users": {"guest": "normal"}})
+    fake = Fake()
+    fake.backend.queue = lambda: [gpu_jobs.QueuedJob("9", "cpu_fill", "RUNNING", "None", "proj:resume:fill", user="bob",
+                                                     level=gpu_jobs.Level.LOW, cpus=2, mem_mb=1024, node="gpu-node-1")]
+    fake.backend.site = lambda: dataclasses.replace(site, pause_lower_levels=False)
+    assert "Levels pause lower" not in call(fake, "/")[1] and "pauses for" not in call(fake, "/")[1]
+    fake.backend.site = lambda: site
+    page = call(fake, "/")[1]
+    assert "Levels pause lower CPU jobs" in page and "count as at least normal" in page and "guest" not in page
+    assert "pauses for higher-level or priority jobs" in page
