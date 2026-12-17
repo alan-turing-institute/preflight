@@ -157,12 +157,14 @@ def sleep_cmd(seconds: int) -> list[str]:
     return ["python3", "-c", f"import time; time.sleep({seconds})"]
 
 
-def submit(user: str, name: str, seconds: int, *flags: str, cls: str = "resume", command: list[str] | None = None) -> str:
+def submit(user: str, name: str, seconds: int, *flags: str, cls: str = "resume", command: list[str] | None = None, gres: str = "") -> str:
     """Submit through the installed tool as `user`; returns the job id ('' if refused). `--mem 200M --cpus 1` keep jobs side by
-    side (a GPU job without --mem takes the whole box, and the default 4 CPUs are the whole container node)."""
+    side (a GPU job without --mem takes the whole box, and the default 4 CPUs are the whole container node). `gres` is added
+    to the job the way sbatch reads it from the environment (`SBATCH_GRES`), as the tool has no flag for it."""
     argv = ["gpujobs-submit", "--project", "e2e", "--what", f"e2e {name}", "--class", cls, "--name", name, "--mem", "200M", "--cpus", "1"]
     argv += ["--resume-ok"] if cls == "resume" else []
-    done = cl(*argv, *flags, "--", *(command or sleep_cmd(seconds)), user=user)
+    prefix = ["env", f"SBATCH_GRES={gres}"] if gres else []
+    done = cl(*prefix, *argv, *flags, "--", *(command or sleep_cmd(seconds)), user=user)
     m = re.search(r"\[submit\] job (\d+)", done.out)
     if not m:
         print(f"   submit by {user} gave: {done.text[:300]}")
@@ -1699,6 +1701,158 @@ def site_cpu_ids(spec: str) -> list[int]:
     return ids
 
 
+#: F8 (proof, 17 Dec 2026): `cpu_fill` jobs prefer the fast cores through a placeholder `nic` GRES bound to them (soft binding).
+NIC_DEVICES = 64  # dummy device nodes, one per job that may hold the GRES; more than the node's cores, so the count never limits a job
+NIC_MAJOR = 300  # a character-device major no driver in the container registers (/proc/devices); slurm only stats the nodes
+NIC_BACKUP = "/root/fast_cores_nic_orig"
+NIC_PARSE = """
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, %r)
+import gpu_jobs
+print(sorted((j.job_id, j.gpus, j.shards, j.bound) for j in gpu_jobs.read_queue() or []))
+print(gpu_jobs.parse_gpus("gres/nic:fast:1"), gpu_jobs.parse_shards("gres/nic:fast:1"), gpu_jobs.parse_gpus("gres/gpu:1,gres/nic:fast:1"))
+"""
+
+
+def restart_slurm() -> bool:
+    """Restart both daemons (a changed `Cores=` or PreemptParameters needs it) and wait for the node to be idle again."""
+    sh("systemctl restart slurmctld slurmd")
+    sh("scontrol update nodename=testnode state=resume")
+    return bool(wait_for(lambda: "State=IDLE" in nodes_alloc(), 90, 3))
+
+
+def nic_enable() -> bool:
+    """Declare the `nic` GRES on the node: dummy device nodes, `GresTypes`, the node's `Gres=` and a gres.conf line bound to
+    the fast socket's cores (slurm's core ids: the second socket)."""
+    half = HOST_CPUS // 2
+    sh(f"mkdir -p {NIC_BACKUP} && cp -a /etc/slurm/slurm.conf /etc/slurm/gres.conf {NIC_BACKUP}/")
+    made = sh(f"for i in $(seq 0 {NIC_DEVICES - 1}); do mknod /dev/fastnic$i c {NIC_MAJOR} $i || exit 1; done; ls /dev/fastnic* | wc -l; ls -l /dev/fastnic0")
+    sh(f"sed -i -e 's/^GresTypes=\\(.*\\)$/GresTypes=\\1,nic/' -e '/^NodeName=testnode /s/ Gres=\\([^ ]*\\)/ Gres=\\1,nic:fast:{NIC_DEVICES}/' /etc/slurm/slurm.conf "
+       f"&& echo 'NodeName=testnode Name=nic Type=fast File=/dev/fastnic[0-{NIC_DEVICES - 1}] Cores={half}-{HOST_CPUS - 1}' >> /etc/slurm/gres.conf")
+    up = restart_slurm()
+    node = nodes_alloc()
+    return check("F8a: dummy character devices can be made in the container, and slurm accepts them as `nic:fast` bound to the fast socket",
+                 made.rc == 0 and made.out.split()[0] == str(NIC_DEVICES) and up and f"nic:fast:{NIC_DEVICES}(S:1)" in node,
+                 f"mknod: {made.text[-120:]} | {re.search(r'Gres=\S+', node).group(0) if 'Gres=' in node else node[:200]} | "
+                 f"gres.conf: {sh('tail -1 /etc/slurm/gres.conf').out.strip()}")
+
+
+def nic_disable() -> None:
+    """Back to the rendered configuration of the stage (the installer's own files), without the dummy devices."""
+    sh(f"cp -a {NIC_BACKUP}/slurm.conf {NIC_BACKUP}/gres.conf /etc/slurm/ && rm -f /dev/fastnic* && rm -rf {NIC_BACKUP}")
+    restart_slurm()
+
+
+def cores_state(job: str, fast: set[int]) -> str:
+    """`state cores (fast|slow|mixed)` of a job, for the evidence strings."""
+    cpus, _ = cores_of(job)
+    kind = "fast" if cpus and cpus <= fast else "slow" if cpus and not cpus & fast else "mixed" if cpus else "none"
+    return f"{job} {state(job)} {sorted(cpus)} ({kind})"
+
+
+def nic_placement(fast: set[int], slow: set[int]) -> None:
+    clear_queue()
+    # F8c: a fill job that asks for the nic is placed on fast cores, a plain one (F3) on slow
+    nic = submit("bob", "f8-nic3", 600, "--cpus", "3", gres="nic:fast:1")
+    plain = submit("bob", "f8-plain3", 600, "--cpus", "3")
+    nic_cpus, plain_cpus = cores_of(nic)[0], cores_of(plain)[0]
+    check("F8c: a `cpu_fill` job with --gres=nic:fast:1 gets only fast cores; the same job without it gets slow ones (F3)",
+          len(nic_cpus) == 3 and nic_cpus <= fast and len(plain_cpus) == 3 and plain_cpus <= slow,
+          f"nic {nic} {sorted(nic_cpus)}, plain {plain} {sorted(plain_cpus)}, TresPerNode={jobinfo(nic).get('TresPerNode')}")
+    clear_queue()
+    # F8d: with fast cores taken the job still starts at once, on whatever is free
+    blk8 = submit("bob", "f8-fast8", 600, "--cpus", "8", gres="nic:fast:1")
+    blk8_cpus = cores_of(blk8)[0]
+    three = submit("bob", "f8-nic3-of-2", 600, "--cpus", "3", gres="nic:fast:1")  # 2 fast cores free
+    three_state = cores_state(three, fast)
+    three_runs = state(three) == "RUNNING"
+    clear_queue()
+    blk8 = submit("bob", "f8-fast8-b", 600, "--cpus", "8", gres="nic:fast:1")
+    cores_of(blk8)
+    five = submit("bob", "f8-nic5-of-2", 600, "--cpus", "5", gres="nic:fast:1")
+    five_state = cores_state(five, fast)
+    clear_queue()
+    blk8 = submit("bob", "f8-fast8-c", 600, "--cpus", "8", gres="nic:fast:1")
+    cores_of(blk8)
+    twelve = submit("bob", "f8-nic12", 600, "--cpus", str(HOST_CPUS - 8), gres="nic:fast:1")  # all that is left: more than the slow socket
+    twelve_state = cores_state(twelve, fast)
+    clear_queue()
+    blk8 = submit("bob", "f8-fast8-d", 600, "--cpus", "8", gres="nic:fast:1")
+    blk2 = submit("bob", "f8-fast2", 600, "--cpus", "2", gres="nic:fast:1")
+    full = cores_of(blk8)[0] | cores_of(blk2)[0]
+    last = submit("bob", "f8-nic3-of-0", 600, "--cpus", "3", gres="nic:fast:1")
+    last_state = cores_state(last, fast)
+    last_runs = state(last) == "RUNNING" and not cores_of(last)[0] & fast
+    check("F8d: with 8 of 10 fast cores busy, and with all 10 busy, a nic job still starts at once, on slow cores when no fast one is free",
+          bool(blk8_cpus) and three_runs and "RUNNING" in five_state and full == fast and last_runs,
+          f"8 busy: 3 cores -> {three_state}; 5 cores -> {five_state}; | all 10 busy ({sorted(full)}): 3 cores -> {last_state}")
+    note(f"F8d shape: with 2 fast cores free (8 busy), a 3-core nic job was placed {three_state.split()[-1]}, a 5-core one {five_state.split()[-1]}; "
+         f"a job as big as all that is left ({HOST_CPUS - 8} cores) got {twelve_state}")
+    clear_queue()
+
+
+def nic_victims(fast: set[int], slow: set[int], label: str) -> tuple[set[str], str]:
+    """A GPU job bound to the whole fast socket arrives while two plain jobs hold slow cores (the lowest job ids) and three nic
+    jobs hold fast ones; returns the names that were requeued and the evidence."""
+    clear_queue()
+    jobs = {name: submit("bob", name, 900, "--cpus", str(cpus), gres=gres) for name, cpus, gres in
+            (("f8-slow-a", 2, ""), ("f8-slow-b", 2, ""), ("f8-fast-a", 3, "nic:fast:1"), ("f8-fast-b", 3, "nic:fast:1"), ("f8-fast-c", 3, "nic:fast:1"))}
+    where = {name: cores_of(job)[0] for name, job in jobs.items()}
+    placed_ok = all(where[n] and where[n] <= slow for n in ("f8-slow-a", "f8-slow-b")) and all(where[n] and where[n] <= fast for n in jobs if n.startswith("f8-fast"))
+    gpu = submit("alice", f"f8-gpu-{label}", 600, "--gpu", "--cpus", str(HOST_CPUS // 2))
+    gpu_cpus, _ = cores_of(gpu)
+    requeued = {name for name, job in jobs.items() if jobinfo(job).get("Restarts") not in (None, "0")}
+    evidence = (f"[reorder_count {label}] holders placed as intended: {placed_ok}; GPU job {gpu} on {sorted(gpu_cpus)}; requeued: {sorted(requeued)}; "
+                f"not requeued: {sorted(set(jobs) - requeued)}")
+    return requeued if gpu_cpus == fast and placed_ok else {"?"}, evidence
+
+
+def nic_fast_first(fast: set[int], slow: set[int]) -> None:
+    """F8: `cpu_fill` jobs prefer the fast cores through a placeholder `nic` GRES (soft binding); a bound GPU job takes them back."""
+    section("fast_cores F8: fill jobs on the fast cores first, through a placeholder `nic` GRES bound to them")
+    if not nic_enable():
+        nic_disable()
+        return
+    try:
+        nic_placement(fast, slow)
+        # F8e: the device rules do not touch a job without the GRES (the harness runs ConstrainDevices=no: see the note)
+        done = submit("bob", "f8-devnull", 60, command=["python3", "-c", "open('/dev/null', 'w').write('x'); print('devnull-ok')"])
+        wait_state(done, "COMPLETED", 60)
+        log = sh(f"cat {STATE}/logs/f8-devnull-*.log").out
+        check("F8e: a job with no GRES opens /dev/null and completes as before (ConstrainDevices=no here)",
+              "devnull-ok" in log and state(done) == "COMPLETED", f"job {done} {state(done)}: {log.strip()[-80:]}")
+        note("F8e: ConstrainDevices=yes cannot run in this container: slurmd lacks CAP_BPF/CAP_SYS_ADMIN, every job (with or without the "
+             "GRES) fails to launch with `load_ebpf_prog: BPF load error (Operation not permitted)`; the devices-denied-to-others "
+             "behaviour is not tested here")
+        # F8f: the victims of a GPU job bound to the fast socket
+        default, seen_default = nic_victims(fast, slow, "default")
+        sh("sed -i 's/^PreemptMode=REQUEUE/PreemptMode=REQUEUE\\nPreemptParameters=reorder_count=" + str(HOST_CPUS) + "/' /etc/slurm/slurm.conf")
+        restart_slurm()
+        raised, seen_raised = nic_victims(fast, slow, "raised")
+        fast_holders = {"f8-fast-a", "f8-fast-b", "f8-fast-c"}
+        check("F8f: the GPU job bound to the fast socket requeues the three fast holders in both runs",
+              fast_holders <= default and fast_holders <= raised, f"{seen_default} || {seen_raised}")
+        check(f"F8f: with PreemptParameters=reorder_count={HOST_CPUS} no job on slow cores is requeued",
+              raised == fast_holders, seen_raised)
+        note(f"F8f: with the default reorder_count the slow-core jobs requeued needlessly: {sorted(default - fast_holders)}")
+        # F8g: what accounting and our own tools see of the GRES
+        clear_queue()
+        job = submit("bob", "f8-acct", 600, "--cpus", "2", gres="nic:fast:1")
+        wait_state(job, "RUNNING", 60)
+        put("/tmp/nic_parse.py", NIC_PARSE % "/opt/gpujobs/slurm")
+        parsed = sh("python3 -I -B /tmp/nic_parse.py").out.strip().splitlines()
+        alloc = str(wait_for(lambda: sh(f"sacct -X -n -P -j {job} -o alloctres").out.strip(), 30) or "")
+        check("F8g: `nic` is not in sacct AllocTRES and does not read as a GPU or a shard to the job layer",
+              "nic" not in alloc and "gres/nic:fast:1" in sh(f"squeue -h -j {job} -o %b").out
+              and len(parsed) == 2 and f"('{job}', 0, 0, False)" in parsed[0] and parsed[1] == "0 0 1",
+              f"AllocTRES {alloc!r}; squeue %b {sh(f'squeue -h -j {job} -o %b').out.strip()}; gpu_jobs: {' | '.join(parsed)[:200]}")
+    finally:
+        clear_queue()
+        nic_disable()
+
+
+
 def stage_fast_cores() -> None:
     section("fast_cores: the GPU bound to the fast cores through slurmd's layout file (D46), then switched back")
     clear_queue()
@@ -1751,6 +1905,7 @@ def stage_fast_cores() -> None:
     note(f"F7: cpu job {restart} on {sorted(restart_cpus)} (fast: {restart_cpus <= fast}); bound GPU job {waiting}: "
          f"{state(waiting)} {reason or ''}; cpu_fill job {filler}: {state(filler)}")
     clear_queue()
+    nic_fast_first(fast, slow)
     back = sh(f"{INSTALL} --site {SITE} apply --component slurm --component agent", timeout=900)
     wait_for(lambda: "State=IDLE" in nodes_alloc(), 90, 3)
     gone = sh("tr '\\0' '\\n' < /proc/$(pidof slurmd)/environ | grep -c '^HWLOC_XMLFILE=' || true").out.strip()
