@@ -56,10 +56,12 @@ class PauseEnd:
     def unfinished(self, job_id: str, queue: Sequence[gpu_jobs.QueuedJob], let_go: Collection[str] = ()) -> list[gpu_jobs.QueuedJob]:
         """The jobs of `work` still to finish, `job_id` itself aside. One that is held is not counted, nor one waiting
         only on such a job: it may never run, and two jobs paused for each other would wait for ever. `let_go` names
-        the held jobs the agent releases by itself, which do count."""
+        the held jobs the agent releases by itself, which do count. Priority 0 is slurm's hold whatever the reason says
+        (`JobHoldMaxRequeue`, a failed launch)."""
         jobs = {job.job_id: job for job in queue}
         return [job for job in queue if job.job_id != job_id and self.names(job)
-                and (job.job_id in let_go or not (job.held or gpu_jobs.held_back(job, jobs)))]
+                and (job.job_id in let_go or not (job.held or (job.state == gpu_jobs.State.PENDING and not job.priority)
+                                              or gpu_jobs.held_back(job, jobs)))]
 
     def saved(self) -> dict[str, object]:
         return {"work": list(self.work), "at": self.at, "settle_s": self.settle_s}

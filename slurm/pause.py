@@ -161,11 +161,14 @@ def main() -> int:
         print("[pause] STOPPED: pass --lose-progress to pause it anyway", file=sys.stderr)
         return 1
     try:  # first: a job paused with no record of its end would stay paused
-        pauses.arm(job.job_id, end)
+        armed = pauses.arm(job.job_id, end)
     except OSError as error:
         print(f"[pause] REFUSED, nothing paused: could not record what ends it ({error})", file=sys.stderr)
         return 1
     status = gpu_jobs.run_slurm(["scontrol", "uhold" if pending else "requeuehold", job.job_id])
+    if status and end.open_ended:  # no end to lose, and a record left behind could hold the job for ever
+        gpu_jobs.remove_quietly(armed)
+        return status
     if status:  # a call that timed out may have worked: its end stays, and the agent drops it if the job was never paused
         print(f"[pause] slurm reported an error (above). If it paused the job all the same, the pause still ends as asked; "
               f"see slurm/status.py, and slurm/resume.py {job.job_id} ends it now", file=sys.stderr)

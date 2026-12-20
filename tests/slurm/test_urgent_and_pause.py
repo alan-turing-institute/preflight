@@ -465,6 +465,8 @@ def test_every_pause_arms_its_end_before_it_pauses_and_one_without_an_end_is_ref
     slurm.returncode = 1
     status, said = run("--until-done", "other")  # a call that timed out may have paused it: its end stays (the agent drops it)
     assert status == 1 and [job_id for job_id, _ in armed()] == ["1"] and "still ends as asked" in said
+    pauses.disarm("1")
+    assert run("--open-ended", "--reason", "x")[0] == 1 and armed() == []  # no end to keep: left behind, it could hold the job for ever
     monkeypatch.setattr(pauses, "arm", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
     calls = len(slurm.calls)
     assert "disk full" in run("--until-done", "other")[1] and len(slurm.calls) == calls  # no record, no pause

@@ -1233,6 +1233,8 @@ def test_a_pause_ends_at_its_time_and_never_waits_for_work_that_is_itself_held(w
     stuck = [run_of("8", state="PENDING", reason="JobHeldUser"),
              dataclasses.replace(run_of("9", state="PENDING", reason="Dependency"), dependency="afterok:8(unfulfilled)")]
     world.queue, world.writes = [paused(), *stuck], []
+    limit = dataclasses.replace(run_of("8", state="PENDING", reason="JobHoldMaxRequeue"), priority=0)
+    assert pauses.PauseEnd(CARD).unfinished("1", [paused(), limit]) == []  # slurm's own hold, whatever it calls it
     world.agent.state.held = {"8": 1}  # held by the agent itself, which will release it: that work is still to come
     end = pauses.PauseEnd(CARD, settle_s=10)
     assert [j.job_id for j in end.unfinished("1", world.queue, {"8"})] == ["8"]
@@ -1311,6 +1313,14 @@ def test_a_pause_outlasts_urgent_work_that_held_the_job_too_and_never_ends_befor
     world.fail, world.writes = set(), []
     world.step()
     assert [w for w in world.writes if w[0] in {"uhold", "release"}] == [["uhold", "1"]]  # urgent is over, the pause is not
+    gpu_jobs.write_json(world.dir / "requests" / "restore_order-2.json", {"urgent": "7", "victims": [], "held": ["8"]})
+    other = pauses.arm("2", pauses.PauseEnd(CARD, settle_s=0))
+    world.queue = [dataclasses.replace(paused(), job_id="2"), dataclasses.replace(run_of("8", state="PENDING", reason="JobHeldAdmin"), priority=0)]
+    world.writes = []
+    world.step()
+    assert releases(world) == [["release", "8"]] and other.exists()  # the work urgent held is let go now: not done
+    pauses.arm("1", pauses.PauseEnd(at=int(world.t) + 1000))
+    world.writes = []
     world.queue = [paused(gpu_jobs.Reason.HELD_USER)]
     world.t += 1000
     world.step()

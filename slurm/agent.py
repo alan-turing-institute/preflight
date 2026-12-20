@@ -1183,7 +1183,7 @@ class Agent:
             paused = self._hand_back(held, jobs, errors)
             if paused is None:
                 continue
-            self._urgent_held.update(paused)  # this queue still shows urgent's hold: their pauses are judged at the next step
+            self._urgent_held.update(held)  # this queue still shows them held: pauses of or for them are judged at the next step
             held = [job_id for job_id in held if job_id not in paused]
             if not self._release_in_order(held, jobs, errors):
                 errors.append(f"releasing {held} for {path.name} failed; will retry")
