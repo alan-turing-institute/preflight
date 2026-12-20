@@ -150,6 +150,14 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # [priority_users]
 # someuser = "normal"
 
+# Optional. Kinds of job this site does not queue: a job of one of `projects` whose --name or --what matches `pattern` (a
+# regular expression, upper and lower case alike) is refused with `message`. One table per rule.
+# [[refuse_jobs]]
+# projects = ["myproj"]
+# pattern = "benchmark"
+# message = "benchmarks run on the test machine; submit it there"
+# allow = "ticket [0-9]+"      # optional: a --what that matches this is queued all the same
+
 # Optional. A `service` partition for background services' CPU stand-ins (submit.py --service): started at once by
 # suspending CPU-only jobs, never touching GPU jobs. Leave the table out when no service has one.
 # [service]

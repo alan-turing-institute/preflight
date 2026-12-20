@@ -306,6 +306,16 @@ class Tuning:
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 
+@dataclass(frozen=True)
+class RefusedJobs:
+    """One `[[refuse_jobs]]` rule: jobs of these projects whose name or purpose matches `pattern` are not queued."""
+
+    projects: frozenset[str]
+    pattern: re.Pattern[str]  # searched in --name and --what, upper and lower case alike
+    message: str  # what the submitter is told: why, and what to do instead
+    allow: re.Pattern[str] | None = None  # a --what that matches this is queued all the same; None: no exception
+
+
 #: `[tuning]` keys that multiply a measured figure or bound one by a multiple of it: below 1 they would shrink or invert
 #: the rule they belong to, so they are refused there.
 TUNING_AT_LEAST_ONE = frozenset({"oom_bump_ratio", "cores_margin", "size_extrapolation_limit", "cores_over_ask"})
@@ -367,6 +377,7 @@ class Site:
     # `cpu_fill` jobs take the full node's fast cores first while free (soft binding through FILL_GRES); needs fast_cpus
     fill_fast_cores: bool = False
     priority_users: dict[str, levels.Level] = field(default_factory=dict)  # Unix user -> the lowest level their jobs count at
+    refuse_jobs: tuple[RefusedJobs, ...] = ()  # kinds of job a site does not queue, by project and the job's own words
 
     @property
     def cpu_job_cap(self) -> int | None:
@@ -758,6 +769,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "pause_lower_levels": False,
             "fill_fast_cores": False,
             "priority_users": {},
+            "refuse_jobs": [],
             "hostguard": False,
             "dgx_gate": False,
             "constrain_devices": True,
@@ -867,6 +879,7 @@ def parse(raw: dict[str, Any]) -> Site:
         pause_lower_levels=pause_lower,
         fill_fast_cores=fill_fast,
         priority_users=floors,
+        refuse_jobs=_parse_refuse_jobs(top["refuse_jobs"]),
     )
 
 
@@ -910,6 +923,32 @@ def _parse_priority_users(raw: object) -> dict[str, levels.Level]:
             raise SiteError(f"site file: [priority_users] {user} = {level!r} lifts nothing (no level is lower); "
                             "remove the line or give a higher level")
     return floors
+
+
+def _job_pattern(value: object, where: str) -> re.Pattern[str]:
+    if not isinstance(value, str) or not value.strip():
+        raise SiteError(f"site file: {where} = {value!r}; expected a regular expression")
+    try:
+        return re.compile(value, re.IGNORECASE)
+    except re.error as error:
+        raise SiteError(f"site file: {where} = {value!r} is not a regular expression: {error}") from None
+
+
+def _parse_refuse_jobs(raw: object) -> tuple[RefusedJobs, ...]:
+    if not isinstance(raw, list):
+        raise SiteError("site file: refuse_jobs must be [[refuse_jobs]] tables")
+    rules = []
+    for index, entry in enumerate(raw):
+        where = f"refuse_jobs[{index}]"
+        rule = _table(entry, where, {"projects", "pattern", "message"}, {"allow": None})
+        projects, message = rule["projects"], rule["message"]
+        if not isinstance(projects, list) or not projects or not all(isinstance(p, str) and p.strip() for p in projects):
+            raise SiteError(f"site file: {where}.projects = {projects!r}; expected a list of at least one project name")
+        if not isinstance(message, str) or not message.strip():
+            raise SiteError(f"site file: {where}.message = {message!r}; expected the text the submitter is shown")
+        allow = None if rule["allow"] is None else _job_pattern(rule["allow"], f"{where}.allow")
+        rules.append(RefusedJobs(frozenset(projects), _job_pattern(rule["pattern"], f"{where}.pattern"), message, allow))
+    return tuple(rules)
 
 
 def _check_part_time_group(group: object, nodes: tuple[Node, ...]) -> None:

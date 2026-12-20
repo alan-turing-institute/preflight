@@ -40,14 +40,14 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FrameType
 
 import gpu_jobs
-from site_config import Policy
+from site_config import Policy, RefusedJobs
 
 #: The owner's limit on any check (2026-11-07: "tests that take ... 10 minutes, it's just ridiculous"): seconds, never
 #: over about four minutes.
@@ -111,6 +111,27 @@ def refuse_run_check_without_dry_run(run_check: bool, dry_run: bool) -> None:
         msg = ("--run-check goes with --dry-run: a real submission already runs the job's --check before it queues; add "
                "--dry-run to run the check without queuing, or leave --run-check out")
         raise CheckRefused(msg)
+
+
+def refuse_by_site_rule(rules: Iterable[RefusedJobs], project: str, name: str | None, what: str) -> str | None:
+    """Apply the site's `[[refuse_jobs]]` rules to a job's own words; `CheckRefused` with the rule's message on a match.
+
+    Returns the line to print for a job let through, or None when no rule names its project. A job that describes itself
+    in other words is not seen.
+    """
+    mine = [rule for rule in rules if project in rule.projects]
+    excuses = []
+    for rule in mine:
+        found = rule.pattern.search(name or "") or rule.pattern.search(what)
+        if not found:
+            continue
+        if not (rule.allow and (excused := rule.allow.search(what))):
+            msg = f"this site does not queue such a job of {project} ({found.group()!r} in its name or purpose): {rule.message}"
+            raise CheckRefused(msg)
+        excuses.append(f"{found.group()!r} let through for {excused.group()!r}")
+    if not mine:
+        return None
+    return f"refuse_jobs: {'; '.join(excuses) or f'no rule of {project} matches'}"
 
 
 def cache_dir() -> Path:

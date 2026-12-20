@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import signal
 import time
 from pathlib import Path
@@ -29,7 +30,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               cpus_from_history: site_config.Policy = site_config.Policy.OFF,
               memory_from_size: site_config.Policy = site_config.Policy.RECOMMEND,
               require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "", part_time_group: str = "",
-              remotes: dict | None = None, fill_fast_cores: bool = False) -> None:
+              remotes: dict | None = None, fill_fast_cores: bool = False, refuse_jobs: tuple = ()) -> None:
     """`load` returns just the fields submit.py reads."""
     site = SimpleNamespace(lease=lease, dgx_gate=dgx_gate, nodes=nodes, cpu_job_cap=cpu_job_cap, service=service,
                            part_time_nodes=part_time_nodes, node_python=node_python,
@@ -37,7 +38,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            memory_from_size=memory_from_size, require_check=require_check,
                            idle_alternative=idle_alternative, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
-                           fill_fast_cores=fill_fast_cores)
+                           fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs)
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -92,6 +93,34 @@ def test_refusals(argv: list[str], why: str, tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
     with pytest.raises(submit.Refused, match=why):
         dry("--project", "p", "--what", "w", *argv)
+
+
+@pytest.mark.parametrize(
+    ("project", "name", "what", "refused"),
+    [
+        ("p", "Demo-card", "w", True),  # in the name, whatever its case
+        ("p", "n", "a demo of it", True),
+        ("p", "n", "a demo, ticket 12", False),
+        ("p", "n", "a demo and a toy, ticket 12", True),  # one rule's exception does not excuse another rule
+        ("p", "n", "w", False),
+        ("other", "demo", "w", False),  # a rule binds only the projects it names
+    ],
+)
+@pytest.mark.parametrize("where", [[], ["--site", "far"]])
+def test_a_site_rule_refuses_a_kind_of_job(project: str, name: str, what: str, refused: bool, where: list[str],
+                                           monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    rule = site_config.RefusedJobs(frozenset({"p"}), re.compile("demo", re.IGNORECASE), "ask first", re.compile("ticket [0-9]+"))
+    toys = site_config.RefusedJobs(frozenset({"p"}), re.compile("toy"), "ask first")
+    fake_site(monkeypatch, lease=None, dgx_gate=False, refuse_jobs=(rule, toys))
+    monkeypatch.setattr(submit.remote, "submit", lambda *_a: "sent")
+    argv = ["--project", project, "--what", what, "--name", name, "--class", "restart", "--mem", "4G", *where, "--", "x"]
+    if refused:
+        with pytest.raises(submit.Refused, match="ask first") as refusal:
+            dry(*argv)
+        assert "ticket" not in str(refusal.value)  # a refusal never prints the way past it
+    else:
+        assert dry(*argv)
+        assert ("let through for 'ticket 12'" in capsys.readouterr().err) == ("ticket" in what)
 
 
 def pt_node(name: str = "fedora", *, cores: int = 8, mb: int = 11444, default_jobs: bool = True) -> SimpleNamespace:

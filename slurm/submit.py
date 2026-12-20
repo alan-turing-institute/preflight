@@ -827,21 +827,26 @@ def submit(argv: list[str]) -> str:
     if (arguments.fetch_back and not arguments.site) or (fetching and not arguments.fetch_back):
         msg = "--fetch-back goes with --site, and the other --fetch-* options go with --fetch-back"
         raise Refused(msg)
+    site = gpu_jobs.load_site()
+    try:
+        ruled = checks.refuse_by_site_rule(site.refuse_jobs, arguments.project, arguments.name, arguments.what)
+    except checks.CheckRefused as refusal:
+        raise Refused(str(refusal)) from None
+    if ruled:
+        print(gpu_jobs.printable(f"[submit] {ruled}"), file=sys.stderr)
     if arguments.site:
         print(turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "--site given").line(arguments.site))
         arguments.name = arguments.name or Path(arguments.command[0]).name
-        local = gpu_jobs.load_site()
         try:  # the check runs on that site, after the sync and before the job is queued there (D47)
-            pairs = remote.fetch_pairs(arguments, remote.pick(local, arguments.site)) if arguments.fetch_back else []
-            out = remote.submit(arguments, local)
+            pairs = remote.fetch_pairs(arguments, remote.pick(site, arguments.site)) if arguments.fetch_back else []
+            out = remote.submit(arguments, site)
         except remote.RemoteRefused as error:
             raise Refused(str(error)) from None
         if pairs and arguments.dry_run:
             print(f"[fetch] dry run: would bring home {', '.join(f'{there} -> {here}' for there, here in pairs)}")
         elif pairs:  # printed before the remote's output, whose last line stays the job id
-            print(fetch_back.record_after_submit(arguments, local, out, pairs))
+            print(fetch_back.record_after_submit(arguments, site, out, pairs))
         return out
-    site = gpu_jobs.load_site()
     named = arguments.name
     arguments.name = arguments.name or Path(arguments.command[0]).name
     if arguments.job_class == gpu_jobs.JobClass.RESUME and not arguments.resume_ok:

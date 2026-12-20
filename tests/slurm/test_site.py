@@ -63,6 +63,16 @@ def test_the_pause_rule_and_priority_users_default_off_and_are_read(tmp_path: Pa
     assert both.pause_lower_levels and both.priority_users == {"alice": "normal", "_svc": "high", "J.Smith": "normal"}  # a part-time node is not a full one
 
 
+RULE = "[[refuse_jobs]]\nprojects = ['p']\npattern = 'demo'\nmessage = 'ask first'\n"
+
+
+def test_refuse_jobs_defaults_to_none_and_is_read(tmp_path: Path) -> None:
+    assert gpujobs_site.load(write(tmp_path, MINIMAL)).refuse_jobs == ()
+    plain, excused = gpujobs_site.load(write(tmp_path, MINIMAL + RULE + RULE + "allow = 'ticket'\n")).refuse_jobs
+    assert (plain.projects, plain.message, plain.allow) == ({"p"}, "ask first", None)
+    assert plain.pattern.search("A DEMO") and excused.allow.search("Ticket 3")
+
+
 def test_fixture_site_file_loads(tmp_path: Path) -> None:
     site = gpujobs_site.load(ROOT / "tests/slurm/fixtures/site.toml")
     assert (site.name, site.cluster_name, site.account) == ("gpu-node-1", "spark", "local") and site.unified_memory and site.hostguard and site.dgx_gate
@@ -245,6 +255,12 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[priority_users]\n'Bad Name' = 'normal'\n", "'Bad Name' is not a Unix user name"),
         (MINIMAL + "[priority_users]\n'-x' = 'normal'\n", "'-x' is not a Unix user name"),
         (MINIMAL + "[priority_users]\nalice = 'low'\n", "lifts nothing"),  # the lowest level is no floor
+        (MINIMAL + RULE.replace("['p']", "'p'"), "refuse_jobs[0].projects = 'p'"),  # a string would match by its letters
+        (MINIMAL + RULE.replace("['p']", "[]"), "refuse_jobs[0].projects = []"),
+        (MINIMAL + RULE.replace("'demo'", "''"), "refuse_jobs[0].pattern = ''"),  # empty matches every job
+        (MINIMAL + RULE.replace("'demo'", "'('"), "is not a regular expression"),
+        (MINIMAL + RULE.replace("'ask first'", "' '"), "refuse_jobs[0].message = ' '"),
+        (MINIMAL + RULE + "unless = 'x'\n", "unless"),
         ("pause_lower_levels = 'yes'\n" + MINIMAL, "pause_lower_levels = 'yes'"),  # a string is truthy: refused
         ("pause_lower_levels = true\n" + MINIMAL + "[[nodes]]\nname = 'm'\ncpus = 2\nreal_memory_mb = 1000\n",
          "the pause rule runs on a site with exactly one full node"),

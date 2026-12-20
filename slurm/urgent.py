@@ -216,6 +216,13 @@ def run(argv: list[str]) -> int:
         print(f"[urgent] REFUSED: only members of {site.admin_group} may submit urgent work; "
               f"an admin adds you with: {ADMIN_REMEDY}", file=sys.stderr)
         return 1
+    try:
+        ruled = checks.refuse_by_site_rule(site.refuse_jobs, arguments.project, arguments.name, arguments.what)
+    except checks.CheckRefused as refusal:
+        print(f"[urgent] REFUSED: {refusal}", file=sys.stderr)
+        return 1
+    if ruled:
+        print(gpu_jobs.printable(f"[urgent] {ruled}"), file=sys.stderr)
     services = site.lease.services if site.lease else {}
     named = arguments.name
     if arguments.mem == "auto":  # a job with no measured run (the whole box) is sized as with no --mem

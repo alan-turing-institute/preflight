@@ -353,6 +353,13 @@ def test_entry_runs_the_gate_before_anything_is_held_and_mem_auto_sizes_the_job(
     assert calls == [] and "this site requires a check" in capsys.readouterr().err
     site_file.write_text(site_file.read_text(encoding="utf-8").split("\n", 1)[1], encoding="utf-8")
 
+    # a site rule refuses the job by its own words, before anything is held or requeued
+    plain_site = site_file.read_text(encoding="utf-8")
+    site_file.write_text(plain_site + "\n[[refuse_jobs]]\nprojects = ['p']\npattern = '^w$'\nmessage = 'ask first'\n", encoding="utf-8")
+    assert urgent.run([*argv, "--", "true"]) == 1
+    assert calls == [] and "ask first" in capsys.readouterr().err
+    site_file.write_text(plain_site, encoding="utf-8")
+
     # the gate passes: its manifest copy goes to the job wrapper and the job's record; --mem auto is the measured peak plus 10%
     assert urgent.run([*argv, "--entry", "scripts/e.py", "--", "true"]) == 0
     assert gates[-1] == (tmp_path.resolve(), "scripts/e.py", ["true"], tmp_path / "manifests", ["third_party/x"])
