@@ -30,7 +30,6 @@ its refusal is printed as it is. A successful pause is recorded as a PAUSE event
 from __future__ import annotations
 
 import argparse
-import glob
 import sys
 import time
 from collections.abc import Sequence
@@ -81,7 +80,7 @@ def work(text: str, job_id: str, queue: Sequence[gpu_jobs.QueuedJob]) -> str:
     if job.job_id == job_id:
         msg = f"job {text} cannot wait for itself: name the work it makes way for"
         raise submit.Refused(msg)
-    return glob.escape(pauses.work_of(job.name))
+    return pauses.work_of(job.name)
 
 
 def end_of(arguments: argparse.Namespace, queue: Sequence[gpu_jobs.QueuedJob], now: datetime) -> pauses.PauseEnd:
@@ -99,7 +98,10 @@ def end_of(arguments: argparse.Namespace, queue: Sequence[gpu_jobs.QueuedJob], n
             "way for (a job number works too; a resubmission still counts), or --until-time +2h. If neither can say it, see --help"
         )
     settle = submit.seconds(arguments.settle) if arguments.settle else gpu_jobs.TUNING.pause_settle_s
-    return pauses.PauseEnd(tuple(until), moment(arguments.until_time, now) if arguments.until_time else None, settle)
+    end = pauses.PauseEnd(tuple(until), moment(arguments.until_time, now) if arguments.until_time else None, settle)
+    if pauses.PauseEnd.parse(end.saved()) is None:  # the agent would ignore it
+        raise submit.Refused(f"at most {pauses.MAX_WORK} --until-done of {pauses.MAX_WORK_CHARS} characters, and a --settle of a year")
+    return end
 
 
 def agent_missing(now: float) -> str:
@@ -159,13 +161,14 @@ def main() -> int:
         print("[pause] STOPPED: pass --lose-progress to pause it anyway", file=sys.stderr)
         return 1
     try:  # first: a job paused with no record of its end would stay paused
-        armed = pauses.arm(job.job_id, end)
+        pauses.arm(job.job_id, end)
     except OSError as error:
         print(f"[pause] REFUSED, nothing paused: could not record what ends it ({error})", file=sys.stderr)
         return 1
     status = gpu_jobs.run_slurm(["scontrol", "uhold" if pending else "requeuehold", job.job_id])
-    if status:
-        gpu_jobs.remove_quietly(armed)
+    if status:  # a call that timed out may have worked: its end stays, and the agent drops it if the job was never paused
+        print(f"[pause] slurm reported an error (above). If it paused the job all the same, the pause still ends as asked; "
+              f"see slurm/status.py, and slurm/resume.py {job.job_id} ends it now", file=sys.stderr)
         return status
     gpu_jobs.write_event(job.job_id, gpu_jobs.EventAction.PAUSE, reason=arguments.reason, until=end.saved())
     print(gpu_jobs.printable(f"[pause] {told(end, job.job_id, queue)}"))

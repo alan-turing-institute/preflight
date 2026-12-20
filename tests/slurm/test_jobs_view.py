@@ -92,6 +92,8 @@ def test_waiting_reason_sentences() -> None:
             pause, fields={"reason": "", "until": {"work": ["p:card"], "at": None, "settle_s": 120}})]),
         "open": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [dataclasses.replace(
             pause, fields={"reason": "owner decides", "until": {"work": [], "at": None, "settle_s": 120}})]),
+        "held again": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [dataclasses.replace(
+            pause, fields={"until": {"work": ["p:card"], "at": None, "settle_s": 120}}), released]),
         "newest": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [pause, urgent]),
         "nobody": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [other]),
         "admin": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, []),
@@ -116,6 +118,7 @@ def test_waiting_reason_sentences() -> None:
         "paused": "paused by user1 at 2026-10-19 08:53 UTC; resume: resume.py 300",
         "ends": "paused by user1 at 2026-10-19 08:53 UTC; starts again by itself once p:card is done; sooner: resume.py 300",
         "open": "paused by user1 at 2026-10-19 08:53 UTC with no end set (owner decides); resume: resume.py 300",
+        "held again": "paused; resume: resume.py 300",  # that pause ended: this hold is someone's since
         "newest": "paused by root at 2026-10-20 12:40 UTC; resume: resume.py 300",
         "nobody": "paused; resume: resume.py 300",
         "admin": "held by an admin (requeue limit or admin hold)",

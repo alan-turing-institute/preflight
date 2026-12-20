@@ -450,7 +450,8 @@ def waiting_reason(
         return (f"held since {_when(held[-1].at)} so a job that ranks above it keeps the room made for it (levels pause "
                 "lower CPU jobs); released automatically")
     if reason in {Reason.HELD_USER, Reason.HELD_REQUEUE}:
-        paused = [e for e in events if e.job == job.job_id and e.action in _PAUSE_ACTIONS]
+        since = [e for e in events if e.job == job.job_id and e.action in _HOLD_ACTIONS]
+        paused = since[-1:] if since and since[-1].action in _PAUSE_ACTIONS else []  # one released since is not this hold
         by = f" by {paused[-1].actor} at {_when(paused[-1].at)}" if paused else ""
         until = paused[-1].fields.get("until") if paused else None
         end = pauses.PauseEnd.parse(until)

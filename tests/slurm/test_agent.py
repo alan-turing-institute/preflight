@@ -1130,8 +1130,9 @@ def test_a_failed_requeue_pauses_nothing_and_a_completing_job_stops_the_clock(pa
     assert json.loads((world.dir / "agent" / "state.json").read_text())["helping"] == {"9": world.t}  # kept on disk too
 
 
+@pytest.mark.parametrize("look", ["COMPLETING", "PENDING"])  # stopping; then back at priority 0 before slurm names the hold
 @pytest.mark.parametrize("moved", ["requeued by the agent", "suspended, then requeued by slurm"])
-def test_a_job_seen_stopping_before_its_hold_shows_is_still_released_later(pause_world: World, moved: str) -> None:
+def test_a_job_seen_stopping_before_its_hold_shows_is_still_released_later(pause_world: World, moved: str, look: str) -> None:
     """Job 4465, 2026-12-20: a requeued job takes seconds to stop, and the step that saw it COMPLETING dropped the
     record of its hold, so it stayed held for 47 minutes, until a person released it."""
     world, s = pause_world, pause_world.agent.state
@@ -1142,7 +1143,7 @@ def test_a_job_seen_stopping_before_its_hold_shows_is_still_released_later(pause
         assert ["requeuehold", "2"] in world.writes
     else:
         s.suspended, s.paused_for = ["2"], {"2": agent_module.HoldBar("9", NORMAL)}
-    world.queue = [lq("2", LOW, "2,3", "COMPLETING", mem=450), wait]
+    world.queue = [dataclasses.replace(lq("2", LOW, "", look, mem=450), priority=0), wait]
     world.step()
     held = lq("2", LOW, state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE)
     world.queue = [held, lq("9", NORMAL, "2", cpus=1, mem=500)]
@@ -1272,7 +1273,7 @@ def test_a_pause_record_counts_only_from_the_owner_or_an_admin_and_goes_with_its
         world.step()
         assert not kept.exists()
     running = dataclasses.replace(job("1"), user=ME)
-    fresh = pauses.arm("1", late)  # written, and scontrol not heard yet; then the job takes its time to stop
+    fresh = pauses.arm("1", dataclasses.replace(late, settle_s=0))  # written, scontrol not heard yet; then the job takes its time to stop
     for state in ("RUNNING", "COMPLETING"):
         world.queue = [dataclasses.replace(running, state=state)]
         world.step()
@@ -1291,3 +1292,50 @@ def test_a_pause_record_counts_only_from_the_owner_or_an_admin_and_goes_with_its
     monkeypatch.setattr(world.agent, "read_queue", lambda: [paused()] if pauses.arm("1", due) else None)
     world.step()
     assert releases(world) == []  # written after the queue was read: judged at the next step
+
+
+def test_a_pause_outlasts_urgent_work_that_held_the_job_too_and_never_ends_before_it(world: World) -> None:
+    world.admins = {ME}
+    order = {"urgent": "7", "victims": ["6"], "held": ["1"]}
+    gpu_jobs.write_json(world.dir / "requests" / "restore_order-1.json", order)
+    pauses.arm("1", pauses.PauseEnd(at=int(world.t) + 10))
+    held = paused(gpu_jobs.Reason.HELD_ADMIN)
+    world.queue = [held, job("7")]
+    world.t += 10
+    world.step()
+    assert releases(world) == []  # its pause is due, but urgent work holds it too
+    pauses.arm("1", pauses.PauseEnd(at=int(world.t) + 1000))
+    world.queue, world.fail = [held], {"uhold"}
+    world.step()
+    assert (world.dir / "requests" / "restore_order-1.json").exists()  # slurm refused: tried again
+    world.fail, world.writes = set(), []
+    world.step()
+    assert [w for w in world.writes if w[0] in {"uhold", "release"}] == [["uhold", "1"]]  # urgent is over, the pause is not
+    world.queue = [paused(gpu_jobs.Reason.HELD_USER)]
+    world.t += 1000
+    world.step()
+    assert releases(world) == [["release", "1"]]
+
+
+def test_a_pause_resumed_by_someone_who_cannot_delete_its_record_is_not_taken_up_again(world: World) -> None:
+    world.admins = {ME}
+    pauses.arm("1", pauses.PauseEnd(at=10**10))  # an admin's: its job's owner resumed it, and the file is not theirs
+    gpu_jobs.write_json(world.dir / "requests" / "restore_order-1.json", {"urgent": "7", "victims": [], "held": ["1"]})
+    gpu_jobs.write_event("1", gpu_jobs.EventAction.RESUME)
+    world.queue = [paused(gpu_jobs.Reason.HELD_ADMIN, user="bob")]  # held since for urgent work, now over
+    world.step()
+    assert releases(world) == [["release", "1"]] and ["uhold", "1"] not in world.writes
+
+
+def test_no_file_anyone_leaves_stops_or_stalls_the_agent(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    read: list[str] = []
+    real = gpu_jobs.read_json
+    monkeypatch.setattr(gpu_jobs, "read_json", lambda path, user=None: read.append(path.name) or real(path, user))
+    for number, job_id in enumerate(("999", "1", "2")):  # a job not queued, bob's, and this user's own
+        (world.dir / "requests").mkdir(exist_ok=True)
+        (world.dir / "requests" / f"pause-{job_id}-{number}.json").write_text(
+            '{"work": ["p"], "at": null, "settle_s": ' + "9" * 400 + "}")
+    world.queue = [paused(user="bob"), dataclasses.replace(job("2", "PENDING", "JobHeldUser", priority=0), user=ME)]
+    beat = world.step()
+    assert beat["pauses"] == {} and releases(world) == []
+    assert [name for name in read if name.startswith("pause-")] == ["pause-2-2.json"]  # only a record that counts is read

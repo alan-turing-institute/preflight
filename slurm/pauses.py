@@ -12,7 +12,6 @@ queue for `settle_s`. Who made the pause is the file's owner, never its content.
 from __future__ import annotations
 
 import fnmatch
-import math
 import re
 import time
 from collections.abc import Collection, Sequence
@@ -25,6 +24,9 @@ import site_config
 
 _FILE = re.compile(r"pause-(\d+(?:_\d+)?)-(\d+)\.json", re.ASCII)
 NAME_FIELDS = 3  # `submit.py` names a job project:class:name
+#: Bounds on one record, so that no file anyone leaves can stall or stop the agent, which reads it every 5 s. Far above any
+#: real pause, so not settings.
+MAX_WORK, MAX_WORK_CHARS, MAX_SETTLE_S = 20, 200, 365 * 86400
 
 
 def work_of(job_name: str) -> str:
@@ -46,9 +48,10 @@ class PauseEnd:
         return not self.work and self.at is None
 
     def names(self, job: gpu_jobs.QueuedJob) -> bool:
-        """Whether the job is part of `work`: a pattern without a colon names a whole project."""
-        work = work_of(job.name)
-        return any(fnmatch.fnmatchcase(work, w) or (":" not in w and fnmatch.fnmatchcase(work, f"{w}:*")) for w in self.work)
+        """Whether the job is part of `work`: a pattern without a colon names a whole project. Only `*` and `?` are special:
+        a `[` stands for itself, as job names hold it."""
+        work, patterns = work_of(job.name), [w.replace("[", "[[]") for w in self.work]
+        return any(fnmatch.fnmatchcase(work, w) or (":" not in w and fnmatch.fnmatchcase(work, f"{w}:*")) for w in patterns)
 
     def unfinished(self, job_id: str, queue: Sequence[gpu_jobs.QueuedJob], let_go: Collection[str] = ()) -> list[gpu_jobs.QueuedJob]:
         """The jobs of `work` still to finish, `job_id` itself aside. One that is held is not counted, nor one waiting
@@ -67,11 +70,11 @@ class PauseEnd:
         if not isinstance(raw, dict):
             return None
         work, at, settle = raw.get("work"), raw.get("at"), raw.get("settle_s")
-        if not isinstance(work, list) or not all(isinstance(w, str) and w for w in work):
+        if not isinstance(work, list) or len(work) > MAX_WORK or not all(isinstance(w, str) and 0 < len(w) <= MAX_WORK_CHARS for w in work):
             return None
         if at is not None and (isinstance(at, bool) or not isinstance(at, int)):
             return None
-        if isinstance(settle, bool) or not isinstance(settle, int | float) or not math.isfinite(settle) or settle < 0:
+        if isinstance(settle, bool) or not isinstance(settle, int | float) or not 0 <= settle <= MAX_SETTLE_S:  # nor NaN
             return None
         return cls(tuple(work), at, float(settle))
 
@@ -93,20 +96,25 @@ class PauseEnd:
 
 @dataclass(frozen=True)
 class Pause:
-    """One record: `user` is the file's owner, `end` None when the content is not an end."""
+    """One record: `user` is the file's owner."""
 
     path: Path
     job: str
     user: str
     written_ns: int
-    end: PauseEnd | None
 
-    def counts_for(self, job: gpu_jobs.QueuedJob, site: site_config.Site) -> bool:
-        """Who may pause a job (D3): its owner or an admin. Slurm decided that already; this keeps out a forged record."""
-        return self.user == job.user or self.by_admin(site)
+    def read_end(self) -> PauseEnd | None:
+        """What the record says, None when it is not an end. Read only once its owner is known to count."""
+        return PauseEnd.parse(gpu_jobs.read_json(self.path, self.user))
 
-    def by_admin(self, site: site_config.Site) -> bool:
-        return self.user == "root" or site_config.is_admin(site, self.user)
+
+def is_admin(user: str, site: site_config.Site) -> bool:
+    return user == "root" or site_config.is_admin(site, user)
+
+
+def may_pause(user: str, job: gpu_jobs.QueuedJob, site: site_config.Site) -> bool:
+    """Who may pause or resume a job (D3): its owner or an admin. Slurm decides it; this keeps out a forged file."""
+    return user == job.user or is_admin(user, site)
 
 
 def folder() -> Path:
@@ -127,7 +135,7 @@ def disarm(job_id: str) -> None:
 
 
 def read(requests: Path) -> list[Pause]:
-    """Every pause record, oldest first."""
+    """Every pause record, oldest first, by name and owner alone: the content is anyone's."""
     found = []
     for path in requests.glob("pause-*.json"):
         match = _FILE.fullmatch(path.name)
@@ -137,5 +145,5 @@ def read(requests: Path) -> list[Pause]:
             owner, written = gpu_jobs._owner(path), path.lstat().st_mtime_ns
         except OSError:
             continue
-        found.append(Pause(path, match[1], owner, written, PauseEnd.parse(gpu_jobs.read_json(path))))
+        found.append(Pause(path, match[1], owner, written))
     return sorted(found, key=lambda pause: (pause.written_ns, pause.path.name))

@@ -414,7 +414,7 @@ def beat(**fields: object) -> None:
 
 
 def armed() -> list[tuple[str, pauses.PauseEnd | None]]:
-    return [(p.job, p.end) for p in pauses.read(pauses.folder())]
+    return [(p.job, p.read_end()) for p in pauses.read(pauses.folder())]
 
 
 def test_every_pause_arms_its_end_before_it_pauses_and_one_without_an_end_is_refused(
@@ -436,6 +436,7 @@ def test_every_pause_arms_its_end_before_it_pauses_and_one_without_an_end_is_ref
         (("--open-ended",), "needs --reason"), (("--open-ended", "--reason", "x", "--until-done", "p"), "leave out"),
         (("--until-done", "4470"), "name its work"), (("--until-done", "1"), "cannot wait for itself"),
         (("--until-time", "soon"), "not a time"), (("--until-time", "2020-01-01"), "has passed"), (("--until-time", "+soon"), "not a duration"),
+        (("--until-done", "x" * 201), "at most 20"), (("--until-done", "p", "--settle", "9999h"), "at most 20"),  # the agent would ignore it
     ):
         status, said = run(*options)
         assert status == 1 and remedy in said and "REFUSED, nothing paused" in said, options
@@ -453,7 +454,7 @@ def test_every_pause_arms_its_end_before_it_pauses_and_one_without_an_end_is_ref
     real = gpu_jobs.run_slurm
     monkeypatch.setattr(gpu_jobs, "run_slurm", lambda command: seen.append(len(armed())) or real(command))
     status, said = run("--until-done", "4468", "--until-done", "other:*", "--settle", "5m")
-    end = pauses.PauseEnd(("autocast:card[[]1]", "other:*"), None, 300.0)  # the number became the work's name, taken literally
+    end = pauses.PauseEnd(("autocast:card[1]", "other:*"), None, 300.0)  # the number became the work's name, its [ literal
     assert status == 0 and seen == [1] and armed() == [("1", end)] and end.names(card)
     assert "now waiting for 4468 autocast:card[1]" in said
     assert pauses.PauseEnd.parse(gpu_jobs.events("1")[-1].fields["until"]) == end
@@ -462,7 +463,8 @@ def test_every_pause_arms_its_end_before_it_pauses_and_one_without_an_end_is_ref
     monkeypatch.setattr("sys.argv", ["resume.py", "1"])
     assert resume.main() == 0 and armed() == []  # resumed by hand: nothing is left to end
     slurm.returncode = 1
-    assert run("--until-done", "other")[0] == 1 and armed() == []  # slurm refused the pause: its end goes too
+    status, said = run("--until-done", "other")  # a call that timed out may have paused it: its end stays (the agent drops it)
+    assert status == 1 and [job_id for job_id, _ in armed()] == ["1"] and "still ends as asked" in said
     monkeypatch.setattr(pauses, "arm", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
     calls = len(slurm.calls)
     assert "disk full" in run("--until-done", "other")[1] and len(slurm.calls) == calls  # no record, no pause
@@ -480,7 +482,8 @@ def test_the_time_a_pause_ends_and_the_work_a_pattern_names() -> None:
     assert names("a", "a:resume:x") and names("a:x", "a:restart:x") and names("a:x*", "a:resume:x:2") and names("plain", "plain")
     assert not names("a", "ab:resume:x") and not names("a:x", "a:resume:x2") and not names("a:x", "a:resume:x:2")
     for bad in (None, {}, {"work": "a"}, {"work": [1]}, {"work": [], "at": True}, {"work": [], "at": 1.5},
-                {"work": [], "settle_s": float("nan")}, {"work": [], "settle_s": -1}):
+                {"work": [], "settle_s": float("nan")}, {"work": [], "settle_s": -1},
+                {"work": [], "settle_s": 10**400}, {"work": ["p"] * 21}, {"work": ["p" * 201]}):  # nothing a file says may stop the agent
         assert pauses.PauseEnd.parse({"at": None, "settle_s": 1, **bad} if bad else bad) is None, bad
     assert pauses.PauseEnd(at=10**18).text() == "at a time that never comes"
 

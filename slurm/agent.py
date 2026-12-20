@@ -81,7 +81,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -110,6 +110,9 @@ ROOM_WAIT_S = 60.0
 #: How long a service job that did not start is passed over before room is made for it again.
 ROOM_RETRY_S = 300.0
 NOTIFY_TIMEOUT_S = 30
+#: A pause record whose job was never seen paused is dropped after this long: far past the time `scontrol` waits for slurm's
+#: answer, after which nothing can still pause the job for that record.
+PAUSE_UNSEEN_S = 300.0
 MIB = 1024 * 1024
 #: How often a unified-memory node records the memory used outside its jobs (`status.py --reserve` reads it, D44).
 OUTSIDE_EVERY_S = 60.0
@@ -589,6 +592,13 @@ def _dicts(value: object) -> dict[str, dict[str, object]]:
     return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
 
 
+def _hold_unseen(job: gpu_jobs.QueuedJob) -> bool:
+    """Whether a requeued job may be held though this look does not show it: it is still stopping (COMPLETING, for up to
+    slurm's KillWait), or back in the queue at priority 0, slurm's hold, before a scheduling pass gives it that reason."""
+    return job.state == gpu_jobs.State.COMPLETING or (
+        job.state == gpu_jobs.State.PENDING and not job.priority and not job.held)
+
+
 def _not_overtaken(job: gpu_jobs.QueuedJob) -> bool:
     """Whether a held job cannot take this waiting job's place: it waits only in `NOT_OVERTAKEN` partitions (a pending
     job lists every partition it asked for, `cpu_fill,part_time`)."""
@@ -705,7 +715,7 @@ class Agent:
         self._notices_at = -NOTICES_EVERY_S  # the first step looks at once
         self._idle_at = -IDLE_EVERY_S
         self.idle: list[IdleFinding] = []  # the last check's findings, kept in agent.json until the next one
-        self._pauses: dict[str, pauses.Pause] = {}  # job -> its pause made by hand, as this step found them
+        self._pauses: dict[str, tuple[pauses.Pause, pauses.PauseEnd]] = {}  # job -> its pause made by hand, as this step found them
         self._urgent_held: set[str] = set()  # held for urgent work that has not ended (step 3)
         self._unhelped_told: set[tuple[str, str]] = set()  # (job, cause) already logged as not helped, while it lasts
 
@@ -722,8 +732,9 @@ class Agent:
             errors.append("squeue did not answer; keeping the last state")
         else:
             self._place_jobs(queue, errors)
+            self._pauses = self._pause_records({job.job_id: job for job in queue}, read_at_ns)
             self._restore_order(queue, read_at_ns, errors)
-            self._end_pauses(queue, read_at_ns, now, errors)  # before the holds: they hand a paused job back to its pause
+            self._end_pauses(queue, read_at_ns, now, errors)
             if (self.site.service is not None or self.site.pause_lower_levels
                     or self.state.suspended or self.state.held):  # undo even if removed
                 self._make_room(queue, now, errors)
@@ -777,7 +788,7 @@ class Agent:
             "last_error_at": self.last_error_at,
             "note": self.note,
             "copied": self.copied,
-            "pauses": {job_id: pause.end.text() for job_id, pause in self._pauses.items() if pause.end},  # pause.py looks for it
+            "pauses": {job_id: end.text() for job_id, (pause, end) in self._pauses.items()},  # pause.py looks for it
             "idle": [dataclasses.asdict(f) | {"text": f.text} for f in self.idle],
             **({"memory_guard": self.guard.heartbeat()} if self.guard is not None else {}),
         }
@@ -893,7 +904,7 @@ class Agent:
         jobs = {job.job_id: job for job in queue}
         for job_id in s.suspended:  # requeued while paused (slurm's own pre-emption): slurm keeps its priority 0, a hold
             job = jobs.get(job_id)  # nobody else would release, so it joins the agent's holds and goes in order
-            if job is not None and (job.held or job.state == gpu_jobs.State.COMPLETING):  # COMPLETING: not held yet
+            if job is not None and (job.held or _hold_unseen(job)):
                 s.held.setdefault(job_id, time.time_ns())
         s.suspended = [j for j in s.suspended if j in jobs and jobs[j].state == gpu_jobs.State.SUSPENDED]
         s.paused_for = {j: entry for j, entry in s.paused_for.items() if j in s.suspended}
@@ -1079,25 +1090,40 @@ class Agent:
         changes nothing on the agent's hold, but its record stands: step 3c) gets its owner's hold instead: an
         operator's `uhold` turns the hold into a user hold in one call (23.11 `job_mgr.c`), which `resume.py` can release.
         A record is dropped once its job is gone or no longer held, except one made in this step (`fresh`): the queue read
-        before it does not show it held. Nor does a requeued job show it while it stops (COMPLETING, for up to slurm's
-        KillWait): dropped then, its hold was nobody's to release (job 4465, 2026-12-20, held 47 minutes)."""
+        before it does not show it held. Nor does a requeued job show it at once (`_hold_unseen`): dropped then, its hold
+        was nobody's to release (job 4465, 2026-12-20, held 47 minutes)."""
         s = self.state
         mine = {j: at for j, at in s.held.items() if j in jobs and jobs[j].held}
         going = {j: at for j, at in mine.items() if release(jobs[j])}
-        paused = [j for j in going if j in self._pauses]
-        for job_id in paused:
-            if call(self.scontrol, ["scontrol", "uhold", job_id]).returncode:
-                errors.append(f"handing job {job_id} back to its owner's pause failed; will retry")
-                return
+        paused = self._hand_back(going, jobs, errors)
+        if paused is None:
+            return
         if self._release_in_order([j for j in going if j not in paused], jobs, errors) is False:
             errors.append("releasing the held jobs failed in part; will retry")
             return
         for job_id in going:
             done = "handed back to its owner's pause" if job_id in paused else "released"
             print(f"[agent] job {job_id} {done}: nothing waits above it", flush=True)
-        stopping = {j for j in s.held if j in jobs and jobs[j].state == gpu_jobs.State.COMPLETING}
-        s.held = {j: at for j, at in s.held.items() if (j in mine or j in fresh or j in stopping) and j not in going}
+        unseen = {j for j in s.held if j in jobs and _hold_unseen(jobs[j])}
+        s.held = {j: at for j, at in s.held.items() if (j in mine or j in fresh or j in unseen) and j not in going}
         self._save_state()
+
+    def _hand_back(self, going: Iterable[str], jobs: dict[str, gpu_jobs.QueuedJob], errors: list[str]) -> list[str] | None:
+        """Of the jobs about to be released, those with a pause made by hand that is not over: each gets its owner's hold
+        instead (`uhold`, one call). None when slurm refused one (all is tried again at the next step)."""
+        paused = []
+        for job_id in going:
+            if job_id not in self._pauses:
+                continue
+            pause, _ = self._pauses[job_id]
+            if any(e.action == gpu_jobs.EventAction.RESUME and e.at > pause.written_ns and pauses.may_pause(e.actor, jobs[job_id], self.site)
+                   for e in gpu_jobs.events(job_id)):
+                continue  # resumed since by someone who could not delete the record (an admin's)
+            if call(self.scontrol, ["scontrol", "uhold", job_id]).returncode:
+                errors.append(f"handing job {job_id} back to its owner's pause failed; will retry")
+                return None
+            paused.append(job_id)
+        return paused
 
     # -- 3. restore order after urgent work -----------------------------------------------------------------
 
@@ -1153,6 +1179,11 @@ class Agent:
                 for job_id in _strings(order.get("held"))
                 if gpu_jobs.JOB_ID.fullmatch(job_id) and job_id in jobs and jobs[job_id].held
             ]
+            paused = self._hand_back(held, jobs, errors)
+            if paused is None:
+                continue
+            self._urgent_held.update(paused)  # this queue still shows urgent's hold: their pauses are judged at the next step
+            held = [job_id for job_id in held if job_id not in paused]
             if not self._release_in_order(held, jobs, errors):
                 errors.append(f"releasing {held} for {path.name} failed; will retry")
                 continue
@@ -1163,36 +1194,35 @@ class Agent:
 
     # -- 3c. the end of a pause made by hand ---------------------------------------------------------------
 
-    def _pause_records(self, jobs: dict[str, gpu_jobs.QueuedJob], read_at_ns: int) -> dict[str, pauses.Pause]:
+    def _pause_records(self, jobs: dict[str, gpu_jobs.QueuedJob], read_at_ns: int) -> dict[str, tuple[pauses.Pause, pauses.PauseEnd]]:
         """The newest record of each queued job that its owner or an admin wrote; the ones it replaces, and those of jobs
         that have gone, are removed."""
-        found: dict[str, pauses.Pause] = {}
+        found: dict[str, tuple[pauses.Pause, pauses.PauseEnd]] = {}
         for pause in pauses.read(self.requests):
             job = jobs.get(pause.job)
             if job is None:
                 if pause.written_ns < read_at_ns:
                     gpu_jobs.remove_quietly(pause.path)
-            elif pause.end is None:
-                self._ignore(pause.path, "it says no end of a pause")
-            elif not pause.counts_for(job, self.site):
+            elif not pauses.may_pause(pause.user, job, self.site):
                 self._ignore(pause.path, f"owned by {pause.user}, neither job {pause.job}'s owner nor an admin")
+            elif (end := pause.read_end()) is None:
+                self._ignore(pause.path, "it says no end of a pause")
             else:
                 if (older := found.get(pause.job)) is not None:
-                    gpu_jobs.remove_quietly(older.path)
-                found[pause.job] = pause
+                    gpu_jobs.remove_quietly(older[0].path)
+                found[pause.job] = pause, end
         return found
 
     def _end_pauses(self, queue: list[gpu_jobs.QueuedJob], read_at_ns: int, now: float, errors: list[str]) -> None:
         s = self.state
         jobs = {job.job_id: job for job in queue}
-        self._pauses = self._pause_records(jobs, read_at_ns)
-        s.pauses = {name: since for name, since in s.pauses.items() if name in {p.path.name for p in self._pauses.values()}}
-        for job_id, pause in list(self._pauses.items()):
-            job, name, end = jobs[job_id], pause.path.name, pause.end
-            if end is None or pause.written_ns >= read_at_ns or job.state == gpu_jobs.State.COMPLETING:
+        s.pauses = {name: since for name, since in s.pauses.items() if name in {p.path.name for p, _ in self._pauses.values()}}
+        for job_id, (pause, end) in list(self._pauses.items()):
+            job, name = jobs[job_id], pause.path.name
+            if pause.written_ns >= read_at_ns or _hold_unseen(job):
                 continue  # this queue is older than the pause, or the job is still stopping: the next step judges it
             if not job.held:
-                if name in s.pauses or (read_at_ns - pause.written_ns) / 1e9 > end.settle_s:  # resumed, or never paused
+                if name in s.pauses or (read_at_ns - pause.written_ns) / 1e9 > PAUSE_UNSEEN_S:  # resumed, or never paused
                     del self._pauses[job_id]
                     gpu_jobs.remove_quietly(pause.path)
                 continue
@@ -1207,9 +1237,9 @@ class Agent:
                 why = f"{end.work_text}, which it was paused for, is done"
             else:
                 continue
-            if job_id in s.held:
-                continue  # the agent's own hold too: it is handed back to the pause first (`_release_held`)
-            if job.reason == gpu_jobs.Reason.HELD_ADMIN and not pause.by_admin(self.site):
+            if job_id in s.held or job_id in self._urgent_held:
+                continue  # the agent's or urgent work's hold too: it is handed back to the pause first (`_hand_back`)
+            if job.reason == gpu_jobs.Reason.HELD_ADMIN and not pauses.is_admin(pause.user, self.site):
                 self._ignore(pause.path, f"an admin holds job {job_id}: only an admin releases it")
                 continue
             if not self._release_in_order([job_id], jobs, errors, why):
