@@ -1129,6 +1129,31 @@ def test_a_failed_requeue_pauses_nothing_and_a_completing_job_stops_the_clock(pa
     assert json.loads((world.dir / "agent" / "state.json").read_text())["helping"] == {"9": world.t}  # kept on disk too
 
 
+@pytest.mark.parametrize("moved", ["requeued by the agent", "suspended, then requeued by slurm"])
+def test_a_job_seen_stopping_before_its_hold_shows_is_still_released_later(pause_world: World, moved: str) -> None:
+    """Job 4465, 2026-12-20: a requeued job takes seconds to stop, and the step that saw it COMPLETING dropped the
+    record of its hold, so it stayed held for 47 minutes, until a person released it."""
+    world, s = pause_world, pause_world.agent.state
+    wait = lq("9", NORMAL, state="PENDING", cpus=1, mem=500, reason="Resources")
+    if moved == "requeued by the agent":
+        world.queue = [lq("1", LOW, "0,1", mem=450), lq("2", LOW, "2,3", mem=450), wait]
+        world.step()
+        assert ["requeuehold", "2"] in world.writes
+    else:
+        s.suspended, s.paused_for = ["2"], {"2": agent_module.HoldBar("9", NORMAL)}
+    world.queue = [lq("2", LOW, "2,3", "COMPLETING", mem=450), wait]
+    world.step()
+    held = lq("2", LOW, state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE)
+    world.queue = [held, lq("9", NORMAL, "2", cpus=1, mem=500)]
+    world.step()
+    world.queue = [held]
+    world.step()
+    assert ["release", "2"] in world.writes
+    world.queue, world.writes = [lq("2", LOW, "2,3", mem=450)], []
+    world.step()
+    assert "2" not in s.held  # it runs: nothing is left to release
+
+
 def test_the_agent_requeues_for_memory_and_a_suspended_job_with_no_record_holds_every_level(pause_world: World) -> None:
     world = pause_world
     jobs = [lq("1", LOW, "0,1", mem=450), lq("2", LOW, "2,3", mem=450)]

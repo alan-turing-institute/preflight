@@ -880,7 +880,7 @@ class Agent:
         jobs = {job.job_id: job for job in queue}
         for job_id in s.suspended:  # requeued while paused (slurm's own pre-emption): slurm keeps its priority 0, a hold
             job = jobs.get(job_id)  # nobody else would release, so it joins the agent's holds and goes in order
-            if job is not None and job.state != gpu_jobs.State.SUSPENDED and job.held:
+            if job is not None and (job.held or job.state == gpu_jobs.State.COMPLETING):  # COMPLETING: not held yet
                 s.held.setdefault(job_id, time.time_ns())
         s.suspended = [j for j in s.suspended if j in jobs and jobs[j].state == gpu_jobs.State.SUSPENDED]
         s.paused_for = {j: entry for j, entry in s.paused_for.items() if j in s.suspended}
@@ -1066,7 +1066,8 @@ class Agent:
         changes nothing on the agent's hold, yet records a PAUSE by its owner) gets the owner's hold instead: an
         operator's `uhold` turns the hold into a user hold in one call (23.11 `job_mgr.c`), which `resume.py` can release.
         A record is dropped once its job is gone or no longer held, except one made in this step (`fresh`): the queue read
-        before it does not show it held."""
+        before it does not show it held. Nor does a requeued job show it while it stops (COMPLETING, for up to slurm's
+        KillWait): dropped then, its hold was nobody's to release (job 4465, 2026-12-20, held 47 minutes)."""
         s = self.state
         mine = {j: at for j, at in s.held.items() if j in jobs and jobs[j].held}
         going = {j: at for j, at in mine.items() if release(jobs[j])}
@@ -1082,7 +1083,8 @@ class Agent:
         for job_id in going:
             done = "handed back to its owner's pause" if job_id in paused else "released"
             print(f"[agent] job {job_id} {done}: nothing waits above it", flush=True)
-        s.held = {j: at for j, at in s.held.items() if (j in mine or j in fresh) and j not in going}
+        stopping = {j for j in s.held if j in jobs and jobs[j].state == gpu_jobs.State.COMPLETING}
+        s.held = {j: at for j, at in s.held.items() if (j in mine or j in fresh or j in stopping) and j not in going}
         self._save_state()
 
     # -- 3. restore order after urgent work -----------------------------------------------------------------
