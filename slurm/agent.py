@@ -2,8 +2,8 @@
 """The GPU-job service: the jobs of slurm that nobody should have to remember, done every 5 seconds.
 
 Plan 3.5 (`plan notes`). One system service, run as SlurmUser
-(`gpujobs-agent.service`). It takes no instruction from user-written content except admin-owned files in
-`STATE_DIR/requests/`. Each step:
+(`gpujobs-agent.service`). It takes no instruction from user-written content except files in
+`STATE_DIR/requests/`: an admin's, and for the end of a pause (3c) also the job owner's. Each step:
 
 1. BOOT RE-REGISTRATION, once per boot (`agent/boot_id` against the kernel's boot id): once slurmctld has run
    30 s, `scontrol update nodename=N state=undrain` for every node not drained on purpose. That makes slurmd
@@ -68,6 +68,7 @@ Plan 3.5 (`plan notes`). One system service, run as SlurmUser
 The requests directory is sticky and world-writable, and the installer makes SlurmUser its owner, which lets the agent
 delete a request but not rewrite one (SlurmUser owns none of the files): what it has learnt about one (victims seen
 paused, request already released) lives in `agent/state.json`, and deleting the file is tried but not relied on.
+A pause record (3c) is the exception: it is over once deleted, which the folder's owner can always do.
 """
 
 from __future__ import annotations
