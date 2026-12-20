@@ -46,6 +46,9 @@ Plan 3.5 (`plan notes`). One system service, run as SlurmUser
    own suspending pre-emption (PreemptMode=SUSPEND) is not used:
    it needs gang scheduling, whose second pre-emption pass killed a `normal` job slurm had just requeued (harness,
    2026-10-23; slurm 23.11.4 `gang.c` `_preempt_job_dequeue` kills a job it cannot requeue, unchanged upstream).
+3c. THE END OF A PAUSE MADE BY HAND (D62): `requests/pause-<job>-<ns>.json`, written by `pause.py` before it pauses the job,
+   says what ends the pause (`pauses.PauseEnd`: work that is done, or a time). The job is released then, in its place.
+   Only its owner's or an admin's record counts, the newest one; a job resumed by hand, or gone, ends its record.
 4. FAILURE NOTICES for jobs that ended FAILED, OUT_OF_MEMORY, TIMEOUT or NODE_FAIL: a `FAILED` event, and the
    site's `notify_command` if any (argv, no shell, 30 s). Slurm's accounting is asked at most every 30 s
    (`NOTICES_EVERY_S`).
@@ -90,6 +93,7 @@ import jobs_view
 import levels
 import memory_guard
 import node_check
+import pauses
 import site_config
 from transfer import COPY_IO_TIMEOUT_S, RSYNC_PARTIAL
 
@@ -407,6 +411,8 @@ class State:
     held: dict[str, int] = field(default_factory=dict)  # job -> when (ns) the agent held it while one is suspended
     helping: dict[str, float] = field(default_factory=dict)  # service job -> when the agent first suspended for it
     given_up: dict[str, float] = field(default_factory=dict)  # service job -> when it did not start once room was made
+    # pause record (file name) of a job seen paused -> since when its work has been done, None while some is unfinished
+    pauses: dict[str, float | None] = field(default_factory=dict)
     part_time_done: list[str] = field(default_factory=list)  # "<file>:<mtime_ns>" of part-time requests carried out
     part_time_extra: dict[str, dict[str, object]] = field(default_factory=dict)  # node -> health-check limits the page set
     part_time_resources: dict[str, dict[str, object]] = field(default_factory=dict)  # node -> jobs_memory_gb, keep_cpus
@@ -673,6 +679,8 @@ class Agent:
             if isinstance(saved.get("helping"), dict) else {},
             given_up={k: v for k, v in (saved.get("given_up") or {}).items() if isinstance(v, (int, float))}
             if isinstance(saved.get("given_up"), dict) else {},
+            pauses={k: v for k, v in saved["pauses"].items() if v is None or isinstance(v, (int, float))}
+            if isinstance(saved.get("pauses"), dict) else {},
             part_time_done=_strings(saved.get("part_time_done")),
             part_time_extra=_dicts(saved.get("part_time_extra")),
             part_time_resources=_dicts(saved.get("part_time_resources")),
@@ -697,6 +705,8 @@ class Agent:
         self._notices_at = -NOTICES_EVERY_S  # the first step looks at once
         self._idle_at = -IDLE_EVERY_S
         self.idle: list[IdleFinding] = []  # the last check's findings, kept in agent.json until the next one
+        self._pauses: dict[str, pauses.Pause] = {}  # job -> its pause made by hand, as this step found them
+        self._urgent_held: set[str] = set()  # held for urgent work that has not ended (step 3)
         self._unhelped_told: set[tuple[str, str]] = set()  # (job, cause) already logged as not helped, while it lasts
 
     # -- one step -------------------------------------------------------------------------------------------
@@ -713,6 +723,7 @@ class Agent:
         else:
             self._place_jobs(queue, errors)
             self._restore_order(queue, read_at_ns, errors)
+            self._end_pauses(queue, read_at_ns, now, errors)  # before the holds: they hand a paused job back to its pause
             if (self.site.service is not None or self.site.pause_lower_levels
                     or self.state.suspended or self.state.held):  # undo even if removed
                 self._make_room(queue, now, errors)
@@ -748,6 +759,7 @@ class Agent:
                 "held": s.held,
                 "helping": s.helping,
                 "given_up": s.given_up,
+                "pauses": s.pauses,
                 "part_time_done": s.part_time_done,
                 "part_time_extra": s.part_time_extra,
                 "part_time_resources": s.part_time_resources,
@@ -765,6 +777,7 @@ class Agent:
             "last_error_at": self.last_error_at,
             "note": self.note,
             "copied": self.copied,
+            "pauses": {job_id: pause.end.text() for job_id, pause in self._pauses.items() if pause.end},  # pause.py looks for it
             "idle": [dataclasses.asdict(f) | {"text": f.text} for f in self.idle],
             **({"memory_guard": self.guard.heartbeat()} if self.guard is not None else {}),
         }
@@ -1062,8 +1075,8 @@ class Agent:
 
     def _release_held(self, jobs: dict[str, gpu_jobs.QueuedJob], errors: list[str],
                       release: Callable[[gpu_jobs.QueuedJob], bool], fresh: set[str]) -> None:
-        """Release what the agent held and `release` lets go. A job its owner paused meanwhile (`pause.py`'s `uhold`
-        changes nothing on the agent's hold, yet records a PAUSE by its owner) gets the owner's hold instead: an
+        """Release what the agent held and `release` lets go. A job paused by hand meanwhile (`pause.py`'s `uhold`
+        changes nothing on the agent's hold, but its record stands: step 3c) gets its owner's hold instead: an
         operator's `uhold` turns the hold into a user hold in one call (23.11 `job_mgr.c`), which `resume.py` can release.
         A record is dropped once its job is gone or no longer held, except one made in this step (`fresh`): the queue read
         before it does not show it held. Nor does a requeued job show it while it stops (COMPLETING, for up to slurm's
@@ -1071,8 +1084,7 @@ class Agent:
         s = self.state
         mine = {j: at for j, at in s.held.items() if j in jobs and jobs[j].held}
         going = {j: at for j, at in mine.items() if release(jobs[j])}
-        paused = [j for j, at in going.items() if any(
-            e.action == gpu_jobs.EventAction.PAUSE and e.at > at and e.actor == jobs[j].user for e in gpu_jobs.events(j))]
+        paused = [j for j in going if j in self._pauses]
         for job_id in paused:
             if call(self.scontrol, ["scontrol", "uhold", job_id]).returncode:
                 errors.append(f"handing job {job_id} back to its owner's pause failed; will retry")
@@ -1095,6 +1107,7 @@ class Agent:
         s = self.state
         jobs = {job.job_id: job for job in queue}
         present: set[str] = set()
+        self._urgent_held = set()
         for path in sorted(self.requests.glob("restore_order-*.json")):
             try:
                 written_ns = path.stat().st_mtime_ns
@@ -1133,6 +1146,7 @@ class Agent:
             if urgent in jobs or any(
                 v in jobs and not (jobs[v].active or jobs[v].held or _not_overtaken(jobs[v])) for v in victims
             ):
+                self._urgent_held.update(_strings(order.get("held")))
                 continue
             held = [  # one that has left the queue or was released meanwhile needs nothing (slurm refuses it)
                 job_id
@@ -1146,6 +1160,64 @@ class Agent:
             s.released_requests.append(key)
             gpu_jobs.remove_quietly(path)
         s.released_requests = [key for key in s.released_requests if key in present]
+
+    # -- 3c. the end of a pause made by hand ---------------------------------------------------------------
+
+    def _pause_records(self, jobs: dict[str, gpu_jobs.QueuedJob], read_at_ns: int) -> dict[str, pauses.Pause]:
+        """The newest record of each queued job that its owner or an admin wrote; the ones it replaces, and those of jobs
+        that have gone, are removed."""
+        found: dict[str, pauses.Pause] = {}
+        for pause in pauses.read(self.requests):
+            job = jobs.get(pause.job)
+            if job is None:
+                if pause.written_ns < read_at_ns:
+                    gpu_jobs.remove_quietly(pause.path)
+            elif pause.end is None:
+                self._ignore(pause.path, "it says no end of a pause")
+            elif not pause.counts_for(job, self.site):
+                self._ignore(pause.path, f"owned by {pause.user}, neither job {pause.job}'s owner nor an admin")
+            else:
+                if (older := found.get(pause.job)) is not None:
+                    gpu_jobs.remove_quietly(older.path)
+                found[pause.job] = pause
+        return found
+
+    def _end_pauses(self, queue: list[gpu_jobs.QueuedJob], read_at_ns: int, now: float, errors: list[str]) -> None:
+        s = self.state
+        jobs = {job.job_id: job for job in queue}
+        self._pauses = self._pause_records(jobs, read_at_ns)
+        s.pauses = {name: since for name, since in s.pauses.items() if name in {p.path.name for p in self._pauses.values()}}
+        for job_id, pause in list(self._pauses.items()):
+            job, name, end = jobs[job_id], pause.path.name, pause.end
+            if end is None or pause.written_ns >= read_at_ns or job.state == gpu_jobs.State.COMPLETING:
+                continue  # this queue is older than the pause, or the job is still stopping: the next step judges it
+            if not job.held:
+                if name in s.pauses or (read_at_ns - pause.written_ns) / 1e9 > end.settle_s:  # resumed, or never paused
+                    del self._pauses[job_id]
+                    gpu_jobs.remove_quietly(pause.path)
+                continue
+            if end.unfinished(job_id, queue, self._urgent_held.union(s.held)):
+                s.pauses[name] = None
+            elif s.pauses.get(name) is None:
+                s.pauses[name] = now
+            since = s.pauses[name]
+            if end.at is not None and now >= end.at:
+                why = "the time its pause was set to end has come"
+            elif end.work and since is not None and now - since >= end.settle_s:
+                why = f"{end.work_text}, which it was paused for, is done"
+            else:
+                continue
+            if job_id in s.held:
+                continue  # the agent's own hold too: it is handed back to the pause first (`_release_held`)
+            if job.reason == gpu_jobs.Reason.HELD_ADMIN and not pause.by_admin(self.site):
+                self._ignore(pause.path, f"an admin holds job {job_id}: only an admin releases it")
+                continue
+            if not self._release_in_order([job_id], jobs, errors, why):
+                errors.append(f"ending the pause of job {job_id} failed; will retry")
+                continue
+            print(gpu_jobs.printable(f"[agent] job {job_id} released: {why}"), flush=True)
+            del self._pauses[job_id]
+            gpu_jobs.remove_quietly(pause.path)
 
     # -- 3a. part-time machines ---------------------------------------------------------------------------
 
@@ -1343,9 +1415,10 @@ class Agent:
     def _reject(self, node: str, why: str) -> None:
         print(gpu_jobs.printable(f"[agent] part-time request for {node} refused: {why}"), file=sys.stderr, flush=True)
 
-    def _release_in_order(self, held: list[str], jobs: dict[str, gpu_jobs.QueuedJob], errors: list[str]) -> bool:
+    def _release_in_order(self, held: list[str], jobs: dict[str, gpu_jobs.QueuedJob], errors: list[str],
+                          why: str = "") -> bool:
         """Release one job at a time, best place first, each placed at once: a release starts a scheduling pass, and
-        with the card free the first job released takes it."""
+        with the card free the first job released takes it. `why`, when given, goes into each job's history."""
         def place_of(job_id: str) -> int:
             job = jobs.get(job_id)
             return levels.priority_for(self._level_of(job), job_id, self.state.base or 0) if job else 0
@@ -1356,7 +1429,7 @@ class Agent:
                 ok = False  # slurm refuses a job it no longer knows, or one not held: the rest still go
                 continue
             try:  # the job's history ends its hold there, so the page stops calling it held for urgent work
-                gpu_jobs.write_event(job_id, gpu_jobs.EventAction.RELEASE)
+                gpu_jobs.write_event(job_id, gpu_jobs.EventAction.RELEASE, **({"message": why} if why else {}))
             except OSError as error:
                 errors.append(f"job {job_id}'s history misses its release ({error})")
             if job_id in jobs:

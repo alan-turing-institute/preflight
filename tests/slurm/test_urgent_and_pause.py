@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from datetime import datetime
 from pathlib import Path
 
 import checks
@@ -10,8 +12,10 @@ import gpu_jobs
 import jobs_view
 import kill
 import pause
+import pauses
 import pytest
 import resume
+import submit
 import urgent
 
 
@@ -405,9 +409,87 @@ def actions(job_id: str) -> list[str]:
     return [event.action for event in gpu_jobs.events(job_id)]
 
 
+def beat(**fields: object) -> None:
+    gpu_jobs.write_json(gpu_jobs.STATE_DIR / "agent" / "agent.json", {"updated": int(time.time()), "pauses": {}, **fields})
+
+
+def armed() -> list[tuple[str, pauses.PauseEnd | None]]:
+    return [(p.job, p.end) for p in pauses.read(pauses.folder())]
+
+
+def test_every_pause_arms_its_end_before_it_pauses_and_one_without_an_end_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    card = gpu_jobs.QueuedJob("4468", "steady", "RUNNING", "None", "autocast:restart:card[1]")
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [job("1", "normal"), card])
+    monkeypatch.setattr(pause, "elapsed", lambda _job: "1:00")
+    slurm = FakeSlurm(monkeypatch)
+    beat()
+
+    def run(*options: str) -> tuple[int, str]:
+        monkeypatch.setattr("sys.argv", ["pause.py", "1", *options])
+        status, said = pause.main(), capsys.readouterr()
+        return status, said.out + said.err
+
+    for options, remedy in (
+        ((), "--until-done PROJECT:NAME"), (("--reason", "x"), "--until-time +2h"), (("--until-done", " "), "--until-done PROJECT:NAME"),
+        (("--open-ended",), "needs --reason"), (("--open-ended", "--reason", "x", "--until-done", "p"), "leave out"),
+        (("--until-done", "4470"), "name its work"), (("--until-done", "1"), "cannot wait for itself"),
+        (("--until-time", "soon"), "not a time"), (("--until-time", "2020-01-01"), "has passed"), (("--until-time", "+soon"), "not a duration"),
+    ):
+        status, said = run(*options)
+        assert status == 1 and remedy in said and "REFUSED, nothing paused" in said, options
+    assert "open-ended" not in run()[1]  # the way round an end is in --help, not in the refusal
+    for stale, remedy in (({"updated": 1}, "is not running"), ({"pauses": None}, "")):
+        beat(**stale)
+        assert (run("--until-done", "p:x")[0] == 1) == bool(remedy)
+    gpu_jobs.write_json(gpu_jobs.STATE_DIR / "agent" / "agent.json", {"updated": int(time.time())})  # an agent from before D62
+    assert "too old to end it" in run("--until-done", "p:x")[1]
+    assert slurm.calls == [["scontrol", "requeuehold", "1"]]  # only the one accepted above
+    pauses.disarm("1")
+    beat()
+
+    seen: list[int] = []  # records on disk when slurm is asked: the end is armed first
+    real = gpu_jobs.run_slurm
+    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda command: seen.append(len(armed())) or real(command))
+    status, said = run("--until-done", "4468", "--until-done", "other:*", "--settle", "5m")
+    end = pauses.PauseEnd(("autocast:card[[]1]", "other:*"), None, 300.0)  # the number became the work's name, taken literally
+    assert status == 0 and seen == [1] and armed() == [("1", end)] and end.names(card)
+    assert "now waiting for 4468 autocast:card[1]" in said
+    assert pauses.PauseEnd.parse(gpu_jobs.events("1")[-1].fields["until"]) == end
+    assert "NOTHING in the queue matches now, so it starts again in 120 s" in run("--until-done", "typo")[1]
+    assert run("--open-ended", "--reason", "owner decides")[0] == 0 and armed()[-1] == ("1", pauses.PauseEnd())
+    monkeypatch.setattr("sys.argv", ["resume.py", "1"])
+    assert resume.main() == 0 and armed() == []  # resumed by hand: nothing is left to end
+    slurm.returncode = 1
+    assert run("--until-done", "other")[0] == 1 and armed() == []  # slurm refused the pause: its end goes too
+    monkeypatch.setattr(pauses, "arm", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+    calls = len(slurm.calls)
+    assert "disk full" in run("--until-done", "other")[1] and len(slurm.calls) == calls  # no record, no pause
+
+
+def test_the_time_a_pause_ends_and_the_work_a_pattern_names() -> None:
+    now = datetime(2026, 12, 20, 14, 0).astimezone()  # this machine's clock
+    said = {text: datetime.fromtimestamp(pause.moment(text, now.replace(tzinfo=None))).strftime("%d %H:%M")
+            for text in ("+90m", "14:30", "14:00", "2026-12-24 09:15")}
+    assert said == {"+90m": "20 15:30", "14:30": "20 14:30", "14:00": "21 14:00", "2026-12-24 09:15": "24 09:15"}
+    with pytest.raises(submit.Refused):
+        pause.moment("25:00", now.replace(tzinfo=None))
+    job_of = lambda name: gpu_jobs.QueuedJob("5", "cpu", "RUNNING", "None", name)
+    names = lambda pattern, name: pauses.PauseEnd((pattern,)).names(job_of(name))
+    assert names("a", "a:resume:x") and names("a:x", "a:restart:x") and names("a:x*", "a:resume:x:2") and names("plain", "plain")
+    assert not names("a", "ab:resume:x") and not names("a:x", "a:resume:x2") and not names("a:x", "a:resume:x:2")
+    for bad in (None, {}, {"work": "a"}, {"work": [1]}, {"work": [], "at": True}, {"work": [], "at": 1.5},
+                {"work": [], "settle_s": float("nan")}, {"work": [], "settle_s": -1}):
+        assert pauses.PauseEnd.parse({"at": None, "settle_s": 1, **bad} if bad else bad) is None, bad
+    assert pauses.PauseEnd(at=10**18).text() == "at a time that never comes"
+
+
 def test_pause_dry_run_acts_on_nothing_and_a_pause_is_recorded(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    beat()
+    end = ["--until-time", "+1h", "--reason", "need the card"]
     monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [job("1", "normal"), job("2", "steady"), job("3", "steady", "PENDING")])
     slurm = FakeSlurm(monkeypatch)
     monkeypatch.setattr(pause, "elapsed", lambda _job: "1:00")
@@ -416,25 +498,25 @@ def test_pause_dry_run_acts_on_nothing_and_a_pause_is_recorded(
     assert capsys.readouterr().out.strip() == "[pause] a steady job cannot resume: a pause loses everything it has done so far"
     assert slurm.calls == [] and actions("2") == []
 
-    monkeypatch.setattr("sys.argv", ["pause.py", "2"])  # a steady job loses its whole run: not without being told so
+    monkeypatch.setattr("sys.argv", ["pause.py", "2", *end])  # a steady job loses its whole run: not without being told so
     assert pause.main() == 1
     assert slurm.calls == [] and actions("2") == []
-    monkeypatch.setattr("sys.argv", ["pause.py", "2", "--lose-progress"])
+    monkeypatch.setattr("sys.argv", ["pause.py", "2", *end, "--lose-progress"])
     assert pause.main() == 0
     assert slurm.calls == [["scontrol", "requeuehold", "2"]]
     slurm.calls.clear()
 
-    monkeypatch.setattr("sys.argv", ["pause.py", "1", "--reason", "need the card"])
+    monkeypatch.setattr("sys.argv", ["pause.py", "1", *end])
     gpu_jobs.update_sidecar("1", what="\x1b[2Jforged")
     capsys.readouterr()
     assert pause.main() == 0
     out = capsys.readouterr().out
     assert "forged" in out and out.replace("\n", "").isprintable()  # a description is shown, never acted on
     assert slurm.calls == [["scontrol", "requeuehold", "1"]]
-    assert [(e.action, e.fields) for e in gpu_jobs.events("1")] == [("pause", {"reason": "need the card"})]
+    assert [(e.action, e.fields["reason"]) for e in gpu_jobs.events("1")] == [("pause", "need the card")]
 
     # slurm refuses to requeue a pending job; a pending job loses nothing, steady or not
-    monkeypatch.setattr("sys.argv", ["pause.py", "3"])
+    monkeypatch.setattr("sys.argv", ["pause.py", "3", *end])
     assert pause.main() == 0
     assert slurm.calls[-1] == ["scontrol", "uhold", "3"] and actions("3") == ["pause"]
 
@@ -444,7 +526,8 @@ def test_a_failing_scontrol_prints_slurms_text_and_records_nothing(
 ) -> None:
     monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [job("1", "normal")])
     FakeSlurm(monkeypatch, returncode=1)
-    monkeypatch.setattr("sys.argv", ["pause.py", "1"])
+    beat()
+    monkeypatch.setattr("sys.argv", ["pause.py", "1", "--until-time", "+1h"])
     assert pause.main() == 1
     assert "Access/permission denied" in capsys.readouterr().err
     monkeypatch.setattr("sys.argv", ["resume.py", "1"])

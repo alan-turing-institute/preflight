@@ -7,7 +7,8 @@ is the scheduler: it queues work, starts it when the GPU is free, and stops it a
 adds:
 
 - **Pause and resume.** A job that can continue from its latest checkpoint is paused by putting it back in the
-  queue held, and resumed by releasing it. A job that cannot continue (a "steady" job) says so before it is paused.
+  queue held, and resumed by releasing it. Every pause says what ends it, and the agent then releases the job by itself
+  (section 7, "Pausing a job"). A job that cannot continue (a "steady" job) says so before it is paused.
 - **Levels for waiting jobs.** Each job waits at a level, `low`, `normal` (the default) or `high`, open to everyone;
   within a level, the earlier job goes first, and keeps its place after a pause, a pre-emption or a slurm restart.
   A level orders the waiting line, and on a site with `pause_lower_levels` (section 4) a waiting CPU job also gets room
@@ -34,7 +35,8 @@ every option; this is the short version.
     gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --gpu --name train1 -- python train.py
     gpujobs-submit ... --dry-run -- python train.py     # print the batch script and submit nothing
     gpujobs-status                                      # the queue, who holds the GPU, and why jobs wait
-    gpujobs-pause 123 ;  gpujobs-resume 123 ;  gpujobs-kill 123      # your own jobs only
+    gpujobs-pause 123 --until-done myproj:train1                     # your own jobs only; it starts again by itself
+    gpujobs-resume 123 ;  gpujobs-kill 123
     gpujobs-submit ... --level high -- ...              # wait ahead of normal jobs (levels: low, normal, high)
 
 What else the same command can do, each set out in section 7:
@@ -205,7 +207,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `memory_from_size` | `recommend` | Memory for a job given `--size COUNT UNIT` and no `--mem` (section 7, "Memory from a declared size"). `off`: nothing. `recommend`: `submit` prints the memory the project's earlier runs of that unit justify and asks as before. `enforce`: it asks for the larger of that figure and the name's own measured one, except a figure as large as the whole box, which is printed and never applied. |
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
-| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, and the pause rule's search bound `room_search_sets`. Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
+| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, the pause rule's search bound `room_search_sets`, and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
 | `pause_lower_levels` | `false` | The pause rule (below): a waiting CPU job of a higher level gets room from running CPU jobs of a lower level, which the agent pauses (or, for memory, requeues). Must be `true` or `false`; `true` only with one full (not `part_time`) node. |
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
@@ -627,9 +629,10 @@ The commands below are the shims installed in `/usr/local/bin`; from a checkout 
 
     # pause (preview the loss first with --dry-run); a steady job needs --lose-progress
     gpujobs-pause --dry-run 123
-    gpujobs-pause 123 --reason 'need the card'
+    gpujobs-pause 123 --until-done 'other:sweep-*' --reason 'the sweep needs the card'   # see "Pausing a job" below
+    gpujobs-pause 123 --until-time +2h
 
-    # resume a paused job; after an unexpected reboot, return the node to service (uses sudo)
+    # resume a paused job now, whatever its pause waits for; after an unexpected reboot, return the node to service (uses sudo)
     gpujobs-resume 123
     gpujobs-resume --node
 
@@ -641,6 +644,26 @@ The commands below are the shims installed in `/usr/local/bin`; from a checkout 
 
     # wait until a job and everything chained after it has finished
     gpujobs-wait 123
+
+#### Pausing a job
+
+A pause names what ends it, and the agent releases the job then, in its place in the queue, with no session left to
+remember it. A pause that names no end is refused.
+
+- `--until-done WORK`: once that work is done. WORK is a project (`myproj`) or `project:name` (`'myproj:sweep-*'`; `*` and
+  `?` work, the class is left out). Repeat it for more work; all of it must be done. A job number in the queue is read as its
+  `project:name`, because a run that fails is usually sent again under a new number. So work counts as done once none of it
+  has been in the queue for `[tuning] pause_settle_s` (default 120 s; `--settle 5m` for one pause). A job of that work that
+  is itself held does not count, so two jobs paused for each other cannot wait for ever. When nothing in the queue matches,
+  the command says so, and the job starts again after that same time: a mistyped name never leaves it paused.
+- `--until-time WHEN`: `+90m`, `+2h`, `14:30` or `'2026-12-21 09:00'`, on the machine's clock. With `--until-done` too, the
+  first to come ends the pause.
+- `--open-ended --reason '...'`: for a wait no job and no time can name, such as a decision. Only `gpujobs-resume` ends it;
+  the reason is recorded and shown beside the job.
+
+`gpujobs-status` and the jobs page say what each paused job waits for. Pausing it again changes its end. The record of the
+end is written before the job is paused, and the command refuses (except with `--open-ended`) when the agent that would
+end the pause is not running. The page's Pause button asks the same question.
 
 The urgent plan counts free cores and memory only on nodes in the `urgent` partition that can start a job (not down, drained or
 failed), so a lent machine that is off adds no room. When it pre-empts a `normal` job it also prints one `KNOCK-ON` line: the requeued `normal` job restarts above `cpu_fill` and may
@@ -938,7 +961,7 @@ A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetc
   | `logs/` | 1777 | root | each job's log, when `submit` is not given `--log` |
   | `scripts/` | 1777 | root | each job's batch script |
   | `manifests/` | 1777 | root | the DGX gate's code manifest per job (the directory is always created; used only with `dgx_gate`) |
-  | `requests/` | 1777 | the slurm user | restore-order requests written by admins; the agent ignores files owned by a non-admin |
+  | `requests/` | 1777 | the slurm user | requests to the agent: what an admin asks (the agent ignores a non-admin's), and what ends each pause (`pause-*`, its job owner's or an admin's) |
   | `agent/` | 0755 | the slurm user | the agent's heartbeat and what it has learnt |
   | `keeper/` | 0755 | `keeper_user` | the lease keeper's state and heartbeat (only with `[lease]`) |
 

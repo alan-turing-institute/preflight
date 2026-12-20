@@ -271,13 +271,17 @@ def test_action_posts_are_refused_unless_origin_json_and_id_are_right() -> None:
 def test_accepted_posts_run_exactly_the_expected_argv() -> None:
     fake = Fake()
     assert json.loads(call(fake, "/api/job/7/pause", "POST", {"lose_progress": True, "evil": "; rm"})[1]) == {"ok": True, "output": "done"}
-    call(fake, "/api/job/7/pause", "POST", {"lose_progress": "yes"})
+    call(fake, "/api/job/7/pause", "POST", {"lose_progress": "yes", "until_done": ["x"], "until_minutes": True, "open_ended": 1})
+    call(fake, "/api/job/7/pause", "POST", {"until_done": " --open-ended ", "until_minutes": 90, "reason": "a b"})
+    call(fake, "/api/job/7/pause", "POST", {"open_ended": True, "reason": "owner decides"})
     call(fake, "/api/job/7/resume", "POST", {})
     call(fake, "/api/job/7/kill", "POST", {})
     call(fake, "/api/job/7/pause-preview")
     assert fake.ran == [
         ["py", "/slurm/pause.py", "7", "--lose-progress"],
         ["py", "/slurm/pause.py", "7"],
+        ["py", "/slurm/pause.py", "7", "--until-time=+90m", "--until-done=--open-ended", "--reason=a b"],
+        ["py", "/slurm/pause.py", "7", "--open-ended", "--reason=owner decides"],
         ["py", "/slurm/resume.py", "7"],
         ["py", "/slurm/kill.py", "7"],
         ["py", "/slurm/pause.py", "7", "--dry-run"],

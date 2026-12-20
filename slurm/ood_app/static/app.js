@@ -85,7 +85,19 @@ async function postJson(url, payload) {
   }
 }
 
-function confirmInPage(title, detail, needsLoseProgress) {
+// What ends a pause, as the dialog says it now; null while the choice made is not filled in.
+function pauseEnd() {
+  const chosen = document.querySelector("#confirm-until input[name=until]:checked");
+  const work = document.getElementById("until-done").value.trim();
+  const minutes = Number(document.getElementById("until-minutes").value);
+  const reason = document.getElementById("until-reason").value.trim();
+  if (chosen && chosen.value === "done" && work) return { until_done: work };
+  if (chosen && chosen.value === "time" && Number.isInteger(minutes) && minutes > 0) return { until_minutes: minutes };
+  if (chosen && chosen.value === "open" && reason) return { open_ended: true, reason: reason };
+  return null;
+}
+
+function confirmInPage(title, detail, needsLoseProgress, needsEnd = false) {
   const dialog = document.getElementById("confirm");
   document.getElementById("confirm-title").textContent = title;
   document.getElementById("confirm-detail").textContent = detail;
@@ -94,10 +106,18 @@ function confirmInPage(title, detail, needsLoseProgress) {
   box.checked = false;
   label.hidden = !needsLoseProgress;
   const accept = document.getElementById("confirm-yes");
-  accept.disabled = needsLoseProgress;
-  box.onchange = () => { accept.disabled = needsLoseProgress && !box.checked; };
+  const until = document.getElementById("confirm-until");
+  until.hidden = !needsEnd;
+  const judge = () => { accept.disabled = (needsLoseProgress && !box.checked) || (needsEnd && !pauseEnd()); };
+  box.onchange = judge;
+  until.oninput = (event) => {  // filling a field in chooses its line
+    const line = event.target.closest("label").querySelector("input[type=radio]");
+    line.checked = true;
+    judge();
+  };
+  judge();
   return new Promise((resolve) => {
-    dialog.onclose = () => resolve(dialog.returnValue === "yes" ? { lose: box.checked } : null);
+    dialog.onclose = () => resolve(dialog.returnValue === "yes" ? { lose: box.checked, end: needsEnd ? pauseEnd() : {} } : null);
     dialog.returnValue = "";
     dialog.showModal();
     document.getElementById("confirm-no").focus();
@@ -111,9 +131,9 @@ async function act(button) {
   let payload = {};
   if (action === "pause") {
     const preview = await (await fetch(ROOT + "api/job/" + job + "/pause-preview")).json();
-    const answer = await confirmInPage("Pause job " + job + "?", preview.output, button.dataset.steady === "1");
+    const answer = await confirmInPage("Pause job " + job + "?", preview.output, button.dataset.steady === "1", true);
     if (!answer) return;
-    payload = { lose_progress: answer.lose };
+    payload = { lose_progress: answer.lose, ...answer.end };
   } else if (action === "kill") {
     if (!(await confirmInPage("Cancel job " + job + "?", "Slurm stops it now. A cancelled job cannot be resumed.", false))) return;
   }

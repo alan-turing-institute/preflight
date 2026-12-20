@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs  # noqa: E402 - path set just above
+import pauses
 
 
 def main() -> int:
@@ -39,6 +40,7 @@ def main() -> int:
     status = gpu_jobs.run_slurm(["scontrol", "release", ",".join(arguments.job_ids)])
     if status == 0:
         for job_id in arguments.job_ids:
+            pauses.disarm(job_id)  # its pause is over: nothing is left for the agent to end
             gpu_jobs.write_event(job_id, gpu_jobs.EventAction.RESUME)
     return status
 

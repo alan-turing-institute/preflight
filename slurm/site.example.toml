@@ -229,6 +229,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # memory_guard_min_excess_gb = 1.0  # a job counts as over its ask only beyond this (D44)
 # fetch_every_s = 300             # the per-user fetch-back timer runs this often (D52)
 # fetch_then_timeout_s = 3600     # a fetch-back's --fetch-then command is stopped after this long (D52)
+# pause_settle_s = 120            # a hand pause's work is done once none of it was queued this long (D62)
 # room_search_sets = 5000         # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 [metrics]

@@ -303,6 +303,7 @@ class Tuning:
     memory_guard_min_excess_gb: float = 1.0  # a job counts as over its ask only beyond this, above sampling noise (D44)
     fetch_every_s: int = 300  # the per-user fetch-back timer runs this often (D52)
     fetch_then_timeout_s: int = 3600  # a fetch-back's --fetch-then command is stopped after this long (D52)
+    pause_settle_s: float = 120.0  # a hand pause's work is done once none of it was queued this long: a failed run is sent again (D62)
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 

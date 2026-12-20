@@ -23,6 +23,7 @@ from enum import StrEnum
 
 import gpu_jobs
 import levels
+import pauses
 import site_config
 from gpu_jobs import Event, EventAction, QueuedJob, Reason, State, fast_cores_held
 
@@ -451,7 +452,13 @@ def waiting_reason(
     if reason in {Reason.HELD_USER, Reason.HELD_REQUEUE}:
         paused = [e for e in events if e.job == job.job_id and e.action in _PAUSE_ACTIONS]
         by = f" by {paused[-1].actor} at {_when(paused[-1].at)}" if paused else ""
-        return f"paused{by}; resume: resume.py {job.job_id}"
+        until = paused[-1].fields.get("until") if paused else None
+        end = pauses.PauseEnd.parse(until)
+        if end is None:
+            return f"paused{by}; resume: resume.py {job.job_id}"
+        if end.open_ended:
+            return f"paused{by} with no end set ({paused[-1].fields.get('reason')}); resume: resume.py {job.job_id}"
+        return f"paused{by}; starts again by itself {end.text()}; sooner: resume.py {job.job_id}"
     if reason == Reason.HELD_ADMIN:
         holds = [e for e in held if e.action in _HOLD_ACTIONS]
         if holds and holds[-1].action == EventAction.URGENT_HOLD:

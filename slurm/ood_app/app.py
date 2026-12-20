@@ -35,6 +35,7 @@ import gpu_jobs
 import jobs_view
 import levels
 import node_check
+import pauses
 import site_config
 from gpu_jobs import QueuedJob
 
@@ -1318,7 +1319,11 @@ def _timeline_html(row: jobs_view.HistoryRow | None, events: list[gpu_jobs.Event
             free = f"{_size(free_mb * MB)} free" if isinstance(free_mb, int | float) else "memory short"
             items.append((moment, f"{words}: {free} on {event.fields.get('node') or 'its node'}"))
             continue
-        items.append((moment, f"{words} by {event.actor}"))
+        end = pauses.PauseEnd.parse(event.fields.get("until")) if event.action == gpu_jobs.EventAction.PAUSE else None
+        ends = f", to start again {end.text()}" if end else ""
+        because = (f": {event.fields['message']}" if gpu_jobs.is_agent_notice(event, frozenset({gpu_jobs.EventAction.RELEASE}))
+                   else "")
+        items.append((moment, f"{words} by {event.actor}{ends}{because}"))
     if row and row.end and _is_finished(row):
         items.append((row.end, f"{_result(row.state)[1]} after {_duration(row.elapsed_s)}"))
     if not items:
@@ -1364,6 +1369,12 @@ def _buttons_html(job: QueuedJob, steady: bool) -> str:
     resume = f'<button type="button" class="primary" data-action="resume" data-job="{ident}">Resume</button>' if paused else ""
     kill = f'<button type="button" class="danger" data-action="kill" data-job="{ident}">Cancel job</button>'
     return f'<div class="actions" aria-label="Actions on job {ident}">{pause}{resume}{kill}</div>'
+
+
+def _works_html(job_id: str, queue: list[QueuedJob]) -> str:
+    """What a pause can wait for, offered in its dialog: each other queued job's work, and its whole project."""
+    works = {pauses.work_of(j.name) for j in queue if j.job_id != job_id}
+    return "".join(f'<option value="{esc(w)}">' for w in sorted(works | {w.split(":", 1)[0] for w in works}))
 
 
 def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
@@ -1430,6 +1441,7 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         timeline=_timeline_html(row, backend.events(job_id), now),
         chain=_chain_html(jobs_view.chain(job_id, by_id, records), root, backend.finished),
         buttons=buttons,
+        works=_works_html(job_id, queue),
         log_path=esc(record.get("log") or ""),
         command=esc(_command_text(record)),
     )
@@ -1984,12 +1996,28 @@ def _read_json(environ: Mapping[str, object]) -> dict[str, object]:
     return data
 
 
+def _pause_options(body: Mapping[str, object]) -> list[str]:
+    """The pause dialog's answer as `pause.py` options, which judges them (and refuses a pause with no end). A text goes in
+    as `--option=text`, so it can never be read as an option of its own, and there is no shell."""
+    options = ["--lose-progress"] if body.get("lose_progress") is True else []
+    if body.get("open_ended") is True:
+        options.append("--open-ended")
+    minutes = body.get("until_minutes")
+    if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0:
+        options.append(f"--until-time=+{minutes}m")
+    for key, option in (("until_done", "--until-done"), ("reason", "--reason")):
+        text = body.get(key)
+        if isinstance(text, str) and text.strip():
+            options.append(f"{option}={text.strip()}")
+    return options
+
+
 def run_action(backend: Backend, action: str, job_id: str, body: Mapping[str, object] | None = None, *, dry_run: bool = False) -> dict[str, object]:
-    """Run one tool for one validated job id. Only the id and the boolean ever reach argv."""
+    """Run one tool for one validated job id. Only the id and the pause dialog's answer ever reach argv."""
     tool = "pause" if action == PREVIEW else action
     argv = [backend.python, str(backend.slurm_dir / f"{tool}.py"), job_id]
-    if action == Action.PAUSE and body and body.get("lose_progress") is True:
-        argv.append("--lose-progress")
+    if action == Action.PAUSE and body:
+        argv += _pause_options(body)
     if dry_run:
         argv.append("--dry-run")
     code, output = backend.run(argv)

@@ -261,6 +261,12 @@ dialog::backdrop { background: rgba(10, 12, 16, 0.45); }
 dialog form { padding: 20px; }
 dialog h2 { font-size: 17px; margin-bottom: 10px; }
 dialog pre { background: var(--surface-2); border-radius: 8px; max-height: 12rem; font-size: 12.5px; margin-bottom: 14px; }
+dialog fieldset { border: 1px solid var(--border); border-radius: 8px; margin: 0; padding: 10px 14px; }
+dialog fieldset[hidden] { display: none; }
+dialog legend { font-weight: 600; padding: 0 4px; }
+dialog fieldset label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
+dialog fieldset input[type="text"] { flex: 1 1 12rem; min-width: 0; }
+dialog fieldset input[type="number"] { width: 6rem; }
 dialog .actions { justify-content: flex-end; margin-top: 16px; }
 .notice { margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: var(--surface-2); color: var(--ink-2); }
 .notice:empty { display: none; }

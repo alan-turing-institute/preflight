@@ -57,6 +57,7 @@ RESULTS: list[tuple[str, bool, str]] = []
 CHAIN_LENGTH = 3  # jobs in the chain S1 submits
 CPU_CAP = 2  # cores S3 lets the CPU-only partition use on the 4-core harness node
 AGENT_LOOP_S = 5  # the agent's loop interval
+PAUSE_SETTLE_S = 10  # `--settle` for the D62 check: two agent steps, and more than the gap before the work is sent again
 REQUEUE_DELAY_S = 20  # harness.site.toml requeue_delay_s (slurm.conf AuthInfo=cred_expire): how long before a requeued job may start again
 REQUEUE_WITHIN_S = 70  # the agent waits 30 s for slurmctld, then acts within one 5-s loop; slack for the restarts themselves
 SCRAPED_EXPORTERS = 2  # exporters Prometheus can scrape in the container (node, cgroup; the GPU one needs NVML)
@@ -422,14 +423,14 @@ def stage_jobs() -> None:
           and "gres/gpu=2" in node, f"job AllocTRES={info.get('AllocTRES')}")
 
     # S4: alice cannot pause bob's job
-    refused = cl("gpujobs-pause", b, user="alice")
+    refused = cl("gpujobs-pause", b, "--until-time", "+1h", user="alice")
     check("S4: alice cannot pause bob's job (slurm refuses, the job keeps running)", refused.rc != 0 and state(b) == "RUNNING",
           f"rc={refused.rc} {refused.text[-160:]}")
     killed = cl("gpujobs-kill", b, user="alice")
     check("S4: alice cannot kill bob's job either", killed.rc != 0 and state(b) == "RUNNING", f"rc={killed.rc} {killed.text[-120:]}")
 
     # S5: the admin pauses it; bob sees who
-    paused = cl("gpujobs-pause", b, "--reason", "e2e admin pause", user="carol")
+    paused = cl("gpujobs-pause", b, "--open-ended", "--reason", "e2e admin pause", user="carol")
     held = wait_for(lambda: state(b) == "PENDING" and priority(b) == 0, 60)
     seen = status_text("bob")
     check("S5: carol (admin) pauses bob's job and bob sees 'paused by carol'", paused.rc == 0 and bool(held) and "paused by carol" in seen,
@@ -475,7 +476,38 @@ def stage_jobs() -> None:
 
     keeps_place(agent_on=True)
     keeps_place(agent_on=False)
+    pause_ends_by_itself()
     levels_order()
+
+
+def pause_ends_by_itself() -> None:
+    """D62: a pause without an end is refused; one until some work is done outlives that work being sent again under a new
+    number, and then the agent releases the job."""
+    clear_queue()
+    ja = submit("alice", "gives-way", 600, "--gpus", "4")
+    wait_state(ja, "RUNNING", 60)
+    bare = cl("gpujobs-pause", ja, user="alice")
+    check("D62: a pause that names no end is refused, naming what to add, and the job runs on",
+          bare.rc != 0 and "--until-done" in bare.text and state(ja) == "RUNNING", f"rc={bare.rc} {bare.text[-200:]}")
+    first = submit("bob", "goes-first", 600, "--gpus", "4")
+    paused = cl("gpujobs-pause", ja, "--until-done", first, "--settle", f"{PAUSE_SETTLE_S}s", user="alice")
+    ran = wait_state(first, "RUNNING", 60)
+    cl("scancel", first, user="bob")  # it fails, and is sent again under a new number
+    wait_for(lambda: state(first) not in {"RUNNING", "COMPLETING"}, 60)
+    again = submit("bob", "goes-first", 600, "--gpus", "4")
+    ran_again = wait_state(again, "RUNNING", 60)
+    time.sleep(2 * PAUSE_SETTLE_S)  # longer than the settling time: only the new job keeps the pause
+    still = state(ja) == "PENDING" and priority(ja) == 0
+    seen = status_text("alice")
+    check("D62: the pause outlives the job it named: the same work under a new number still holds it, and status says so",
+          paused.rc == 0 and ran and ran_again and still and "starts again by itself once e2e:goes-first is done" in seen,
+          f"pause rc={paused.rc} {paused.text[-200:]}; first ran={ran}, again ran={ran_again}; {ja} {state(ja)} priority={priority(ja)}")
+    cl("scancel", again, user="bob")
+    back = wait_for(lambda: state(ja) == "RUNNING", 150, 3)
+    left = sh(f"ls /var/lib/gpujobs/requests/pause-{ja}-*").out.strip()
+    check("D62: once that work is done the agent releases the job, which runs again, and the record is gone",
+          bool(back) and not left, f"job {ja} {state(ja)} {jobinfo(ja).get('Reason')}; records left: {left or 'none'}; {events(ja)}")
+    clear_queue()
 
 
 def keeps_place(*, agent_on: bool) -> None:
@@ -488,7 +520,7 @@ def keeps_place(*, agent_on: bool) -> None:
         ja = submit("alice", "place-a", 300, "--gpus", "4")
         wait_state(ja, "RUNNING", 60)
         jb = submit("bob", "place-b", 300, "--gpus", "4")
-        paused = cl("gpujobs-pause", ja, "--reason", "e2e", user="alice")
+        paused = cl("gpujobs-pause", ja, "--open-ended", "--reason", "e2e", user="alice")  # the control has no agent to end it
         paused_at = time.monotonic()
         held = wait_for(lambda: state(ja) == "PENDING" and priority(ja) == 0, 60)
         bob_runs = wait_state(jb, "RUNNING", 60)
@@ -883,7 +915,7 @@ def stage_portal() -> None:
     check("S4: the app shows alice's buttons on her own job and hides them on bob's",
           'data-action="pause"' in own and 'data-action="pause"' not in other and "owner or an admin can pause" in other,
           f"own has pause button={'data-action=\"pause\"' in own}; bob's job page says who can act={'owner or an admin can pause' in other}")
-    forced = post("alice", f"/api/job/{bj}/pause", PORTAL)
+    forced = post("alice", f"/api/job/{bj}/pause", PORTAL, '{"until_minutes": 60}')
     check("S4: even if the button is bypassed, a pause of bob's job through the portal is refused by slurm and bob's job runs on",
           forced[0] == HTTPStatus.OK and '"ok": false' in forced[1] and state(bj) == "RUNNING", f"HTTP {forced[0]} {forced[1][:200]}")
     code, admin_view = get("carol", f"/job/{bj}")
@@ -897,7 +929,7 @@ def stage_portal() -> None:
           evil[0] == HTTPStatus.FORBIDDEN and none[0] == HTTPStatus.FORBIDDEN and state(aj) == "RUNNING", f"foreign: {evil[0]} {evil[1][:90]}; none: {none[0]}")
     dry = get("alice", f"/api/job/{aj}/pause-preview")  # while it runs: a pending job's pause loses nothing
     check("the pause preview shows what a pause loses", dry[0] == HTTPStatus.OK and "resumes from its last checkpoint" in dry[1], dry[1][:160])
-    ok_pause = post("alice", f"/api/job/{aj}/pause", PORTAL)
+    ok_pause = post("alice", f"/api/job/{aj}/pause", PORTAL, '{"open_ended": true, "reason": "e2e"}')
     held = wait_for(lambda: state(aj) == "PENDING" and priority(aj) == 0, 60)
     check("Host reaches the app unchanged: a pause POST whose Origin equals the portal's host is accepted, and the job is held",
           ok_pause[0] == HTTPStatus.OK and '"ok": true' in ok_pause[1] and bool(held), f"HTTP {ok_pause[0]} {ok_pause[1][:120]}")

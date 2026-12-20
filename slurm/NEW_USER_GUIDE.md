@@ -128,8 +128,9 @@ One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job nu
     squeue -u $USER                      # your jobs, slurm's own view
     gpujobs-wait J                       # block until J and everything chained after it has finished
     sacct -j J -o JobID,State,ExitCode,Elapsed,MaxRSS   # a finished job's record
-    gpujobs-pause --dry-run J            # what pausing would lose; then: gpujobs-pause J --reason '...'
-    gpujobs-resume J                     # resume a paused job
+    gpujobs-pause --dry-run J            # what pausing would lose; then, with what ends the pause:
+    gpujobs-pause J --until-done 'myproj:sweep-*'   # starts again by itself once that work is done; or --until-time +2h
+    gpujobs-resume J                     # resume a paused job now
     gpujobs-kill J --reason 'wrong config'   # cancel for good
 
 You can act only on your own jobs. A `resume` job you see go back to `PENDING` was requeued to make room; it

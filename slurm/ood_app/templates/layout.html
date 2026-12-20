@@ -23,6 +23,11 @@ $body
 <h2 id="confirm-title"></h2>
 <pre id="confirm-detail"></pre>
 <p id="confirm-lose-label" hidden><label><input id="confirm-lose" type="checkbox"> I accept losing this job's progress</label></p>
+<fieldset id="confirm-until" hidden><legend>Start it again</legend>
+<label><input type="radio" name="until" value="done"> once this work is done <input id="until-done" type="text" list="works" maxlength="200" placeholder="project:name" aria-label="Work to wait for"></label>
+<label><input type="radio" name="until" value="time"> in <input id="until-minutes" type="number" min="1" max="525600" step="1" value="60" aria-label="Minutes"> minutes</label>
+<label><input type="radio" name="until" value="open"> only when someone presses Resume, because <input id="until-reason" type="text" maxlength="300" placeholder="what it waits for" aria-label="Reason"></label>
+</fieldset>
 <div class="actions">
 <button id="confirm-no" value="no">Keep it</button>
 <button id="confirm-yes" value="yes" class="danger">Confirm</button>

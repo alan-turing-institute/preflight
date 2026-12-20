@@ -88,6 +88,10 @@ def test_waiting_reason_sentences() -> None:
     sentence = {
         "dependency": jobs_view.waiting_reason(QUEUE["217"], QUEUE, {}, []),
         "paused": jobs_view.waiting_reason(queued("job requeued in held state"), {}, records, [pause, other]),
+        "ends": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [dataclasses.replace(
+            pause, fields={"reason": "", "until": {"work": ["p:card"], "at": None, "settle_s": 120}})]),
+        "open": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [dataclasses.replace(
+            pause, fields={"reason": "owner decides", "until": {"work": [], "at": None, "settle_s": 120}})]),
         "newest": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [pause, urgent]),
         "nobody": jobs_view.waiting_reason(queued("JobHeldUser"), {}, records, [other]),
         "admin": jobs_view.waiting_reason(queued("JobHeldAdmin"), {}, records, []),
@@ -110,6 +114,8 @@ def test_waiting_reason_sentences() -> None:
     assert sentence == {
         "dependency": "waits for job 216 (project-a:restart:swe32-multipatch-timing) to finish",
         "paused": "paused by user1 at 2026-10-19 08:53 UTC; resume: resume.py 300",
+        "ends": "paused by user1 at 2026-10-19 08:53 UTC; starts again by itself once p:card is done; sooner: resume.py 300",
+        "open": "paused by user1 at 2026-10-19 08:53 UTC with no end set (owner decides); resume: resume.py 300",
         "newest": "paused by root at 2026-10-20 12:40 UTC; resume: resume.py 300",
         "nobody": "paused; resume: resume.py 300",
         "admin": "held by an admin (requeue limit or admin hold)",

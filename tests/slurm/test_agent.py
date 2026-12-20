@@ -15,6 +15,7 @@ import agent as agent_module
 import gpu_jobs
 import levels
 import memory_guard
+import pauses
 import pytest
 import site_config
 
@@ -687,21 +688,21 @@ def test_the_agent_holds_waiting_cpu_jobs_one_at_a_time_before_suspending_and_un
     saved = json.loads((world.dir / "agent" / "state.json").read_text())
     assert saved["suspended"] == ["2"] and set(saved["held"]) == {"4", "5"}
     world.writes.clear()
-    held = [q("4", "cpu", "PENDING", reason="JobHeldAdmin"), q("5", "cpu", "PENDING", reason="JobHeldAdmin")]
+    held = [q("4", "cpu", "PENDING", reason="JobHeldAdmin"), q("5", "cpu", "PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE)]
     world.queue = [full[0], q("2", "cpu", "SUSPENDED", cores="20-21"), *held, *others, q("9", "service", cores="20-21")]
+    owner = gpu_jobs._owner
+    monkeypatch.setattr(gpu_jobs, "_owner", lambda path: "mallory" if path.name.startswith("pause-4") else owner(path))
+    pauses.arm("5", pauses.PauseEnd(at=1))  # its owner paused it meanwhile, and that pause is already due to end
+    pauses.arm("4", pauses.PauseEnd())  # someone else's record names job 4: not its owner's
     world.step()
-    assert room() == []  # the service job runs on its cores
-    gpu_jobs.write_event("5", gpu_jobs.EventAction.PAUSE)  # its owner paused it meanwhile
-    monkeypatch.setattr(gpu_jobs, "events", lambda job_id=None: [
-        dataclasses.replace(e, actor="mallory") if e.job == "4" else e for e in events(job_id)])
-    gpu_jobs.write_event("4", gpu_jobs.EventAction.PAUSE)  # someone else's PAUSE event names job 4: not its owner's
+    assert room() == []  # the service job runs on its cores: the agent's own hold on job 5 outlasts its pause
     world.queue = [full[0], q("2", "cpu", "SUSPENDED", cores="20-21"), *held, *others]  # the service job has gone
     world.step()
     assert room() == [["resume", "2"], ["uhold", "5"], ["release", "4"]]  # one call: the owner's hold, never a gap
     assert json.loads((world.dir / "agent" / "state.json").read_text())["held"] == {}
-
-
-events = gpu_jobs.events
+    world.queue = [full[0], q("2", "cpu", cores="20-21"), q("5", "cpu", "PENDING", reason="JobHeldUser"), *others]
+    world.step()
+    assert room()[3:] == [["release", "5"]]  # now only its pause held it, and that is over
 
 
 def test_a_service_job_that_does_not_start_once_room_is_made_gets_it_taken_back(world: World) -> None:
@@ -1173,3 +1174,120 @@ def test_the_agent_requeues_for_memory_and_a_suspended_job_with_no_record_holds_
                    lq("5", HIGH, state="PENDING", cpus=4, reason="Resources")]  # nothing below it to pause
     world.step()
     assert ["hold", "5"] in world.writes
+
+
+# -- the end of a pause made by hand (D62) ---------------------------------------------------------------------------
+
+ME = gpu_jobs.current_user()
+CARD = ("p:rehearsal-card",)
+
+
+def paused(reason: str = gpu_jobs.Reason.HELD_REQUEUE, user: str = ME) -> gpu_jobs.QueuedJob:
+    return dataclasses.replace(job("1", "PENDING", reason, priority=0), user=user)
+
+
+def run_of(job_id: str, name: str = "rehearsal-card", state: str = "RUNNING", reason: str = "None") -> gpu_jobs.QueuedJob:
+    return dataclasses.replace(job(job_id, state, reason), name=f"p:restart:{name}")
+
+
+def releases(world: World) -> list[list[str]]:
+    return [w for w in world.writes if w[0] == "release"]
+
+
+def test_a_pause_ends_once_its_work_is_done_and_outlives_resubmissions_and_an_agent_restart(
+    world: World, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The real gaps of 2026-12-20 between one failed run and the next under a new number: 37, 31, 33 and 62 s."""
+    record = pauses.arm("1", pauses.PauseEnd(CARD, settle_s=120))
+    for number, gap in enumerate((37, 31, 33, 62)):
+        world.queue = [paused(), run_of(str(10 + number)), run_of("40", "other")]
+        world.step()
+        world.queue = [paused(), run_of("40", "other")]
+        world.step()
+        world.t += gap
+        world.step()
+        assert releases(world) == [], gap
+    world.queue = [paused(), run_of("40", "other")]
+    world.agent = world.new_agent()  # the wait so far is kept in its state file
+    world.t += 120 - 62 - 1
+    world.step()
+    assert releases(world) == [] and record.exists()
+    world.t += 1
+    world.step()
+    assert releases(world) == [["release", "1"]] and not record.exists()
+    assert "[agent] job 1 released: p:rehearsal-card, which it was paused for, is done" in capsys.readouterr().out
+    assert [e.fields for e in gpu_jobs.events("1")] == [{"message": "p:rehearsal-card, which it was paused for, is done"}]
+
+
+def test_a_pause_ends_at_its_time_and_never_waits_for_work_that_is_itself_held(world: World) -> None:
+    pauses.arm("1", pauses.PauseEnd(CARD, at=int(world.t) + 50, settle_s=10))
+    world.queue = [paused(), run_of("8")]
+    world.t += 49
+    world.step()
+    assert releases(world) == []
+    world.t += 1
+    world.step()  # its work still runs: the time came first
+    assert releases(world) == [["release", "1"]]
+    pauses.arm("1", pauses.PauseEnd(CARD, settle_s=10))  # the work is paused for job 1 in turn, and a job waits on that
+    stuck = [run_of("8", state="PENDING", reason="JobHeldUser"),
+             dataclasses.replace(run_of("9", state="PENDING", reason="Dependency"), dependency="afterok:8(unfulfilled)")]
+    world.queue, world.writes = [paused(), *stuck], []
+    world.agent.state.held = {"8": 1}  # held by the agent itself, which will release it: that work is still to come
+    end = pauses.PauseEnd(CARD, settle_s=10)
+    assert [j.job_id for j in end.unfinished("1", world.queue, {"8"})] == ["8"]
+    world.agent.state.held = {}
+    world.step()
+    world.t += 10
+    world.step()
+    assert releases(world) == [["release", "1"]]
+    pauses.arm("1", pauses.PauseEnd())  # open-ended: only a person ends it
+    world.queue, world.writes = [paused()], []
+    world.step()
+    world.t += 10**7
+    world.step()
+    assert releases(world) == []
+
+
+def test_a_pause_record_counts_only_from_the_owner_or_an_admin_and_goes_with_its_pause(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    due = pauses.PauseEnd(at=1, settle_s=60)
+    theirs = pauses.arm("1", due)
+    world.queue = [paused(user="bob")]
+    world.step()
+    assert releases(world) == [] and theirs.exists()  # this user is neither bob nor an admin
+    world.queue = [paused(gpu_jobs.Reason.HELD_ADMIN)]
+    world.step()
+    assert releases(world) == []  # an admin's hold is not the owner's to end
+    world.admins = {ME}
+    world.step()
+    assert releases(world) == [["release", "1"]]
+    world.writes.clear()
+    late = pauses.PauseEnd(at=10**10, settle_s=60)
+    for queue in ([dataclasses.replace(job("1"), user=ME)], []):  # resumed by hand, or gone: its record goes too
+        kept = pauses.arm("1", late)
+        world.queue = [paused()]
+        world.step()
+        world.queue = queue
+        world.step()
+        assert not kept.exists()
+    running = dataclasses.replace(job("1"), user=ME)
+    fresh = pauses.arm("1", late)  # written, and scontrol not heard yet; then the job takes its time to stop
+    for state in ("RUNNING", "COMPLETING"):
+        world.queue = [dataclasses.replace(running, state=state)]
+        world.step()
+        assert fresh.exists(), state
+    os.utime(fresh, ns=(1, 1))
+    world.step()
+    assert fresh.exists()  # still stopping
+    world.queue = [running]
+    world.step()
+    assert not fresh.exists()  # an old record of a job that was never paused
+    replaced, newest = pauses.arm("1", due), pauses.arm("1", late)
+    (world.dir / "requests" / "pause-1-5.json").write_text('{"work": "p", "at": null, "settle_s": 1}')  # not an end
+    world.queue = [paused()]
+    world.step()
+    assert releases(world) == [] and newest.exists() and not replaced.exists()  # pausing again changes the end
+    monkeypatch.setattr(world.agent, "read_queue", lambda: [paused()] if pauses.arm("1", due) else None)
+    world.step()
+    assert releases(world) == []  # written after the queue was read: judged at the next step
