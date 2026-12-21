@@ -265,7 +265,9 @@ If any step after the switch fails it puts the backup back (database, state fold
 `UPGRADE FAILED ... Going back` then `RESTORED`; the exit status is 2. A failure before the switch (a build that fails, a job that
 started, a backup that cannot be read) starts everything again as it was and exits 1. Exit 3 means the database is still converting:
 leave it running, the message names the log and the commands that finish the upgrade. The old release's folder under `$ROOT` is never
-deleted by the command.
+deleted by the command: a shell that was open during the upgrade goes on using the old release's commands, which work with the new
+controller, until you start a new shell. `$INSTALL upgrade-slurm` also exits 1 when somebody submits or cancels a job in the moment it
+closes the partitions; run it again.
 
 ## Stop, restart and remove
 

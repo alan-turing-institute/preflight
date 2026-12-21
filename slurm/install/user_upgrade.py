@@ -282,6 +282,8 @@ def upgrade(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None
             raise SystemExit("could not close every partition; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
         if active := active_jobs(run):
             raise SystemExit("jobs were running after the first check; nothing was changed:\n  " + "\n  ".join(active))
+        if came_or_went := before.keys() ^ waiting(run).keys():  # closed partitions take no new job from here on
+            raise SystemExit(f"the queue changed while the partitions closed (job {', '.join(sorted(came_or_went))}); run it again")
         for unit in ("slurmd", "slurmctld"):
             _systemctl(new, run, "stop", unit)
         stopped = True
