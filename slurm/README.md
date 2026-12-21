@@ -414,6 +414,11 @@ the partitions' states). If the foreground `slurmdbd` is still converting when t
 signals a converting database server); the command prints its process id and the log it writes, `slurmdbd-conversion.log`
 beside the backup, and stops there without a restore.
 
+**User mode** (`mode = "user"`): `install.py upgrade-slurm` runs as the account, with no sudo and no packages. It keeps the jobs that
+wait (it refuses while one runs), builds the release under its own prefix beside the old one, backs up under `<root>/backup` (`--backup-dir`
+changes it), and on a failure after the switch restores the backup and starts the old release. `steps` is not used: a release more
+than 18 months ahead is refused, naming the release to go through first. See `USER_MODE_INSTALL.md`, "Upgrade to a newer Slurm release".
+
 ### `[metrics]`
 
 | Field | Default | Meaning |

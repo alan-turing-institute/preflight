@@ -243,6 +243,30 @@ Failures you can meet later, in a job or a container:
 | `Permission denied` when a container runs a Slurm binary | a private SELinux label (`:Z`) is on the Slurm folder. Run `chcon -R -l s0 "$ROOT/26.05.6" "$ROOT/deps" "$ROOT/etc"`; a build made by this installer uses the shared label `:z` |
 | `cannot create http_parser context` in `$ROOT/log/slurmd.log` | the build has no HTTP parser: run `$INSTALL apply` (the build now includes it) |
 
+## Upgrade to a newer Slurm release
+
+Change `[slurm] version` and `sha256` in the site file to the new release, then run:
+
+```
+$INSTALL upgrade-slurm
+```
+
+(`--backup-dir D` puts the backup under D instead of `$ROOT/backup`.) Jobs that WAIT are kept; the command refuses, naming them, while
+a job RUNS, so wait for it or let it finish first. In this order it: refuses a release that is not newer than the running one or is more
+than 18 months newer (SchedMD supports upgrades only inside that window; the message names the release to go through first, and you
+run the command once for each); builds the new release beside the old under `$ROOT/<version>` (the old one stays); closes the
+partitions; stops `slurmd` and `slurmctld`; backs up under `$ROOT/backup/slurm-DATE/` a dump of the accounting database, the state
+folder, the settings and the unit files, and reads each back (a backup that cannot be read stops the upgrade with nothing changed);
+stops `slurmdbd`; switches the units to the new release; runs the new `slurmdbd` in the foreground until it has converted the
+database; starts `slurmdbd`, `slurmctld` and `slurmd`; reopens the partitions; and checks that every job that waited before still waits
+with the same id, priority, dependencies and held state.
+
+If any step after the switch fails it puts the backup back (database, state folder, settings, units), starts the old release and says
+`UPGRADE FAILED ... Going back` then `RESTORED`; the exit status is 2. A failure before the switch (a build that fails, a job that
+started, a backup that cannot be read) starts everything again as it was and exits 1. Exit 3 means the database is still converting:
+leave it running, the message names the log and the commands that finish the upgrade. The old release's folder under `$ROOT` is never
+deleted by the command.
+
 ## Stop, restart and remove
 
 Stop everything (keeps all files and the accounting history):
