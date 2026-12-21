@@ -1,0 +1,11 @@
+# User-space Slurm on this machine (~/slurm, see ~/slurm/setup.sh).
+export PATH=/home/slurm-user/slurm/26.05.6/bin:$PATH
+# libjwt (auth/slurm) and MariaDB client, which the host lacks; every Slurm command loads the auth plugin.
+export LD_LIBRARY_PATH=/home/slurm-user/slurm/deps${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export SLURM_SACK_SOCKET=/run/user/1009/slurm/sack.socket
+export MANPATH=/home/slurm-user/slurm/26.05.6/share/man:${MANPATH:-}
+NAME="AlmaLinux"
+VERSION="9.8 (Olive Jaguar)"
+ID="almalinux"
+podman version 5.8.2
+systemd 252 (252-67.el9_8.4.alma.1)

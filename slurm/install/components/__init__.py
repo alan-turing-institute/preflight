@@ -13,11 +13,13 @@ import importlib
 import subprocess
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
 from levels import Level
+from site_config import InstallMode
 
 if TYPE_CHECKING:
     from site_config import Site
@@ -35,8 +37,17 @@ REPLACE_EXISTING_SLURM = False
 ACCOUNTING_WAIT_S = 60
 
 
+#: the shell's exit status for a command it cannot find or run (POSIX: 127 not found, 126 not executable); a fact, not a setting
+NOT_RUNNABLE = 127
+
+
 def _real_run(argv: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, capture_output=True, text=True, check=False)
+    """Run a command; a program that is absent or cannot be executed is a failed result, never a traceback, so a check that
+    probes a tool a fresh machine lacks (squeue before the build) reports instead of losing every refusal found before it."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, check=False)
+    except OSError as error:
+        return subprocess.CompletedProcess(argv, NOT_RUNNABLE, "", f"{argv[0]}: {error}")
 
 
 _runner: Runner = _real_run
@@ -104,8 +115,14 @@ def accounting_adds(site: Site, user: str | None = None) -> list[list[str]]:
     return adds
 
 
+def in_user_mode(site: Site) -> bool:
+    """Whether `site` installs without admin rights (a bare test namespace without a `mode` is a root install)."""
+    return getattr(site, "mode", InstallMode.SYSTEM) is InstallMode.USER
+
+
 def load(site: Site, names: list[str] | None = None) -> list[ModuleType]:
-    """The enabled components among `names` (default all), in ORDER; a module not written yet is skipped."""
+    """The enabled components among `names` (default all), in ORDER; a module not written yet is skipped. A site in user
+    mode gets only the components that declare `USER_MODE` (the rest need root: `skipped_in_user_mode` names them)."""
     out = []
     for name in ORDER:
         if names is not None and name not in names:
@@ -116,9 +133,17 @@ def load(site: Site, names: list[str] | None = None) -> list[ModuleType]:
             if exc.name != f"{__name__}.{name}":
                 raise
             continue
-        if module.enabled(site):
+        if module.enabled(site) and (not in_user_mode(site) or getattr(module, "USER_MODE", False)):
             out.append(module)
     return out
+
+
+def skipped_in_user_mode(site: Site, names: list[str] | None = None) -> list[str]:
+    """The components a user-mode site would get in system mode but does not: they need root. Empty for a root install."""
+    if not in_user_mode(site):
+        return []
+    kept = {m.NAME for m in load(site, names)}
+    return [m.NAME for m in load(replace(site, mode=InstallMode.SYSTEM), names) if m.NAME not in kept]
 
 
 def slurm_conf_extra(site: Site) -> str:

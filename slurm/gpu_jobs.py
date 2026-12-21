@@ -198,6 +198,7 @@ class QueuedJob:
     start: int = 0  # epoch seconds slurm started the running job (`start_time`); 0 when it has not started
     bound: bool = False  # slurm enforces the job's GPU binding (`--gres-flags=enforce-binding`): its cores must be the card's
     excluded: str = ""  # the raw `excluded_nodes` host list (`--exclude`); "" for none
+    gpu_indices: frozenset[int] = frozenset()  # the GPU numbers slurm gave it (`gres_detail`, "gpu:1(IDX:2)"); empty when not listed
 
     @property
     def uses_card(self) -> bool:
@@ -323,10 +324,23 @@ def parse_squeue(text: str) -> list[QueuedJob]:
                 int(submitted.get("number", 0)) if submitted.get("set") else 0,
                 str(raw.get("nodes") or ""), _sluid(raw),
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
-                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""),
+                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), _gpu_indices(raw),
             )
         )
     return jobs
+
+
+#: `gres_detail` is a list with one string per node, from slurm's gres_stepmgr.c: `gpu:<type>:<count>(IDX:<bit list>)`.
+_GPU_IDX = re.compile(r"\bgpu(?::[^:(),]+)?:\d+\(IDX:([0-9,\-]+)\)")
+
+
+def _gpu_indices(raw: dict) -> frozenset[int]:
+    """The GPU numbers slurm gave a job, from its `gres_detail`; empty when the job lists none."""
+    found: set[int] = set()
+    for detail in raw.get("gres_detail") or []:
+        for spec in _GPU_IDX.findall(str(detail)):
+            found.update(site_config.cpu_ids(spec))
+    return frozenset(found)
 
 
 def _sluid(raw: dict) -> str:
@@ -1617,17 +1631,38 @@ class JobContainer:
         return self.job_id == job.job_id and self.created >= job.start
 
 
+def container_runtime(site: site_config.Site | None = None) -> site_config.ContainerRuntime:
+    """The runtime that lists this machine's job containers: docker, or the account's own podman in a user-mode install
+    (rootless podman containers are the account's, so only that account sees them); docker when no site file is found."""
+    try:
+        site = site or site_config.load()
+    except site_config.SiteError:
+        return site_config.ContainerRuntime.DOCKER
+    return site.job_container_runtime
+
+
+def _created_epoch(text: str) -> float:
+    """A container's creation time: epoch seconds (podman's `.Created.Unix`) or docker's ISO 8601 text."""
+    try:
+        return float(text)
+    except ValueError:
+        return datetime.fromisoformat(text).timestamp()
+
+
 def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callable[..., subprocess.CompletedProcess] | None = None,
-                   proc: Path = Path("/proc")) -> list[JobContainer] | None:
-    """The containers labelled `slurm-job` (`= job_id` when given) created at or after `since`; None when docker is
+                   proc: Path = Path("/proc"), runtime: site_config.ContainerRuntime | None = None) -> list[JobContainer] | None:
+    """The containers labelled `slurm-job` (`= job_id` when given) created at or after `since`; None when the runtime is
     absent, refuses (no permission) or does not answer, so a caller counts and excuses nothing rather than guess."""
     run = run or subprocess.run
+    runtime = runtime or container_runtime()
     label = JOB_LABEL if job_id is None else f"{JOB_LABEL}={job_id}"
     # the labels come last and as JSON: their values are whatever the container's creator chose, and JSON escapes a
     # newline or "|" that would otherwise forge a line for another container
     fmt = "{{.Id}}|{{.Created}}|{{.State.Pid}}|{{json .Config.Labels}}"
+    if runtime is site_config.ContainerRuntime.PODMAN:  # podman's .Created is a Go time, which prints in no ISO form; its Unix method is a number
+        fmt = fmt.replace("{{.Created}}", "{{.Created.Unix}}")
     try:
-        listed = run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label={label}"], capture_output=True, text=True,
+        listed = run([runtime, "ps", "-aq", "--no-trunc", "--filter", f"label={label}"], capture_output=True, text=True,
                      timeout=DOCKER_TIMEOUT_S, check=False)
         if listed.returncode != 0:
             return None
@@ -1635,7 +1670,7 @@ def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callab
         if not ids:
             return []
         # every line inspect prints counts even when it exits 1: a container gone between the two calls is just absent
-        shown = run(["docker", "inspect", "-f", fmt, *ids], capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S, check=False)
+        shown = run([runtime, "inspect", "-f", fmt, *ids], capture_output=True, text=True, timeout=DOCKER_TIMEOUT_S, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if shown.returncode != 0 and not (shown.stdout or "").strip():
@@ -1644,7 +1679,7 @@ def job_containers(job_id: str | None = None, *, since: float = 0.0, run: Callab
     for line in (shown.stdout or "").splitlines():
         cid, created, pid, labels = (line.split("|", 3) + ["", "", ""])[:4]
         try:
-            when, owner = datetime.fromisoformat(created).timestamp(), json.loads(labels).get(JOB_LABEL)
+            when, owner = _created_epoch(created), json.loads(labels).get(JOB_LABEL)
         except (ValueError, AttributeError):
             continue
         if cid not in wanted or not isinstance(owner, str) or not _DIGITS.fullmatch(owner) or not _DIGITS.fullmatch(pid) \
@@ -1870,6 +1905,34 @@ def gpu_usage(timeout: float = 30.0) -> dict[int, float] | None:
     return usage
 
 
+def cuda_visible_items(environ: Mapping[str, str]) -> list[str]:
+    """The entries of `CUDA_VISIBLE_DEVICES` (slurm sets it to a job's GPUs, as indices or uuids); empty when unset or blank.
+    The one parse of that variable: `held_gpu_uuids` and `gpu_container.held_gpus` each map the entries as they need."""
+    return [item.strip() for item in environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if item.strip()]
+
+
+def held_gpu_uuids(environ: Mapping[str, str], listing: str | None = None) -> set[str] | None:
+    """The uuids of the GPUs `CUDA_VISIBLE_DEVICES` names (slurm sets it to the job's GPUs, by index or by uuid); None
+    when it is unset or empty, or when nvidia-smi does not list the cards. Where no cgroup fences the devices (a user-mode
+    install, `constrain_devices = false`) `nvidia-smi` shows every job's processes, and this is how a job finds its own."""
+    wanted = cuda_visible_items(environ)
+    if not wanted:
+        return None
+    if listing is None:
+        try:
+            done = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"], capture_output=True,
+                                  text=True, timeout=30, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode != 0:
+            return None
+        listing = done.stdout
+    cards = [tuple(part.strip() for part in line.split(",", 1)) for line in listing.splitlines() if "," in line]
+    by_index = dict(cards)
+    held = {by_index.get(item, item) for item in wanted if item in by_index or item.startswith("GPU-")}
+    return held or None
+
+
 def gpu_numbers(field_name: str, timeout: float = 10.0) -> list[float] | None:
     """One `nvidia-smi --query-gpu` number per GPU; None when it does not answer, or when any GPU gives no number
     (`[N/A]`): a figure over only the GPUs that did answer would misstate the box."""
@@ -1942,6 +2005,26 @@ def card_reading(lease_dir: Path | None = None, timeout: float = 10.0) -> CardRe
     services = set(lease_pids(lease_dir, holding=True).values()) - {LEASE_PROJECT} if lease_dir else set()  # {} if unreadable
     watts = gpu_numbers("power.draw", timeout)
     return CardReading(len(usage), len(services), sum(watts) if watts else None)
+
+
+def parse_compute_apps(output: str) -> dict[int, frozenset[str]]:
+    """{pid: the uuids of the cards it computes on} from `nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader`."""
+    found: dict[int, set[str]] = {}
+    for line in output.splitlines():
+        pid, _, uuid = line.partition(",")
+        if _DIGITS.fullmatch(pid.strip()) and uuid.strip():
+            found.setdefault(int(pid), set()).add(uuid.strip())
+    return {pid: frozenset(uuids) for pid, uuids in found.items()}
+
+
+def gpu_cards_by_pid() -> dict[int, frozenset[str]] | None:
+    """Which cards each compute process is on; None when nvidia-smi does not answer (an unknown card is never a free one)."""
+    try:
+        done = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"], capture_output=True,
+                              text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return parse_compute_apps(done.stdout) if done.returncode == 0 else None
 
 
 def gpu_mib_by_pid() -> dict[int, float]:

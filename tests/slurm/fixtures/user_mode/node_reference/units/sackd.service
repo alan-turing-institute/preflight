@@ -1,0 +1,16 @@
+[Unit]
+Description=Slurm credential kiosk for local clients (user space)
+After=
+Wants=
+
+[Service]
+Environment=LD_LIBRARY_PATH=/home/slurm-user/slurm/deps
+Environment=SLURM_SACK_SOCKET=/run/user/1009/slurm/sack.socket
+RuntimeDirectory=slurm
+Environment=SACKD_DISABLE_RECONFIG=1
+ExecStart=/home/slurm-user/slurm/26.05.6/sbin/sackd -D
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
