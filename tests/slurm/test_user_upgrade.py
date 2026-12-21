@@ -55,6 +55,7 @@ class Cluster:
         self.partitions = {"gpu": "UP"}
         self.fail: str | None = None
         self.dump = DUMP
+        self.db_bound = True
         self.__dict__.update(broken)
         for folder in (self.layout.state_save, self.layout.etc, self.layout.unit_dir):
             folder.mkdir(parents=True, exist_ok=True)
@@ -79,6 +80,8 @@ class Cluster:
                 return done(returncode=1, stderr=f"Job for {unit}.service failed")
             if verb == "start":
                 self.active.add(unit)
+                if unit == "slurmdbd":
+                    self.db_bound = False  # a slurmdbd just started has not bound its port yet
             if verb == "stop":
                 self.active.discard(unit)
             if verb == "is-active":
@@ -87,8 +90,12 @@ class Cluster:
         if name == "sinfo":
             return done(f"slurm {self.version()}\n") if argv[1:] == ["-V"] else done(returncode=0 if "slurmctld" in self.active else 1)
         if name == "sacctmgr":
-            return done(returncode=0 if "slurmdbd" in self.active or "foreground" in self.active else 1)
+            up = "slurmdbd" in self.active or "foreground" in self.active
+            self.db_bound = self.db_bound or up
+            return done(returncode=0 if up else 1)
         if name == "sacct":
+            if not self.db_bound:
+                return done(returncode=1, stderr="sacct: error: Connection refused")
             return done("\n".join(self.queue) + "\n")
         if name == "scontrol" and argv[1:3] == ["show", "partition"]:
             return done("".join(f"PartitionName={n} AllowGroups=ALL State={s} Nodes=gpu-node-1\n" for n, s in self.partitions.items()))
@@ -158,7 +165,7 @@ def cluster(tmp_path, monkeypatch):
 
 
 def upgrade(machine: Cluster, tmp_path: Path) -> int:
-    return user_upgrade.upgrade(machine.new, machine.write, backup_dir=tmp_path / "backups", run_input=machine.run_input,
+    return user_upgrade.upgrade(machine.new, machine.write, backup_dir=tmp_path / "backups", run_input=machine.run_input, sleep=lambda s: None,
                                 now=lambda: NOW)
 
 
@@ -174,6 +181,13 @@ def test_a_running_job_refuses_the_upgrade_naming_it_and_nothing_is_stopped_or_b
     cluster.running = [("77", "alice")]
     assert upgrade(cluster, tmp_path) == site_config.UpgradeExit.REFUSED
     assert "77 alice RUNNING sleep" in capsys.readouterr().out
+    assert cluster.stops() == [] and cluster.built == [] and not (tmp_path / "backups").exists()
+
+
+def test_an_accounting_database_that_does_not_answer_refuses_the_upgrade_before_anything_is_built_or_stopped(cluster, tmp_path, capsys):
+    cluster.active.discard("slurmdbd")
+    assert upgrade(cluster, tmp_path) == site_config.UpgradeExit.REFUSED
+    assert "accounting database does not answer" in capsys.readouterr().out
     assert cluster.stops() == [] and cluster.built == [] and not (tmp_path / "backups").exists()
 
 

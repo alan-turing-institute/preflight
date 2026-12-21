@@ -257,6 +257,12 @@ def upgrade(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None
         print("REFUSED: jobs are running; wait for them or drain first (their ids, users, states, names):\n  " + "\n  ".join(jobs),
               flush=True)
         return UpgradeExit.REFUSED
+    try:
+        components.wait_for_accounting(sleep)  # the old slurmdbd may still be starting (just after apply, or a reboot)
+    except SystemExit as down:
+        print(f"REFUSED: the accounting database does not answer, so the waiting jobs cannot be checked afterwards: {down}\n"
+              f"start it first ({' '.join(new.systemctl)} start slurmdbd). Nothing was changed.", flush=True)
+        return UpgradeExit.REFUSED
     texts = user_mode.conf_texts(site, extra)
     try:
         user_build.build(site, new, texts[:2], run, jobs=site.user.build_jobs or (os.cpu_count() or 1))
@@ -294,6 +300,7 @@ def upgrade(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None
         for unit in ("slurmdbd", "slurmctld", "slurmd"):
             _systemctl(new, run, "start", unit)
         slurm_component.await_answers(["sinfo", "-h"])
+        components.wait_for_accounting(sleep)  # a slurmdbd just started takes seconds to bind its port; sacct is refused until then
         if lost := before_history - slurm_component.history(window):
             raise SystemExit(f"sacct no longer lists {len(lost)} job(s) it listed before: {', '.join(sorted(lost)[:5])}")
         if failed := slurm_component.set_partitions(states):
