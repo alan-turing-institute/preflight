@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -378,12 +378,12 @@ def queue_busy() -> bool:
     return done.returncode != 0 or bool((done.stdout or "").strip())
 
 
-def resume_unchanged(states: dict[str, str], stopped: bool) -> None:
+def resume_unchanged(states: dict[str, str], stopped: bool, systemctl: Sequence[str] = ("systemctl",)) -> None:
     """Back from a refusal or a failure before any package changed: start what was stopped (`stopped`), reopen the
-    partitions."""
+    partitions. `systemctl` is the service manager's command (user mode: `systemctl --user`)."""
     if stopped:
         for unit in DAEMONS:
-            components.run(["systemctl", "start", unit])
+            components.run([*systemctl, "start", unit])
         await_answers(["sinfo", "-h"])
     if failed := set_partitions(states):
         raise SystemExit("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
@@ -398,17 +398,20 @@ class ConversionUnfinished(Exception):
         self.pid, self.log = pid, log
 
 
-def convert_accounting(user: str, log: Path) -> None:
+def convert_accounting(user: str, log: Path, command: list[str] | None = None, status: list[str] | None = None) -> None:
     """Run the new slurmdbd in the foreground until it answers (its first start converts the database), then stop it
     and hand over to the service. A slurmdbd that exits first is a failure; one that is still running when the wait
     ends or breaks is never signalled (stopping a converting database server risks the database): it raises
-    `ConversionUnfinished`. It runs in its own session, writing `log`, so closing the terminal does not end it."""
-    state = components.run(["systemctl", "is-active", "slurmdbd"])
+    `ConversionUnfinished`. It runs in its own session, writing `log`, so closing the terminal does not end it.
+
+    `command` is the foreground slurmdbd's argv (default: as `user` through sudo) and `status` the argv that tells whether
+    the slurmdbd service runs (default: the system service); a user-mode install gives both, since it has no sudo."""
+    state = components.run(status or ["systemctl", "is-active", "slurmdbd"])
     if (state.stdout or "").strip() != "inactive":
         raise SystemExit(f"the slurmdbd service is {(state.stdout or '').strip() or 'not inactive'} before the conversion: "
                          "it must be stopped, or two slurmdbd would work on one database")
     with log.open("ab") as out:
-        proc = components.popen(["sudo", "-u", user, "slurmdbd", "-D", "-vvv"], stdout=out, stderr=subprocess.STDOUT,
+        proc = components.popen(command or ["sudo", "-u", user, "slurmdbd", "-D", "-vvv"], stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True)
     try:
         components.wait_for_accounting(sleep, CONVERSION_WAIT_S, CONVERSION_POLL_S, lambda: proc.poll() is None)

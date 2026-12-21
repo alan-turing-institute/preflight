@@ -7,6 +7,7 @@
     sudo install.py part-time add NODE          # on the controller: check user ids, copy the munge key to a part-time machine
     sudo install.py apply --part-time NODE --controller ADDR --slurm-uid U --slurm-gid G --i-accept-cluster-trust
     sudo install.py upgrade-slurm               # step the running slurm up to the site file's [slurm] release
+    install.py upgrade-slurm [--backup-dir D]   # user mode: the same, as the account (backup, switch, restore on failure)
     sudo install.py user add|remove USER          # let USER submit (slurm accounting: the site's account)
     sudo install.py admin add|remove USER
     sudo install.py user check USER               # changes nothing: PASS/FAIL lines on whether USER can submit
@@ -59,6 +60,7 @@ from site_config import UpgradeExit  # noqa: E402
 import slurm_build  # noqa: E402
 import layouts  # noqa: E402
 import user_mode  # noqa: E402
+import user_upgrade  # noqa: E402
 from install_earlyoom import differing, install  # noqa: E402
 
 #: slurmdbd's output while it converts the accounting database, kept beside the backup
@@ -400,6 +402,11 @@ def apt_install_commands(modules, site) -> list[list[str]]:
     return [["apt-get", "install", "-y", *flags, *packages] for flags, packages in groups.items()]
 
 
+def site_copy(layout) -> dict:
+    """The site file's copy kept beside the settings, which later commands read."""
+    return {str(layout.etc / layouts.SITE_COPY): render.FileSpec(components.SITE_PATH.read_text(), render.FILE_MODE, layout.slurm_user)}
+
+
 def cmd_apply_user(site, args, modules) -> int:
     """`apply` for a user-mode site: as the account, no sudo, apt or dnf; everything is checked before anything is touched."""
     asked = [m for m in (getattr(args, "components", None) or []) if m not in {mod.NAME for mod in modules}]
@@ -410,7 +417,7 @@ def cmd_apply_user(site, args, modules) -> int:
     if left := components.skipped_in_user_mode(site):
         print(f"note: user mode installs the slurm component only; not installed: {', '.join(left)}", file=sys.stderr)
     layout = layouts.layout_for(site)
-    copy = {str(layout.etc / layouts.SITE_COPY): render.FileSpec(components.SITE_PATH.read_text(), render.FILE_MODE, layout.slurm_user)}
+    copy = site_copy(layout)
     return user_mode.apply(site, lambda rendered: write_files(args.root, {**rendered, **copy}, None),
                            extra={"slurm_conf": components.slurm_conf_extra(site)}, smoke_after=args.smoke)
 
@@ -474,6 +481,14 @@ def cmd_part_time(site, args, modules) -> int:
 BUILD_ERRORS = (slurm_build.SlurmBuildError, subprocess.CalledProcessError, OSError)
 
 
+def cmd_upgrade_user(site, args) -> int:
+    """`upgrade-slurm` for a user-mode site: user_upgrade.py has the order; this gives it the installer's file writer."""
+    layout = layouts.layout_for(site)
+    copy = site_copy(layout)
+    return user_upgrade.upgrade(site, lambda rendered: write_files(args.root, {**rendered, **copy}, None),
+                                backup_dir=args.backup_dir, extra={"slurm_conf": components.slurm_conf_extra(site)})
+
+
 def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
     """Step a running slurm up to the site's `[slurm]` release, through each of its `steps` first (plan A5, A6.1).
 
@@ -483,6 +498,8 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
     package changed puts slurm back as it was; later ones print the commands that restore the backup (a downgrade is
     not supported once a newer daemon has started). Ends with an `apply`, so the settings files are the release's.
     """
+    if components.in_user_mode(site):
+        return cmd_upgrade_user(site, args)
     previous, running = slurm_component.running_version()
     if refusals := slurm_component.upgrade_refusals(site, running):
         for r in refusals:
@@ -855,7 +872,9 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("detect", parents=[shared])
     sub.add_parser("check", parents=[shared])
     sub.add_parser("check-image", parents=[shared]).add_argument("image", help="a job image that calls slurm, e.g. docker.io/library/ubuntu:24.04")
-    sub.add_parser("upgrade-slurm", parents=[shared])
+    upgrade = sub.add_parser("upgrade-slurm", parents=[shared])
+    upgrade.add_argument("--backup-dir", type=Path, default=None,
+                         help="user mode: the folder the backup goes under (default: <the install's root>/backup)")
     sub.add_parser("render", parents=[shared]).add_argument("--out", type=Path, required=True)
     apply = sub.add_parser("apply", parents=[shared])
     apply.add_argument("--component", action="append", choices=components.ORDER, dest="components")
