@@ -424,9 +424,14 @@ def convert_accounting(user: str, log: Path, command: list[str] | None = None, s
 
 
 def await_answers(command: list[str]) -> None:
+    """Until `command` succeeds, for `ANSWER_WAIT_S` seconds by the clock: a client of a controller that is down can itself
+    take many seconds to give up (sinfo retries its connection), so counting attempts alone would wait for many minutes."""
+    deadline = time.monotonic() + ANSWER_WAIT_S
     for _ in range(ANSWER_WAIT_S):
         if components.run(command).returncode == 0:
             return
+        if time.monotonic() >= deadline:
+            break
         sleep(1)
     raise SystemExit(f"{' '.join(command)} did not succeed within {ANSWER_WAIT_S} s")
 

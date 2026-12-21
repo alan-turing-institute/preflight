@@ -191,6 +191,17 @@ def test_an_accounting_database_that_does_not_answer_refuses_the_upgrade_before_
     assert cluster.stops() == [] and cluster.built == [] and not (tmp_path / "backups").exists()
 
 
+def test_a_controller_that_never_answers_is_given_up_on_by_the_clock_not_by_counting_slow_attempts(monkeypatch):
+    clock = iter(range(0, 10_000, 40))  # each failed `sinfo` takes 40 s to give up
+    calls = []
+    monkeypatch.setattr(slurm_component.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(components, "run", lambda argv: calls.append(argv) or done(returncode=1))
+    with pytest.raises(SystemExit, match="did not succeed"):
+        slurm_component.await_answers(["sinfo", "-h"])
+    assert len(calls) <= slurm_component.ANSWER_WAIT_S // 40 + 2
+    assert calls != []
+
+
 def test_the_upgrade_backs_up_then_stops_in_order_converts_and_keeps_every_waiting_job(cluster, tmp_path, capsys):
     before = user_upgrade.waiting(cluster.run)
     assert before["101"].held and before["102"].dependency == "afterok:101" and before["103"].priority == "1"
