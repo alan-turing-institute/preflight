@@ -195,6 +195,13 @@ def site_refusals(site: Site) -> list[str]:
     if site.user.container_runtime is ContainerRuntime.DOCKER:
         out.append("[user] container_runtime = \"docker\": the accounting database runs as a podman quadlet unit and a docker "
                    "bind mount would belong to the container's uid 999 (not proven); use podman, or build elsewhere")
+    if site.fill_fast_cores:
+        out.append("fill_fast_cores = true: its placeholder devices (/dev/gpujobs_fill*) are character devices only root can make "
+                   "(systemd-tmpfiles), and gres.conf would name devices that do not exist, so slurmd would not start; set "
+                   "fill_fast_cores = false")
+    if site.pause_lower_levels:
+        out.append("pause_lower_levels = true: the pause rule is run by the agent, a root service that user mode does not "
+                   "install, so the setting would do nothing; remove pause_lower_levels")
     gaps = [f"[[nodes]] {n.name}: part_time (another person's machine needs root to open and close it)"
             for n in site.nodes if n.part_time]
     gaps += [f"[{table}]" for table in NOT_IN_USER_MODE if getattr(site, table)]

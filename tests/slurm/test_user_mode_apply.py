@@ -174,11 +174,12 @@ def test_an_account_other_than_the_sites_and_a_reapply_over_its_own_daemons(tmp_
 
 def test_a_site_that_asks_for_munge_cgroups_or_other_components_is_refused_naming_each():
     raw = {**RAW, "constrain_devices": True, "job_swap_percent": 0, "metrics": {"mode": "local"}, "health_check": {"interval_s": 60},
+           "fill_fast_cores": True, "pause_lower_levels": True,
            "user": {**RAW["user"], "auth": "munge", "container_runtime": "docker"},
            "nodes": [RAW["nodes"][0], {"name": "laptop", "cpus": 8, "real_memory_mb": 16000, "part_time": True, "address": "100.64.0.2"}]}
     problems = user_mode.site_refusals(site_config.parse(raw))
     for fragment in ('auth = "munge"', "constrain_devices = true", "job_swap_percent", 'container_runtime = "docker"', "part_time",
-                     "[health_check]", "[metrics] mode = 'local'"):
+                     "[health_check]", "[metrics] mode = 'local'", "fill_fast_cores = true", "pause_lower_levels = true"):
         assert any(fragment in p for p in problems), fragment
     assert user_mode.site_refusals(site_config.parse(RAW)) == []
 
