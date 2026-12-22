@@ -263,7 +263,8 @@ floor if higher. Nothing is done for a job of the lowest level, nor for an equal
 - **Seen.** Each pause, requeue, hold, release and resume is an `[agent]` line, and the job paused, requeued, held or
   resumed gets a `gave_way` event (the job's timeline, `gpujobs-wait`), whose sentence names no level (every user sees it,
   and a priority user's floor is not shown). The page and `status.py` mark running jobs that may give way by the level
-  they asked for, for the same reason.
+  they asked for, for the same reason. Under the page's queue one line says what a level does; it opens to the rule in
+  plain words.
 
 Accepted costs: (a) cores freed beyond the helped job's need stay idle while it runs, since the paused job needs its
 own cores back, and fast-first can leave more idle than smallest-first; (b) a waiting GPU job is never held, so it can
@@ -491,6 +492,8 @@ Dex's `sub` claim, which names the connector and the account's permanent number,
 match in `/etc/gpujobs/portal_users.map`, rendered from the users file, names the Linux user. An account that is
 not listed gets a page saying so and nothing else, even when its GitHub name is a Linux user's. A person who signed in
 with a password and has a GitHub account listed sees one line on the jobs page offering it, until they have used it once.
+That line and "Sign out" at the top of every page (shown where people sign in on a page) both end the session at
+`/logout`, Open OnDemand's own address, and lead back to the sign-in page.
 Sessions opened before GitHub was added go on. If GitHub is taken away again, a session opened while it was offered gets
 the "not registered" page, whose link signs the person out so that they can use their password.
 

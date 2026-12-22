@@ -130,10 +130,10 @@ def test_waiting_reason_sentences() -> None:
         "forged": "held by an admin (requeue limit or admin hold)",  # a gave_way event anyone else wrote does not count
         "requeued for room": "held since 2026-10-21 16:26 UTC so a job that ranks above it keeps the room made for it "
                              "(levels pause lower CPU jobs); released automatically",  # requeuehold, not its owner's pause
-        "resources": "waiting for 1 GPU(s) / 104.9 GB memory to free",
-        "updated": "waiting for 1 GPU(s) / 64.4 GB memory to free",
+        "resources": "waiting for 1 GPU / 104.9 GB memory to free",
+        "updated": "waiting for 1 GPU / 64.4 GB memory to free",
         "whole": "waiting for all of the box's memory to free",
-        "priority": "queued behind 2 job(s)",  # job 1 (higher) and job 2 (equal priority, submitted earlier)
+        "priority": "queued behind 2 jobs",  # job 1 (higher) and job 2 (equal priority, submitted earlier)
         "begin": "requeued; waiting for its eligible time",
         "partition": "not allowed in partition steady",
         "none": "",

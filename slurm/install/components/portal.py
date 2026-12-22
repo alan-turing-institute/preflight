@@ -729,7 +729,7 @@ def _provider_reachable(site: Site, problems: list[str]) -> None:
     """The sign-in provider must be reachable from Apache itself: mod_auth_openidc fetches its metadata and exchanges
     codes from Apache's own process, which `allow_from` confines in both directions (render.ip_filter_lines). Dex is
     reached at the portal's own server name, which can resolve to the proxy in front rather than to this host."""
-    if site.portal.auth in (AuthMode.PROXY, AuthMode.SSH) or not site.portal.allow_from:
+    if not site.portal.auth.signs_in or not site.portal.allow_from:
         return
     host = (urlparse(site.portal.auth_settings.get("issuer", "")).hostname if site.portal.auth is AuthMode.OIDC
             else site.portal.server_name)
@@ -990,7 +990,7 @@ def post_install(site: Site) -> list[list[str]]:
     # auth_openidc.load file ships with libapache2-mod-auth-openidc (packages.ubuntu.com, noble filelist).
     if _tls_on(site):
         steps.append(["a2enmod", "ssl"])
-    if site.portal.auth not in (AuthMode.PROXY, AuthMode.SSH):
+    if site.portal.auth.signs_in:
         steps.append(["a2enmod", "auth_openidc"])
     # --force: replace ood-portal.conf even if its checksum differs (the old file is backed up first,
     # application.rb:213-218). --insecure is what makes Dex use the users in ood_portal.yml at all
@@ -1007,7 +1007,7 @@ def post_install(site: Site) -> list[list[str]]:
     steps.append(["systemctl", "daemon-reload"])  # unit overrides and drop-ins
     if _dex(site):
         steps += [["systemctl", "enable", DEX_UNIT], ["systemctl", "restart", DEX_UNIT]]
-    elif site.portal.auth in (AuthMode.PROXY, AuthMode.SSH):
+    elif not site.portal.auth.signs_in:
         # A machine switched from a Dex login still has Dex running, with a login nobody uses any more.
         # Dex exits non-zero when stopped, which leaves the unit "failed" (harness, 2026-10-19); reset-failed clears it.
         stop = f"systemctl disable --now {DEX_UNIT}; systemctl reset-failed {DEX_UNIT} 2>/dev/null || true"

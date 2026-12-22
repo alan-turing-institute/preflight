@@ -70,6 +70,8 @@ LEVEL_HELP = {
 }
 #: project -> palette slot for the request being served (set in `handle`)
 _SLOTS: ContextVar[Mapping[str, int] | None] = ContextVar("slots", default=None)
+#: Open OnDemand's own address for ending a session (its `logout_uri` default); the sign-in page follows.
+SIGN_OUT_PATH = "/logout"
 CLOCK_FIELDS = 3  # H:MM:SS
 MINUTE_S, HOUR_MIN, DAY_H = 60, 60, 24
 SMALLEST_HOURS = 0.05  # below this a total reads "under 0.1 h", not "0.0 h"
@@ -355,8 +357,11 @@ def _page(backend: Backend, title: str, body: str, *, root: str, tab: Tab | None
         f'<a href="{root}{t.path}"{" aria-current=\"page\"" if t is tab else ""}>{esc(t.label)}</a>' for t in Tab
     )
     role = '<span class="role">admin</span>' if backend.is_admin(viewer) else ""
+    site = backend.site()
+    installed = site is not None and site.portal.mode is site_config.PortalMode.INSTALL
+    sign_out = f'<a href="{SIGN_OUT_PATH}">Sign out</a>' if installed and site.portal.auth.signs_in else ""
     return _template("layout.html").substitute(
-        title=esc(title), root=root, body=body, viewer=esc(viewer), role=role, tabs=tabs, host=esc(backend.host()),
+        title=esc(title), root=root, body=body, viewer=esc(viewer), role=role, sign_out=sign_out, tabs=tabs, host=esc(backend.host()),
         assets=_assets_version(),
     )
 
@@ -754,8 +759,8 @@ def _hidden(settings: Mapping[str, str]) -> str:
 
 
 def _card_head(heading: str, title: str, shown: int, every: int, link: str = "") -> str:
-    """A table card's heading with how many rows show ("3 of 24 job(s)" under a filter), and an optional link."""
-    counts = f"{shown} of {every} job(s)" if shown != every else f"{every} job(s)" if every else "none"
+    """A table card's heading with how many rows show ("3 of 24 jobs" under a filter), and an optional link."""
+    counts = f"{shown} of {jobs_view.counted(every, 'job')}" if shown != every else jobs_view.counted(every, "job") if every else "none"
     return (f'<div class="card-head"><h2 id="{heading}">{esc(title)}</h2>'
             f'<span class="meta">{counts}{" · " + link if link else ""}</span></div>')
 
@@ -800,7 +805,7 @@ def _now_card(rows: list[dict[str, object]], keeper: Mapping[str, object], backe
     if blockers:
         title, desc, kind = "Waiting for the GPU", f"In use outside slurm by {', '.join(blockers)}; the next job starts when it is released.", "blocked"
     elif waiting:
-        title, desc, kind = "Starting soon", f"{len(waiting)} job(s) waiting; the first one starts within a few seconds.", "blocked"
+        title, desc, kind = "Starting soon", f"{jobs_view.counted(len(waiting), 'job')} waiting; the first one starts within a few seconds.", "blocked"
     else:
         title, desc, kind = "The GPU is free", "Nothing is running or waiting. A job submitted now starts straight away.", ""
     return (
@@ -1167,7 +1172,7 @@ def _github_offer(backend: Backend, environ: Mapping[str, object]) -> str:
     if not login or backend.used_github():
         return ""
     return (f'<p class="notice" id="github-offer">Next time you can sign in with GitHub instead, as <strong>{esc(login)}</strong>. '
-            "Your password still works.</p>")
+            f'<a href="{SIGN_OUT_PATH}">Sign out and try it now</a>. Your password still works.</p>')
 
 
 def _environ_key(header: str) -> str:
@@ -1216,7 +1221,8 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
         recent_tools=RECENT_VIEW.form(recent, query, root, "Finished jobs search and filters"),
         recent=recent_table,
         part_time=_part_time_card(backend),
-        maintenance=_maintenance_card(backend) + _levels_note(backend),
+        maintenance=_maintenance_card(backend),
+        levels=_levels_note(backend),
         offer=offer,
     )
     return _page(backend, "Queue", body, root=root, tab=Tab.QUEUE)
@@ -1542,7 +1548,7 @@ def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "
 
     first = (page - 1) * HISTORY_PAGE + 1 if rows else 0
     pager = (
-        f'<div class="pager"><span>{first}–{(page - 1) * HISTORY_PAGE + len(shown)} of {len(rows)} job(s)</span>'
+        f'<div class="pager"><span>{first}–{(page - 1) * HISTORY_PAGE + len(shown)} of {jobs_view.counted(len(rows), "job")}</span>'
         f'<span class="actions">{page_link(page - 1, "← Newer")}{page_link(page + 1, "Older →")}</span></div>'
     )
     body = _template("history.html").substitute(
@@ -1902,22 +1908,24 @@ class MaintenanceStatus:
 
 
 def _levels_note(backend: Backend) -> str:
-    """For everyone, on a site with `pause_lower_levels` (D59): what a level does now, so a full machine does not read as
-    taken. Names no user: priority users are only said to exist."""
+    """For everyone, on a site with `pause_lower_levels` (D59): one line under the queue on what a level does, which opens
+    to the rule in plain words. Names no user: that some people's jobs have a floor is only said to exist."""
     site = backend.site()
     if site is None or not site.pause_lower_levels:
         return ""
     floors = [str(level) for level in sorted(set(site.priority_users.values()), key=levels.BAND.__getitem__)]
-    priority = (f" Jobs of the site's priority users count as at least {' or '.join(floors)}, whatever level they asked for."
-                if floors else "")
-    return ('<section class="card" aria-labelledby="h-levels"><div class="card-head"><h2 id="h-levels">Levels pause lower '
-            "CPU jobs</h2></div><p>A waiting CPU-only job takes the cores it needs from running CPU-only jobs of a lower "
-            "level: they are paused (they keep their memory and lose no work), fast cores first, and resume once it has "
-            "finished and their own cores are free again. If memory is short instead, a lower-level job that continues "
-            "from its checkpoint is requeued. Waiting lower-level CPU jobs are held until it starts, and after that only those "
-            "below a paused job's level, and released automatically. "
-            f"GPU, urgent and service jobs are never paused, and GPU jobs wait for the card as before.{esc(priority)} "
-            "Running jobs that give way are marked in the Level column.</p></section>")
+    rules = [
+        "The levels are low, normal and high. Within a level, the older job goes first.",
+        ("When a CPU job is short of cores, running CPU jobs of a lower level are paused for it. They lose no work, and "
+         "carry on once it has finished and their cores are free."),
+        "When it is short of memory, lower-level CPU jobs that can continue from a checkpoint go back to the queue instead.",
+        "Lower-level CPU jobs still waiting may be held until it has started. They are released by themselves.",
+        "GPU, urgent and service jobs are never paused this way.",
+    ]
+    if floors:
+        rules.append(f"Some people's jobs count as at least {' or '.join(floors)}, whatever level they asked for.")
+    return ('<details class="levels"><summary>Higher levels go first. A running CPU job of a lower level may be paused for '
+            f"one, and carries on afterwards.</summary><ul>{''.join(f'<li>{esc(rule)}</li>' for rule in rules)}</ul></details>")
 
 
 def _maintenance_card(backend: Backend) -> str:

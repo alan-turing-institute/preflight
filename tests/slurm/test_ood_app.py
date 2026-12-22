@@ -182,7 +182,8 @@ def test_every_get_route_answers(path: str) -> None:
                "mem_used_mb": 61440, "gpus": 1, "gpus_used": 1, "shards": 0, "shards_used": 0}
         fake.application = app.make_application(dataclasses.replace(
             backend, queue=lambda: [queued("7", "alice"), waiting_job], node_capacity=lambda: [row],
-            site=lambda: SimpleNamespace(nodes=[], cpu_job_cap=None, service=None)))
+            site=lambda: SimpleNamespace(nodes=[], cpu_job_cap=None, service=None,
+                                         portal=SimpleNamespace(mode=site_config.PortalMode.OFF))))
         assert "it lacks 12.0 GB memory and 1 GPU, held by #7 proj 64.4 GB" in call(fake, "/job/13")[1]
         fake.application = app.make_application(backend)
         assert re.search(r'>Running for</a></th><th scope="col"><a class="sort" [^>]*>Queued at</a></th>', body)  # side by side
@@ -451,7 +452,7 @@ def test_both_tables_sort_search_and_filter_from_the_address() -> None:
     assert 'jobid">#8' in only_bob and 'jobid">#7' not in only_bob
     assert "user=bob&amp;sort=user&amp;order=asc" in only_bob  # the heading flips the order and keeps the filter
     assert 'jobid">#7' in queue_of("/?q=ALICE+train") and 'jobid">#8' not in queue_of("/?q=ALICE+train")  # every word, any case
-    assert "No jobs match" in queue_of("/?q=nobody") and "1 of 2 job(s)" in call(fake, "/?user=bob")[1]
+    assert "No jobs match" in queue_of("/?q=nobody") and "1 of 2 jobs" in call(fake, "/?user=bob")[1]
     assert 'value="bob" selected' in call(fake, "/?user=bob")[1]  # the form shows the view it made
 
     at = lambda h: datetime(2026, 10, 19, h)  # noqa: DTZ001, E731
@@ -494,11 +495,24 @@ def test_a_site_that_pauses_lower_levels_says_so_to_everyone_and_marks_the_jobs_
     fake.backend.queue = lambda: [gpu_jobs.QueuedJob("9", "cpu_fill", "RUNNING", "None", "proj:resume:fill", user="bob",
                                                      level=gpu_jobs.Level.LOW, cpus=2, mem_mb=1024, node="gpu-node-1")]
     fake.backend.site = lambda: dataclasses.replace(site, pause_lower_levels=False)
-    assert "Levels pause lower" not in call(fake, "/")[1] and "pauses for" not in call(fake, "/")[1]
+    assert "Higher levels go first" not in call(fake, "/")[1] and "pauses for" not in call(fake, "/")[1]
     fake.backend.site = lambda: site
     page = call(fake, "/")[1]
-    assert "Levels pause lower CPU jobs" in page and "count as at least normal" in page and "guest" not in page
+    assert "count as at least normal" in page and "guest" not in page
+    assert page.index('id="h-queue"') < page.index("Higher levels go first") < page.index('id="h-recent"')  # jobs come first
     assert "pauses for higher-level or priority jobs" in page
+
+
+@pytest.mark.parametrize(("portal", "offered"), [
+    ({"auth": "dex-local"}, True), ({"auth": "ssh"}, False), ({"auth": "proxy"}, False), ({"mode": "off"}, False),
+])
+def test_every_page_offers_sign_out_only_where_people_sign_in(portal: dict[str, str], offered: bool) -> None:
+    """Without it, a person signed in by password had no way to the GitHub button (owner, 2026-12-22)."""
+    site = site_config.parse({"name": "t", "nodes": [{"name": "gpu-node-1", "cpus": 8, "real_memory_mb": 60000}],
+                              "portal": {"mode": "install", "server_name": "jobs.example", **portal}})
+    fake = Fake()
+    fake.backend.site = lambda: site
+    assert ['<a href="/logout">Sign out</a>' in call(fake, path)[1] for path in ("/", "/history", "/job/7")] == [offered] * 3
 
 
 def test_a_password_sign_in_is_offered_github_until_that_person_has_used_it(tmp_path, monkeypatch):
@@ -506,7 +520,7 @@ def test_a_password_sign_in_is_offered_github_until_that_person_has_used_it(tmp_
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     offer = "Next time you can sign in with GitHub instead, as <strong>al-ice</strong>"
     password = {"HTTP_X_GPUJOBS_GITHUB_OFFER": "al-ice"}
-    assert offer in call(Fake(), "/", headers=password)[1]
+    assert offer + '. <a href="/logout">' in call(Fake(), "/", headers=password)[1]
     assert "github-offer" not in call(Fake(), "/")[1]  # no registered GitHub account: nothing to offer
     assert offer in call(Fake(), "/", headers=password)[1]  # seeing it does not end it
     assert "github-offer" not in call(Fake(), "/job/7", headers={"HTTP_X_GPUJOBS_SIGN_IN": "github"})[1]

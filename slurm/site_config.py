@@ -66,6 +66,12 @@ class AuthMode(StrEnum):
     PROXY = "proxy"  # no sign-in: a trusted reverse proxy vouches for every request (see portal.py)
     SSH = "ssh"  # no sign-in page: each person's own ssh forward to the relay names them (D19, see portal.py)
 
+    @property
+    def signs_in(self) -> bool:
+        """People sign in on a page and hold a session they can end; in the other modes something in front of the portal
+        vouches for every request."""
+        return self not in (AuthMode.PROXY, AuthMode.SSH)
+
 
 #: Request headers the portal's Apache sets for the jobs page (components/portal.py), never taken from the browser: how
 #: this person signed in, and the GitHub login a person signed in by password could use instead (D63).

@@ -89,6 +89,8 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 .tabs a[aria-current="page"] { color: #fff; border-bottom-color: #5598e7; }
 .who { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--bar-muted); }
 .who strong { color: #fff; font-weight: 550; }
+.who a { color: var(--bar-muted); margin-left: 8px; }
+.who a:hover { color: #fff; }
 .role { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; padding: 2px 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); color: #fff; }
 
 /* Page */
@@ -106,6 +108,7 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 .card-head h2 { font-size: 15px; font-weight: 650; }
 .card-head .meta { color: var(--muted); font-size: 12.5px; }
 .card-body { padding: 16px 18px; }
+.card-body > p:first-child { margin-top: 0; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
 
 /* GPU now */
@@ -153,6 +156,9 @@ td ul.waits { list-style: none; margin: 2px 0 0; padding: 0; font-size: 12.5px; 
 td ul.waits li { margin-top: 2px; white-space: nowrap; }
 table.stack tr:has(> td.state) > td.lead { min-width: 15rem; }
 table.stack td .project { white-space: normal; }
+details.levels { padding: 12px 18px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12.5px; }
+details.levels > summary { cursor: pointer; }
+details.levels ul { margin: 8px 0 0; padding-left: 28px; max-width: 80ch; }
 details.waits > summary { cursor: pointer; color: var(--accent-ink); }
 .jobid { color: var(--muted); font-size: 12.5px; }
 .empty { padding: 36px 18px; text-align: center; color: var(--muted); }
@@ -277,7 +283,8 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   .page { padding-top: 16px; }
   .topbar-inner { gap: 4px 16px; padding-block: 6px; }
   .tabs a { padding: 8px 10px 8px 0; margin-right: 6px; }
-  .who { display: none; }
+  .who .name, .who .role { display: none; }
+  .tabs { order: 1; flex-basis: 100%; }  /* the name and "Sign out" share the first row */
   .hide-sm { display: none; }
   .timeline li { grid-template-columns: 1fr; gap: 2px; }
   /* Tables become one card per row: the cells stack, the header row goes */

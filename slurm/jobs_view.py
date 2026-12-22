@@ -95,6 +95,11 @@ def holder(job: QueuedJob, amount: str, now: float = 0.0, tiers: Mapping[str, gp
     return Holder(job.job_id, project_of(job.name), amount, cls.value if cls else "unknown class", movable, running, moves)
 
 
+def counted(number: int, noun: str) -> str:
+    """'1 job', '3 jobs'."""
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
 def pauses_for(job: QueuedJob, site: site_config.Site) -> str:
     """For `status.py` and the jobs page: "pauses for higher-level jobs" (or "... or priority jobs" when a priority floor
     lies above it) for a running CPU-only job the agent may pause on a site with `pause_lower_levels` (D59), so a full
@@ -472,13 +477,13 @@ def waiting_reason(
         need = Need.of_job(job, records.get(job.job_id, {}))
         return "; ".join(room_text(rooms(need), need, queued=True))
     if reason == Reason.RESOURCES:
-        needs = [f"{job.gpus} GPU(s)"] if job.gpus else []
+        needs = [counted(job.gpus, "GPU")] if job.gpus else []
         mb = requested_mem_mb(job, records.get(job.job_id, {}))
         if mb is not None:  # --mem=0 is slurm's "all of the node's memory"
             needs.append(f"{memory_text(mb)} memory")
         return f"waiting for {' / '.join(needs)} to free" if needs else "waiting for resources to free"
     if reason == Reason.PRIORITY:
-        return f"queued behind {_queued_ahead(job, queue)} job(s)"
+        return f"queued behind {counted(_queued_ahead(job, queue), 'job')}"
     if reason == Reason.BEGIN_TIME:
         return "requeued; waiting for its eligible time"
     if reason in {Reason.PARTITION_CONFIG, Reason.ACCOUNT_NOT_ALLOWED}:
