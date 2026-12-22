@@ -189,6 +189,9 @@ def test_the_lookup_names_a_listed_identity_exactly_and_nobody_else(tmp_path):
     for stranger in ("", "#", "alice", "alice%2540x.local", "alice%40", GITHUB_SUB[:-1], GITHUB_SUB + "a", GITHUB_SUB.lower(), "alice@xxlocal", ".*", '"', "x=1", "-v", "/etc/passwd"):
         assert user(stranger) == "", stranger
     assert user(GITHUB_SUB, "no-such-map") == ""
+    planted = tmp_path / "planted"  # a file that lists its own path: the identity is never opened as a second map
+    planted.write_text(f'"{planted}" root\n')
+    assert user(str(planted)) == ""
 
 
 def test_dex_reaches_github_but_no_private_network_and_listens_on_loopback(tmp_path, monkeypatch):
