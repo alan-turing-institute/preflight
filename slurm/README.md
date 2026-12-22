@@ -487,8 +487,8 @@ For **`dex-local`** (accounts held by Dex itself):
 | `github_root_ca` | no | none | Absolute path of the CA certificate that signed that server's certificate. |
 
 How GitHub sign-in works: the password form stays the first page and gets a "Sign in with GitHub" button. Apache takes
-Dex's `sub` claim, which names the connector and the account's permanent number, and Open OnDemand's own
-`ood_auth_map.mapfile` looks it up in `/etc/gpujobs/portal_users.map`, rendered from the users file. An account that is
+Dex's `sub` claim, which names the connector and the account's permanent number, and an exact
+match in `/etc/gpujobs/portal_users.map`, rendered from the users file, names the Linux user. An account that is
 not listed gets a page saying so and nothing else, even when its GitHub name is a Linux user's. A person who signed in
 with a password and has a GitHub account listed sees one line on the jobs page offering it, until they have used it once.
 Sessions opened before GitHub was added go on. If GitHub is taken away again, a session opened while it was offered gets
@@ -593,8 +593,8 @@ and OnDemand apt repositories, `python-is-python3`, plus `ondemand-dex` (Dex mod
 (`oidc`) and `openssl` (self-signed certificate); the Apache modules `ssl` and `auth_openidc`; `/etc/ood/config/ood_portal.yml`
 (0600, holds secrets); the cluster file `/etc/ood/config/clusters.d/CLUSTER_NAME.yml`; in Dex modes, the unit override
 `/etc/systemd/system/ondemand-dex.service` and Apache drop-in `/etc/systemd/system/apache2.service.d/zz-gpujobs-dex.conf`;
-with `dex-local`, `/var/www/ood/public/gpujobs-not-registered.html`; with GitHub sign-in, `/etc/gpujobs/portal_users.map`
-and `/etc/gpujobs/sign_in_page.sed`;
+with `dex-local`, `/var/www/ood/public/gpujobs-not-registered.html`; with GitHub sign-in, `/etc/gpujobs/portal_users.map`,
+`/etc/gpujobs/portal_users.awk` and `/etc/gpujobs/sign_in_page.sed`;
 when `portal.allow_from` is set, `/etc/systemd/system/{apache2,ondemand-dex}.service.d/10-gpujobs.conf`; services `ondemand-dex`
 (Dex modes) and `apache2`. The portal's web ports are Open OnDemand's own; this
 installer does not set them. A self-signed pair is created at `/etc/ood/ssl/portal.{crt,key}`

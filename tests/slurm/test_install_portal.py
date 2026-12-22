@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import ipaddress
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -162,7 +163,7 @@ def test_github_beside_passwords_maps_accounts_by_number_and_keeps_open_sessions
     assert [line for line in out[portal.USER_MAP].content.splitlines() if not line.startswith("#")] == [
         '"alice@x.local" alice', f'"{PASSWORD_SUB}" alice', f'"{GITHUB_SUB}" alice', f'"{portal._subject("42", "github")}" bob']
     text = out[portal.PORTAL_YML].content
-    assert 'oidc_remote_user_claim: "sub"' in text and f"--file={portal.USER_MAP}" in text
+    assert 'oidc_remote_user_claim: "sub"' in text and f'user_map_cmd: "/usr/bin/awk -f {portal.USER_MAP_AWK} {portal.USER_MAP}"' in text
     assert text.count("oidc_settings:") == 1  # two YAML keys: the last would win and drop the year-long session
     assert 'OIDCSessionType: "client-cookie:persistent"' in text and 'OIDCAuthRequestParams: "connector_id=local"' in text
     assert 'redirectURI: "https://ood.example.org/dex/callback"' in text
@@ -173,6 +174,21 @@ def test_github_beside_passwords_maps_accounts_by_number_and_keeps_open_sessions
     assert all("ab12cd" not in spec_.content for path, spec_ in out.items() if path != portal.PORTAL_YML)
     # a site of GitHub people only: an empty list, since a bare key would bring back Dex's default account
     assert "static_passwords: []" in portal.files(github_site(tmp_path, [GITHUB_ONLY]))[portal.PORTAL_YML].content
+
+
+def test_the_lookup_names_a_listed_identity_exactly_and_nobody_else(tmp_path):
+    out = portal.files(github_site(tmp_path))
+    for path in (portal.USER_MAP, portal.USER_MAP_AWK):
+        (tmp_path / Path(path).name).write_text(out[path].content)
+
+    def user(identity: str, table: str = Path(portal.USER_MAP).name) -> str:
+        return subprocess.run(["/usr/bin/awk", "-f", str(tmp_path / Path(portal.USER_MAP_AWK).name), str(tmp_path / table), identity],
+                              capture_output=True, text=True, check=False, timeout=10).stdout
+
+    assert [user(i) for i in ("alice%40x.local", PASSWORD_SUB, GITHUB_SUB, portal._subject("42", "github"))] == ["alice\n"] * 3 + ["bob\n"]
+    for stranger in ("", "#", "alice", "alice%2540x.local", "alice%40", GITHUB_SUB[:-1], GITHUB_SUB + "a", GITHUB_SUB.lower(), "alice@xxlocal", ".*", '"', "x=1", "-v", "/etc/passwd"):
+        assert user(stranger) == "", stranger
+    assert user(GITHUB_SUB, "no-such-map") == ""
 
 
 def test_dex_reaches_github_but_no_private_network_and_listens_on_loopback(tmp_path, monkeypatch):

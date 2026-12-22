@@ -84,9 +84,10 @@ GITHUB_NAME = "GitHub"
 GITHUB_API = "https://api.github.com"
 GITHUB_TIMEOUT_S = 30
 DEX_URI = "/dex"  # Open OnDemand's default `dex_uri` (view.rb): Dex is served under the portal's own address
-# Open OnDemand's own map from a sign-in to a Linux user: lines of `"IDENTITY" user`, read at every request as www-data.
+# From a sign-in to a Linux user, looked up at every request as www-data: lines of `"IDENTITY" user`, the format of Open
+# OnDemand's own ood_auth_map.mapfile. That tool starts Ruby each time, 90 ms a request against 3 ms (2026-12-22).
 USER_MAP = "/etc/gpujobs/portal_users.map"
-USER_MAP_TOOL = "/opt/ood/ood_auth_map/bin/ood_auth_map.mapfile"
+USER_MAP_AWK = "/etc/gpujobs/portal_users.awk"
 NOT_REGISTERED_TEMPLATE = "not_registered.html"
 NOT_REGISTERED = "gpujobs-not-registered.html"  # in OOD's public folder, which needs no sign-in
 PUBLIC_ROOT = Path("/var/www/ood/public")
@@ -506,7 +507,7 @@ def _github_block(site: Site, users: list[dict[str, str]], passwords: list[dict[
             header_lines.append(_header_line(GITHUB_OFFER_HEADER, user["github_login"], by_password))
     return {
         "oidc_remote_user_claim": "sub",
-        "user_map_cmd": f"{USER_MAP_TOOL} --file={USER_MAP}",
+        "user_map_cmd": f"/usr/bin/awk -f {USER_MAP_AWK} {USER_MAP}",
         "custom_location_directives": header_lines,
         "dex": {
             "static_passwords": passwords,
@@ -862,12 +863,13 @@ def _dex_systemd_files(site: Site) -> dict[str, FileSpec]:
 
 
 def _github_files(site: Site) -> dict[str, FileSpec]:
-    """The user map, and the edit that puts the button on the password page."""
+    """The user map and its lookup, and the edit that puts the button on the password page."""
     back = f"{DEX_URI}/auth?"
     edit = Template((TEMPLATE_DIR / "sign_in_page.sed").read_text()).substitute(
         prefix=back, prefix_length=len(back), connector=GITHUB_CONNECTOR, name=GITHUB_NAME)
     return {
         USER_MAP: FileSpec(_user_map(_users(site.portal.auth_settings["users_file"], [])), FILE_MODE, "root"),
+        USER_MAP_AWK: FileSpec((TEMPLATE_DIR / "user_map.awk").read_text(), FILE_MODE, "root"),
         SIGN_IN_PAGE_SED: FileSpec(edit, FILE_MODE, "root"),
     }
 
@@ -998,7 +1000,7 @@ def post_install(site: Site) -> list[list[str]]:
     steps.append([*update, "--insecure"] if site.portal.auth is AuthMode.DEX_LOCAL else update)
     if not _github(site):
         # a site that no longer offers GitHub; with it off nothing reads these
-        steps.append(["rm", "-f", USER_MAP, SIGN_IN_PAGE_SED])
+        steps.append(["rm", "-f", USER_MAP, USER_MAP_AWK, SIGN_IN_PAGE_SED])
     if not _dex(site):
         # Clean up our Dex unit override and Apache drop-in if the machine was previously configured for Dex.
         steps.append(["rm", "-f", DEX_SERVICE_FILE, APACHE_DEX_DROPIN])
