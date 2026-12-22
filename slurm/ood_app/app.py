@@ -1945,6 +1945,9 @@ def _maintenance_card(backend: Backend) -> str:
     when = MAINTENANCE_WORDS.get(status.state, "Updates wait for a restart")
     if status.state is MaintenanceState.PLANNED and status.planned_at is not None:
         when += f" for {datetime.fromtimestamp(status.planned_at):%a %d %b %H:%M}"  # noqa: DTZ006 - the box's local time
+    # A plan's `detail` is a whole sentence with its own date, and may say that no restart is needed.
+    detail_leads = status.state is MaintenanceState.PLANNED and bool(status.detail)
+    lead, note = (status.detail, "") if detail_leads else (f"{when}.", status.detail)
     buttons = []
     if status.waiting and status.state is not MaintenanceState.RUNNING:
         buttons.append('<button type="button" class="danger" data-maintenance="restart_now" data-detail="The restart slot holds waiting '
@@ -1955,8 +1958,8 @@ def _maintenance_card(backend: Backend) -> str:
     if buttons and not backend.can_write(site.maintenance.request_dir):
         buttons = ['<p class="muted">You cannot leave requests: the restart slot\'s request folder is not writable for you.</p>']
     items = "".join(f"<li>{esc(line)}</li>" for line in status.waiting)
-    return (head + f'<span class="meta">admins only</span></div><div class="card-body"><p>{esc(when)}.</p>'
-            + (f"<ul>{items}</ul>" if items else "") + (f'<p class="muted">{esc(status.detail)}</p>' if status.detail else "")
+    return (head + f'<span class="meta">admins only</span></div><div class="card-body"><p>{esc(lead)}</p>'
+            + (f"<ul>{items}</ul>" if items else "") + (f'<p class="muted">{esc(note)}</p>' if note else "")
             + (f'<div class="actions">{"".join(buttons)}</div>' if buttons else "")
             + '<div id="maintenance-result" class="notice" role="status"></div></div></section>')
 

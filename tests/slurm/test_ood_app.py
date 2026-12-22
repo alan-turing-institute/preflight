@@ -332,7 +332,12 @@ def test_the_maintenance_banner_is_the_admins_and_its_buttons_leave_requests_for
         fake.backend.maintenance_status = lambda _path: status
     assert "Updates waiting for a restart" not in call(plain, "/")[1]  # admins only (D3)
     page = call(boss, "/")[1]
-    assert "A restart is planned for" in page and "new kernel &lt;b&gt;6.17&lt;/b&gt;" in page  # escaped: another program wrote it
+    assert "new kernel &lt;b&gt;6.17&lt;/b&gt;" in page  # escaped: another program wrote it
+    assert page.count("waits for jobs") == 1 and "A restart is planned" not in page  # the plan's own sentence, said once
+    boss.backend.maintenance_status = lambda _path: {**status, "detail": ""}
+    assert "A restart is planned for" in call(boss, "/")[1]
+    boss.backend.maintenance_status = lambda _path: {**status, "state": "failed"}
+    assert "The last restart window failed." in call(boss, "/")[1] and "waits for jobs" in call(boss, "/")[1]
     assert 'data-maintenance="restart_now"' in page and 'data-maintenance="skip_week"' in page
     for unavailable in (None, {**status, "updated": now - app.MAINTENANCE_STALE_S - 1}, {**status, "updated": now + 3600},
                         {**status, "state": "rebooting"}, {**status, "waiting": "kernel"}):
