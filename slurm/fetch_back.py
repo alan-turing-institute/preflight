@@ -38,8 +38,6 @@ from fetch_record import Existing, FetchPath
 PARTIAL_DIR = ".gpujobs-partial"
 #: ssh gives up on an unreachable host after this many seconds (ssh_config(5) ConnectTimeout).
 CONNECT_TIMEOUT_S = 10
-#: One ssh connection per run for every call to a host (design 17.3); it stays this long after the last call.
-CONTROL_PERSIST_S = 60
 #: rsync -n --stats: "Total transferred file size: 88,716,298 bytes" (rsync 3.2.7).
 PLANNED = re.compile(r"^Total transferred file size: ([\d,]+) bytes", re.MULTILINE)
 #: What each overwrite rule adds to rsync (design 7).
@@ -59,7 +57,7 @@ def ssh_command(control: Path | None = None) -> list[str]:
     """The ssh rsync and sacct run through; with `control`, every call of one run shares one connection."""
     out = [*remote.SSH, "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}"]
     if control is not None:
-        out += ["-o", "ControlMaster=auto", "-o", f"ControlPath={control}", "-o", f"ControlPersist={CONTROL_PERSIST_S}"]
+        out += remote.sharing(control)
     return out
 
 
@@ -428,7 +426,7 @@ def add_record(name: str, settings: Settings, jobs: list[str], pairs: list[tuple
     taken = [job for job in jobs if fr.find(folder, job) or (folder / f"{job}.json").exists()]
     if taken:
         raise FetchRefused(f"job {', '.join(taken)} already has a fetch record (fetch_back.py status --site {name})")
-    ssh = ssh_command()
+    ssh = [*remote.shared_ssh(), "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}"]  # often right after a submission
     who = agent.call(ctx.runner, [*ssh, settings.host, "id -un && pwd"], timeout=CALL_TIMEOUT_S)
     answer_lines = who.stdout.splitlines()[-len(("user", "home")):]  # the last two: a login banner may come first
     if who.returncode != 0 or len(answer_lines) < len(("user", "home")):

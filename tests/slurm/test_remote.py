@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import fetch_back
 import pytest
 import remote
 import site_config
@@ -83,6 +84,23 @@ def test_sync_then_submit_in_the_same_place_with_the_same_arguments(
     assert submitted.startswith("cd sync/p/. && gpujobs-submit --project p --what w --class restart --name n")
     assert "--gpus 1" in submitted and "--mem 8G" in submitted and submitted.endswith("-- python run.py 'a b'")
     assert "--max-jobs" not in submitted  # none asked: the other site decides, never the text "None"
+
+
+def test_every_call_of_a_submission_shares_one_connection_that_is_not_the_fetch_services(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def sockets(runtime: str) -> set[str | None]:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", runtime)
+        box = Box(repo)
+        monkeypatch.setattr(remote.subprocess, "run", box)
+        remote.submit(arguments(repo, check="true", data=[str(tmp_path / "data" / "set")], data_base=tmp_path / "data"),
+                      SimpleNamespace(remotes={"turing": REMOTE}))
+        assert {"rsync", "ssh"} == {call[0] for call in box.calls} and any("md5sum" in call[-1] for call in box.calls)
+        return {found[1] if (found := re.search(r"ControlPath=(\S+)", " ".join(call))) else None for call in box.calls}
+
+    (used,) = sockets(str(tmp_path))  # one socket, and no call without it
+    assert used == f"{tmp_path}/gpujobs-submit-%C" != str(fetch_back.control_path({"XDG_RUNTIME_DIR": str(tmp_path)}))
+    assert sockets(str(tmp_path / "gone")) == {None}  # no private folder: never a socket another user could have made
 
 
 def test_data_outside_the_repo_lands_under_data_root_and_the_job_is_told_where(

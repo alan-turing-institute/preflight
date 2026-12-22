@@ -52,6 +52,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -248,13 +249,16 @@ def digest(path: Path) -> str:
     return hashlib.md5(path.read_bytes()).hexdigest()
 
 
-def remote_digests(host: str, root: str, relatives: list[str]) -> dict[str, str]:
+def remote_digests(
+    host: str, root: str, relatives: list[str], ssh: Sequence[str] = ("ssh", "-o", "BatchMode=yes")
+) -> dict[str, str]:
     """MD5 every closure member on the box in ONE ssh call.
 
     Args:
         host: ssh destination for the DGX.
         root: The repository root ON the box.
         relatives: Repo-relative paths to checksum.
+        ssh: The ssh command to use, so a caller can share its connection.
 
     Returns:
         Repo-relative path -> md5. A file absent on the box is simply missing
@@ -268,7 +272,7 @@ def remote_digests(host: str, root: str, relatives: list[str]) -> dict[str, str]
         (
             ["bash", "-c", f"cd '{root}' && md5sum {listed}"]
             if host == "localhost"
-            else ["ssh", "-o", "BatchMode=yes", host, f"cd '{root}' && md5sum {listed}"]
+            else [*ssh, host, f"cd '{root}' && md5sum {listed}"]
         ),
         capture_output=True,
         text=True,

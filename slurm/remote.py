@@ -32,12 +32,30 @@ INTERPRETER_PREFIX = "python"
 #: How many symlinks one refusal lists.
 LISTED_LINKS = 3
 SSH = ["ssh", "-o", "BatchMode=yes"]
+#: A shared connection stays this long after its last call, so submissions sent one after another use one too.
+CONTROL_PERSIST_S = 60
 #: `submit.py` options that mean something only on the site that owns the queue, so they are refused with --site.
 LOCAL_ONLY = {"service": "--service", "anywhere": "--anywhere", "suspend": "--suspend", "no_suspend": "--no-suspend", "log": "--log"}
 
 
 class RemoteRefused(Exception):
     """A step before the job was queued failed; nothing was queued."""
+
+
+def sharing(control: Path) -> list[str]:
+    """The ssh options with which every call that names the same socket goes through one connection."""
+    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={control}", "-o", f"ControlPersist={CONTROL_PERSIST_S}"]
+
+
+def shared_ssh() -> list[str]:
+    """The ssh of a submission and a status read. One submission makes about 14 calls in 10 seconds, and a relay on the
+    way to a site may cut new connections after such a burst (measured 2026-12-22), so they share one. The socket is not
+    `fetch_back.py`'s, which closes its connection when it ends. Without a private runtime folder each call connects by
+    itself: a socket under a guessable name in a folder open to all could be another user's."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime or not Path(runtime).is_dir():
+        return list(SSH)
+    return [*SSH, *sharing(Path(runtime) / "gpujobs-submit-%C")]
 
 
 def _parity():
@@ -163,20 +181,20 @@ def sync(
     remote: site_config.Remote, root: str, repo: Path, files: list[str], data: list[str], outside: list[tuple[Path, str]] = ()
 ) -> int:
     """Copy the files and data folders under `root` there by checksum; returns how many items rsync changed."""
-    _run([*SSH, remote.host, f"mkdir -p {shlex.quote(root)}"], f"creating {root} on {remote.host}")
+    _run([*shared_ssh(), remote.host, f"mkdir -p {shlex.quote(root)}"], f"creating {root} on {remote.host}")
     sources = [f"{repo}/./{name}" for name in files] + [f"{repo}/./{name}/" for name in data]
     out = _run(
-        ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", " ".join(SSH), *sources, f"{remote.host}:{root}/"],
+        ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(shared_ssh()), *sources, f"{remote.host}:{root}/"],
         "rsync",
     )
     changed = _changed_items(out)
     if outside:
-        _run([*SSH, remote.host, f"mkdir -p {shlex.quote(remote.data_root)}"], f"creating {remote.data_root} on {remote.host}")
+        _run([*shared_ssh(), remote.host, f"mkdir -p {shlex.quote(remote.data_root)}"], f"creating {remote.data_root} on {remote.host}")
         for parent, name in outside:  # a folder already there, byte for byte, costs a read on each side and no transfer
             above = shlex.quote(str(Path(remote.data_root) / Path(name).parent))
-            _run([*SSH, remote.host, f"mkdir -p {above}"], f"creating {above} on {remote.host}")
+            _run([*shared_ssh(), remote.host, f"mkdir -p {above}"], f"creating {above} on {remote.host}")
             out = _run(  # --no-implied-dirs: the shared folders above the dataset keep their owner, group and mode there
-                ["rsync", "-a", "--checksum", "--relative", "--no-implied-dirs", "--itemize-changes", "-e", " ".join(SSH),
+                ["rsync", "-a", "--checksum", "--relative", "--no-implied-dirs", "--itemize-changes", "-e", shlex.join(shared_ssh()),
                  f"{parent}/./{name}/",
                  f"{remote.host}:{remote.data_root}/"],
                 "rsync of data",
@@ -187,7 +205,7 @@ def sync(
 
 def verify(remote: site_config.Remote, root: str, repo: Path, files: list[str]) -> None:
     parity = _parity()
-    there = parity.remote_digests(remote.host, root, files)
+    there = parity.remote_digests(remote.host, root, files, ssh=shared_ssh())
     bad = [name for name in files if there.get(name) != parity.digest(repo / name)]
     if bad:
         raise RemoteRefused(f"after the copy, {remote.host} still differs on: {', '.join(bad)}")
@@ -219,14 +237,14 @@ def check_imports(remote: site_config.Remote, inside: str, plan_: Plan, python: 
     (`remote_import_check.py`, piped so that site cannot hold a stale copy). `to_root` is the project folder as seen
     from `inside`."""
     spec = json.dumps({"project": to_root, "roots": plan_.roots, "names": plan_.names})
-    _run([*SSH, remote.host, f"cd {shlex.quote(inside)} && {shlex.join([*python, '-', spec])}"],
+    _run([*shared_ssh(), remote.host, f"cd {shlex.quote(inside)} && {shlex.join([*python, '-', spec])}"],
          f"the import check on {remote.host}", IMPORT_CHECK.read_text(encoding="utf-8"))
 
 
 def require_remote_checks(remote: site_config.Remote) -> None:
     """Refuse when the other site's `submit.py` has no `--check`: it would reject the flag, or (an older script) never
     run the check, and a check that does not run must not look as if it passed."""
-    out = _run([*SSH, remote.host, f"{remote.submit_command} --help"], f"{remote.submit_command} --help on {remote.host}")
+    out = _run([*shared_ssh(), remote.host, f"{remote.submit_command} --help"], f"{remote.submit_command} --help on {remote.host}")
     if "--check" not in out:
         raise RemoteRefused(
             f"--check / --no-check: {remote.submit_command} on {remote.host} predates submit-time checks (D47) and would "
@@ -309,11 +327,11 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
     print(f"[remote] copied {changed} changed item(s); code on {remote.host} matches this clone")
     check_imports(remote, inside, shipped, python, os.path.relpath(repo, workdir))
     print(f"[remote] Python on {remote.host} loads the code's {len(shipped.names)} top-level name(s) from {root}")
-    return _run([*SSH, remote.host, command], f"{remote.submit_command} on {remote.host}").strip()
+    return _run([*shared_ssh(), remote.host, command], f"{remote.submit_command} on {remote.host}").strip()
 
 
 def status(site: site_config.Site, name: str, timeout: float | None = None) -> str:
     """That site's own status output; `timeout` (seconds) turns a read that hangs into a `RemoteRefused`."""
     remote = pick(site, name)
-    return _run([*SSH, remote.host, remote.status_command], f"{remote.status_command} on {remote.host}",
+    return _run([*shared_ssh(), remote.host, remote.status_command], f"{remote.status_command} on {remote.host}",
                 timeout=timeout).rstrip()

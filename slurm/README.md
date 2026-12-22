@@ -878,6 +878,7 @@ so what is already there is skipped; reads the closure's checksums back and refu
 synced folder (a package copied without its `__init__.py` is replaced by a regular package of the same name on the path,
 such as a venv's editable install of another checkout; the closure includes every parent package's `__init__.py`); and
 runs that site's own `gpujobs-submit` over ssh from the same relative folder. Nothing is queued unless every step passed.
+All of it, and a submission that follows within a minute, goes through one shared ssh connection.
 A `--data` folder holding a symlink that would dangle there (absolute, or leaving its folder) is refused: only the link
 is copied, never its target, and copying the target in would copy it once per link and put it where the project never
 looks for it. Name the target's folder with `--data` instead.
