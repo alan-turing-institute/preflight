@@ -2,8 +2,8 @@
 
 The order is the admin `cmd_upgrade`'s (install.py), which is the node upgrade script's `upgrade.sh run`, and SchedMD's
 (https://slurm.schedmd.com/upgrades.html, read 21 Dec 2026): refuse while jobs run; build the new release; close the
-partitions; stop the controller and node daemon; back up the accounting database, the state folder and the settings; stop
-slurmdbd; switch; convert the database with a foreground slurmdbd (the first start of a release converts it, which can
+partitions and drain the nodes; stop the controller and node daemon; back up the accounting database, the state folder and
+the settings; stop slurmdbd; switch; convert the database with a foreground slurmdbd (the first start of a release converts it, which can
 outlast a service's start time-out); start slurmdbd, slurmctld, slurmd; check the history and the waiting jobs.
 What differs from the admin flow is only what user mode is: no packages (the new release is built under its own prefix
 beside the old one, and the units point at it), the database is the rootless container's (dumped and loaded through
@@ -277,6 +277,7 @@ def upgrade(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None
     release = site.slurm_build[0]
     stopped = changed = False
     folder: Path | None = None
+    drained: list[str] = []
     try:
         if failed := slurm_component.set_partitions(dict.fromkeys(states, slurm_component.INACTIVE)):
             raise SystemExit("could not close every partition; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
@@ -284,6 +285,7 @@ def upgrade(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None
             raise SystemExit("jobs were running after the first check; nothing was changed:\n  " + "\n  ".join(active))
         if came_or_went := before.keys() ^ waiting(run).keys():  # closed partitions take no new job from here on
             raise SystemExit(f"the queue changed while the partitions closed (job {', '.join(sorted(came_or_went))}); run it again")
+        drained = slurm_component.drain_open_nodes()
         for unit in ("slurmd", "slurmctld"):
             _systemctl(new, run, "stop", unit)
         stopped = True
@@ -309,30 +311,33 @@ def upgrade(site: Site, write_files: Callable[[dict[str, render.FileSpec]], None
             raise SystemExit("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
         if differences := compare_waiting(before, waiting(run)):
             raise SystemExit("the waiting jobs are not as they were:\n  " + "\n  ".join(differences))
+        slurm_component.reopen_nodes(drained)
     except slurm_component.ConversionUnfinished as error:
         print(f"UPGRADE STOPPED: {error}\nThe backup is {folder}. Do not stop that slurmdbd or restore while it runs. Once it "
               f"answers, stop it (kill {error.pid}), then run:\n  {' '.join(new.systemctl)} start slurmdbd slurmctld slurmd\n"
-              "and reopen the partitions, which the upgrade closed:\n"
-              + "\n".join(f"  scontrol update PartitionName={n} State={s}" for n, s in states.items()), flush=True)
+              "and reopen the partitions and nodes, which the upgrade closed:\n"
+              + "\n".join([*(f"  scontrol update PartitionName={n} State={s}" for n, s in states.items()),
+                           *(f"  {' '.join(c)}" for c in slurm_component.resume_commands(drained))]), flush=True)
         return UpgradeExit.CONVERSION_RUNNING
     except (SystemExit, OSError, tarfile.TarError) as error:
         if not changed or folder is None:
             print(f"UPGRADE REFUSED: {error}", flush=True)
             try:
                 slurm_component.resume_unchanged(states, stopped, new.systemctl)
+                slurm_component.reopen_nodes(drained)
             except SystemExit as again:
                 print(again, flush=True)
             else:
                 print("Nothing was changed; slurm is running as before, with its partitions as they were.", flush=True)
             return UpgradeExit.REFUSED
         print(f"UPGRADE FAILED: {error}\nGoing back to slurm {previous} and the backup {folder}.", flush=True)
-        return _go_back(site, old, run, run_input, folder, states, before, sleep)
+        return _go_back(site, old, run, run_input, folder, states, drained, before, sleep)
     print(f"upgraded slurm to {release}; the backup is {folder}; {len(before)} waiting job(s) kept as they were")
     return UpgradeExit.DONE
 
 
 def _go_back(site: Site, old: Layout, run: Run, run_input: RunInput, folder: Path, states: dict[str, str],
-             before: dict[str, Waiting], sleep: Callable[[float], None]) -> int:
+             drained: list[str], before: dict[str, Waiting], sleep: Callable[[float], None]) -> int:
     """Restore the backup and start the old release; report whether the waiting jobs came back as they were."""
     prefix_name = old.prefix.name if old.prefix else "as before"
     try:
@@ -342,6 +347,7 @@ def _go_back(site: Site, old: Layout, run: Run, run_input: RunInput, folder: Pat
         if failed := slurm_component.set_partitions(states):
             raise SystemExit("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
         differences = compare_waiting(before, waiting(run))
+        slurm_component.reopen_nodes(drained)
     except (SystemExit, OSError, tarfile.TarError) as error:
         print(f"THE RESTORE FAILED TOO: {error}\nThe backup is intact at {folder}: the dump {slurm_component.DB_DUMP}, "
               f"{slurm_component.STATE_TAR}, {slurm_component.CONF_TAR} and {UNITS_TAR} hold what the old release had.", flush=True)

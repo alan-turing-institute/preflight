@@ -492,8 +492,8 @@ def cmd_upgrade_user(site, args) -> int:
 def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
     """Step a running slurm up to the site's `[slurm]` release, through each of its `steps` first (plan A5, A6.1).
 
-    Builds every release first (a failed build leaves slurm untouched), closes the partitions and checks the queue
-    again, stops the controller and nodes, backs up, then for each release installs it (no daemon starts by itself),
+    Builds every release first (a failed build leaves slurm untouched), closes the partitions, checks the queue
+    again and drains the open nodes (so no waiting job starts before the end), stops the controller and nodes, backs up, then for each release installs it (no daemon starts by itself),
     converts the accounting database with a foreground slurmdbd and checks the history is intact. A failure before any
     package changed puts slurm back as it was; later ones print the commands that restore the backup (a downgrade is
     not supported once a newer daemon has started). Ends with an `apply`, so the settings files are the release's.
@@ -517,11 +517,13 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
     states = slurm_component.partition_states()
     stopped = installing = False
     version, folder = "", None
+    drained: list[str] = []
     try:
         if failed := slurm_component.set_partitions(dict.fromkeys(states, slurm_component.INACTIVE)):  # nothing new can be queued
             raise SystemExit("could not close every partition; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
         if slurm_component.queue_busy():
             raise SystemExit("jobs were queued after the first check; nothing was changed")
+        drained = slurm_component.drain_open_nodes()
         _run_all(slurm_component.stop_daemons()[:1])
         stopped = True
         folder = slurm_component.backup(state_save)
@@ -539,10 +541,11 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
             if lost := before - slurm_component.history(window):
                 raise SystemExit(f"sacct no longer lists {len(lost)} job(s) it listed before: {', '.join(sorted(lost)[:5])}")
     except slurm_component.ConversionUnfinished as error:
-        reopen = "\n".join(f"  scontrol update PartitionName={name} State={state}" for name, state in states.items())
+        reopen = "\n".join([*(f"  scontrol update PartitionName={name} State={state}" for name, state in states.items()),
+                            *(f"  {' '.join(c)}" for c in slurm_component.resume_commands(drained))])
         print(f"UPGRADE STOPPED at slurm {version}: {error}\nThe backup is {folder}. Do not stop that slurmdbd or restore "
               f"while it runs. Once it answers, stop it (kill {error.pid}), then as root:\n  systemctl start slurmdbd slurmctld "
-              f"slurmd\nand reopen the partitions, which the upgrade closed:\n{reopen}\nthen tell the part-time machines: "
+              f"slurmd\nand reopen the partitions and nodes, which the upgrade closed:\n{reopen}\nthen tell the part-time machines: "
               f"{' '.join(slurm_component.RECONFIGURE)}", file=sys.stderr)
         return UpgradeExit.CONVERSION_RUNNING
     except (SystemExit, *BUILD_ERRORS) as error:
@@ -550,6 +553,7 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
             print(f"UPGRADE REFUSED: {error}", file=sys.stderr)
             try:
                 slurm_component.resume_unchanged(states, stopped)
+                slurm_component.reopen_nodes(drained)
             except SystemExit as again:
                 print(again, file=sys.stderr)
             else:
@@ -558,11 +562,17 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
         print(f"UPGRADE FAILED at slurm {version}: {error}", file=sys.stderr)
         print(f"Nothing further was done. To go back, as root:\n"
               f"{slurm_component.restore_text(folder, state_save, previous, manager, states)}", file=sys.stderr)
+        if drained:
+            print("The upgrade drained these nodes; once slurm runs again, open them:\n"
+                  + "\n".join(f"  {' '.join(c)}" for c in slurm_component.resume_commands(drained)), file=sys.stderr)
         return UpgradeExit.FAILED_AFTER_CHANGE
     if failed := slurm_component.set_partitions(states):
-        print("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in failed), file=sys.stderr)
+        by_hand = [*failed, *map(" ".join, slurm_component.resume_commands(drained))]
+        print("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in by_hand), file=sys.stderr)
         return UpgradeExit.FAILED_AFTER_CHANGE
-    return UpgradeExit.DONE if cmd_apply(site, args, modules, chown) == 0 else UpgradeExit.FAILED_AFTER_CHANGE
+    applied = cmd_apply(site, args, modules, chown)  # it refuses while a job runs, so the nodes open after it
+    slurm_component.reopen_nodes(drained)
+    return UpgradeExit.DONE if applied == 0 else UpgradeExit.FAILED_AFTER_CHANGE
 
 
 def cmd_user(site, args, modules) -> int:

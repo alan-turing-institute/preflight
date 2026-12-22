@@ -255,11 +255,11 @@ $INSTALL upgrade-slurm
 a job RUNS, so wait for it or let it finish first. In this order it: refuses a release that is not newer than the running one or is more
 than 18 months newer (SchedMD supports upgrades only inside that window; the message names the release to go through first, and you
 run the command once for each); builds the new release beside the old under `$ROOT/<version>` (the old one stays); closes the
-partitions; stops `slurmd` and `slurmctld`; backs up under `$ROOT/backup/slurm-DATE/` a dump of the accounting database, the state
-folder, the settings and the unit files, and reads each back (a backup that cannot be read stops the upgrade with nothing changed);
+partitions and drains every open node, so that no waiting job starts before it is checked; stops `slurmd` and `slurmctld`; backs up
+under `$ROOT/backup/slurm-DATE/` a dump of the accounting database, the state folder, the settings and the unit files, and reads each back (a backup that cannot be read stops the upgrade with nothing changed);
 stops `slurmdbd`; switches the units to the new release; runs the new `slurmdbd` in the foreground until it has converted the
-database; starts `slurmdbd`, `slurmctld` and `slurmd`; reopens the partitions; and checks that every job that waited before still waits
-with the same id, priority, dependencies and held state.
+database; starts `slurmdbd`, `slurmctld` and `slurmd`; reopens the partitions; checks that every job that waited before still waits
+with the same id, priority, dependencies and held state; and opens the nodes it drained. A node somebody else drained stays drained.
 
 If any step after the switch fails it puts the backup back (database, state folder, settings, units), starts the old release and says
 `UPGRADE FAILED ... Going back` then `RESTORED`; the exit status is 2. A failure before the switch (a build that fails, a job that

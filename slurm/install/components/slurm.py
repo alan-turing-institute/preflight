@@ -373,6 +373,40 @@ def set_partitions(states: dict[str, str]) -> list[str]:
     return failed
 
 
+#: why a node is drained during an upgrade. A new controller keeps a node's drain but not a partition's state, which it takes
+#: from slurm.conf (slurmctld(8), -r and -R): with closed partitions alone the first waiting job could start as soon as the
+#: new daemons are up, before the upgrade has checked the queue and finished
+DRAIN_REASON = "slurm upgrade: opened again when it ends"
+#: the parts of `sinfo`'s node states that already keep jobs away (a person's drain, a node that is down): never touched
+SHUT = ("drain", "down", "fail", "maint")
+
+
+def resume_commands(nodes: Sequence[str]) -> list[list[str]]:
+    return [["scontrol", "update", f"NodeName={node}", "State=RESUME"] for node in nodes]
+
+
+def reopen_nodes(nodes: Sequence[str]) -> None:
+    """Open the nodes that `drain_open_nodes` drained; say which command to run by hand where that fails."""
+    if failed := [" ".join(c) for c in resume_commands(nodes) if components.run(c).returncode != 0]:
+        print("could not open every node again; run by hand:\n  " + "\n  ".join(failed), flush=True)
+
+
+def drain_open_nodes() -> list[str]:
+    """Drain every node that could start a job and return them, to be opened when the upgrade is over; raise `SystemExit`,
+    with every node as it was, when one cannot be drained."""
+    listed = components.run(["sinfo", "-N", "-h", "-o", "%N %T"])
+    if listed.returncode != 0:
+        raise SystemExit(f"`sinfo` failed ({listed.returncode}): {(listed.stderr or '').strip()}")
+    states = dict(line.split(maxsplit=1) for line in (listed.stdout or "").splitlines() if line.strip())
+    drained: list[str] = []
+    for node in (n for n, state in states.items() if not any(shut in state.lower() for shut in SHUT)):
+        if components.run(["scontrol", "update", f"NodeName={node}", "State=DRAIN", f"Reason={DRAIN_REASON}"]).returncode != 0:
+            reopen_nodes(drained)
+            raise SystemExit(f"could not drain node {node}: a waiting job could start in the middle of the upgrade")
+        drained.append(node)
+    return drained
+
+
 def queue_busy() -> bool:
     done = components.run(ACTIVE_JOBS)
     return done.returncode != 0 or bool((done.stdout or "").strip())

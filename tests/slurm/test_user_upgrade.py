@@ -53,6 +53,7 @@ class Cluster:
         self.loaded: list[str] = []
         self.active = set(layouts.UNITS)
         self.partitions = {"gpu": "UP"}
+        self.nodes = {"gpu-node-1": "idle"}
         self.fail: str | None = None
         self.dump = DUMP
         self.db_bound = True
@@ -71,6 +72,12 @@ class Cluster:
         found = user_upgrade.installed_prefix(self.layout)
         return found.name
 
+    def start_what_can(self) -> None:
+        """The scheduler's first pass: a job that waits for resources only starts on a node that is open."""
+        for job in [j for j, (_, _, why) in self.queue.items() if why == "Resources"]:
+            del self.queue[job]
+            self.running.append((job, "alice"))
+
     def run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
         self.calls.append(argv)
         name = Path(argv[0]).name
@@ -82,10 +89,19 @@ class Cluster:
                 self.active.add(unit)
                 if unit == "slurmdbd":
                     self.db_bound = False  # a slurmdbd just started has not bound its port yet
+                if unit == "slurmctld":
+                    self.partitions = dict.fromkeys(self.partitions, "UP")  # slurm.conf's state: a restart keeps drains, not partitions
+                if unit == "slurmd" and "idle" in self.nodes.values() and "UP" in self.partitions.values():
+                    self.start_what_can()
             if verb == "stop":
                 self.active.discard(unit)
             if verb == "is-active":
                 return done("active\n" if unit in self.active else "inactive\n", 0 if unit in self.active else 3)
+            return done()
+        if name == "sinfo" and "-N" in argv:
+            return done("".join(f"{n} {s}\n" for n, s in self.nodes.items()))
+        if name == "scontrol" and argv[2].startswith("NodeName="):
+            self.nodes[argv[2].split("=")[1]] = {"DRAIN": "drained", "RESUME": "idle"}[argv[3].split("=")[1]]
             return done()
         if name == "sinfo":
             return done(f"slurm {self.version()}\n") if argv[1:] == ["-V"] else done(returncode=0 if "slurmctld" in self.active else 1)
@@ -209,6 +225,7 @@ def test_the_upgrade_backs_up_then_stops_in_order_converts_and_keeps_every_waiti
     assert cluster.stops() == ["slurmd", "slurmctld", "slurmdbd", "sackd"]  # SchedMD: the database daemon is the first to change
     assert cluster.starts() == ["sackd", "slurmdbd", "slurmctld", "slurmd"]
     assert cluster.version() == NEW and cluster.partitions == {"gpu": "UP"}
+    assert cluster.nodes == {"gpu-node-1": "idle"} and cluster.running == []  # job 104 could start as slurmd came up: the drain kept it waiting
     (folder,) = (tmp_path / "backups").iterdir()
     assert oct(folder.stat().st_mode & 0o777) == "0o700" and user_upgrade.readable(folder) == []
     assert (folder / slurm_component.DB_DUMP).read_text() == DUMP
@@ -233,7 +250,7 @@ def test_a_new_controller_that_will_not_start_puts_the_old_release_the_database_
     assert "UPGRADE FAILED" in out and f"RESTORED: slurm {OLD} runs again" in out and "4 waiting job(s) are as they were" in out
     assert cluster.version() == OLD  # the units are the old ones again
     assert (cluster.layout.state_save / "job_state").read_text() == "jobs 101-104"
-    assert cluster.loaded == [DUMP] and cluster.partitions == {"gpu": "UP"}
+    assert cluster.loaded == [DUMP] and cluster.partitions == {"gpu": "UP"} and cluster.nodes == {"gpu-node-1": "idle"}
     assert user_upgrade.waiting(cluster.run) == before
 
 
@@ -266,10 +283,16 @@ def test_a_job_submitted_while_the_partitions_close_stops_the_upgrade_with_nothi
     assert cluster.stops() == [] and cluster.partitions == {"gpu": "UP"} and "105" in capsys.readouterr().out
 
 
+def test_a_node_somebody_else_drained_stays_drained_after_the_upgrade(cluster, tmp_path):
+    cluster.nodes = {"gpu-node-1": "drained", "gpu-node-2": "idle"}
+    assert upgrade(cluster, tmp_path) == site_config.UpgradeExit.DONE
+    assert cluster.nodes == {"gpu-node-1": "drained", "gpu-node-2": "idle"}
+
+
 def test_a_backup_that_cannot_be_read_back_stops_the_upgrade_before_anything_is_changed(cluster, tmp_path, capsys):
     cluster.dump = "-- MariaDB dump\nINSERT INTO job_table VALUES (1);\n"  # cut short: no trailer
     assert upgrade(cluster, tmp_path) == site_config.UpgradeExit.REFUSED
     out = capsys.readouterr().out
     assert "does not end with '-- Dump completed'" in out and "Nothing was changed" in out
-    assert cluster.version() == OLD and cluster.partitions == {"gpu": "UP"}
+    assert cluster.version() == OLD and cluster.partitions == {"gpu": "UP"} and cluster.nodes == {"gpu-node-1": "idle"}
     assert cluster.starts() == slurm_component.DAEMONS and "slurmdbd" not in cluster.stops()  # the old release was started again as it was
