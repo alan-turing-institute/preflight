@@ -141,6 +141,8 @@ restarts by itself from its checkpoint. Urgent work (administrators only) may re
 Your access sheet gives the page's address and how you reach it. Usually it is a web address on the site's private
 network (for example over Tailscale), with a sign-in page:
 
+- **GitHub:** where the page shows "Sign in with GitHub", use that with the GitHub account your administrator registered;
+  you need no password. Otherwise, or if you were given a password:
 - **Email address:** your account name at the site, as your administrator gives it (for example `alice@site.local`;
   it is not your real email address).
 - **Password:** handed to you privately by your administrator. Ask them to change it if it is ever shown to

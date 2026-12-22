@@ -6,13 +6,14 @@
 
 Runs on the host and drives the container through `run.sh shell`. Every check prints PASS or FAIL with its
 evidence as it happens; the exit status is 1 when any check failed. Stages: install, jobs, urgent, failure,
-recovery, portal, proxy, ssh, lease, host, part_time, sharing, sched_switch, shards_reconfigure, memory_guard, upgrade (in this order; `--only` takes a subset, later stages need `install` to have run once).
+recovery, portal, github, proxy, ssh, lease, host, part_time, sharing, sched_switch, shards_reconfigure, memory_guard, upgrade (in this order; `--only` takes a subset, later stages need `install` to have run once).
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import html
 import json
 import os
 import re
@@ -940,6 +941,133 @@ def stage_portal() -> None:
     clear_queue()
 
 
+# -- stage: github -----------------------------------------------------------------------------------------------
+
+GITHUB_SITE = "/root/github.site.toml"
+GITHUB_DIR = "/etc/gpujobs/fake-github"
+GITHUB_HOST = "localhost:8443"
+OFFER = "Next time you can sign in with GitHub instead, as <strong>al-ice</strong>"
+OPEN_APP = f"{PORTAL}/nginx/init?redir=%2fpun%2fsys%2fgpujobs%2f"
+
+
+def password_page(jar: str) -> tuple[str, str]:
+    """A new browser at the portal: (the sign-in page's text, where it is)."""
+    out = sh(f"rm -f {jar}; {CURL} -L -c {jar} -b {jar} -w '\\n%{{url_effective}}' {PORTAL}/").out
+    text, _, url = out.rpartition("\n")
+    return text, url
+
+
+def github_login(account: str, jar: str) -> tuple[str, str]:
+    """Press the page's GitHub button in a new browser, as GitHub user `account`: (last page, its address)."""
+    sh(f"echo {account} > /run/fake-github-user")
+    text, _ = password_page(jar)
+    button = re.search(r'href="([^"]+)"[^>]*><span class="dex-btn-icon dex-btn-icon--github">', text)
+    if not button:
+        return text, "no GitHub button on the sign-in page"
+    link = PORTAL + html.unescape(button[1])
+    out = sh(f"{CURL} -L -c {jar} -b {jar} -w '\\n%{{url_effective}}' {shlex.quote(link)}").out
+    last, _, url = out.rpartition("\n")
+    if "/nginx/init" in last:  # OOD's first visit of an app
+        last = sh(f"{CURL} -L -c {jar} -b {jar} '{OPEN_APP}'").out
+    return last, url
+
+
+def signed_in_as(jar: str) -> str:
+    """Who the jobs page says the browser with `jar` is; "" when it does not get the page."""
+    page = sh(f"{CURL} -L -b {jar} -c {jar} {APP}/").out
+    found = re.search(r"Signed in as <strong>(\w+)</strong>", page)
+    return found[1] if found else ""
+
+
+def stage_github() -> None:
+    section("github: GitHub sign-in beside the passwords, against a stand-in GitHub (D63)")
+    sh("rm -f /home/alice/.local/state/gpujobs/signed-in-with-github")  # an earlier run of this stage on this cluster
+    for user in ("alice", "bob"):  # sessions opened before GitHub is added
+        login(user)
+        sh(f"{CURL} -L -b /tmp/cj-{user} -c /tmp/cj-{user} -o /dev/null '{OPEN_APP}'")
+    before = signed_in_as("/tmp/cj-alice")
+    sh(f"cp /etc/gpujobs/portal/users.json /root/users.before; install -d -m 0755 {GITHUB_DIR}; "
+       f"openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout {GITHUB_DIR}/key.pem -out {GITHUB_DIR}/cert.pem "
+       "-subj /CN=localhost -addext subjectAltName=DNS:localhost; "
+       f"cp {GITHUB_DIR}/cert.pem /usr/local/share/ca-certificates/fake-github.crt; update-ca-certificates; "
+       "printf 5ecret | install -m 0600 /dev/stdin /etc/gpujobs/portal/github_secret; "
+       f"systemd-run --unit fake-github python3 /src/tests/integration/fake_github.py {GITHUB_DIR}/cert.pem {GITHUB_DIR}/key.pem")
+    own = sh("hostname -i").out.split()[0]
+    users_line = 'users_file = "/etc/gpujobs/portal/users.json"'
+    site = sh(f"cat {SITE}").out  # the one the cluster was installed from, so that `check` compares like with like
+    site = site.replace('auth = "dex-local"', f'auth = "dex-local"\nallow_from = ["{own}/32"]')
+    site = site.replace(users_line, f'{users_line}\ngithub_client_id = "cid"\ngithub_client_secret_file = "/etc/gpujobs/portal/github_secret"\n'
+                                    f'github_host = "{GITHUB_HOST}"\ngithub_root_ca = "{GITHUB_DIR}/cert.pem"')
+    put(GITHUB_SITE, site)
+    installer = f"{INSTALL} --site {GITHUB_SITE}"
+    added = sh(f"{installer} portal-user add alice --github al-ice && {installer} portal-user add dave --github dave-gh && {installer} portal-user list")
+    check("portal-user add --github: alice keeps her password, dave has GitHub only",
+          added.rc == 0 and "alice@harness.test  github=al-ice\n" in added.out and "github=dave-gh  (no password)" in added.out, added.text[-300:])
+    applied = sh(f"{installer} apply --component tools --component agent --component portal", timeout=900)
+    clean = sh(f"{installer} check")
+    check("apply with GitHub succeeds and check is clean", applied.rc == 0 and clean.rc == 0, applied.text[-200:] + clean.text[:200])
+
+    page = get("alice", "/")[1]
+    check("a session opened before GitHub was added goes on, and its page offers GitHub in one line",
+          before == "alice" and "Signed in as <strong>alice</strong>" in page and OFFER in page, f"before={before} offer={OFFER in page}")
+    page = get("bob", "/", "-H 'X-Gpujobs-Github-Offer: forged'")[1]
+    check("someone with no registered GitHub account is offered nothing, whatever headers their browser sends",
+          "<strong>bob</strong>" in page and "github-offer" not in page, page[:80])
+
+    text, url = password_page("/tmp/cj-new")
+    check("the first page is the password form, as before, with a GitHub button", "/dex/auth/local/login" in url
+          and 'name="password"' in text and "Sign in with GitHub" in text and "Select another login method" not in text, url[:120])
+    forged = sh(f"{CURL} -b /tmp/cj-new {shlex.quote(re.sub(r'back=[^&]*', 'back=https%3A%2F%2Fevil.example%2F', url))}").out
+    links = re.findall(r'(?:href|action)="([^"]*)"', forged)
+    check("a sign-in address with a foreign way back gets no button, and nothing on the page leads off this server",
+          'name="password"' in forged and "Sign in with GitHub" not in forged and not any("//" in link for link in links), str(links)[:300])
+    wrong, evidence = login("alice", "not-the-password")
+    check("a wrong password is still refused", not wrong, evidence)
+    for user in ("alice", "bob"):
+        good, evidence = login(user)
+        check(f"a new password sign-in still works: {user}", good and signed_in_as(f"/tmp/cj-{user}") == user, evidence)
+
+    last, url = github_login("dave-gh", "/tmp/cj-gh-dave")
+    check("GitHub sign-in of a listed account lands on the jobs page as its Linux user", signed_in_as("/tmp/cj-gh-dave") == "dave", f"{url} {last[:100]}")
+    last, url = github_login("bob", "/tmp/cj-gh-stranger")
+    inside = sh(f"{CURL} -b /tmp/cj-gh-stranger -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {APP}/api/jobs; echo; "
+                f"{CURL} -L -b /tmp/cj-gh-stranger '{OPEN_APP}'").out
+    check("an unlisted GitHub account is refused with a plain page, even when its name is a Linux user's",
+          "This account is not registered here" in last and signed_in_as("/tmp/cj-gh-stranger") == ""
+          and inside.startswith("302 ") and "not-registered" in inside.splitlines()[0], f"{url} | {inside[:200]}")
+    offered = OFFER in get("alice", "/")[1]
+    github_login("al-ice", "/tmp/cj-gh-alice")
+    gone = get("alice", "/")[1]
+    check("once alice has signed in with GitHub, her password sessions are offered it no more",
+          offered and signed_in_as("/tmp/cj-gh-alice") == "alice" and "<strong>alice</strong>" in gone and "github-offer" not in gone,
+          f"offered before={offered}, after={'github-offer' in gone}")
+
+    ports = sh("ss -Hltn '( sport = :5556 or sport = :5558 )' | awk '{print $4}'").out.split()  # its pages, its metrics
+    rules = sh("systemctl show -p IPAddressDeny ondemand-dex; systemctl show -p IPAddressDeny apache2").out
+    check("Dex listens on loopback only, private networks stay closed to it, and Apache's filter is unchanged",
+          len({p.rsplit(':', 1)[1] for p in ports}) == len(('pages', 'metrics')) and all(p.startswith(("127.0.0.1:", "[::1]:")) for p in ports) and "192.168.0.0/16" in rules
+          and "0.0.0.0/0" in rules.splitlines()[-1], f"{ports} {rules}")
+    # what ondemand-dex.postinst runs on a package upgrade, then a reboot's order: Dex, Apache
+    sh("/opt/ood/ood-portal-generator/sbin/update_ood_portal --rpm; systemctl restart ondemand-dex; systemctl restart apache2")
+    both = login("bob")[0], signed_in_as("/tmp/cj-gh-dave")
+    last, _ = github_login("al-ice", "/tmp/cj-gh-alice2")
+    check("after a package upgrade's own reconfiguration and restarts: password, GitHub and open sessions all work",
+          both == (True, "dave") and signed_in_as("/tmp/cj-gh-alice2") == "alice", f"{both} {last[:80]}")
+    sh(f"{installer} portal-user remove dave && {installer} apply --component portal", timeout=900)
+    check("removing someone ends the session they had open", signed_in_as("/tmp/cj-gh-dave") == "" and signed_in_as("/tmp/cj-gh-alice") == "alice")
+
+    # the way back: the old users file and site file, as a rollback would
+    sh("cp /root/users.before /etc/gpujobs/portal/users.json")
+    undone = sh(f"{INSTALL} --site {SITE} apply --component tools --component agent --component portal", timeout=900)
+    left = sh(f"{INSTALL} --site {SITE} check; ls /etc/gpujobs/portal_users.map")
+    stuck = sh(f"{CURL} -L -b /tmp/cj-gh-alice {APP}/").out
+    check("rolled back: a session from the GitHub period gets the page with a way out, not a bare error",
+          "not registered here" in stuck and 'href="/logout"' in stuck, stuck[-200:])
+    check("rolled back to passwords only: apply works, sign-in works, no user map is left",
+          undone.rc == 0 and login("alice")[0] and "No such file" in left.text, undone.text[-200:] + left.text[:200])
+    sh("systemctl stop fake-github; rm -f /usr/local/share/ca-certificates/fake-github.crt; update-ca-certificates --fresh")
+
+
 # -- stage: proxy -------------------------------------------------------------------------------------------------
 
 PROXY_KEY_FILE = "/etc/gpujobs/portal/proxy_key"
@@ -1046,7 +1174,7 @@ def stage_ssh() -> None:
     site = site.replace('users_file = "/etc/gpujobs/portal/users.json"', f'key_file = "{RELAY_KEY_FILE}"')
     put(SSH_SITE, site)
     put("/etc/systemd/system/gpujobs-portal-relay.service.d/99-harness-container.conf", DROPIN_DYNAMIC)
-    applied = sh(f"{INSTALL} --site {SSH_SITE} apply --component tools --component portal", timeout=900)
+    applied = sh(f"{INSTALL} --site {SSH_SITE} apply --component tools --component agent --component portal", timeout=900)
     check("apply of the portal with auth = ssh succeeds", applied.rc == 0 and "installed" in applied.out, applied.text[-300:])
     units = sh("systemctl is-active apache2 gpujobs-portal-relay.socket").out.split()
     conf = sh("cat /etc/apache2/sites-available/ood-portal.conf").out
@@ -2188,6 +2316,7 @@ STAGES: dict[str, Callable[[], None]] = {
     "failure": stage_failure,
     "recovery": stage_recovery,
     "portal": stage_portal,
+    "github": stage_github,
     "proxy": stage_proxy,
     "ssh": stage_ssh,
     "lease": stage_lease,

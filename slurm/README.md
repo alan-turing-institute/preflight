@@ -174,6 +174,15 @@ and pass `--site` each time.
    would fall back to its default account); `portal-user list` names who may sign in. The page reads the file at the
    next `apply --component portal`. `add` needs the Unix account first: the page runs as it.
 
+   On a site that offers GitHub (`github_client_id`, section 4), a person needs no password:
+
+       sudo python3 slurm/install/install.py --site site.toml portal-user add USER --github GITHUB_NAME
+       sudo python3 slurm/install/install.py --site site.toml apply --component portal
+
+   This looks the name up at GitHub and stores the account's permanent number, so a renamed account stays the same person
+   and nobody else can take its place. Someone who has a password keeps it and may use either; `add USER` without
+   `--github` gives a GitHub-only person a password too.
+
 8. **A machine that ran the earlier, per-user version** of these tools keeps its job records in an older state
    directory. Copy the job records, footprints and events into the new one (existing files are left alone):
 
@@ -470,8 +479,20 @@ For **`dex-local`** (accounts held by Dex itself):
 
 | Key | Required | Default | Meaning |
 |---|---|---|---|
-| `users_file` | yes | | Root-only JSON file: a non-empty list of `{"username", "email", "hash", "userID"}` objects. `hash` is a bcrypt hash (never a password), `userID` a UUID, and the part of `email` before `@` is the Linux user. Dex's built-in default account (`ood@localhost`) is refused. |
+| `users_file` | yes | | Root-only JSON file: a non-empty list of `{"username", "email", "hash", "userID"}` objects, with `"github_login"` and `"github_id"` added for a GitHub account, or in place of `hash` and `userID` (`portal-user` writes them). `hash` is a bcrypt hash (never a password), `userID` a UUID, and the part of `email` before `@` is the Linux user. Dex's built-in default account (`ood@localhost`) is refused. |
 | `crypto_passphrase_file` | no | `/etc/gpujobs/portal/crypto_passphrase` | As above. Create it with `openssl rand -hex 32 \| sudo install -m 0600 /dev/stdin /etc/gpujobs/portal/crypto_passphrase`. |
+| `github_client_id` | no | none | Offers GitHub sign-in beside the passwords: the Client ID of an OAuth App (GitHub, Settings, Developer settings) whose callback URL is `https://SERVER_NAME/dex/callback`. |
+| `github_client_secret_file` | with `github_client_id` | | Root-only file holding that app's client secret. |
+| `github_host` | no | github.com | `host` or `host:port` of a GitHub Enterprise server. Account numbers belong to one server: after changing this, run `portal-user add USER --github NAME` again for everyone. |
+| `github_root_ca` | no | none | Absolute path of the CA certificate that signed that server's certificate. |
+
+How GitHub sign-in works: the password form stays the first page and gets a "Sign in with GitHub" button. Apache takes
+Dex's `sub` claim, which names the connector and the account's permanent number, and Open OnDemand's own
+`ood_auth_map.mapfile` looks it up in `/etc/gpujobs/portal_users.map`, rendered from the users file. An account that is
+not listed gets a page saying so and nothing else, even when its GitHub name is a Linux user's. A person who signed in
+with a password and has a GitHub account listed sees one line on the jobs page offering it, until they have used it once.
+Sessions opened before GitHub was added go on. If GitHub is taken away again, a session opened while it was offered gets
+the "not registered" page, whose link signs the person out so that they can use their password.
 
 For **`proxy`** (no sign-in: a reverse proxy you trust vouches for every request). Needs `allow_from` set to the proxy's address:
 
@@ -572,6 +593,8 @@ and OnDemand apt repositories, `python-is-python3`, plus `ondemand-dex` (Dex mod
 (`oidc`) and `openssl` (self-signed certificate); the Apache modules `ssl` and `auth_openidc`; `/etc/ood/config/ood_portal.yml`
 (0600, holds secrets); the cluster file `/etc/ood/config/clusters.d/CLUSTER_NAME.yml`; in Dex modes, the unit override
 `/etc/systemd/system/ondemand-dex.service` and Apache drop-in `/etc/systemd/system/apache2.service.d/zz-gpujobs-dex.conf`;
+with `dex-local`, `/var/www/ood/public/gpujobs-not-registered.html`; with GitHub sign-in, `/etc/gpujobs/portal_users.map`
+and `/etc/gpujobs/sign_in_page.sed`;
 when `portal.allow_from` is set, `/etc/systemd/system/{apache2,ondemand-dex}.service.d/10-gpujobs.conf`; services `ondemand-dex`
 (Dex modes) and `apache2`. The portal's web ports are Open OnDemand's own; this
 installer does not set them. A self-signed pair is created at `/etc/ood/ssl/portal.{crt,key}`
@@ -589,8 +612,10 @@ written. In both modes our page is linked at `/var/www/ood/apps/sys/gpujobs`.
 - The rules are slurm's: the tools run `scontrol` and `scancel` as the user and print slurm's own refusal. The
   `urgent` partition also limits who may submit to it by group.
 - **Signing in to the page** with `dex-local`: one account per person, `install.py portal-user add USER` (section 3,
-  step 7). Removing an account stops new sign-ins; a session already open lasts until `session_days` runs out,
-  unless the Unix account is removed or the cookie passphrase is changed (which signs everyone out).
+  step 7), by password or, where the site offers it, by GitHub account (`--github NAME`). Removing an account stops new
+  sign-ins. A session already open lasts until `session_days` runs out, unless the Unix account is removed or the cookie
+  passphrase is changed (which signs everyone out); on a site with GitHub sign-in it ends at the next `apply`, because
+  every request is looked up in the list.
 - **Part-time machines** can be limited to a group: with `part_time_group` in the site file, only its members and
   the admins run there (`install.py part-time-user add|remove USER`); everyone else's jobs stay on the full machines.
 
@@ -927,6 +952,12 @@ A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetc
   Our `/etc/systemd/system/ondemand-dex.service` override and `/etc/systemd/system/apache2.service.d/zz-gpujobs-dex.conf`
   drop-in remove the late-boot wait, add `Restart=on-failure`, couple Apache to Dex, and pass `--insecure` for
   `dex-local` so `/etc/ood/dex/config.yaml` is preserved and self-repaired before Dex starts.
+- **Dex listens on this machine only.** The unit override also pins its metrics port, which Open OnDemand puts on every
+  address, to loopback. With GitHub sign-in Dex must reach the public internet, so its `allow_from` filter becomes one
+  that closes private networks in both directions, except this machine's name servers and a `github_host` on them.
+- **The GitHub button is an edit of Open OnDemand's own `password.html`**, made on a copy under `/run/gpujobs-dex` at each
+  Dex start. If an upgrade rewrites that page the button can disappear; passwords go on working. The container test's
+  `github` stage shows it (tests/integration).
 - **A self-signed certificate turns off strict transport security.** With `tls_cert` and `tls_key` empty the
   rendered `ood_portal.yml` sets `security_strict_transport: false`; with your own certificate it is `true`.
   Browsers warn about a self-signed certificate; give the portal a real one for regular use.

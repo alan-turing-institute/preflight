@@ -11,7 +11,7 @@
     sudo install.py admin add|remove USER
     sudo install.py user check USER               # changes nothing: PASS/FAIL lines on whether USER can submit
     sudo install.py part-time-user add|remove USER  # let USER use the part-time machines (site file part_time_group)
-    sudo install.py portal-user add|remove USER [--stdin | --password-file PATH] | list  # a jobs-page sign-in (dex-local)
+    sudo install.py portal-user add|remove USER [--github NAME | --stdin | --password-file PATH] | list  # a jobs-page sign-in (dex-local)
     sudo install.py migrate-state --from DIR    # copy job records from an older state directory
 
 `--site PATH` names the site file (default /etc/gpujobs/site.toml or $GPUJOBS_SITE); `--root PATH` is the filesystem
@@ -627,7 +627,8 @@ def person_uids(defs: Path | None = None) -> range:
 def cmd_portal_user(site, args, modules) -> int:
     """Who may sign in to the jobs page when Dex holds the accounts (`portal.auth = "dex-local"`): an entry in the
     root-only users file with a bcrypt hash, never the password. `add` makes a password (shown once) or takes one on
-    stdin (`--stdin`); a user already listed gets the new password and keeps their identity. `remove` works after the
+    stdin (`--stdin`); a user already listed gets the new password and keeps their identity. `add --github NAME` lets that
+    GitHub account in instead, with no password; a password they already have stays. `remove` works after the
     Unix account is gone; `list` names who may sign in. The page reads the file at the next `apply --component portal`."""
     if site.portal.auth is not site_config.AuthMode.DEX_LOCAL or "users_file" not in site.portal.auth_settings:
         print(f"REFUSED: the jobs page does not keep Dex's own accounts here (portal.auth = {site.portal.auth}); "
@@ -642,6 +643,17 @@ def cmd_portal_user(site, args, modules) -> int:
         return _portal_user_locked(site, args, path)
 
 
+def _bcrypt_hash(password: str) -> str:
+    """Dex's hash of `password`; ValueError says why there is none."""
+    if not password or len(password.encode()) > BCRYPT_MAX_BYTES:
+        raise ValueError(f"the password on stdin must be 1 to {BCRYPT_MAX_BYTES} bytes (bcrypt reads no more)")
+    try:
+        import bcrypt  # noqa: PLC0415 - only this command needs it
+    except ImportError as exc:
+        raise ValueError("the bcrypt module is missing for this python; install it (apt install python3-bcrypt)") from exc
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
 def _portal_user_locked(site, args, path: Path) -> int:
     try:
         entries = json.loads(path.read_text()) if path.exists() else []
@@ -653,23 +665,23 @@ def _portal_user_locked(site, args, path: Path) -> int:
         return 1
     if args.action is Action.LIST:
         for entry in entries:
-            print(f"{entry.get('username', '?')}  {entry.get('email', '?')}")
+            github = f"  github={entry['github_login']}" if entry.get("github_login") else ""
+            print(f"{entry.get('username', '?')}  {entry.get('email', '?')}{github}{'' if entry.get('hash') else '  (no password)'}")
         return 0
     if not args.user:
         print(f"REFUSED: portal-user {args.action} needs the user's name", file=sys.stderr)
         return 1
-    if args.action is not Action.ADD and (args.stdin or args.password_file):
-        print(f"REFUSED: --stdin and --password-file belong to add, not {args.action}", file=sys.stderr)
+    if args.action is not Action.ADD and (args.stdin or args.password_file or args.github):
+        print(f"REFUSED: --github, --stdin and --password-file belong to add, not {args.action}", file=sys.stderr)
         return 1
     domain = f"{site.name}.local"
-    listed = any(e.get("username") == args.user or str(e.get("email") or "").lower() == f"{args.user}@{domain}".lower()
-                 for e in entries)
+    listed = any(portal_component.names_user(e, args.user) for e in entries)
     password = None
     if args.action is Action.REMOVE:
         if not listed:
             print(f"REFUSED: {args.user} has no page sign-in in {path} (portal-user list shows who has)", file=sys.stderr)
             return 1
-        password_hash = None
+        sign_in = None
     else:
         try:
             uid = pwd.getpwnam(args.user).pw_uid
@@ -683,18 +695,20 @@ def _portal_user_locked(site, args, path: Path) -> int:
                   f"{people.stop - 1} in {LOGIN_DEFS}); the page runs as the account it signs in, so only people's "
                   "accounts get one", file=sys.stderr)
             return 1
-        password = sys.stdin.read().rstrip("\r\n") if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
-        if not password or len(password.encode()) > BCRYPT_MAX_BYTES:
-            print(f"REFUSED: the password on stdin must be 1 to {BCRYPT_MAX_BYTES} bytes (bcrypt reads no more)", file=sys.stderr)
-            return 1
         try:
-            import bcrypt  # noqa: PLC0415 - only this command needs it
-        except ImportError:
-            print("REFUSED: the bcrypt module is missing for this python; install it (apt install python3-bcrypt)",
-                  file=sys.stderr)
+            if args.github:
+                sign_in = portal_component.github_account(site, args.github)
+            else:
+                password = sys.stdin.read().rstrip("\r\n") if args.stdin else secrets.token_urlsafe(PASSWORD_BYTES)
+                sign_in = {"hash": _bcrypt_hash(password)}
+        except (portal_component.GithubError, ValueError) as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
             return 1
-        password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
-    updated = portal_component.with_page_user(entries, args.user, domain, password_hash)
+    try:
+        updated = portal_component.with_page_user(entries, args.user, domain, sign_in)
+    except ValueError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 1
     path.parent.mkdir(parents=True, exist_ok=True)
     # the made password reaches its file before the account changes: a failed write must not leave a new password
     # that nobody has; it is taken back if the account change is then refused
@@ -725,7 +739,9 @@ def _portal_user_locked(site, args, path: Path) -> int:
         print(f"password for {args.user} written to {args.password_file} (0600, the sudo caller's); it is not shown")
     elif password is not None and not args.stdin:
         print(f"password for {args.user} (shown once; hand it over privately): {password}")
-    if args.action is Action.REMOVE:
+    if sign_in and args.github:
+        print(f"{args.user}: signs in with GitHub account {sign_in['github_login']} (number {sign_in['github_id']})")
+    if args.action is Action.REMOVE and "github_client_id" not in site.portal.auth_settings:  # with GitHub the list decides
         print(f"{args.user}: a session already open stays signed in until it expires (portal session_days); remove "
               "the Unix account, or change the cookie passphrase (signs everyone out), to end it now")
     print(f"{args.user}: {args.action} page user ({path}); the page takes it at: sudo install.py apply --component portal")
@@ -798,6 +814,7 @@ def parser() -> argparse.ArgumentParser:
         who.add_argument("user", nargs="?" if name == "portal-user" else None)  # `portal-user list` takes none
         if name == "portal-user":
             given = who.add_mutually_exclusive_group()
+            given.add_argument("--github", metavar="NAME", help="let this GitHub account sign in as USER, with no password")
             given.add_argument("--stdin", action="store_true", help="read the password from stdin instead of making one")
             given.add_argument("--password-file", metavar="PATH",
                                help="write the made password to PATH (0600, the sudo caller's) instead of printing it")

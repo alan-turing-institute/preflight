@@ -254,7 +254,8 @@ allow_from = []         # networks that may reach the portal (include the portal
 [portal.auth_settings]
 # oidc:      issuer, client_id, client_secret_file, then optional remote_user_claim, scope, user_map_match
 # dex-ldap:  host, user_base_dn, then optional bind_dn, bind_pw_file, user_filter, username_attr, email_attr, root_ca, start_tls
-# dex-local: users_file
+# dex-local: users_file, and to offer GitHub sign-in beside the passwords: github_client_id, github_client_secret_file,
+#            then optional github_host, github_root_ca (GitHub Enterprise)
 # oidc, dex-ldap and dex-local also take the optional crypto_passphrase_file.
 # proxy:     no sign-in page. A reverse proxy you trust (on a private network, e.g. Caddy on a Tailscale host) adds a
 #            secret header, X-Frontdoor-Key, to every request; the portal refuses (403) any request without the

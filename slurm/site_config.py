@@ -67,6 +67,12 @@ class AuthMode(StrEnum):
     SSH = "ssh"  # no sign-in page: each person's own ssh forward to the relay names them (D19, see portal.py)
 
 
+#: Request headers the portal's Apache sets for the jobs page (components/portal.py), never taken from the browser: how
+#: this person signed in, and the GitHub login a person signed in by password could use instead (D63).
+SIGN_IN_HEADER = "X-Gpujobs-Sign-In"
+GITHUB_OFFER_HEADER = "X-Gpujobs-Github-Offer"
+
+
 class Policy(StrEnum):
     """One closed set for every off/recommend/enforce site field (`cpus_from_history`, `memory_from_size`, `require_check`)."""
 

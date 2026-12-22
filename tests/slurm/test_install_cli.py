@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+import urllib.error
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -910,3 +911,47 @@ def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_
     assert [u["username"] for u in json.loads(users.read_text())] == ["alice"]
     users.write_text("{broken")
     assert run(dex, tmp, "portal-user", "list") == 1 and "not a JSON list" in capsys.readouterr().err
+
+
+def test_portal_user_adds_a_github_account_by_its_number_and_keeps_a_password(env, monkeypatch, capsys):
+    tmp, site, _ = env
+    pytest.importorskip("bcrypt")
+    users = tmp / "portal" / "users.json"
+    text = (site.read_text() + f'\n[portal]\nmode = "install"\nauth = "dex-local"\nserver_name = "ood.example.org"\n'
+            f'[portal.auth_settings]\nusers_file = "{users}"\n')
+    plain, github = tmp / "plain.toml", tmp / "github.toml"
+    plain.write_text(text)
+    github.write_text(text + 'github_client_id = "Ov23"\ngithub_client_secret_file = "/x"\n')
+    answers = {"Al-Ice": {"login": "al-ice", "id": 1234567, "type": "User"}, "acme": {"login": "acme", "id": 7, "type": "Organization"}}
+
+    def urlopen(request, timeout, context):
+        name = request.full_url.removeprefix("https://api.github.com/users/")
+        if name not in answers:
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+        return io.BytesIO(json.dumps(answers[name]).encode())
+
+    monkeypatch.setattr(cli.portal_component.urllib.request, "urlopen", urlopen)
+    assert run(plain, tmp, "portal-user", "add", USER) == 0
+    before = [{**json.loads(users.read_text())[0], "email": f"{USER}@elsewhere.org"}]  # what they type stays what they type
+    users.write_text(json.dumps(before))
+    assert run(plain, tmp, "portal-user", "add", USER, "--github", "Al-Ice") == 1  # the site does not offer GitHub
+    assert run(github, tmp, "portal-user", "add", USER, "--github", "nobody-here") == 1
+    assert run(github, tmp, "portal-user", "add", USER, "--github", "acme") == 1  # an organisation is no person
+    err = capsys.readouterr().err
+    assert "no GitHub sign-in" in err and "no user nobody-here" in err and "not a person's" in err
+    assert json.loads(users.read_text()) == before
+    assert run(github, tmp, "portal-user", "add", USER, "--github", "Al-Ice") == 0
+    assert "shown once" not in capsys.readouterr().out  # no password is made
+    assert json.loads(users.read_text()) == [{**before[0], "github_login": "al-ice", "github_id": "1234567"}]
+    assert run(github, tmp, "portal-user", "add", USER) == 0  # a new password keeps the GitHub account and the identity
+    again = json.loads(users.read_text())[0]
+    assert (again["github_id"], again["userID"]) == ("1234567", before[0]["userID"]) and again["hash"] != before[0]["hash"]
+    capsys.readouterr()
+    assert run(github, tmp, "portal-user", "list") == 0
+    assert "github=al-ice" in capsys.readouterr().out.split()
+    # an entry of Linux user alice that only carries USER as its display name: alice's password is not handed to USER
+    alices = [{**again, "username": USER, "email": "alice@elsewhere.org"}]
+    users.write_text(json.dumps(alices))
+    assert run(github, tmp, "portal-user", "add", USER, "--github", "Al-Ice") == 1
+    assert run(github, tmp, "portal-user", "remove", USER) == 1  # nor does removing USER take alice's sign-in away
+    assert capsys.readouterr().err.count("signs in as Linux user alice") == 2 and json.loads(users.read_text()) == alices  # add, then remove

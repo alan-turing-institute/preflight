@@ -9,7 +9,8 @@ Wants=network-online.target
 [Service]
 SyslogIdentifier=ondemand-dex
 WorkingDirectory=/usr/share/ondemand-dex
-${pre_start}ExecStart=/usr/sbin/ondemand-dex serve /etc/ood/dex/config.yaml
+${pre_start}# The generator puts the metrics port on every address (dex.rb, telemetry); nothing outside this machine reads it.
+ExecStart=/usr/sbin/ondemand-dex serve --telemetry-addr 127.0.0.1:5558 /etc/ood/dex/config.yaml
 User=ondemand-dex
 Group=ondemand-dex
 Restart=on-failure

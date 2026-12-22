@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 from site_config import FILL_GRES
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from site_config import Node, Site
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
@@ -54,6 +56,16 @@ def ip_filter_lines(networks: tuple[str, ...]) -> str:
     if not networks:
         return ""
     return f"IPAddressDeny=any\nIPAddressAllow=localhost {' '.join(networks)}\n"
+
+
+#: Networks that are not the public internet: RFC 1918, RFC 6598 (carrier NAT, which Tailscale uses), link-local, RFC 4193.
+PRIVATE_NETWORKS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10")
+
+
+def outbound_filter_lines(networks: Iterable[str]) -> str:
+    """`ip_filter_lines` for a service that must also reach the public internet: private networks stay closed in both
+    directions except `networks`. The filter cannot tell directions apart, so such a service must listen on loopback only."""
+    return f"IPAddressDeny={' '.join(PRIVATE_NETWORKS)}\nIPAddressAllow={' '.join(['localhost', *networks])}\n"
 
 
 def _template(component: str, name: str) -> Template:

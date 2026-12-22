@@ -499,3 +499,17 @@ def test_a_site_that_pauses_lower_levels_says_so_to_everyone_and_marks_the_jobs_
     page = call(fake, "/")[1]
     assert "Levels pause lower CPU jobs" in page and "count as at least normal" in page and "guest" not in page
     assert "pauses for higher-level or priority jobs" in page
+
+
+def test_a_password_sign_in_is_offered_github_until_that_person_has_used_it(tmp_path, monkeypatch):
+    """D63: one line, only for someone whose GitHub account is registered, gone for good after one GitHub sign-in."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    offer = "Next time you can sign in with GitHub instead, as <strong>al-ice</strong>"
+    password = {"HTTP_X_GPUJOBS_GITHUB_OFFER": "al-ice"}
+    assert offer in call(Fake(), "/", headers=password)[1]
+    assert "github-offer" not in call(Fake(), "/")[1]  # no registered GitHub account: nothing to offer
+    assert offer in call(Fake(), "/", headers=password)[1]  # seeing it does not end it
+    assert "github-offer" not in call(Fake(), "/job/7", headers={"HTTP_X_GPUJOBS_SIGN_IN": "github"})[1]
+    assert "github-offer" not in call(Fake(), "/", headers=password)[1]  # a password session elsewhere, afterwards
+    monkeypatch.setenv("XDG_STATE_HOME", "/proc/nowhere")  # a home that cannot be written breaks nothing
+    assert call(Fake(), "/", headers={"HTTP_X_GPUJOBS_SIGN_IN": "github"})[0] == "200 OK"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import sys
 from pathlib import Path
@@ -114,6 +115,9 @@ def test_dex_local_renders_users_and_runs_update_with_insecure(tmp_path):
     assert update == [portal.UPDATE_OOD_PORTAL, "--force", "--insecure"]
     assert ["systemctl", "restart", "ondemand-dex"] in portal.post_install(site)
     assert "oidc_session" not in spec_.content
+    # someone signed in but not listed gets a page with a way out, not OOD's bare error
+    assert f'map_fail_uri: "/public/{portal.NOT_REGISTERED}"' in spec_.content
+    assert 'href="/logout"' in portal.files(site)[str(portal.PUBLIC_ROOT / portal.NOT_REGISTERED)].content
     assert not any(f.endswith("10-gpujobs.conf") for f in portal.files(site))  # no allow_from by default
     dex_unit = portal.files(site)[portal.DEX_SERVICE_FILE].content
     assert "After=network-online.target\n" in dex_unit and "multi-user.target" not in dex_unit.split("[Service]")[0]
@@ -133,6 +137,88 @@ def test_dex_local_renders_users_and_runs_update_with_insecure(tmp_path):
         assert "IPAddressDeny=any\nIPAddressAllow=localhost 100.64.0.0/10\n" in dropin
     steps = portal.post_install(long)
     assert steps.index(["systemctl", "daemon-reload"]) < steps.index(["systemctl", "restart", "apache2"])
+
+
+#: Dex 2.45.1's own `sub` for these accounts (read from its id_token, 2026-12-22): the map must hold the same strings.
+PASSWORD_SUB = "CiQxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTUSBWxvY2Fs"
+GITHUB_SUB = "CgcxMjM0NTY3EgZnaXRodWI"
+BOTH = {"username": "al.ice", "email": "alice@x.local",  # the Linux user is the email's first part, never the username
+        "hash": HASH, "userID": "11111111-2222-4333-8444-555555555555",
+        "github_login": "al-ice", "github_id": "1234567"}
+GITHUB_ONLY = {"username": "bob", "email": "bob@x.local", "github_login": "bobby", "github_id": "42"}
+
+
+def github_site(tmp_path, users=(BOTH, GITHUB_ONLY), portal_extra=None, **settings):
+    settings = {"users_file": secret_file(tmp_path, "people.json", json.dumps(list(users))), "github_client_id": "Ov23",
+                "github_client_secret_file": secret_file(tmp_path, "gh", "ab12cd"), **settings}
+    return make_site(tmp_path, portal_extra=portal_extra, **settings)
+
+
+def test_github_beside_passwords_maps_accounts_by_number_and_keeps_open_sessions(tmp_path):
+    site = github_site(tmp_path, portal_extra={"session_days": 365, "allow_from": ["192.0.2.8/32"]})
+    assert portal.refusals(site) == []
+    out = portal.files(site)
+    # by GitHub's number, never its login; the email is what sessions opened before GitHub was added carry
+    assert [line for line in out[portal.USER_MAP].content.splitlines() if not line.startswith("#")] == [
+        '"alice@x.local" alice', f'"{PASSWORD_SUB}" alice', f'"{GITHUB_SUB}" alice', f'"{portal._subject("42", "github")}" bob']
+    text = out[portal.PORTAL_YML].content
+    assert 'oidc_remote_user_claim: "sub"' in text and f"--file={portal.USER_MAP}" in text
+    assert text.count("oidc_settings:") == 1  # two YAML keys: the last would win and drop the year-long session
+    assert 'OIDCSessionType: "client-cookie:persistent"' in text and 'OIDCAuthRequestParams: "connector_id=local"' in text
+    assert 'redirectURI: "https://ood.example.org/dex/callback"' in text
+    assert "github_id" not in text and text.count("userID") == 1  # Dex is given only the passwords, in its own keys
+    offer = f"""RequestHeader set X-Gpujobs-Github-Offer "al-ice" "expr=%{{REMOTE_USER}} in {{ 'alice@x.local', '{PASSWORD_SUB}' }}\""""
+    assert json.dumps(offer) in text
+    assert "bobby" not in text  # nothing to offer someone with no password
+    assert all("ab12cd" not in spec_.content for path, spec_ in out.items() if path != portal.PORTAL_YML)
+    # a site of GitHub people only: an empty list, since a bare key would bring back Dex's default account
+    assert "static_passwords: []" in portal.files(github_site(tmp_path, [GITHUB_ONLY]))[portal.PORTAL_YML].content
+
+
+def test_dex_reaches_github_but_no_private_network_and_listens_on_loopback(tmp_path, monkeypatch):
+    resolv = tmp_path / "resolv.conf"
+    resolv.write_text("nameserver 127.0.0.53\nnameserver 1.2.3.4.5\nnameserver 100.64.0.53\n")
+    monkeypatch.setattr(portal, "RESOLV_CONF", resolv)
+    monkeypatch.setattr(portal.socket, "getaddrinfo", lambda host, _port: [(2, 1, 6, "", (str(ipaddress.ip_address(host)), 0))])
+    allowed = {"portal_extra": {"allow_from": ["192.0.2.8/32"]}}
+    out = portal.files(github_site(tmp_path, **allowed))
+    dex = out["/etc/systemd/system/ondemand-dex.service.d/10-gpujobs.conf"].content
+    assert "IPAddressAllow=localhost 100.64.0.53\n" in dex and f"IPAddressDeny={' '.join(portal.render.PRIVATE_NETWORKS)}\n" in dex
+    closed = [ipaddress.ip_network(n) for n in portal.render.PRIVATE_NETWORKS]
+    lan = str(ipaddress.ip_network("192.168.0.0/16")[1])
+    for kind in ("10.0.0.9", "172.17.0.1", lan, "100.64.0.9", "169.254.169.254", "fd00::1", "fe80::1"):
+        assert any(ipaddress.ip_address(kind) in n for n in closed), kind
+    assert not any(ipaddress.ip_address("140.82.121.4") in n for n in closed)  # github.com
+    assert "IPAddressDeny=any\n" in out["/etc/systemd/system/apache2.service.d/10-gpujobs.conf"].content  # as before
+    for site in (github_site(tmp_path, **allowed), make_site(tmp_path)):  # with GitHub or without it
+        assert "--telemetry-addr 127.0.0.1:5558 " in portal.files(site)[portal.DEX_SERVICE_FILE].content
+    # the page's own link back is used only when it leads into Dex: anyone can write the address it comes from
+    edits = [line for line in out[portal.SIGN_IN_PAGE_SED].content.splitlines() if not line.startswith("#")]
+    assert len(edits) == 1 and 'eq (printf "%.10s" .BackLink) "/dex/auth?"' in edits[0]  # never the link without the condition
+
+
+@pytest.mark.parametrize(("users", "settings", "expect"), [
+    ([BOTH, {**GITHUB_ONLY, "github_id": BOTH["github_id"]}], {}, "already signs in as another user"),
+    ([BOTH, {**USER, "username": "carol", "email": "carol@x.local", "userID": BOTH["userID"]}], {}, "already signs in as another user"),
+    ([{**GITHUB_ONLY, "github_id": "bobby"}], {}, "github_id that account's number"),
+    ([{k: v for k, v in GITHUB_ONLY.items() if k != "github_id"}], {}, "exactly the string keys"),
+    ([BOTH], {"github_client_secret_file": "/nonexistent"}, "does not exist"),
+    ([BOTH], {"github_root_ca": "/etc/hosts"}, "for a github_host"),
+    ([BOTH], {"github_host": "https://ghe.example.org"}, "github_host must be a host name"),
+])
+def test_github_refusals(tmp_path, users, settings, expect):
+    site = github_site(tmp_path, users, **settings)
+    assert any(expect in p for p in portal.refusals(site)) and portal.PORTAL_YML not in portal.files(site)
+
+
+def test_a_github_secret_dex_would_expand_is_refused(tmp_path):
+    site = github_site(tmp_path, github_client_secret_file=secret_file(tmp_path, "gh2", "ab$HOME"))
+    assert any("unusable value" in p for p in portal.refusals(site))
+
+
+def test_people_with_github_only_need_a_site_that_offers_it(tmp_path):
+    site = make_site(tmp_path, users_file=secret_file(tmp_path, "people.json", json.dumps([USER, GITHUB_ONLY])))
+    assert any("bob can sign in only with GitHub" in p for p in portal.refusals(site))
 
 
 def test_dex_ldap_renders_connector_and_never_uses_insecure(tmp_path):

@@ -20,6 +20,7 @@ def test_the_tracked_tree_is_clean() -> None:
 def test_each_generic_rule_catches_its_line_and_lets_the_placeholders_through() -> None:
     bad = [
         "host 192.168.4.7",
+        "host 192.168.0.9",
         "addr 172.20.1.1",
         "ssh 10.1.2.3",
         "box.tail1234.ts.net",
@@ -34,6 +35,7 @@ def test_each_generic_rule_catches_its_line_and_lets_the_placeholders_through() 
         "/home/user/dev",
         "Lib\\10.0.22621.0",
         "172.17.0.1",
+        "deny 192.168.0.0/16 172.16.0.0/12",
     ]
     assert all(check_private.hits(line, GENERIC_ONLY) for line in bad)
     assert not any(check_private.hits(line, GENERIC_ONLY) for line in ok)

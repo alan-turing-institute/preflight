@@ -117,10 +117,14 @@ class Policy:
     lost_after_s: int  # an id the accounting has not known for this long is lost (a fresh submission can lag)
 
 
+def user_state_home(env: Mapping[str, str] = os.environ) -> Path:
+    """Where this user's programs keep state (XDG base directories): `${XDG_STATE_HOME:-~/.local/state}`."""
+    return Path(env["XDG_STATE_HOME"]) if env.get("XDG_STATE_HOME") else Path(env.get("HOME") or Path.home()) / ".local" / "state"
+
+
 def store_dir(site: str, env: Mapping[str, str] = os.environ) -> Path:
     """`${XDG_STATE_HOME:-~/.local/state}/gpujobs/fetch/<site>`."""
-    base = Path(env["XDG_STATE_HOME"]) if env.get("XDG_STATE_HOME") else Path(env.get("HOME") or Path.home()) / ".local" / "state"
-    return base / STORE / site
+    return user_state_home(env) / STORE / site
 
 
 def _to_json(record: Record) -> dict:

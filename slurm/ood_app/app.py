@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import agent
+import fetch_record
 import gpu_jobs
 import jobs_view
 import levels
@@ -188,6 +189,24 @@ def _site() -> site_config.Site | None:
         return None
 
 
+def _github_marker() -> Path:
+    """The viewer's own file that says they have signed in with GitHub; the app runs as the viewer."""
+    return fetch_record.user_state_home() / "gpujobs" / "signed-in-with-github"
+
+
+def _used_github() -> bool:
+    return _github_marker().exists()
+
+
+def _note_github() -> None:
+    marker = _github_marker()
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass  # a home that cannot be written: the offer stays, and nothing else depends on it
+
+
 def _is_admin(user: str) -> bool:
     site = _site()
     return site is not None and site_config.is_admin(site, user)
@@ -241,6 +260,8 @@ class Backend:
     requests_dir: Path = field(default_factory=lambda: gpu_jobs.STATE_DIR / "requests")
     maintenance_status: Callable[[str], Mapping[str, object] | None] = lambda path: gpu_jobs.read_json(Path(path))
     can_write: Callable[[str], bool] = lambda path: os.access(path, os.W_OK)
+    used_github: Callable[[], bool] = _used_github
+    note_github: Callable[[], None] = _note_github
 
 
 def _checked(check: object) -> str:
@@ -1139,7 +1160,22 @@ def _is_finished(row: jobs_view.HistoryRow) -> bool:
     return row.end is not None and _result(row.state)[0] not in {Kind.RUNNING, Kind.WAITING}
 
 
-def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] | None = None) -> str:
+def _github_offer(backend: Backend, environ: Mapping[str, object]) -> str:
+    """One line for a person signed in by password whose GitHub account is registered too, until they have used it once
+    (D63). The portal's Apache sets both headers after the sign-in and removes any a browser sends."""
+    login = environ.get(_environ_key(site_config.GITHUB_OFFER_HEADER))
+    if not login or backend.used_github():
+        return ""
+    return (f'<p class="notice" id="github-offer">Next time you can sign in with GitHub instead, as <strong>{esc(login)}</strong>. '
+            "Your password still works.</p>")
+
+
+def _environ_key(header: str) -> str:
+    """WSGI's name for a request header (PEP 3333)."""
+    return "HTTP_" + header.upper().replace("-", "_")
+
+
+def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] | None = None, offer: str = "") -> str:
     query = query or {}
     rows = job_rows(backend)
     for position, r in enumerate(rows, 1):
@@ -1181,6 +1217,7 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
         recent=recent_table,
         part_time=_part_time_card(backend),
         maintenance=_maintenance_card(backend) + _levels_note(backend),
+        offer=offer,
     )
     return _page(backend, "Queue", body, root=root, tab=Tab.QUEUE)
 
@@ -2080,12 +2117,14 @@ def handle(backend: Backend, environ: Mapping[str, object]) -> tuple[str, str, b
         return _api(backend, environ, path, query)
     if method != "GET":
         raise Refused("405 Method Not Allowed", "GET only")
+    if environ.get(_environ_key(site_config.SIGN_IN_HEADER)) and not backend.used_github():
+        backend.note_github()  # whichever page they landed on: it ends the offer below for good
     if path.startswith("/static/") and path[len("/static/"):] in STATIC:
         name = path[len("/static/"):]
         return "200 OK", STATIC[name], (APP_DIR / "static" / name).read_bytes()
     page: str | None
     if path == "/":
-        page = index_page(backend, root, query)
+        page = index_page(backend, root, query, _github_offer(backend, environ))
     elif path == "/history":
         page = history_page(backend, query, root)
     elif path == "/projects":

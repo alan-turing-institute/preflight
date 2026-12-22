@@ -12,15 +12,21 @@ repository or the site file: the site file names root-only files and `files` rea
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import html
 import importlib
 import ipaddress
 import json
 import os
 import re
 import socket
+import ssl
 import stat
+import urllib.error
+import urllib.request
 import uuid
+from http import HTTPStatus
 from pathlib import Path
 from string import Template
 from typing import TYPE_CHECKING, Any
@@ -28,7 +34,13 @@ from urllib.parse import urlparse
 
 import render
 from render import FILE_MODE, SECRET_MODE, TEMPLATES, FileSpec
-from site_config import AuthMode, MetricsMode, PortalMode
+from site_config import (
+    GITHUB_OFFER_HEADER,
+    SIGN_IN_HEADER,
+    AuthMode,
+    MetricsMode,
+    PortalMode,
+)
 
 if TYPE_CHECKING:
     from site_config import Site
@@ -64,6 +76,25 @@ SSH_USER_HEADER = "X-Gpujobs-User"
 RELAY_SOCKET = "/run/gpujobs-portal.sock"
 RELAY_UNITS = ("gpujobs-portal-relay.socket", "gpujobs-portal-relay.service")
 
+# GitHub beside the local accounts (D63). Dex names its password database "local" (server.LocalConnector); the other id is
+# ours, and also names the icon in Dex's own style sheet (dex-btn-icon--github).
+LOCAL_CONNECTOR = "local"
+GITHUB_CONNECTOR = "github"
+GITHUB_NAME = "GitHub"
+GITHUB_API = "https://api.github.com"
+GITHUB_TIMEOUT_S = 30
+DEX_URI = "/dex"  # Open OnDemand's default `dex_uri` (view.rb): Dex is served under the portal's own address
+# Open OnDemand's own map from a sign-in to a Linux user: lines of `"IDENTITY" user`, read at every request as www-data.
+USER_MAP = "/etc/gpujobs/portal_users.map"
+USER_MAP_TOOL = "/opt/ood/ood_auth_map/bin/ood_auth_map.mapfile"
+NOT_REGISTERED_TEMPLATE = "not_registered.html"
+NOT_REGISTERED = "gpujobs-not-registered.html"  # in OOD's public folder, which needs no sign-in
+PUBLIC_ROOT = Path("/var/www/ood/public")
+DEX_WEB = "/usr/share/ondemand-dex/web"
+DEX_WEB_COPY = "gpujobs-dex"  # under /run: Dex's pages with the GitHub button, made afresh at each start
+SIGN_IN_PAGE_SED = "/etc/gpujobs/sign_in_page.sed"
+RESOLV_CONF = Path("/etc/resolv.conf")
+
 # Package repository: docs "1. Install Software", Ubuntu 24.04 tab. Its release .deb
 # (https://apt.osc.edu/ondemand/4.2/ondemand-release-web_4.2.0-noble_all.deb) carries exactly these two source lines
 # and keys: ondemand-web.gpg (3D4C D7E7 D4BC 4526 3AC1 1388 C2AD B19A FD77 5498) and nodesource.gpg (6F71 F525 2828
@@ -91,7 +122,10 @@ _AUTH_KEYS: dict[AuthMode, tuple[set[str], set[str]]] = {
         {"bind_dn", "bind_pw_file", "user_filter", "username_attr", "email_attr", "root_ca", "start_tls"}
         | _COMMON_OPTIONAL,
     ),
-    AuthMode.DEX_LOCAL: ({"users_file"}, _COMMON_OPTIONAL),
+    AuthMode.DEX_LOCAL: (
+        {"users_file"},
+        {"github_client_id", "github_client_secret_file", "github_host", "github_root_ca"} | _COMMON_OPTIONAL,
+    ),
     AuthMode.PROXY: ({"user", "key_file"}, set()),
     AuthMode.SSH: ({"key_file"}, set()),
 }
@@ -109,7 +143,15 @@ _UNIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _BCRYPT_RE = re.compile(r"^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$")
 _LDAP_VALUE_RE = re.compile(r"^[^\x00-\x1f]+$")
 _LDAP_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+:[0-9]+$")
-_USER_KEYS = {"username", "email", "hash", "userID"}
+_GITHUB_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+_GITHUB_ID_RE = re.compile(r"^[1-9][0-9]{0,18}$")
+_GITHUB_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]+$")  # no `$`: Dex expands environment variables in connector settings
+_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?$")
+# One person's entry in the users file: who they are, then one or both ways to sign in.
+_PERSON_KEYS = {"username", "email"}
+_PASSWORD_KEYS = {"hash", "userID"}
+_GITHUB_KEYS = {"github_login", "github_id"}
+_USER_SHAPES = tuple(_PERSON_KEYS | ways for ways in (_PASSWORD_KEYS, _GITHUB_KEYS, _PASSWORD_KEYS | _GITHUB_KEYS))
 
 
 def enabled(site: Site) -> bool:
@@ -134,6 +176,11 @@ def _self_signed(site: Site) -> bool:
     return _tls_on(site) and site.portal.tls_cert is None and site.portal.tls_key is None
 
 
+def _github(site: Site) -> bool:
+    """Whether people may sign in with GitHub beside Dex's local accounts."""
+    return site.portal.auth is AuthMode.DEX_LOCAL and "github_client_id" in site.portal.auth_settings
+
+
 def _read(path: Path) -> str | None:
     try:
         return path.read_text().strip()
@@ -152,7 +199,9 @@ def _yaml(value: Any, indent: int) -> list[str]:
     lines: list[str] = []
     if isinstance(value, dict):
         for key, item in value.items():
-            if isinstance(item, dict | list):
+            if item == []:  # a bare `key:` would be null, which OOD reads as "not set": its default account (dex.rb:252)
+                lines.append(f"{pad}{key}: []")
+            elif isinstance(item, dict | list):
                 lines.append(f"{pad}{key}:")
                 lines.extend(_yaml(item, indent + 2))
             else:
@@ -208,7 +257,8 @@ def _passphrase(settings: dict[str, str], problems: list[str]) -> str | None:
 
 
 def _users(path_text: str, problems: list[str]) -> list[dict[str, str]]:
-    """The Dex local users from the root-only JSON file: [{"username","email","hash","userID"}, ...]."""
+    """The people from the root-only JSON file: a list of {"username", "email"} plus {"hash", "userID"} for a password,
+    {"github_login", "github_id"} for a GitHub account, or both."""
     path = Path(path_text)
     if not _PATH_RE.match(path_text) or not _check_mode(path, "users file", problems):
         return []
@@ -228,51 +278,80 @@ def _users(path_text: str, problems: list[str]) -> list[dict[str, str]]:
         where = f"users file entry {i}"
         if (
             not isinstance(entry, dict)
-            or set(entry) != _USER_KEYS
+            or set(entry) not in _USER_SHAPES
             or not all(isinstance(v, str) for v in entry.values())
         ):
-            problems.append(f"{where} must have exactly the string keys {', '.join(sorted(_USER_KEYS))}")
-            continue
-        if (
-            entry["email"].lower() == DEFAULT_EMAIL
-            or entry["userID"].lower() == DEFAULT_USER_ID
-            or entry["hash"] == DEFAULT_HASH
-        ):
-            problems.append(f"{where} is Dex's default account (ood@localhost / password); remove it")
+            problems.append(f"{where} must have exactly the string keys {', '.join(sorted(_PERSON_KEYS))}, with "
+                            f"{', '.join(sorted(_PASSWORD_KEYS))} for a password and {', '.join(sorted(_GITHUB_KEYS))} for GitHub")
             continue
         local, _, domain = entry["email"].partition("@")
+        if entry["email"].lower() == DEFAULT_EMAIL:
+            problems.append(f"{where} is Dex's default account (ood@localhost / password); remove it")
+            continue
         if not _UNIX_USER_RE.match(local) or not domain or not _HOST_RE.match(domain):
             problems.append(f"{where}: email must be <unix user>@<domain>; the part before @ becomes the Linux user")
             continue
-        if not _BCRYPT_RE.match(entry["hash"]):
-            problems.append(f"{where}: hash must be a bcrypt hash ($2a$/$2b$/$2y$, 60 characters), not a password")
-            continue
-        try:
-            uuid.UUID(entry["userID"])
-        except ValueError:
-            problems.append(f"{where}: userID must be a UUID")
+        found = [*(_password_problems(entry) if "hash" in entry else []), *(_github_problems(entry) if "github_id" in entry else [])]
+        if found:
+            problems.extend(f"{where}{reason}" for reason in found)
             continue
         if not _ID_RE.match(entry["username"]) or entry["email"].lower() in seen:
             problems.append(f"{where}: username has unusable characters, or the email is listed twice")
             continue
-        seen.add(entry["email"].lower())
+        # What Dex will say about a person decides which Linux user they are, so no two people may share any of it.
+        identities = {entry["email"].lower(), *(i for way in _identities(entry) for i in way)}
+        if identities & seen:
+            problems.append(f"{where}: its userID or GitHub account already signs in as another user")
+            continue
+        seen |= identities
         users.append(entry)
     return users
 
 
-def with_page_user(entries: list[dict[str, str]], user: str, domain: str, password_hash: str | None) -> list[dict[str, str]]:
-    """The Dex local users with `user`'s entry set to `password_hash`, or removed when it is None. A user already listed
-    keeps their userID (Dex's subject), so a new password is the same person. The email is `user@domain`: Dex's email
-    claim maps to the Linux user by the part before `@` (see `_local_block`)."""
-    email = f"{user}@{domain}"
-    def mine(entry: dict[str, str]) -> bool:  # by email or by name: one account per person, however it was written
-        return str(entry.get("email") or "").lower() == email.lower() or entry.get("username") == user
+def _password_problems(entry: dict[str, str]) -> list[str]:
+    if entry["userID"].lower() == DEFAULT_USER_ID or entry["hash"] == DEFAULT_HASH:
+        return [" is Dex's default account (ood@localhost / password); remove it"]
+    if not _BCRYPT_RE.match(entry["hash"]):
+        return [": hash must be a bcrypt hash ($2a$/$2b$/$2y$, 60 characters), not a password"]
+    try:
+        uuid.UUID(entry["userID"])
+    except ValueError:
+        return [": userID must be a UUID"]
+    return []
 
-    kept = [e for e in entries if not mine(e)]
-    if password_hash is None:
+
+def _github_problems(entry: dict[str, str]) -> list[str]:
+    if _GITHUB_LOGIN_RE.match(entry["github_login"]) and _GITHUB_ID_RE.match(entry["github_id"]):
+        return []
+    return [": github_login must be a GitHub user name and github_id that account's number"]
+
+
+def linux_user(entry: dict[str, str]) -> str:
+    """The Linux user an entry signs in as: the part of its email before `@`. Its `username` is only a display name."""
+    return str(entry.get("email") or "").partition("@")[0]
+
+
+def names_user(entry: dict[str, str], user: str) -> bool:
+    """Whether an entry is `user`'s, by the Linux user it signs in as or by its display name."""
+    return user in (linux_user(entry), entry.get("username"))
+
+
+def with_page_user(entries: list[dict[str, str]], user: str, domain: str, sign_in: dict[str, str] | None) -> list[dict[str, str]]:
+    """The people with `user`'s way to sign in set from `sign_in` ({"hash"} or {"github_login", "github_id"}), or `user`
+    removed when it is None. A user already listed keeps the other way, the userID (Dex's subject), so a new password is
+    the same person, and the email, which is what they type beside the password. A new one is `user@domain`. ValueError
+    when `user` is only the display name of someone else's entry: their password must not become `user`'s, nor be removed."""
+    if other := next((e for e in entries if names_user(e, user) and linux_user(e) != user), None):
+        raise ValueError(f"the entry named {user} signs in as Linux user {linux_user(other)} ({other.get('email')}); "
+                         "correct its username in the users file first")
+    kept = [e for e in entries if not names_user(e, user)]
+    if sign_in is None:
         return kept
-    old = next((e for e in entries if mine(e)), {})
-    return [*kept, {"username": user, "email": email, "hash": password_hash, "userID": old.get("userID") or str(uuid.uuid4())}]
+    old = next((e for e in entries if names_user(e, user)), {})
+    new = {"email": f"{user}@{domain}", **old, "username": user, **sign_in}
+    if "hash" in new:
+        new["userID"] = old.get("userID") or str(uuid.uuid4())
+    return [*kept, new]
 
 
 def page_users_problems(path: Path) -> list[str]:
@@ -371,11 +450,128 @@ def _ldap_block(site: Site, problems: list[str]) -> list[str]:
 
 def _local_block(site: Site, problems: list[str]) -> list[str]:
     users = _users(site.portal.auth_settings.get("users_file", ""), problems)
+    if not users:
+        return []
     # `dex.static_passwords` is read by dex.rb:252-270 (entries with `hash` are kept as given, `password` would be
     # hashed) and used only under `update_ood_portal --insecure` (dex.rb:41-46); see post_install.
+    # Someone signed in but not on the list gets our page, with a way to sign out, not OOD's bare error (pun_proxy.lua:27).
+    # Without GitHub too: a session from when it was offered lasts as long as any, and its identity maps to nobody.
+    refused = {"map_fail_uri": f"/public/{NOT_REGISTERED}"}
+    passwords = [{k: v for k, v in u.items() if k not in _GITHUB_KEYS} for u in users if "hash" in u]
+    if _github(site):
+        return _yaml(refused | _github_block(site, users, passwords, problems), 0)
+    if without := [u["username"] for u in users if "hash" not in u]:
+        problems.append(f"{', '.join(without)} can sign in only with GitHub: set auth_settings.github_client_id and "
+                        "github_client_secret_file, or give them a password (portal-user add USER)")
+    if stray := sorted(k for k in site.portal.auth_settings if k.startswith("github_")):
+        problems.append(f"auth_settings has {', '.join(stray)} but no github_client_id")
     # User mapping, docs "Setup User Mapping" > "Dex Automatic Configuration": with no connectors the email claim is
     # used and user_map_match becomes ^([^@]+)@.*$ (dex.rb:311-314), so alice@localhost is the Linux user alice.
-    return _yaml({"dex": {"static_passwords": users}}, 0) if users else []
+    return _yaml(refused | {"dex": {"static_passwords": passwords}}, 0)
+
+
+def _github_block(site: Site, users: list[dict[str, str]], passwords: list[dict[str, str]], problems: list[str]) -> dict[str, Any]:
+    """GitHub accounts beside the local passwords (D63).
+
+    - With a connector OOD would take `preferred_username`, which Dex leaves out for local passwords and which GitHub lets
+      someone else take after a rename. `sub` is used instead: the connector and the account's permanent number
+      (`_subject`), mapped to a Linux user by a list, so an account that is not on it gets nothing.
+    - The password form stays the first page (OIDCAuthRequestParams, Dex's `connector_id`), as before GitHub was added,
+      and carries a GitHub button (`_dex_systemd_files`).
+    """
+    s = site.portal.auth_settings
+    if not _ID_RE.match(s["github_client_id"]):
+        problems.append("auth_settings.github_client_id has unusable characters")
+    config: dict[str, Any] = {
+        "clientID": s["github_client_id"],
+        "clientSecret": _secret(s.get("github_client_secret_file", ""), "GitHub client secret file", _GITHUB_SECRET_RE, problems) or "",
+        "redirectURI": f"https://{site.portal.server_name}{DEX_URI}/callback",
+    }
+    if host := s.get("github_host"):  # GitHub Enterprise
+        config["hostName"] = host
+        if not _HOST_PORT_RE.match(host):
+            problems.append("auth_settings.github_host must be a host name, with :port if it is not 443")
+    if root_ca := s.get("github_root_ca"):
+        config["rootCA"] = root_ca
+        if not host or not _PATH_RE.match(root_ca) or not Path(root_ca).is_file():  # Dex would start without GitHub
+            problems.append("auth_settings.github_root_ca must be an existing file with a plain absolute path, for a github_host")
+    # What the jobs page is told about each request; `RequestHeader` runs after the sign-in (mod_headers, fixups).
+    header_lines = [f"RequestHeader unset {SIGN_IN_HEADER}", f"RequestHeader unset {GITHUB_OFFER_HEADER}"]
+    for user in users:
+        if "github_id" not in user:
+            continue
+        by_password, by_github = _identities(user)
+        header_lines.append(_header_line(SIGN_IN_HEADER, GITHUB_CONNECTOR, by_github))
+        if by_password:
+            header_lines.append(_header_line(GITHUB_OFFER_HEADER, user["github_login"], by_password))
+    return {
+        "oidc_remote_user_claim": "sub",
+        "user_map_cmd": f"{USER_MAP_TOOL} --file={USER_MAP}",
+        "custom_location_directives": header_lines,
+        "dex": {
+            "static_passwords": passwords,
+            "connectors": [{"type": "github", "id": GITHUB_CONNECTOR, "name": GITHUB_NAME, "config": config}],
+            "frontend": {"dir": f"/run/{DEX_WEB_COPY}",
+                         "extra": {"loginTitle": f"Sign in with your password, or with {GITHUB_NAME} below."}},
+        },
+    }
+
+
+def _header_line(header: str, value: str, identities: list[str]) -> str:
+    listed = ", ".join(f"'{identity}'" for identity in identities)
+    return f'RequestHeader set {header} "{value}" "expr=%{{REMOTE_USER}} in {{ {listed} }}"'
+
+
+def _subject(user_id: str, connector: str) -> str:
+    """Dex's `sub` claim: the account's id and the connector's as a protobuf message (dex server/internal/types.proto,
+    IDTokenSubject, fields 1 and 2), base64url without padding. Checked against ondemand-dex 2.45.1 on 2026-12-22."""
+    fields = [(1, user_id.encode()), (2, connector.encode())]
+    # tag byte = field number << 3 | 2 (length-delimited); every id here is far below 128 bytes, so its length is one byte
+    return base64.urlsafe_b64encode(b"".join(bytes([n << 3 | 2, len(v)]) + v for n, v in fields)).rstrip(b"=").decode()
+
+
+def _identities(user: dict[str, str]) -> tuple[list[str], list[str]]:
+    """What REMOTE_USER can be for this person: (signed in by password, by GitHub). The email is what a session opened
+    before GitHub was added carries: it stays valid, and no new sign-in can produce it (a `sub` has no `@`)."""
+    return ([user["email"], _subject(user["userID"], LOCAL_CONNECTOR)] if "hash" in user else [],
+            [_subject(user["github_id"], GITHUB_CONNECTOR)] if "github_id" in user else [])
+
+
+def _user_map(users: list[dict[str, str]]) -> str:
+    lines = ["# Rendered by slurm/install/components/portal.py from the portal's users file; do not edit by hand."]
+    for user in users:
+        by_password, by_github = _identities(user)
+        lines += [f'"{identity}" {linux_user(user)}' for identity in [*by_password, *by_github]]
+    return "\n".join(lines) + "\n"
+
+
+class GithubError(Exception):
+    """GitHub could not say who an account is; the message says why."""
+
+
+def github_account(site: Site, name: str) -> dict[str, str]:
+    """The users-file keys of GitHub user `name`: the login as GitHub writes it and the account's permanent number."""
+    if not _github(site):
+        raise GithubError("this site has no GitHub sign-in: set portal.auth_settings.github_client_id and "
+                          "github_client_secret_file first")
+    if not _GITHUB_LOGIN_RE.match(name):
+        raise GithubError(f"{name!r} is not a GitHub user name")
+    s = site.portal.auth_settings
+    api = f"https://{s['github_host']}/api/v3" if "github_host" in s else GITHUB_API
+    request = urllib.request.Request(f"{api}/users/{name}", headers={"Accept": "application/vnd.github+json", "User-Agent": "gpujobs"})
+    try:
+        context = ssl.create_default_context(cafile=s.get("github_root_ca"))
+        with urllib.request.urlopen(request, timeout=GITHUB_TIMEOUT_S, context=context) as response:
+            found = json.loads(response.read())
+        account = {"github_login": str(found["login"]), "github_id": str(found["id"])}
+    except urllib.error.HTTPError as exc:
+        raise GithubError(f"GitHub has no user {name}" if exc.code == HTTPStatus.NOT_FOUND
+                          else f"GitHub answered {exc.code} for user {name}") from exc
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise GithubError(f"cannot look up {name} at {api}: {exc}") from exc
+    if found.get("type") != "User" or _github_problems(account):
+        raise GithubError(f"{name} is not a person's GitHub account (type {found.get('type')})")
+    return account
 
 
 def _proxy_block(site: Site, problems: list[str]) -> list[str]:
@@ -507,11 +703,25 @@ def _session_lines(site: Site) -> str:
     restarts (`:persistent`, its expiry is the inactivity timeout), not in Apache's shared memory, which a restart or
     reboot empties (auth_openidc.conf, OIDCSessionType and OIDCCacheType). The cookie is encrypted with the
     site's stable crypto passphrase. 0 keeps OOD's own 8-hour browser session (ood_portal_example.yml)."""
-    if not site.portal.session_days:
-        return ""
-    seconds = site.portal.session_days * 86400
-    return (f"oidc_session_inactivity_timeout: {seconds}\noidc_session_max_duration: {seconds}\n"
-            'oidc_settings:\n  OIDCSessionType: "client-cookie:persistent"\n')
+    block: dict[str, Any] = {}
+    settings: dict[str, str] = {}
+    if site.portal.session_days:
+        seconds = site.portal.session_days * 86400
+        block |= {"oidc_session_inactivity_timeout": seconds, "oidc_session_max_duration": seconds}
+        settings["OIDCSessionType"] = "client-cookie:persistent"
+    if _github(site):
+        settings["OIDCAuthRequestParams"] = f"connector_id={LOCAL_CONNECTOR}"  # straight to the password form
+    if settings:
+        block["oidc_settings"] = settings
+    return "".join(f"{line}\n" for line in _yaml(block, 0))
+
+
+def _addresses(host: str) -> set[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Where `host` resolves to from here; empty when it does not."""
+    try:
+        return {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)} if host else set()
+    except (OSError, ValueError):
+        return set()
 
 
 def _provider_reachable(site: Site, problems: list[str]) -> None:
@@ -522,10 +732,7 @@ def _provider_reachable(site: Site, problems: list[str]) -> None:
         return
     host = (urlparse(site.portal.auth_settings.get("issuer", "")).hostname if site.portal.auth is AuthMode.OIDC
             else site.portal.server_name)
-    try:
-        addresses = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)} if host else set()
-    except (OSError, ValueError):
-        return  # it does not resolve here: nothing to judge (the sign-in itself reports a provider it cannot reach)
+    addresses = _addresses(host or "")  # none: nothing to judge (the sign-in itself reports a provider it cannot reach)
     try:
         networks = [ipaddress.ip_network(n, strict=False) for n in site.portal.allow_from]
     except ValueError as exc:
@@ -625,6 +832,14 @@ def _dex_systemd_files(site: Site) -> dict[str, FileSpec]:
         if local
         else ""
     )
+    if _github(site):
+        pre_start += (
+            "# Dex's own pages with the GitHub button on the password page, from the installed ones, so a package upgrade is followed.\n"
+            "# `-`: without the edit there is no button, and passwords go on working.\n"
+            f"RuntimeDirectory={DEX_WEB_COPY}\n"
+            f"ExecStartPre=/usr/bin/cp -rT {DEX_WEB} /run/{DEX_WEB_COPY}\n"
+            f"ExecStartPre=-/usr/bin/sed -i -f {SIGN_IN_PAGE_SED} /run/{DEX_WEB_COPY}/templates/password.html\n"
+        )
     dex_unit = Template((TEMPLATE_DIR / f"{DEX_UNIT}.service").read_text()).substitute(pre_start=pre_start)
     apache_lines = [
         "# Rendered from the site file by slurm/install/components/portal.py; do not edit by hand.",
@@ -646,6 +861,26 @@ def _dex_systemd_files(site: Site) -> dict[str, FileSpec]:
     }
 
 
+def _github_files(site: Site) -> dict[str, FileSpec]:
+    """The user map, and the edit that puts the button on the password page."""
+    back = f"{DEX_URI}/auth?"
+    edit = Template((TEMPLATE_DIR / "sign_in_page.sed").read_text()).substitute(
+        prefix=back, prefix_length=len(back), connector=GITHUB_CONNECTOR, name=GITHUB_NAME)
+    return {
+        USER_MAP: FileSpec(_user_map(_users(site.portal.auth_settings["users_file"], [])), FILE_MODE, "root"),
+        SIGN_IN_PAGE_SED: FileSpec(edit, FILE_MODE, "root"),
+    }
+
+
+def _dex_reaches(site: Site) -> list[str]:
+    """The private addresses Dex needs to sign people in with GitHub: this machine's name servers, and a GitHub
+    Enterprise host on the site's own network."""
+    servers = re.findall(r"^nameserver\s+([0-9A-Fa-f:.]+)", _read(RESOLV_CONF) or "", re.MULTILINE)
+    host = site.portal.auth_settings.get("github_host", "").partition(":")[0]
+    found = set().union(*(_addresses(name) for name in [*servers, host]))  # an address "resolves" to itself; nonsense to nothing
+    return sorted(str(a) for a in found if not a.is_global and not a.is_loopback)
+
+
 def files(site: Site) -> dict[str, FileSpec]:
     if not enabled(site):
         return {}
@@ -656,13 +891,22 @@ def files(site: Site) -> dict[str, FileSpec]:
         text, problems = _build_portal_yml(site)
         if not problems:  # never write a config that is missing a secret, whatever the caller checked
             out[PORTAL_YML] = FileSpec(text, SECRET_MODE, "root")
+            if site.portal.auth is AuthMode.DEX_LOCAL:
+                refused = Template((TEMPLATE_DIR / NOT_REGISTERED_TEMPLATE).read_text()).substitute(site=html.escape(site.name))
+                out[str(PUBLIC_ROOT / NOT_REGISTERED)] = FileSpec(refused, FILE_MODE, "root")
+            if _github(site):
+                out.update(_github_files(site))
         if _dex(site):
             out.update(_dex_systemd_files(site))
         if filtered := render.ip_filter_lines(site.portal.allow_from):
-            # Apache serves the portal; Dex (behind it) also has a metrics port on every address.
-            dropin = f"# Rendered from the site file by slurm/install/components/portal.py: [portal] allow_from.\n[Service]\n{filtered}"
-            for unit in ["apache2", *([DEX_UNIT] if _dex(site) else [])]:
-                out[f"/etc/systemd/system/{unit}.service.d/10-gpujobs.conf"] = FileSpec(dropin, FILE_MODE, "root")
+            # Apache serves the portal; Dex, behind it, listens on loopback only (its unit pins the metrics port there too).
+            filters = {"apache2": filtered}
+            if _dex(site):  # to reach GitHub, Dex needs the public internet; private networks stay closed to it
+                filters[DEX_UNIT] = render.outbound_filter_lines(_dex_reaches(site)) if _github(site) else filtered
+            for unit, lines in filters.items():
+                out[f"/etc/systemd/system/{unit}.service.d/10-gpujobs.conf"] = FileSpec(
+                    "# Rendered from the site file by slurm/install/components/portal.py: [portal] allow_from.\n"
+                    f"[Service]\n{lines}", FILE_MODE, "root")
         if site.portal.auth is AuthMode.SSH:
             for unit in RELAY_UNITS:
                 text = Template((TEMPLATE_DIR / unit).read_text()).substitute(
@@ -752,6 +996,9 @@ def post_install(site: Site) -> list[list[str]]:
     # local-users mode, and `files`/`refusals` have already guaranteed the default account is not in the list.
     update = [UPDATE_OOD_PORTAL, "--force"]
     steps.append([*update, "--insecure"] if site.portal.auth is AuthMode.DEX_LOCAL else update)
+    if not _github(site):
+        # a site that no longer offers GitHub; with it off nothing reads these
+        steps.append(["rm", "-f", USER_MAP, SIGN_IN_PAGE_SED])
     if not _dex(site):
         # Clean up our Dex unit override and Apache drop-in if the machine was previously configured for Dex.
         steps.append(["rm", "-f", DEX_SERVICE_FILE, APACHE_DEX_DROPIN])
