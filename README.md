@@ -58,7 +58,8 @@ addresses, tailnet host names and secret-shaped strings.
     dgx/dgx_submit.sh           the four-leg gate; runs the legs, then launches
     machine/gpu/               rotating GPU/process-owner and host-memory recorder; install.sh
     hostguard/hostguard.py      unified-memory guard: caps torch at (available - reserve), marks
-                                GPU jobs as the preferred OOM victim (loaded via PYTHONPATH or .pth)
+                                GPU jobs as the preferred OOM victim (loaded via PYTHONPATH or .pth);
+                                slurm GPU jobs too, whatever their venv (slurm/job_wrapper.py)
                                 optional fixed per-job ceiling for shared boxes:
                                 AUTOCAST_HOSTGUARD_BUDGET_GIB=60 caps at min(60 GiB, available - reserve)
     hostguard/install_pth.py    puts the guard in EVERY python a venv runs (smokes, scorers too)

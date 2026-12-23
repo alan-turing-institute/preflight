@@ -207,7 +207,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `install_dir` | `/opt/gpujobs` | Where the tools are installed (`install_dir/slurm/`). |
 | `admin_group` | `gpujobs-admin` | Unix group of administrators. Also the group allowed to submit to the `urgent` partition. |
 | `unified_memory` | `false` | True when the GPU shares system memory with the host (`nvidia-smi` reports total memory as `[N/A]`). `detect` sets it. On such a site the Jobstats dashboard's GPU memory panel plots the agent's per-job series, because the GPU exporter has none to report. |
-| `hostguard` | `false` | The job wrapper marks every job as the preferred out-of-memory victim (`oom_score_adj` 800, through the host memory guard in `hostguard/hostguard.py`), so a memory shortage ends a job rather than a login session. The `tools` component installs the guard when this is on. |
+| `hostguard` | `false` | The job wrapper marks every job as the preferred out-of-memory victim (`oom_score_adj` 800, through the host memory guard in `hostguard/hostguard.py`), so a memory shortage ends a job rather than a login session, and loads the same guard in every Python a GPU job starts, so torch is refused memory the host cannot spare (see "Memory on unified-memory nodes"). The `tools` component installs the guard when this is on. |
 | `dgx_gate` | `false` | Require the DGX submission gate for jobs submitted with `--entry` (other jobs are not gated). The `tools` component installs the gate (`dgx/`) and the host memory guard it checks when this is on. |
 | `notify_command` | `[]` | Command (list of arguments, no shell, 30 s limit) the agent runs once per notice, with the notice in its environment. Every notice: `GPUJOBS_EVENT` (`failed`: a job ended FAILED, OUT_OF_MEMORY, TIMEOUT or NODE_FAIL; `idle`: a waste finding; `over_ask`: a running job holds at least 1 GB more memory, host plus card, than it asked for, once per run, unified-memory nodes only; `memory_stop`: the memory guard stopped a job, see "Memory on unified-memory nodes"; `fetch_failed`, `fetch_blocked`, `fetch_expired`, `fetch_then_failed`: a remote job's fetch-back, sent by `fetch_back.py` as the user, see "Bringing a remote job's folders home"), `GPUJOBS_JOB` (the job the notice is about), its `GPUJOBS_NAME`, `GPUJOBS_PROJECT` (the name's first `:` field) and `GPUJOBS_USER`, and `GPUJOBS_MESSAGE`, one plain sentence ready to send. A failure adds `GPUJOBS_STATE`; a memory stop adds `GPUJOBS_ENDED` (`by_wrapper`, `by_scancel` or `not_ended`). An idle finding is sent to both sides, at most once an hour per pair: `GPUJOBS_ROLE` is `waiting` (the job that waits) or `holding` (a running job holding what it lacks), and `GPUJOBS_OTHER_JOB` and `GPUJOBS_OTHER_PROJECT` name the other side. Names are whatever their submitter typed, with control characters shown as `?`: quote them wherever they go into a shell command or a mail header. Empty means no notification. `slurm/notify_mail.py` is a working example that mails each notice to the job's user through `sendmail` (`["/usr/bin/python3", "/opt/gpujobs/slurm/notify_mail.py", "--domain", "example.org"]`); any other channel is a script reading the same variables. |
 | `job_swap_percent` | absent | The swap a job may use, in percent of its `--mem` (cgroup.conf `ConstrainSwapSpace=yes`, `AllowedSwapSpace`). `0` makes `--mem` a hard cap: a job that needs more is killed for memory, and its next `--mem auto` ask is raised (section 7). Absent: slurm's default, no swap limit, so a job at its cap goes on in swap, slowly, and its swap counts toward its peak. Applied by `scontrol reconfigure`; jobs already running keep their limits. |
@@ -1011,18 +1011,31 @@ A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetc
 
 On a node whose GPU shares the host's memory (`unified_memory = true`), a job's card memory comes out of the same pool
 as everything else, but slurm's memory limit counts only the host side: a job can pass its ask with card memory and
-starve the machine. Two pieces keep the machine responsive:
+starve the machine. Three pieces keep the machine responsive:
 
 - **A measured reserve.** `jobs_memory_gb` holds back the memory the machine needs outside its jobs (slurm's
   `MemSpecLimit`). Measure it with `status.py --reserve` (see the `[[nodes]]` table); a typed guess errs one way or
   the other.
+- **The torch cap** (`hostguard = true`). The first time a process of a GPU job uses the card, torch is capped at the
+  memory the host can spare then, less 12 GiB for the host. A larger request fails at once with torch's own
+  out-of-memory error, before it reaches the driver. This is the piece that stops a single huge request: on 2026-12-23
+  one call needed about 281 GB, the driver emptied the host in under 30 s and stopped answering, and by then no guard
+  that reacts could save the machine. The wrapper puts `hostguard/` on the job's `PYTHONPATH`, whatever virtualenv the
+  job uses. Not covered:
+  - programs that do not use torch, and plain `sbatch` jobs, which have no wrapper: they have only the memory guard;
+  - a command that sets a `PYTHONPATH` of its own, or runs Python with `-I` or `-E`, in a virtualenv without
+    `hostguard.pth`. `hostguard/install_pth.py VENV` writes that file; a recreated virtualenv needs it again;
+  - a job's docker containers: the memory guard does not count them either (see "A job's docker containers").
 - **The memory guard.** It runs in the agent and watches the agent's own node; the installer refuses a unified-memory
   site with a GPU node elsewhere, which it could not watch. Every second it reads the node's free memory. Below the
   node's close level (the health check's: `close_below_gb`, 16 GB on a full node by default, or the node's `Extra`)
   it stops the running job furthest over its ask, counting the memory its cgroup holds (page cache left out, shared
   memory counted) plus the card memory of its own processes, if that is at least 1 GB over. One job at a time: the
-  next waits 10 s for the memory to come back. When no job is over its ask it does nothing, and the health check and
-  earlyoom act as before. Every decision is in the agent's log (`journalctl -u gpujobs-agent | grep "memory guard"`).
+  next waits 10 s for the memory to come back. When `nvidia-smi` does not answer within 1 s (a driver short of memory
+  stops answering), the one GPU job is charged with what the driver took since the last good reading, which is memory
+  in use that `/proc/meminfo` puts under no heading, and the notice says "about". When no job is over its ask it does
+  nothing, and the health check and earlyoom act as before. Every decision is in the agent's log
+  (`journalctl -u gpujobs-agent | grep "memory guard"`).
 - **How a stop ends a job.** The guard writes a stop request for that run in the agent's own folder. The job's
   wrapper (every job `submit.py` and `urgent.py` make) acknowledges it in the job's record and kills the command: a
   `resume` job is requeued from its checkpoint, any other job fails, exit status 5, as for an earlyoom kill. A job

@@ -90,11 +90,8 @@ def test_occupancy_blocks_on_any_process_outside_the_job_and_names_it(monkeypatc
     assert job_wrapper.foreign_gpu_processes({100, 200, 300}, SMI) == []
     assert job_wrapper.foreign_gpu_processes({100}, SMI) == [(200, "GPU-bbb"), (300, "GPU-bbb")]
     # nvidia-smi missing, hung or failing: occupancy unknown is not free (as dgx/assert_gpu_free.py refused)
-    for fail in (FileNotFoundError("nvidia-smi"), subprocess.TimeoutExpired("nvidia-smi", 30)):
-        monkeypatch.setattr(job_wrapper.subprocess, "run", lambda *_a, fail=fail, **_k: (_ for _ in ()).throw(fail))
-        assert job_wrapper.card_is_free(set()) == (False, "nvidia-smi did not answer, so the card's occupancy is unknown")
-    monkeypatch.setattr(job_wrapper.subprocess, "run", lambda argv, **_k: subprocess.CompletedProcess(argv, 9, "", "NVML"))
-    assert job_wrapper.card_is_free(set())[0] is False
+    monkeypatch.setattr(job_wrapper.gpu_jobs, "nvidia_smi", lambda *_a, timeout: None)
+    assert job_wrapper.card_is_free(set()) == (False, "nvidia-smi did not answer, so the card's occupancy is unknown")
 
 
 def test_declared_sharing_skips_the_occupancy_check(monkeypatch) -> None:
@@ -595,3 +592,14 @@ def test_the_end_of_run_report_measures_from_the_cgroup_and_advises_the_next_req
     assert record == {"mem_asked_bytes": 40 * gib, "mem_peak_bytes": 4 * 10**9 + gib, "cores_held": u.cores_held,
                       "cores_avg": 1.0, "mem_wait_some": 0.25, "mem_wait_full": 0.1, "mem_cap_hits": 5,
                       "memory_cap_killed": False, "lines": ["[job] x"], "cpus": u.cpus}
+
+
+def test_a_gpu_job_loads_the_torch_cap_in_any_python_and_keeps_its_own_path(tmp_path: Path) -> None:
+    (tmp_path / "mine.py").write_text("x = 1\n")
+    env = {"PYTHONPATH": str(tmp_path)}
+    assert job_wrapper.cap_torch(env, gpu_asked=False) is None and env == {"PYTHONPATH": str(tmp_path)}
+    assert "hostguard" in str(job_wrapper.cap_torch(env, gpu_asked=True))
+    code = "import sys, mine; print('hostguard' in sys.modules)"  # nothing imports it by name: the venv has no .pth
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert done.stdout == "True\n"
+    assert job_wrapper.cap_torch(bare := {}, gpu_asked=True) and bare["PYTHONPATH"] == str(job_wrapper.HOSTGUARD_DIR)

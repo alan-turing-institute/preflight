@@ -69,20 +69,24 @@ class Node:
         self.jobs = [(QueuedJob("7", "gpu", "RUNNING", "", "big", user="u", start=1), over),
                      (QueuedJob("8", "gpu", "RUNNING", "", "small", user="u", start=2), within),
                      (QueuedJob("9", "cpu", "SUSPENDED", "", "paused", user="u", start=3), paused)]  # never chosen (D20)
+        self.free(100)
         self.guard = self.new_guard()
 
     def new_guard(self) -> mg.MemoryGuard:  # what an agent restart builds
         guard = mg.MemoryGuard(mg.StopPolicy(), self.actuator, meminfo_path=self.meminfo, gpu_usage=self.gpu,
                                clock=lambda: self.now, log=self.lines.append)
-        guard.update(self.jobs, level=16 * GB, jobs_memory=87 * GB, last_usage={100: 1024.0})
+        guard.update(self.jobs, level=16 * GB, jobs_memory=87 * GB, usage={100: 1024.0})
         return guard
 
     def gpu(self, timeout: float) -> dict[int, float] | None:
         self.calls.append(["nvidia-smi", timeout])
         return self.usage
 
-    def free(self, gb: float) -> None:
-        self.meminfo.write_text(f"MemTotal: 130000000 kB\nMemAvailable: {round(gb * GB / 1024)} kB\n")
+    def free(self, gb: float, anon_gb: float = 0.0) -> None:
+        """Free memory, and what processes hold; all else in use is under no heading, as a GPU driver's is."""
+        self.meminfo.write_text("MemTotal: 130000000 kB\n" + "".join(
+            f"{key}: {round(value * GB / 1024)} kB\n" for key, value in
+            (("MemFree", gb), ("MemAvailable", gb), ("AnonPages", anon_gb))))
 
 
 def test_one_pass_requests_one_stop_holds_off_and_logs_every_decision(
@@ -105,7 +109,7 @@ def test_one_pass_requests_one_stop_holds_off_and_logs_every_decision(
     node.now += 6
     node.usage = None  # nvidia-smi does not answer: the agent's last sample (1 GB on the card) is used, and said
     assert node.guard.tick()["action"] == mg.GuardAction.NONE
-    assert "did not answer" in node.lines[-2] and "[7 +11.1 GB], none to stop now" in node.lines[-1]
+    assert node.lines[-2].endswith("did not answer; using the agent's last card sample") and "[7 +11.1 GB], none to stop now" in node.lines[-1]
     node.jobs.pop(0)
     node.guard = node.new_guard()
     node.guard.tick()
@@ -113,6 +117,30 @@ def test_one_pass_requests_one_stop_holds_off_and_logs_every_decision(
     assert node.guard.heartbeat() == {"level_mb": 16_000, "free_mb": 15_000, "last_action": "none", "last_at": node.now}
     for method in (mg.MemoryGuard.__init__, mg.MemoryGuard.update, mg.MemoryGuard.tick):  # the agent cannot aim it
         assert "only" not in inspect.signature(method).parameters
+
+
+def test_with_a_silent_driver_the_one_card_job_is_charged_what_the_driver_took_and_nothing_else(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_cgroup: Callable[..., Path]) -> None:
+    """2026-12-23: the last card reading was from before job 4798's request, so on it no job was over its ask."""
+    monkeypatch.setattr(gpu_jobs, "SLURM_USER", gpu_jobs.current_user())
+    node = Node(tmp_path, make_cgroup)
+    small, cgroup = node.jobs[1]  # 5 GB held of 10 GB asked, nothing on the card yet
+    node.jobs, node.usage = [(dataclasses.replace(small, gpus=1), cgroup)], None
+    node.free(100, anon_gb=20)
+    node.guard = node.new_guard()
+    node.free(15, anon_gb=105)  # processes took the 85 GB (a paused job, work outside slurm): never this job's
+    assert node.guard.tick()["action"] == mg.GuardAction.NONE
+    node.free(15, anon_gb=20)  # the driver took it
+    assert node.guard.tick()["job"] == "8"
+    assert "the 85.0 GB the driver took since for 8" in node.lines[-2] and "[8 +80.0 GB]" in node.lines[-1]
+    request = mg.StopRequest.read("8", node.state)
+    assert request.estimated and request.event_fields(MemoryStopEnd.BY_WRAPPER, "")["estimated"]  # said to be worked out
+    assert node.calls == [["nvidia-smi", mg.GPU_TIMEOUT_S]]  # a silent driver is not asked again at once ...
+    node.now += mg.HOLD_S
+    node.guard.tick()
+    assert len(node.calls) == len(["first", "after the hold-off"])  # ... but it is later
+    two = [memory("8", 5, 10), memory("9", 5, 10)]
+    assert mg.with_driver_growth(two, {"8", "9"}, 85 * GB) == two  # two card jobs: nobody can say whose it is
 
 
 def test_a_pending_stop_escalates_without_an_ack_waits_with_one_and_is_recorded_once(

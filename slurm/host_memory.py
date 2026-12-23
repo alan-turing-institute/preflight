@@ -30,3 +30,17 @@ def meminfo_text(text: str) -> dict[str, int]:
 def meminfo(path: Path = MEMINFO) -> dict[str, int]:
     """`meminfo_text` of a meminfo file."""
     return meminfo_text(path.read_text(encoding="ascii"))
+
+
+#: Every use of memory the kernel itself accounts for (proc(5)). What a GPU driver takes on a unified pool is in none.
+ACCOUNTED = ("MemFree", "Buffers", "Cached", "SReclaimable", "SUnreclaim", "AnonPages", "KernelStack", "PageTables")
+
+
+def unaccounted(memory: dict[str, int]) -> int:
+    """Bytes in use that the kernel puts under no heading: on a unified pool the GPU driver's, card memory included.
+
+    It answers when `nvidia-smi` does not. Over 16,537 recorded minutes on a GB10 it ran a median 1.7 GB above
+    `nvidia-smi`'s figure for the jobs (2026-12-23), so read its growth, not its level. Used swap is taken off because
+    swap can be compressed memory (zram), whose pages are under no heading either."""
+    swapped = memory.get("SwapTotal", 0) - memory.get("SwapFree", 0)
+    return memory["MemTotal"] - sum(memory.get(key, 0) for key in ACCOUNTED) - swapped

@@ -31,7 +31,8 @@ def _tree(site) -> list[Path]:
     if ood.is_dir():
         found += sorted(p for p in ood.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
     if site.hostguard or site.dgx_gate:
-        found.append(REPO / "hostguard" / "hostguard.py")
+        # sitecustomize.py loads the guard in any Python started with its folder on the path (the wrapper's `cap_torch`)
+        found += [REPO / "hostguard" / name for name in ("hostguard.py", "sitecustomize.py")]
     if site.dgx_gate:
         # never a machine's own untracked settings (dgx.local.env): the installed tree is what git holds
         found += sorted(p for p in (REPO / "dgx").iterdir() if p.is_file() and not p.name.endswith(".local.env"))

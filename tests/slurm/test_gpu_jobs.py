@@ -433,8 +433,32 @@ def test_state_dir_resolution_env_over_site_file_and_no_fallback(tmp_path: Path,
 
 @pytest.mark.parametrize(("out", "found"), [("40\n60.5\n", [40.0, 60.5]), ("40\n[N/A]\n", None), ("", None)])
 def test_gpu_numbers_are_unknown_unless_every_gpu_answers(out: str, found: list[float] | None, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=out))
+    monkeypatch.setattr(gpu_jobs, "nvidia_smi", lambda *_a, timeout: out)
     assert gpu_jobs.gpu_numbers("power.draw") == found  # a total over only the GPUs that answered would misstate the box
+
+
+def test_a_call_to_nvidia_smi_never_outlasts_its_limit_even_when_the_process_cannot_die(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = tmp_path / "nvidia-smi"
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert gpu_jobs.nvidia_smi("-L", timeout=5) is None  # missing: unknown, no error
+    stub.write_text('#!/bin/sh\necho "7, $1"\n')
+    stub.chmod(0o755)
+    assert gpu_jobs.nvidia_smi("x", timeout=5) == "7, x\n"
+    stub.write_text("#!/bin/sh\necho 7, 5\nexit 9\n")
+    assert gpu_jobs.gpu_usage() is None  # it failed: what it printed is not an answer
+    stub.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+    # held in a stuck driver, a process outlives SIGKILL: here the kill does nothing (2026-12-23, the guard waited for ever)
+    left: list[subprocess.Popen[str]] = []
+    monkeypatch.setattr(subprocess.Popen, "kill", lambda child: left.append(child))
+    began = time.monotonic()
+    try:
+        assert gpu_jobs.gpu_usage(timeout=0.2) is None
+        assert time.monotonic() - began < 5 and len(left) == 1  # far under the child's 30 s
+    finally:
+        for child in left:
+            child.send_signal(signal.SIGKILL)
+            child.wait()
 
 
 def test_the_card_verdict_comes_from_holders_never_from_gpu_util(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

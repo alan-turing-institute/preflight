@@ -368,6 +368,20 @@ def test_a_unified_node_records_its_outside_use_each_minute_and_a_separate_memor
     assert not old.exists()  # older than 14 days
 
 
+def test_once_the_driver_is_silent_the_guard_still_finds_the_job_that_took_the_memory(
+        world: World, make_cgroup: Callable[..., Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gpu_jobs, "SLURM_USER", gpu_jobs.current_user())
+    make_cgroup(f"{SCOPE}/job_5", current=GB, cache=0, shmem=0, limit=str(4 * GB), pids="10\n")
+    world.smi, world.queue = {10: 100.0}, [dataclasses.replace(job("5"), start=FIRST_RUN, gpus=1)]
+    guard = world.unify()
+    (world.dir / "meminfo").write_text("MemTotal: 125000000 kB\nMemFree: 100000000 kB\nMemAvailable: 100000000 kB\n")
+    world.step()  # a good reading: what the driver holds now is the guard's baseline
+    world.smi, guard.gpu_usage = None, lambda timeout: None
+    (world.dir / "meminfo").write_text("MemTotal: 125000000 kB\nMemFree: 9000000 kB\nMemAvailable: 10000000 kB\n")
+    world.step()  # the driver no longer answers: the good reading must survive this step
+    assert guard.tick()["job"] == "5"
+
+
 def test_slurmctld_uptime_probe_reads_the_monotonic_timestamp() -> None:
     out = "ActiveState=active\nActiveEnterTimestampMonotonic=23287769\n"
     assert agent_module.slurmctld_active_s(

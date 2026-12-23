@@ -61,7 +61,9 @@ from pathlib import Path
 from typing import IO, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hostguard"))
+#: The memory guard for torch (hostguard.py) and the sitecustomize.py that loads it in any Python with it on its path.
+HOSTGUARD_DIR = Path(__file__).resolve().parents[1] / "hostguard"
+sys.path.insert(0, str(HOSTGUARD_DIR))
 
 import cores  # noqa: E402 - path set just above
 import gpu_jobs  # noqa: E402
@@ -117,19 +119,9 @@ def foreign_gpu_processes(own_pids: set[int], output: str | None = None) -> list
     """(pid, gpu uuid) of every compute process on this job's GPUs that is not in `own_pids`; None when nvidia-smi
     does not answer (missing, hung or failing), so the caller cannot mistake an unknown card for a free one."""
     if output is None:
-        try:
-            done = subprocess.run(
-                ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+        output = gpu_jobs.nvidia_smi("--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader", timeout=30)
+        if output is None:
             return None
-        if done.returncode != 0:
-            return None
-        output = done.stdout
     found: list[tuple[int, str]] = []
     for line in output.splitlines():
         pid, _, uuid = line.partition(",")
@@ -374,6 +366,17 @@ def hide_gpu_unless_held(environ: MutableMapping[str, str], *, gpu_asked: bool) 
         return "[job] GPU: held by this job, left visible"
     environ.update(dict.fromkeys(gpu_jobs.GPU_VISIBILITY_VARS, ""))
     return f"[job] GPU: none held, hidden ({', '.join(f'{name}=' for name in gpu_jobs.GPU_VISIBILITY_VARS)})"
+
+
+def cap_torch(environ: MutableMapping[str, str], *, gpu_asked: bool) -> str | None:
+    """Load hostguard in every Python the command starts, whatever virtualenv it uses, and say so; None for a job without
+    a GPU. Slurm's cgroup does not count GPU memory, so on a unified pool nothing else holds a job back before the host
+    is empty (2026-12-23: a 4 GB ask took about 90 GB in under 30 s and the box went down)."""
+    if not gpu_asked:
+        return None
+    before = environ.get("PYTHONPATH")
+    environ["PYTHONPATH"] = f"{HOSTGUARD_DIR}{os.pathsep}{before}" if before else str(HOSTGUARD_DIR)
+    return "[job] GPU memory: torch may take what the host can spare when it first uses the card, less a reserve (hostguard)"
 
 
 def run_and_measure(
@@ -792,6 +795,8 @@ def main() -> int:
         from hostguard import mark_preferred_victim  # noqa: PLC0415
 
         mark_preferred_victim()
+        if line := cap_torch(os.environ, gpu_asked=arguments.needs_card or arguments.needs_lease):
+            print(line, flush=True)
     # The cores this leg was allowed (the cgroup's cpuset reaches this process), by top speed: a run's speed depends on them on a
     # host whose cores differ, and slurm does not choose among them. Read before the command starts; None on a host of alike cores.
     received = best_effort("cores", lambda: cores.CoreSpeeds.read().received(os.sched_getaffinity(0)))

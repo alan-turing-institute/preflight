@@ -112,11 +112,21 @@ def test_discrete_gpu_is_left_alone(tmp_path, monkeypatch):
     assert int(oom.read_text()) == 0
 
 
-def test_slurm_jobs_are_left_alone(tmp_path, monkeypatch):
+def test_a_slurm_job_is_capped_at_its_first_gpu_use_with_the_memory_free_then(tmp_path, monkeypatch):
+    """Mutations: skip slurm jobs (2026-12-23: a 4 GB ask took ~90 GB, the box went down); cap at torch's import, which
+    opens a context on the card in every worker process; read free memory at import; let a failure reach the program."""
     monkeypatch.setenv("SLURM_JOB_ID", "123")
-    be = FakeBackend(TOTAL)
-    hg.apply(_torch(be), _meminfo(tmp_path, TOTAL, 80 * GIB), _oom(tmp_path))
+    monkeypatch.delenv("AUTOCAST_HOST_MEMORY_RESERVE_GIB", raising=False)
+    be, queued = FakeBackend(TOTAL), []
+    be._lazy_call = queued.append
+    be.is_available = lambda: pytest.fail("the card was touched at import") if len(queued) == 0 else True
+    hg.apply(_torch(be), _meminfo(tmp_path, TOTAL, 100 * GIB), _oom(tmp_path))
     assert be.fraction is None
+    _meminfo(tmp_path, TOTAL, 50 * GIB)
+    queued[0]()  # torch runs its queue at the first GPU use
+    assert be.fraction == pytest.approx(38 * GIB / TOTAL, rel=1e-6)
+    be.get_device_properties = lambda _idx: (_ for _ in ()).throw(RuntimeError("driver"))
+    queued[0]()  # said on stderr, never raised
 
 
 # --- chaining the sitecustomize it displaces ----------------------------------

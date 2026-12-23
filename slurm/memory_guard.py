@@ -35,8 +35,10 @@ ACK_S = 2.0
 STUCK_S = 15.0
 #: How often the guard reads free memory.
 TICK_S = 1.0
-#: How long the guard waits for nvidia-smi while memory is short; then it uses the agent's last sample.
-GPU_TIMEOUT_S = 3.0
+#: How long the guard waits for nvidia-smi while memory is short; then it works the card memory out
+#: (`with_driver_growth`) and asks again only after HOLD_S: each unanswered call can leave a process stuck in the driver.
+#: It answers in 0.03 s on a healthy driver (2026-12-23), and a job can take several GB a second meanwhile.
+GPU_TIMEOUT_S = 1.0
 PREFIX = "[agent] memory guard:"
 
 Log = Callable[[str], None]
@@ -81,6 +83,7 @@ class StopRequest:
     free: int
     user: str = ""  # the job's, for the notice once the job has left the queue
     name: str = ""
+    estimated: bool = False  # `card` was worked out, not read (`with_driver_growth`)
     escalated_at: float | None = None  # when the agent sent scancel
     ended: str | None = None  # the `MemoryStopEnd` of the newest memory_stop event written for this request
 
@@ -142,7 +145,7 @@ class StopRequest:
     def event_fields(self, ended: MemoryStopEnd, message: str) -> dict[str, object]:
         """The fields of the memory_stop event for this request (`gpu_jobs.memory_kill` reads `total`)."""
         return {"message": message, "start": self.start, "held": self.held, "card": self.card, "ask": self.ask,
-                "total": self.held + self.card, "free": self.free, "ended": str(ended)}
+                "total": self.held + self.card, "free": self.free, "ended": str(ended), "estimated": self.estimated}
 
 
 class StopPolicy:
@@ -170,7 +173,7 @@ class Actuator:
         self.state_dir, self.scancel = state_dir, scancel
 
     def request(self, jm: JobMemory, free: int, now: float) -> StopRequest:
-        request = StopRequest(jm.job_id, jm.start, now, jm.held, jm.card, jm.ask, free, jm.user, jm.name)
+        request = StopRequest(jm.job_id, jm.start, now, jm.held, jm.card, jm.ask, free, jm.user, jm.name, jm.estimated)
         request.write(self.state_dir)
         return request
 
@@ -186,10 +189,21 @@ class Actuator:
         return [r for r in found if r is not None]
 
 
+def with_driver_growth(measured: Sequence[JobMemory], card_jobs: Collection[str], growth: int) -> list[JobMemory]:
+    """`measured`, with what the driver took since the last good card reading (`growth`) put on the one card job, for a
+    driver that no longer answers: its last reading can be from before the memory went (2026-12-23: 0 MB for the job
+    whose request emptied the host). With several card jobs nobody can say whose it is, so the readings stand."""
+    on_card = [m for m in measured if m.job_id in card_jobs]
+    if len(on_card) != 1 or growth <= 0:
+        return list(measured)
+    return [dataclasses.replace(m, card=m.card + growth, estimated=True) if m is on_card[0] else m for m in measured]
+
+
 def one_pass(policy: StopPolicy, actuator: Actuator, jobs: Sequence[tuple[QueuedJob, Path]], *, free: int, level: int,
              jobs_memory: int, gpu_usage: Callable[..., Mapping[int, float] | None], last_usage: Mapping[int, float],
-             now: float, log: Log, only: str | None = None) -> dict[str, object]:
-    """One decision while free memory is below the level: hold off, stop nothing, or request one stop."""
+             now: float, log: Log, only: str | None = None, growth: int = 0) -> dict[str, object]:
+    """One decision while free memory is below the level: hold off, stop nothing, or request one stop. `growth` is
+    what the driver took since the reading in `last_usage`, for when nvidia-smi does not answer."""
     head = f"{PREFIX} free {size_text(free)} below {size_text(level)}"
     requests = actuator.requests(log)
     record: dict[str, object] = {"at": now, "free": free, "level": level}
@@ -197,12 +211,15 @@ def one_pass(policy: StopPolicy, actuator: Actuator, jobs: Sequence[tuple[Queued
     if newest is not None and now - newest < HOLD_S:
         log(f"{head}: holding off, the last stop was {now - newest:.0f} s ago (a further one waits {HOLD_S:.0f} s)")
         return {**record, "action": GuardAction.HOLD}
-    usage = gpu_usage(timeout=GPU_TIMEOUT_S)
-    if usage is None:
-        log(f"{PREFIX} nvidia-smi did not answer in {GPU_TIMEOUT_S:.0f} s; using the agent's last card sample")
-        usage = last_usage
+    answer = gpu_usage(timeout=GPU_TIMEOUT_S)
+    usage = last_usage if answer is None else answer
     measured = [m for job, cgroup in jobs
                 if job.state == State.RUNNING and (m := JobMemory.measure(job, cgroup, usage, jobs_memory)) is not None]
+    if answer is None:
+        measured = with_driver_growth(measured, {job.job_id for job, _ in jobs if job.uses_card}, growth)
+        worked_out = next((m for m in measured if m.estimated), None)
+        log(f"{PREFIX} nvidia-smi did not answer; using the agent's last card sample"
+            + (f", plus the {size_text(growth)} the driver took since for {worked_out.job_id}" if worked_out else ""))
     over = policy.over(measured)
     listing = ", ".join(f"{m.job_id} +{size_text(m.excess)}" for m in over)
     chosen = policy.choose(measured, {(r.job, r.start) for r in requests}, only)
@@ -230,26 +247,44 @@ class MemoryGuard:
         self._level: int | None = None  # None until the agent's first step
         self._jobs_memory = 0
         self._last_usage: Mapping[int, float] = {}
+        self._driver: int | None = None  # what the driver held (`unaccounted`) at the reading in `_last_usage`
+        self._ask_again = 0.0  # nvidia-smi is not asked before this time: it was silent
         self._free: int | None = None
         self._last: dict[str, object] = {}
         self._stopped = threading.Event()
 
     def update(self, jobs: Sequence[tuple[QueuedJob, Path]], level: int, jobs_memory: int,
-               last_usage: Mapping[int, float]) -> None:
+               usage: Mapping[int, float] | None) -> None:
+        """What the agent's step saw. `usage` None: nvidia-smi was silent, so the last good card sample stands."""
+        driver = None if usage is None else gpu_jobs.unaccounted(gpu_jobs.meminfo(self.meminfo_path))
         with self._lock:
-            self._jobs, self._level, self._jobs_memory, self._last_usage = list(jobs), level, jobs_memory, dict(last_usage)
+            self._jobs, self._level, self._jobs_memory = list(jobs), level, jobs_memory
+            if usage is not None:
+                self._last_usage, self._driver = dict(usage), driver
+
+    def _card_reading(self, timeout: float) -> Mapping[int, float] | None:
+        """nvidia-smi's answer; None when it is silent, and without asking for HOLD_S after that."""
+        if self.clock() < self._ask_again:
+            return None
+        usage = self.gpu_usage(timeout=timeout)
+        if usage is None:
+            self._ask_again = self.clock() + HOLD_S
+        return usage
 
     def tick(self) -> dict[str, object] | None:
         with self._lock:  # a snapshot: the pass may wait GPU_TIMEOUT_S, and the agent's step must not wait with it
             jobs, level, jobs_memory, last_usage = self._jobs, self._level, self._jobs_memory, self._last_usage
+            driver = self._driver
         if level is None:
             return None  # the agent's first step has not handed anything over yet
-        free = gpu_jobs.meminfo(self.meminfo_path)["MemAvailable"]
+        meminfo = gpu_jobs.meminfo(self.meminfo_path)
+        free = meminfo["MemAvailable"]
         self._free = free
         if free >= level:
             return None
         self._last = one_pass(self.policy, self.actuator, jobs, free=free, level=level, jobs_memory=jobs_memory,
-                              gpu_usage=self.gpu_usage, last_usage=last_usage, now=self.clock(), log=self.log)
+                              gpu_usage=self._card_reading, last_usage=last_usage, now=self.clock(), log=self.log,
+                              growth=0 if driver is None else gpu_jobs.unaccounted(meminfo) - driver)
         return self._last
 
     def pending(self, queue: Sequence[QueuedJob],

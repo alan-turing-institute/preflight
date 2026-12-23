@@ -85,6 +85,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -115,6 +116,10 @@ NOTIFY_TIMEOUT_S = 30
 #: answer, after which nothing can still pause the job for that record.
 PAUSE_UNSEEN_S = 300.0
 MIB = 1024 * 1024
+#: How long a step waits for nvidia-smi, which answers in 0.03 s: a silent driver must not hold up the job list the
+#: memory guard works from.
+GPU_ANSWER_S = 5.0
+card_sample = partial(gpu_jobs.gpu_usage, timeout=GPU_ANSWER_S)
 #: How often a unified-memory node records the memory used outside its jobs (`status.py --reserve` reads it, D44).
 OUTSIDE_EVERY_S = 60.0
 #: Days of that record kept.
@@ -627,7 +632,7 @@ class Agent:
             [], dict[str, dict[str, str]] | None
         ] = gpu_jobs.completion_records,
         notify: Callable[[list[str], dict[str, str]], None] = notify_run,
-        gpu_usage: Callable[[], dict[int, float] | None] = gpu_jobs.gpu_usage,
+        gpu_usage: Callable[[], dict[int, float] | None] = card_sample,
         cgroup_root: Path = gpu_jobs.CGROUP_ROOT,
         pid_job: Callable[[int], str | None] = job_of_pid,
         part_time_conf: Path = Path(render.PART_TIME_CONF_PATH),
@@ -644,7 +649,6 @@ class Agent:
         self.own_node = next((node for node in site.nodes if node.name == here), None)
         self.guard, self.node_check_path, self.meminfo_path = guard, node_check_path, meminfo_path
         self._guard_level: int | None = None  # the close level last handed to the guard, logged when it changes
-        self._last_usage: dict[int, float] = {}  # the last card sample, for the guard when nvidia-smi is silent
         self._over_told: set[tuple[str, int]] = set()  # runs already given their over_ask event
         self._outside_at = -OUTSIDE_EVERY_S
         self.copier = copier
@@ -1641,8 +1645,6 @@ class Agent:
             self._job_metrics(running, usage, own, errors)
         if self.site.unified_memory:
             self._unified_memory(queue, running, usage, own, now, errors)
-        if usage is not None:
-            self._last_usage = usage
 
     def _job_metrics(self, running: list[tuple[gpu_jobs.QueuedJob, Path]], usage: dict[int, float],
                      own: dict[str, list[gpu_jobs.JobContainer]], errors: list[str]) -> None:
@@ -1697,7 +1699,7 @@ class Agent:
                 print(f"[agent] memory guard watching {node.name}: close level {gpu_jobs.size_text(level)}, "
                       f"jobs memory {gpu_jobs.size_text(jobs_memory)}", flush=True)
                 self._guard_level = level
-            self.guard.update(running, level, jobs_memory, self._last_usage if usage is None else usage)
+            self.guard.update(running, level, jobs_memory, usage)
             self._stops(queue, now, errors)
         if usage is None:
             return  # card memory unknown: no over-ask finding and no outside-use sample this step
@@ -1773,7 +1775,7 @@ class Agent:
         size = gpu_jobs.size_text
         message = (f"job {request.job} ({request.name}) was stopped for memory: free memory was {size(request.free)}, "
                    f"the run held {size(request.held + request.card)} (memory {size(request.held)} + card "
-                   f"{size(request.card)}) of its {size(request.ask)} ask; {how}")
+                   f"{'about ' if request.estimated else ''}{size(request.card)}) of its {size(request.ask)} ask; {how}")
         try:
             gpu_jobs.write_event(request.job, gpu_jobs.EventAction.MEMORY_STOP, **request.event_fields(ended, message))
         except OSError as exc:

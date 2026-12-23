@@ -34,7 +34,7 @@ from pathlib import Path
 import levels
 import site_config
 from levels import Level, level_of  # noqa: F401 - re-exported for the tools
-from host_memory import KB_BYTES, MEMINFO, SLURM_MB, meminfo, meminfo_text  # noqa: F401 - re-exported for the tools
+from host_memory import KB_BYTES, MEMINFO, SLURM_MB, meminfo, meminfo_text, unaccounted  # noqa: F401 - re-exported for the tools
 
 
 def load_site() -> site_config.Site:
@@ -1796,6 +1796,7 @@ class JobMemory:
     held: int  # bytes (`held_bytes`)
     card: int  # bytes (`card_bytes`)
     ask: int  # bytes the job asked for (its `memory.max`; the jobs' share when that is unlimited)
+    estimated: bool = False  # `card` was worked out while nvidia-smi was silent (`memory_guard.with_driver_growth`)
 
     @property
     def total(self) -> int:
@@ -1846,22 +1847,34 @@ def mem_option(mb: float, most_mb: int | None) -> str:
     return "0" if most_mb is not None and whole_g * MB_PER_G > most_mb else f"{whole_g}G"
 
 
+def nvidia_smi(*arguments: str, timeout: float) -> str | None:
+    """What `nvidia-smi` printed; None when it is missing, fails or does not answer in `timeout` seconds.
+
+    `subprocess.run(timeout=...)` is not enough: after its limit it kills the child and then waits for it without one,
+    and a process held inside a stuck driver cannot die. 2026-12-23: the driver stopped answering as memory ran out, the
+    memory guard's call never returned, and the guard said and did nothing while the box went down. So a child that
+    outlives its limit is killed and left; Python collects it at a later `Popen`, once it has gone."""
+    try:
+        child = subprocess.Popen(["nvidia-smi", *arguments], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
+    try:
+        out, _ = child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        if child.stdout is not None:
+            child.stdout.close()
+        return None
+    return out if child.returncode == 0 else None
+
+
 def gpu_usage(timeout: float = 30.0) -> dict[int, float] | None:
     """GPU memory (MiB) per pid, summed over every GPU the pid uses; None when `nvidia-smi` does not answer."""
-    try:
-        done = subprocess.run(
-            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if done.returncode != 0:
+    out = nvidia_smi("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits", timeout=timeout)
+    if out is None:
         return None
     usage: dict[int, float] = {}
-    for line in done.stdout.splitlines():
+    for line in out.splitlines():
         pid, _, mib = line.partition(",")
         try:
             usage[int(pid)] = usage.get(int(pid), 0.0) + float(mib)
@@ -1873,12 +1886,8 @@ def gpu_usage(timeout: float = 30.0) -> dict[int, float] | None:
 def gpu_numbers(field_name: str, timeout: float = 10.0) -> list[float] | None:
     """One `nvidia-smi --query-gpu` number per GPU; None when it does not answer, or when any GPU gives no number
     (`[N/A]`): a figure over only the GPUs that did answer would misstate the box."""
-    try:
-        done = subprocess.run(["nvidia-smi", f"--query-gpu={field_name}", "--format=csv,noheader,nounits"],
-                              capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()] if done.returncode == 0 else []
+    out = nvidia_smi(f"--query-gpu={field_name}", "--format=csv,noheader,nounits", timeout=timeout)
+    lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
     try:
         return [float(line) for line in lines] or None
     except ValueError:

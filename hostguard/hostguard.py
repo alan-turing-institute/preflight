@@ -15,10 +15,11 @@ WHOLE MACHINE is out. Two measured outcomes on gpu-node-1 (NVIDIA GB10):
   This guard WAS loaded -- but it capped torch at total - 12 GiB = 109.7 GiB while
   only ~86 GiB was available and a 21 GiB server already held part of the pool.
 
-WHAT IT DOES (when torch is imported, on a unified pool only)
-------------------------------------------------------------
-1. Caps torch's allocator at min(total, MemAvailable) - reserve, measured at
-   import, so torch raises its own out-of-memory error instead of starving the
+WHAT IT DOES (armed when torch is imported, on a unified pool only)
+------------------------------------------------------------------
+1. Caps torch's allocator at min(total, MemAvailable) - reserve, measured when the
+   process first uses the GPU (so importing torch opens no context on the card, and a
+   worker process that never touches it costs nothing), so torch raises its own out-of-memory error instead of starving the
    host. On the GB10 `mem_get_info` reports only MemFree (page cache excluded),
    so MemAvailable -- free plus reclaimable -- is the honest "can spare" figure.
 2. Raises the process's oom_score_adj to OOM_SCORE_ADJ (never lowers it), so if
@@ -29,15 +30,20 @@ HOW IT STAYS GENERAL
 Nothing here names a machine. It tests the PROPERTY that creates the hazard --
 device total ~= MemTotal -- so a second unified box is covered automatically and
 no discrete-GPU machine ever is. CUDA and Intel XPU both expose
-`set_per_process_memory_fraction` (verified on torch 2.10.0). Under SLURM it does
-nothing: the scheduler bounds the job and a cluster GPU is not host memory.
+`set_per_process_memory_fraction` (verified on torch 2.10.0).
+
+SLURM JOBS ARE CAPPED TOO. Until 2026-12-23 the guard skipped them ("the scheduler
+bounds the job"), which is false on a unified pool: slurm's cgroup does not count GPU
+memory. That day a job that asked slurm for 4 GB took about 90 GB in under 30 s, the
+driver stopped answering and gpu-node-1 went down. slurm/job_wrapper.py puts this
+directory on every GPU job's PYTHONPATH, so a venv without the .pth is covered as well.
 
 INSTALL: put this directory on PYTHONPATH (its sitecustomize.py imports this), or
 add a `.pth` line to a virtualenv: see README.md.
 
 3. Optionally caps it lower still, at a FIXED per-job budget, on a box shared with
    other people's jobs (AUTOCAST_HOSTGUARD_BUDGET_GIB). The available-memory cap is
-   taken once, at import: on Turing (2026-10-07) our job started with ~117 GiB free,
+   taken once, at the first GPU use: on Turing (2026-10-07) our job started with ~117 GiB free,
    so its cap was large, and nothing stopped it growing into the memory another
    user's job then needed. A fixed budget keeps each job to its agreed share.
 
@@ -51,6 +57,7 @@ from __future__ import annotations
 
 import os
 import sys
+from types import ModuleType
 
 GIB = 2**30
 
@@ -134,50 +141,57 @@ def mark_preferred_victim(path: str = "/proc/self/oom_score_adj") -> None:
 
 def apply(torch, meminfo_path: str = "/proc/meminfo",
           oom_path: str = "/proc/self/oom_score_adj") -> None:
+    """Arm the cap on each GPU backend: set at the process's first GPU use, or now for a torch that cannot defer."""
     raw = os.environ.get("AUTOCAST_HOST_MEMORY_RESERVE_GIB")
     reserve_gib = DEFAULT_RESERVE_GIB if raw is None else float(raw)
     if reserve_gib <= 0:
         _say("disabled by AUTOCAST_HOST_MEMORY_RESERVE_GIB=0")
         return
-    if os.environ.get("SLURM_JOB_ID"):
-        _say("skipped: under SLURM")
+    for name in ("cuda", "xpu"):
+        backend = getattr(torch, name, None)
+        if backend is None:
+            continue
+
+        def cap_now(name: str = name, backend: ModuleType = backend) -> None:
+            try:
+                cap_backend(name, backend, reserve_gib, meminfo_path, oom_path)
+            except Exception as exc:  # noqa: BLE001 -- never break the program's first GPU call
+                _say(f"FAILED on {name}: {type(exc).__name__}: {exc}", force=True)
+
+        # torch's own queue of calls to run at its first GPU use (torch.manual_seed relies on it)
+        getattr(backend, "_lazy_call", lambda call: call())(cap_now)
+
+
+def cap_backend(name: str, backend: ModuleType, reserve_gib: float, meminfo_path: str, oom_path: str) -> None:
+    """Cap one backend's allocator at what the host can spare now, when its memory is the host's."""
+    if not backend.is_available():
+        return
+    if not hasattr(backend, "set_per_process_memory_fraction"):
+        _say(f"skipped {name}: no set_per_process_memory_fraction in this torch")
         return
     mem = read_meminfo(meminfo_path)
     if "MemTotal" not in mem or "MemAvailable" not in mem:
         _say("skipped: /proc/meminfo unreadable")
         return
-    reserve = int(reserve_gib * GIB)
+    total = backend.get_device_properties(0).total_memory
+    if abs(total - mem["MemTotal"]) / total >= UNIFIED_TOLERANCE:
+        _say(f"skipped {name}: discrete ({total / GIB:.1f} GiB), host memory is separate")
+        return
     budget_gib = read_budget_gib()
-    budget = None if budget_gib is None else int(budget_gib * GIB)
-
-    for name in ("cuda", "xpu"):
-        backend = getattr(torch, name, None)
-        if backend is None or not backend.is_available():
-            continue
-        if not hasattr(backend, "set_per_process_memory_fraction"):
-            _say(f"skipped {name}: no set_per_process_memory_fraction in this torch")
-            continue
-        try:
-            total = backend.get_device_properties(0).total_memory
-        except Exception as exc:  # noqa: BLE001 -- never break an import
-            _say(f"skipped {name}: cannot read device total ({exc})")
-            continue
-        if abs(total - mem["MemTotal"]) / total >= UNIFIED_TOLERANCE:
-            _say(f"skipped {name}: discrete ({total / GIB:.1f} GiB), host memory is separate")
-            continue
-        cap = cap_bytes(total, mem["MemAvailable"], reserve, budget)
-        backend.set_per_process_memory_fraction(cap / total)
-        mark_preferred_victim(oom_path)
-        floor_note = " -- TOO LITTLE FREE: this job will fail its first large allocation" \
-            if cap == FLOOR_BYTES else ""
-        _say(
-            f"{name}: unified pool {total / GIB:.1f} GiB, {mem['MemAvailable'] / GIB:.1f} GiB "
-            f"available now, reserving {reserve_gib:.0f} GiB for the host -> cap "
-            f"{cap / GIB:.1f} GiB"
-            f"{'' if budget_gib is None else f' (fixed budget {budget_gib:g} GiB)'}"
-            f"; oom_score_adj >= {OOM_SCORE_ADJ}{floor_note}",
-            force=True,
-        )
+    cap = cap_bytes(total, mem["MemAvailable"], int(reserve_gib * GIB),
+                    None if budget_gib is None else int(budget_gib * GIB))
+    backend.set_per_process_memory_fraction(cap / total)
+    mark_preferred_victim(oom_path)
+    floor_note = " -- TOO LITTLE FREE: this job will fail its first large allocation" \
+        if cap == FLOOR_BYTES else ""
+    _say(
+        f"{name}: unified pool {total / GIB:.1f} GiB, {mem['MemAvailable'] / GIB:.1f} GiB "
+        f"available now, reserving {reserve_gib:.0f} GiB for the host -> cap "
+        f"{cap / GIB:.1f} GiB"
+        f"{'' if budget_gib is None else f' (fixed budget {budget_gib:g} GiB)'}"
+        f"; oom_score_adj >= {OOM_SCORE_ADJ}{floor_note}",
+        force=True,
+    )
 
 
 def install() -> None:

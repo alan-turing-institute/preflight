@@ -112,7 +112,8 @@ def test_apply_then_check_against_a_temp_root(env):
     assert subprocess.run(wrapper, env=job, check=False).returncode == 0
     gated = SimpleNamespace(install_dir=Path("/opt/gpujobs"), hostguard=False, dgx_gate=True, health_check=None)
     shipped = components.load(gated, ["tools"])[0].files(gated)
-    assert {"/opt/gpujobs/hostguard/hostguard.py", "/opt/gpujobs/dgx/dgx_submit.sh"} <= shipped.keys()
+    guard = {f"/opt/gpujobs/hostguard/{name}" for name in ("hostguard.py", "sitecustomize.py")}
+    assert guard | {"/opt/gpujobs/dgx/dgx_submit.sh"} <= shipped.keys()
     assert not any(k.endswith(".local.env") for k in shipped)  # a checkout's own dgx.local.env is never installed
     assert ((root / "etc/slurm/slurmdbd.conf"), "slurm") in owned
     assert (root / "etc/gpujobs/site.toml", "root") in owned
