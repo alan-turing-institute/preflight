@@ -54,7 +54,7 @@ class Service:
 
 
 def job(number: str, state: str = "RUNNING") -> gpu_jobs.QueuedJob:
-    return gpu_jobs.QueuedJob(number, "cpu", state, "", "p:resume:x", outside="c")
+    return gpu_jobs.QueuedJob(number, "cpu", state, "", "p:resume:x", outside="c", user=gpu_jobs.current_user())
 
 
 @pytest.fixture
@@ -101,6 +101,18 @@ def test_a_job_still_in_the_queue_gets_its_results_in_place_and_its_commands_own
     service.status = Status(Phase.UNSTARTED)
     assert [guard.step("c", SITE, service, [], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
     assert files.spells(folder)[1][0].ended is End.NOT_OPENED
+
+
+def test_a_machine_a_job_left_behind_is_given_back_while_the_job_runs_elsewhere(folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two are open: one the job worked on, and one opened to go to; the job is at work in another folder now, or on this machine."""
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, until=9e9), Spell("gj-7-1", "L4", 5.0)])
+    service = Service("gj-7-0", "gj-7-1")
+    monkeypatch.setattr(files, "of_job", lambda _: folder)
+    assert [guard.step("c", SITE, service, [job("7")], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 0]
+    monkeypatch.setattr(files, "of_job", lambda _: tmp_path / "its other place")
+    assert [guard.step("c", SITE, service, [job("7")], clock=lambda now=now: now, out=lambda _: None) for now in (2000.0, 3000.0)] == [0, 2]
+    assert str(tmp_path / "out.recovered-7") in service.seen and str(tmp_path / "out") not in service.seen  # the job writes there
+    assert all(spell.ended for spell in files.spells(folder)[1]) and not service.open_now
 
 
 def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_to_end(folder: Path) -> None:

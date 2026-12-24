@@ -20,6 +20,14 @@ from outside.driver import End, Spell
 from outside.provider import Work
 
 
+def save_spell(folder: Path, job: str, spell: Spell) -> None:
+    """The newest state of one machine of the job, in its place among them."""
+    save_spells(folder, job, [spell if known.name == spell.name else known for known in spells(folder)[1]])
+
+
+REFUSED = "refused.json"
+
+
 def site_dir(site: str) -> Path:
     return fetch_record.user_state_home() / book.STORE / site
 
@@ -56,6 +64,16 @@ def spells(folder: Path) -> tuple[str, list[Spell]]:
 
 def save_spells(folder: Path, job: str, machines: list[Spell]) -> None:
     gpu_jobs.write_json(folder / "machines.json", {"job": job, "machines": [dataclasses.asdict(m) for m in machines]})
+
+
+def refusals(site: str) -> dict[str, float]:
+    """When the service last had no machine of a kind free, for any job of this user."""
+    raw = gpu_jobs.read_json(site_dir(site) / REFUSED) or {}
+    return {kind: float(at) for kind, at in raw.items() if isinstance(at, int | float)}
+
+
+def note_refusal(site: str, kind: str, at: float) -> None:
+    gpu_jobs.write_json(site_dir(site) / REFUSED, {**refusals(site), kind: at})
 
 
 def sites() -> list[str]:

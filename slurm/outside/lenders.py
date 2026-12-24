@@ -44,6 +44,6 @@ def lender(name: str, site: Outside) -> Provider:
 
 
 def _busy(name: str, there: Remote) -> str:
-    import sites_view  # noqa: PLC0415  it asks the lenders what an account holds, so it needs this module first
+    import sites_view  # it asks the lenders what an account holds, so it needs this module first
 
     return sites_view.busy(name, there)

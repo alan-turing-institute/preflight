@@ -81,7 +81,7 @@ class PullRun:
         if (end := self._outcome()) is not None:
             why = "it was told to stop before this start of the job" if end.get("stopped") else str(end.get("why", ""))
             return Status(Phase.ENDED, end.get("exit"), time_up=bool(end.get("time_up")), began=began, over=end.get("over"),
-                          refused=str(end.get("refused", "")), why=why)
+                          refused=str(end.get("refused", "")), unbegun=True, why=why)
         if began is None and not waits:
             return Status(Phase.UNSTARTED)
         return Status(Phase.QUEUED if began is None else Phase.RUNNING, began=began, away=spool.away(self.spool, self.clock()))

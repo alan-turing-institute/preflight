@@ -31,10 +31,10 @@ def wait_for_settings(job: SlurmJob, why: str) -> int:
 def main(argv: list[str]) -> int:
     work_file = Path(argv[1])
     work = files.load_work(work_file)
-    job = SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site)
+    job = SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site, work.placed)
     job.begin()
     try:
-        site = machines.table_for(gpu_jobs.load_site(), Outside, work.site, work.machine_file)
+        site = lenders.terms(machines.table_for(gpu_jobs.load_site(), machines.Machine, work.site, work.machine_file))
         provider = lenders.lender(work.site, site)
     except (SiteError, Refused) as error:
         return wait_for_settings(job, str(error))

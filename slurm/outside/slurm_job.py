@@ -26,6 +26,8 @@ PARKED = "parked.json"
 OVER = "over.json"
 #: There once a machine cannot serve this job, with the reason: `placement` never sends it there again.
 LEFT = "left.json"
+#: Where `placement` wants the job to go from here.
+WISH = "wish.json"
 #: Slurm's stop signal reaches every process of the job, a `squeue` just started too: then it is asked again, this often and this far apart.
 ASKS, ASK_AGAIN_S = 4, 0.5
 
@@ -35,6 +37,7 @@ class SlurmJob:
     id: str
     folder: Path  # `files.folder_of` its work
     site: str
+    placed: bool = False  # it may also run elsewhere: a pause it makes for itself is for `placement` to end
 
     def spells(self) -> list[Spell]:
         return files.spells(self.folder)[1]
@@ -65,7 +68,9 @@ class SlurmJob:
         """The record of the pause's end goes first (`pause.py`): a job held without one would stay held."""
         try:
             record = pauses.arm(self.id, pauses.PauseEnd(at=int(until) + 1))
-            if places is not None:
+            if self.placed:
+                gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), "placed": True})
+            elif places is not None:
                 gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), "places": places})
         except OSError as error:
             print(f"[outside] could not record when to try again: {error}", flush=True)
@@ -84,6 +89,19 @@ class SlurmJob:
 
     def leave(self, why: str) -> None:
         gpu_jobs.write_json(self.folder / LEFT, {"why": why})
+
+    def wish(self) -> str | None:
+        to = (gpu_jobs.read_json(self.folder / WISH) or {}).get("to")
+        return to if isinstance(to, str) else None
+
+    def wish_tried(self) -> None:
+        (self.folder / WISH).unlink(missing_ok=True)
+
+    def refusals(self) -> dict[str, float]:
+        return files.refusals(self.site)
+
+    def note_refusal(self, kind: str, at: float) -> None:
+        files.note_refusal(self.site, kind, at)
 
     def why_stopped(self) -> Why:
         """Measured on slurm 23.11.4 inside a job that had just been told to stop: cancelled gives CANCELLED; a requeue gives
@@ -113,8 +131,7 @@ def _queue(asks: int = 1) -> list[gpu_jobs.QueuedJob]:
 
 
 def _has_machine(folder: Path) -> bool:
-    machines = files.spells(folder)[1]
-    return bool(machines) and not machines[-1].ended
+    return any(not machine.ended for machine in files.spells(folder)[1])
 
 
 def _with_machine(site: str) -> list[tuple[Path, Work]]:
@@ -130,16 +147,27 @@ def _place(job: gpu_jobs.QueuedJob) -> tuple[int, int]:
     return -levels.rank(job.level), int(job.job_id)
 
 
+def own_pause(job_id: str, folder: Path) -> tuple[Path, dict[str, object]] | None:
+    """The record of the pause a job is in, and what it noted of it, when it made that pause itself: a pause by hand writes a newer record."""
+    raw = gpu_jobs.read_json(folder / PARKED) or {}
+    records = sorted(pauses.folder().glob(f"pause-{job_id}-*.json"))  # named by the time they were made
+    return (records[-1], raw) if records and str(records[-1]) == raw.get("pause") else None
+
+
+def end_pause(record: Path) -> None:
+    """The agent releases the job by it, in its order, unless something else holds the job too."""
+    gpu_jobs.write_json(record, pauses.PauseEnd(at=int(time.time())).saved())
+
+
 def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> tuple[Path, int | None] | None:
     """The record of the pause this job made because no place was free, and how many places the service allowed when it asked (None:
     not told). None when the job is not (or no longer) in that pause: one who pauses it by hand writes a newer record, one who
     resumes it removes this."""
-    raw = gpu_jobs.read_json(folder / PARKED) or {}
-    records = sorted(pauses.folder().glob(f"pause-{job.job_id}-*.json"))  # named by the time they were made
-    if not records or str(records[-1]) != raw.get("pause"):
+    found = own_pause(job.job_id, folder)
+    if found is None or found[1].get("placed"):
         return None
-    places = raw.get("places")
-    return records[-1], places if isinstance(places, int) else None
+    places = found[1].get("places")
+    return found[0], places if isinstance(places, int) else None
 
 
 def _starts(job: gpu_jobs.QueuedJob, folder: Path) -> bool:
@@ -165,7 +193,7 @@ def let_next(site: str, places: int, queue: Iterable[gpu_jobs.QueuedJob]) -> Non
     taken = len(open_now) + len(coming)
     for _, record, allowed in waiting:
         if taken < min(places, places if allowed is None else allowed):
-            gpu_jobs.write_json(record, pauses.PauseEnd(at=int(time.time())).saved())
+            end_pause(record)
             taken += 1
 
 

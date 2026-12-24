@@ -134,6 +134,21 @@ class Slurm:
     def let_next(self, places: int) -> None:
         pass
 
+    def wish(self) -> str | None:
+        return getattr(self, "wanted", None)
+
+    def wish_tried(self) -> None:
+        self.wanted = None
+
+    def refusals(self) -> dict[str, float]:
+        return getattr(self, "none_free", {})
+
+    def note_refusal(self, kind: str, at: float) -> None:
+        self.none_free = {**self.refusals(), kind: at}
+
+    def leave(self, why: str) -> None:
+        self.left = why
+
     def why_stopped(self) -> Why:
         return self.why
 

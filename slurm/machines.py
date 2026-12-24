@@ -111,7 +111,7 @@ def mine(site: site_config.Site) -> Mine:
     return Mine(site, frozenset(own), frozenset(leaving), tuple(problems))
 
 
-def table_for[M: (site_config.Remote, site_config.Outside)](site: site_config.Site, kind: type[M], name: str, file: str) -> M:
+def table_for[M: (site_config.Remote, site_config.Outside, site_config.Remote | site_config.Outside)](site: site_config.Site, kind: type[M], name: str, file: str) -> M:
     """The machine a job or a record was made for: of its user's own `file` when it names one, else of the site file, whatever
     has that name now. Raises `SiteError`, which names the file, when it cannot be read any more."""
     if not file:

@@ -55,6 +55,21 @@ class Slurm:
     def let_next(self, places: int) -> None:
         self.told = getattr(self, "told", 0) + 1
 
+    def wish(self) -> str | None:
+        return getattr(self, "wanted", None)
+
+    def wish_tried(self) -> None:
+        self.wanted = None
+
+    def refusals(self) -> dict[str, float]:
+        return getattr(self, "none_free", {})
+
+    def note_refusal(self, kind: str, at: float) -> None:
+        self.none_free = {**self.refusals(), kind: at}
+
+    def leave(self, why: str) -> None:
+        self.left = why
+
     def why_stopped(self) -> Why:
         return self.why
 
@@ -587,3 +602,114 @@ def test_the_stop_slurm_sends_a_job_that_holds_itself_does_not_reach_the_machine
     park = slurm.park
     slurm.park = lambda *given, **more: driver.on_signal(signal.SIGTERM) or park(*given, **more)
     assert driver.run() == 0 and "stop" not in service.seen and service.open_now and not slurm.saved[-1].stopping
+
+
+#: What a look finds of a command told to stop: it ended on the signal.
+TERMED = Status(Phase.ENDED, 143)
+
+
+def test_a_job_that_is_to_go_elsewhere_brings_everything_home_first(drive: Callable[..., Driver]) -> None:
+    slurm = Slurm()
+    service = Service(Status(Phase.UNSTARTED), RUNNING, RUNNING, TERMED)
+    driver = drive(service, slurm, placed=True)
+    service.on_poll = lambda: setattr(slurm, "wanted", "") if len(service.script) == 3 else None
+    service.copies = [Unreachable("cut"), None]  # type: ignore[list-item]
+    service.fetch = lambda work, *, ended, limit_s=None: service.seen.append(f"fetch ended={ended}")  # type: ignore[method-assign]
+    assert driver.run() == 0
+    assert [s for s in service.seen if s.startswith(("stop", "fetch ended=True", "close"))] == ["stop", "fetch ended=True", "close gj-50-0"]
+    assert [s.ended for s in slurm.saved] == [End.MOVED] and "goes on elsewhere" in slurm.parked[-1][1]
+    slurm.wanted = None  # it was sent here again: a new machine
+    service.script = [Status(Phase.UNSTARTED), ENDED]
+    assert drive(service, slurm, placed=True).run() == 0 and slurm.saved[-1].ended is End.DONE and slurm.saved[-1].name == "gj-50-1"
+
+
+def test_results_that_do_not_come_home_keep_the_job_where_they_are(drive: Callable[..., Driver]) -> None:
+    slurm = Slurm()
+    slurm.wanted = ""
+    service = Service(Status(Phase.UNSTARTED), RUNNING, TERMED)
+    service.copies = [NotCopied("disk full")] * 3 + [NotCopied("disk full")]
+    driver = drive(service, slurm, placed=True)
+    driver.sleep = lambda s: (_ for _ in ()).throw(KeyboardInterrupt) if len([x for x in service.seen if x.startswith("fetch")]) > 3 else None
+    with pytest.raises(KeyboardInterrupt):
+        driver.run()
+    assert not slurm.saved[-1].ended and not slurm.parked and service.open_now  # nothing is given up, and it holds no other place
+
+
+def test_a_faster_kind_is_opened_beside_and_only_one_ever_works(drive: Callable[..., Driver]) -> None:
+    slurm = Slurm()
+    slurm.wanted = "L4"
+    service = Service(Status(Phase.UNSTARTED), RUNNING, RUNNING, TERMED, Status(Phase.UNSTARTED), ENDED)
+    assert drive(service, slurm, placed=True).run() == 0
+    steps = [s.split(" check")[0] for s in service.seen if not s.startswith("fetch ended=False")]
+    assert steps == ["open gj-50-0 T4", "start", "open gj-50-1 L4", "stop", "fetch ended=True", "close gj-50-0", "start", "fetch ended=True", "close gj-50-1"]
+    assert [(s.name, s.ended) for s in slurm.saved] == [("gj-50-0", End.MOVED), ("gj-50-1", End.DONE)]
+
+
+def test_a_kind_that_is_not_free_or_would_take_somebodys_place_leaves_the_job_at_work(drive: Callable[..., Driver]) -> None:
+    slurm = Slurm()
+    slurm.wanted = "L4"
+    service = Service(Status(Phase.UNSTARTED), RUNNING, ENDED, refuse={"L4": NoMachine("none")})
+    assert drive(service, slurm, placed=True).run() == 0
+    assert "stop" not in service.seen and list(slurm.none_free) == ["L4"] and [s.ended for s in slurm.saved] == [End.DONE, End.NOT_OPENED]
+    slurm = Slurm()
+    slurm.wanted, slurm.others = "L4", [Rival("o", 9, 1.0, True)]
+    service = Service(Status(Phase.UNSTARTED), RUNNING, ENDED)
+    assert drive(service, slurm, placed=True).run() == 0 and not any("L4" in s for s in service.seen)
+
+
+@pytest.mark.parametrize(("newer_there", "works_on"), [(True, "gj-50-1"), (False, "gj-50-0")])
+def test_a_driver_that_starts_again_in_the_middle_of_a_move_never_has_two_at_work(drive: Callable[..., Driver], newer_there: bool, works_on: str) -> None:
+    slurm = Slurm()
+    slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=9000.0), Spell("gj-50-1", "L4", 950.0)]
+    service = Service(*((RUNNING, RUNNING, TERMED, Status(Phase.UNSTARTED), ENDED) if newer_there else (RUNNING, RUNNING, ENDED)))
+    service.open_now = {"gj-50-0": "T4", **({"gj-50-1": "L4"} if newer_there else {})}
+    assert drive(service, slurm, placed=True).run() == 0
+    assert next(s.name for s in slurm.saved if s.ended is End.DONE) == works_on and not service.open_now
+    if newer_there:
+        assert service.seen.index("close gj-50-0") < next(i for i, s in enumerate(service.seen) if s.startswith("start"))
+
+
+@pytest.mark.parametrize("why", [Why.CANCELLED, Why.HELD])
+def test_a_job_stopped_in_the_middle_of_a_move_gives_both_back(drive: Callable[..., Driver], why: Why) -> None:
+    slurm = Slurm()
+    slurm.why, slurm.saved = why, [Spell("gj-50-0", "T4", 900.0, until=9000.0), Spell("gj-50-1", "L4", 950.0)]
+    service = Service(RUNNING, TERMED)
+    service.open_now = {"gj-50-0": "T4", "gj-50-1": "L4"}
+    driver = drive(service, slurm, placed=True)
+    service.on_poll = lambda: driver.on_signal()
+    driver.run()
+    assert not service.open_now and all(s.ended for s in slurm.saved)
+
+
+@pytest.mark.parametrize(("resumes", "began", "back"), [(True, True, True), (False, False, True), (False, True, False)])
+def test_what_a_machine_cannot_do_sends_the_job_back_to_the_line(drive: Callable[..., Driver], resumes: bool, began: bool, back: bool) -> None:
+    slurm = Slurm()
+    service = Service(Status(Phase.UNSTARTED), *([RUNNING] if began else []), Status(Phase.ENDED, refused="no package", unbegun=False))
+    code = drive(service, slurm, placed=True, resumes=resumes).run()
+    assert (code == 0, bool(slurm.parked), getattr(slurm, "left", "")) == ((True, True, "no package") if back else (False, False, ""))
+    assert not service.open_now
+
+
+def test_a_commands_own_code_is_never_taken_for_the_drivers(drive: Callable[..., Driver]) -> None:
+    slurm = Slurm()
+    assert drive(Service(Status(Phase.UNSTARTED), Status(Phase.ENDED, int(Exit.REFUSED))), slurm, placed=True).run() == Exit.REFUSED
+    assert not slurm.parked
+
+
+def test_a_refusal_counts_for_half_an_hour_and_a_last_place_is_left_to_others(drive: Callable[..., Driver]) -> None:
+    slurm = Slurm()
+    slurm.none_free = {"T4": 900.0}
+    service = Service(ENDED)
+    driver = drive(service, slurm)
+    assert driver.run() == 0 and service.seen == [] and slurm.parked[-1][0] == 900.0 + SITE.retry_no_machine_s
+    slurm = Slurm()
+    slurm.others = [Rival("o", 9, 1.0, True)]
+    assert drive(service, slurm, leaves_free=1).run() == 0 and "kept free" in slurm.parked[-1][1] and service.seen == []
+
+
+def test_a_command_that_ends_as_the_job_moves_is_done_and_the_new_machine_goes_back(drive: Callable[..., Driver]) -> None:
+    slurm = Slurm()
+    slurm.wanted = "L4"
+    service = Service(Status(Phase.UNSTARTED), RUNNING, ENDED)
+    assert drive(service, slurm, placed=True).run() == 0 and not service.open_now
+    assert [s.ended for s in slurm.saved] == [End.DONE, End.NOT_OPENED]

@@ -77,8 +77,7 @@ def accounts(sites: Mapping[str, Outside]) -> list[tuple[str, str]]:
 
 def left_open(name: str, machine_file: str) -> list[str]:
     """The machines that may be open for submissions sent under that file."""
-    last = (files.spells(folder)[1][-1:] for folder, work in files.works(name) if work.machine_file == machine_file)
-    return [spell.name for spells in last for spell in spells if not spell.ended]
+    return [spell.name for folder, work in files.works(name) if work.machine_file == machine_file for spell in files.spells(folder)[1] if not spell.ended]
 
 
 def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
@@ -87,46 +86,49 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
     if queue is None:
         out(f"[guard] slurm does not answer: nothing is given back at {name}")
         return 0
-    driven, queued = {job.job_id for job in queue if job.active}, {job.job_id for job in queue}
+    mine = list(submissions(queue, name))
+    # by folder: a job that may run on several machines may be at work somewhere else by now, or here
+    places, driven = {folder for _, folder in mine}, {folder for job, folder in mine if job.active}
+    unknown, queued = {job.job_id: job.active for job, folder in mine if folder is None}, {job.job_id for job in queue}
     base, now, closed = files.site_dir(name), clock(), 0
     before = _seen(base)
     alone: dict[str, float] = {}
     for folder, work in files.works(name):
         job, spells = files.spells(folder)
-        if not spells or spells[-1].ended or job in driven:
+        if folder in driven or unknown.get(job):
             continue
-        spell = spells[-1]
-        if work.machine_file != site.access.file:  # of another account that has, or had, the same name here: its own pass judges it
-            alone |= {spell.name: before[spell.name]} if spell.name in before else {}
-            continue
-        alone[spell.name] = before.get(spell.name, now)
-        if now - alone[spell.name] < site.unwatched_s:
-            continue
-        home = True
-        try:
-            machine = provider.attach(spell.name, spell.accelerator)
-            if machine:
-                at_work = provider.goes_on_alone and machine.poll().phase in (Phase.QUEUED, Phase.RUNNING)
-                if at_work and (job in queued or not cancelled(job)):
-                    out(f"[guard] {spell.name}: its run ends by itself, and then its results come")
-                    continue
-                spell, home = _save_last(machine, work if job in queued else recovered(work, job), spell, now,
-                                   lambda s, folder=folder, job=job, earlier=spells[:-1]: files.save_spells(folder, job, [*earlier, s]), out)
-                kept = provider.goes_on_alone and not (home or at_work)
-                if kept and now - (spell.over or alone[spell.name]) < site.keep_work_days * DAY_S:
-                    continue  # the service keeps them, and an ended run there uses nothing: tried again next time
-            provider.close(spell.name, spell.accelerator)
-        except (Unreachable, Unreadable, Refused) as error:
-            out(f"[guard] {spell.name} could not be given back, tried again next time: {error}")
-            continue
-        why = End.NOT_OPENED if not spell.until else End.GUARD if machine else End.LOST  # without work there: no loss for the job
-        # an ended command is only done with its results at home
-        spell = dataclasses.replace(spell, ended=End.NOT_HOME if spell.exit is not None and not home else end_of(spell, why))
-        files.save_spells(folder, job, [*spells[:-1], spell])
-        book.write(book.path_of(name), reading(work, job, spell, now if machine else alone[spell.name], site))
-        alone.pop(spell.name)
-        closed += bool(machine)
-        out(f"[guard] {spell.name} of job {job} ({work.project}) {'given back' if machine else 'is gone'}: {spell.ended}")
+        for spell in [spell for spell in spells if not spell.ended]:
+            if work.machine_file != site.access.file:  # of another account that has, or had, the same name here: its own pass judges it
+                alone |= {spell.name: before[spell.name]} if spell.name in before else {}
+                continue
+            alone[spell.name] = before.get(spell.name, now)
+            if now - alone[spell.name] < site.unwatched_s:
+                continue
+            home = True
+            try:
+                machine = provider.attach(spell.name, spell.accelerator)
+                if machine:
+                    at_work = provider.goes_on_alone and machine.poll().phase in (Phase.QUEUED, Phase.RUNNING)
+                    if at_work and (job in queued or not cancelled(job)):
+                        out(f"[guard] {spell.name}: its run ends by itself, and then its results come")
+                        continue
+                    spell, home = _save_last(machine, work if folder in places or job in unknown else recovered(work, job), spell, now,
+                                       lambda s, folder=folder, job=job: files.save_spell(folder, job, s), out)
+                    kept = provider.goes_on_alone and not (home or at_work)
+                    if kept and now - (spell.over or alone[spell.name]) < site.keep_work_days * DAY_S:
+                        continue  # the service keeps them, and an ended run there uses nothing: tried again next time
+                provider.close(spell.name, spell.accelerator)
+            except (Unreachable, Unreadable, Refused) as error:
+                out(f"[guard] {spell.name} could not be given back, tried again next time: {error}")
+                continue
+            why = End.NOT_OPENED if not spell.until else End.GUARD if machine else End.LOST  # without work there: no loss for the job
+            # an ended command is only done with its results at home
+            spell = dataclasses.replace(spell, ended=End.NOT_HOME if spell.exit is not None and not home else end_of(spell, why))
+            files.save_spell(folder, job, spell)
+            book.write(book.path_of(name), reading(work, job, spell, now if machine else alone[spell.name], site))
+            alone.pop(spell.name)
+            closed += bool(machine)
+            out(f"[guard] {spell.name} of job {job} ({work.project}) {'given back' if machine else 'is gone'}: {spell.ended}")
     if base.is_dir():
         gpu_jobs.write_json(base / SEEN, alone)
         with book.locked(book.path_of(name)):  # each time: also for a driver that ended too suddenly to say so
@@ -146,7 +148,7 @@ def prune(site: str, queue: Sequence[gpu_jobs.QueuedJob] | None, *, keep_days: f
     for folder, _ in files.works(site):
         machines = files.spells(folder)[1]
         newest = max(path.stat().st_mtime for path in (folder / "work.json", folder / "machines.json") if path.exists())
-        if folder in live or (machines and not machines[-1].ended) or now - newest < keep_days * DAY_S:
+        if folder in live or any(not machine.ended for machine in machines) or now - newest < keep_days * DAY_S:
             continue
         shutil.rmtree(folder)
         gone += 1

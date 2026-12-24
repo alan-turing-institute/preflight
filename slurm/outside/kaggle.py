@@ -113,7 +113,7 @@ class KaggleRun:
                 raise Unreachable(f"{self.name} has ended, but its files do not show yet")
             return Status(phase, began=self._began, why=f"Kaggle ended the run ({word}, {found.get('why') or 'no reason given'}); what it wrote is lost")
         return Status(phase, outcome.get("exit"), idle=bool(outcome.get("idle")), time_up=bool(outcome.get("time_up")), began=outcome["began"],
-                      over=outcome["over"], refused=str(outcome.get("refused", "")))
+                      over=outcome["over"], refused=str(outcome.get("refused", "")), unbegun=True)
 
     def _first_line(self) -> float | None:
         """When the run began, None while its log does not say or cannot be read: the run is at work all the same."""

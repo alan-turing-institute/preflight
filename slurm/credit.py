@@ -53,12 +53,13 @@ def run_guard(site: site_config.Site) -> int:
             guard.prune(name, queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
             continue
         try:
-            there = machines.table_for(site, site_config.Outside, name, file)
+            there = lenders.terms(machines.table_for(site, machines.Machine, name, file))
             provider = lenders.lender(name, there)
             guard.step(name, there, provider, queue)
             guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time())
             guard.sweep(name, provider, time.time())
-            balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
+            if there.kind is not site_config.OutsideKind.SLURM:
+                balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
         except (site_config.SiteError, Refused, Unreadable) as error:
             blind = guard.left_open(name, file)
             print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(blind)}, which may be open there" if blind else ""), file=sys.stderr)

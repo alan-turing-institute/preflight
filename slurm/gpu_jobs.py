@@ -221,10 +221,10 @@ class QueuedJob:
 
     @property
     def restarts(self) -> bool:
-        """A requeue loses its run: a `steady` job, or a `cpu` job not known to resume from a checkpoint."""
-        return self.partition == Partition.STEADY or (
-            self.partition == Partition.CPU and self.job_class is not JobClass.RESUME
-        )
+        """A requeue loses its run: a `steady` job, or a `cpu` job not known to resume from a checkpoint. One that drives a machine elsewhere
+        loses none: the work goes on there, and its next start finds it."""
+        return not self.outside and (self.partition == Partition.STEADY or (
+            self.partition == Partition.CPU and self.job_class is not JobClass.RESUME))
 
     @property
     def depends_on(self) -> tuple[str, ...]:
@@ -623,6 +623,11 @@ def remote_files(sub: str, pattern: str = "*") -> list[tuple[Path, str, str]]:
 def record_legs(record: Mapping[str, object]) -> list[dict[str, object]]:
     legs = record.get("legs")
     return [leg for leg in (legs if isinstance(legs, list) else [record.get("last_leg")]) if isinstance(leg, dict)]
+
+
+def legs_here(record: Mapping[str, object]) -> list[dict[str, object]]:
+    """The runs that show what the work needs: not those in which the job only drove a machine elsewhere."""
+    return [leg for leg in record_legs(record) if OUTSIDE not in leg]
 
 
 def merge_remote(record: dict[str, object] | None, remote: Mapping[str, object]) -> dict[str, object]:
@@ -1249,7 +1254,7 @@ def run_peaks(records: Iterable[Mapping[str, object]], *, clean: bool) -> list[R
         if record.get("kind") == SHARING_PROBE:
             continue
         legs: list[tuple[int, int]] = []
-        for leg in record_legs(record):
+        for leg in legs_here(record):
             if "peak_gpu_mib" not in leg or (clean and not _clean(leg)):
                 continue
             try:
@@ -1454,7 +1459,7 @@ def measured_run_cores(name: str) -> tuple[float, int] | None:
         if record.get("kind") == SHARING_PROBE:
             continue
         legs = []
-        for leg in record_legs(record):
+        for leg in legs_here(record):
             usage = leg.get("usage")
             if not _clean(leg) or not isinstance(usage, dict) or usage.get("cores_avg") is None:
                 continue

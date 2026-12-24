@@ -71,6 +71,7 @@ class Status:
     began: float | None = None  # when the service started it, if that was later than `Machine.start`; epoch seconds
     over: float | None = None  # when it ended, if the service says so: it may be asked long after
     refused: str = ""  # why the work could not be run there, where only the service could tell; the command did not end by itself then
+    unbegun: bool = False  # with `refused`: it is certain that the command never started
     why: str = ""  # what the service says of an end the command did not make itself
     away: str = ""  # why the machine is out of reach for a while; the work waits or goes on there, and nobody has to watch it
 
@@ -101,6 +102,7 @@ class Work:
     machine_file: str = ""  # the user's own file `site` stands in (`machines.py`); "": the site file
     check: str = ""  # the job's own `--check`, run there in the command's folder before it starts; "": it was run here
     asks: tuple[str, ...] = ()  # for a machine behind another slurm: the options of that site's own `submit.py`
+    leaves_free: int = 0  # of the places the account has, so many are kept for others
     placed: bool = False  # it may also run elsewhere (`placement`): what this machine cannot do sends the job back to the line, and does not end it
 
 

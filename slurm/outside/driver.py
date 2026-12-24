@@ -103,6 +103,7 @@ class End(StrEnum):
     CANCELLED = "cancelled"
     HELD = "held"
     GUARD = "given back by the guard"
+    MOVED = "left for another machine"
 
 
 class Stopped(BaseException):
@@ -215,6 +216,17 @@ class Job(Protocol):
     def leave(self, why: str) -> None:
         """Write down that this job never goes to this machine again: `placement` takes it back to the line."""
 
+    def wish(self) -> str | None:
+        """Where the job is to go from here: a kind of machine of this service, "" for anywhere else, None when it stays."""
+
+    def wish_tried(self) -> None:
+        """Forget a wish for another kind here: it was tried."""
+
+    def refusals(self) -> dict[str, float]:
+        """When this service last had none free, by kind, for any job of this user."""
+
+    def note_refusal(self, kind: str, at: float) -> None: ...
+
     def why_stopped(self) -> Why: ...
 
 
@@ -231,6 +243,7 @@ class Driver:
     _deferring: bool = field(default=False, init=False)
     _told: bool = field(default=False, init=False)
     _parked: bool = field(default=False, init=False)  # this job holds itself, or is about to
+    _began: bool = field(default=False, init=False)  # the command was seen at work
     _beside: int = field(default=0, init=False)  # machines open for other jobs here when this one asked for its own
 
     # -- signals ----------------------------------------------------------------------------------------------------
@@ -256,14 +269,17 @@ class Driver:
     # -- the job's machines -------------------------------------------------------------------------------------------
 
     def _spell(self) -> Spell | None:
-        """The machine this job may still have."""
-        spells = self.job.spells()
-        return spells[-1] if spells and not spells[-1].ended else None
+        """The machine this job may still have. Of two, the older: the newer is where it goes once that one has ended."""
+        return next(iter(self._open_ones()), None)
+
+    def _open_ones(self) -> list[Spell]:
+        return [spell for spell in self.job.spells() if not spell.ended]
 
     def _update(self, spell: Spell) -> Spell:
         """Save the newest state of one machine, in the job's record and in the account book."""
         spells = self.job.spells()
-        self.job.keep([*(s for s in spells if s.name != spell.name), spell])
+        known = any(s.name == spell.name for s in spells)
+        self.job.keep([spell if s.name == spell.name else s for s in spells] if known else [*spells, spell])
         book.write(self.ledger, reading(self.work, self.job.id, spell, self.clock(), self.site))
         return spell
 
@@ -298,11 +314,14 @@ class Driver:
         ahead = {r.work: r.spend for r in rivals if r.spend is not None and (r.has_machine or r.job < int(self.job.id))}
         return book.promised(book.read(self.ledger).values(), ahead)
 
-    def _no_place(self, rivals: list[Rival]) -> str:
-        """Why this job may not open a machine now because of the others, "" when it may."""
+    def _no_place(self, rivals: list[Rival], *, mine: int = 0) -> str:
+        """Why this job may not open a machine now because of the others, "" when it may. `mine`: machines it has already; then it moves, and
+        may use the last place."""
         taken = [r.job for r in rivals if r.has_machine] + [r.job for r in rivals if r.first]
-        if len(taken) < self.site.max_open:
+        if len(taken) + mine + (0 if mine else self.work.leaves_free) < self.site.max_open:
             return ""
+        if len(taken) < self.site.max_open:
+            return "the last place of the account is kept free"
         return f"{self.site.max_open} machine(s) may be open at once, and job(s) {', '.join(map(str, taken))} have them or go first"
 
     def _short_of_credit(self, credit: Credit, rivals: list[Rival]) -> str:
@@ -345,13 +364,19 @@ class Driver:
                 spell = self._update(self._new_spell())  # the claim, before the lock goes and before anything is opened
         except Unreadable as error:
             return self._wait(self.site.retry_no_machine_s, f"what is left or open there could not be read ({error})")
+        refused, now = self.job.refusals(), self.clock()
+        again = {kind: at + self.site.retry_no_machine_s for kind in self.work.accelerators if (at := refused.get(kind)) is not None and now < at + self.site.retry_no_machine_s}
         for accelerator in self.work.accelerators:
+            if accelerator in again:
+                self.out(f"{PREFIX} no {accelerator} was free a while ago: not asked for again before {time.strftime('%H:%M', time.localtime(again[accelerator]))}")
+                continue
             spell = self._update(dataclasses.replace(spell, accelerator=accelerator, rate=self._listed_rate(accelerator), opened_at=self.clock()))
             try:
                 with self._whole():
                     machine = self.provider.open(spell.name, accelerator)
             except NoMachine as error:
                 self.out(f"{PREFIX} no {accelerator} free now: {error}")
+                self.job.note_refusal(accelerator, self.clock())
                 if self._closed(spell):  # else the next kind would be asked for beside one that may be open under this name
                     continue
                 return self._wait(self.site.retry_no_machine_s, f"whether a {accelerator} was lent is not known")
@@ -367,7 +392,45 @@ class Driver:
             self.out(f"{PREFIX} {spell.name} opened: {accelerator}")
             return machine, self._measure(spell, credit)
         self._update(dataclasses.replace(spell, ended=End.NOT_OPENED))
-        return self._wait(self.site.retry_no_machine_s, f"none of {', '.join(self.work.accelerators)} is free")
+        return self._wait(self.site.retry_no_machine_s, f"none of {', '.join(self.work.accelerators)} is free",
+                          min(again.values()) if len(again) == len(self.work.accelerators) else None)
+
+    def _open_beside(self, kind: str) -> bool:
+        """Open a faster machine of this service beside the one at work, and start nothing on it; whether there is one now."""
+        self.job.wish_tried()
+        listed = self.site.accelerator(kind)
+        try:
+            with book.locked(self.ledger):
+                why = "not one of its kinds" if listed is None else self._no_place(self.job.rivals(), mine=1)
+                credit = self.provider.credit()
+                if why := why or ("" if credit.left > 0 else f"no {credit.unit} left"):
+                    self.out(f"{PREFIX} it stays: no {kind} beside this machine ({why})")
+                    return False
+                new = self._update(dataclasses.replace(self._new_spell(), accelerator=kind, rate=self._listed_rate(kind)))
+            with self._whole():
+                self.provider.open(new.name, kind)
+        except (NoMachine, NoPlace, Unreadable, Refused) as error:
+            self.out(f"{PREFIX} it stays: no {kind} free now ({error})")
+            if isinstance(error, NoMachine):
+                self.job.note_refusal(kind, self.clock())
+            for other in self._open_ones()[1:]:
+                self._drop(other)
+            return False
+        self.out(f"{PREFIX} {new.name} opened: {kind}; the job goes there")
+        self._measure(new, credit)
+        return True
+
+    def _onward(self, machine: Machine, spell: Spell) -> Spell:
+        """Stop the command when the job is to go elsewhere. Its results come home as at any end, and only then does it go on."""
+        if spell.stopping or not self.provider.results_while_running:
+            return spell
+        if beside := self._open_ones()[1:]:  # from before this start of the driver
+            if self.provider.attach(beside[0].name, beside[0].accelerator) is None:
+                self._update(dataclasses.replace(beside[0], ended=End.NOT_OPENED))
+                return spell
+        elif (wish := self.job.wish()) is None or (wish and not self._open_beside(wish)):
+            return spell
+        return told_to_stop(machine, spell, End.MOVED, self.clock(), self._update)
 
     @property
     def _beside_ours(self) -> int | None:
@@ -457,12 +520,21 @@ class Driver:
                     spell = self._start(machine, spell)
                     continue
                 ended, spell = status.phase is Phase.ENDED, with_times(spell, status, self.clock())
+                if status.phase is Phase.RUNNING:
+                    self._began = True
+                    before, spell = spell, self._onward(machine, spell)
+                    if spell.stopping is not before.stopping:
+                        continue
                 if not spell.until and not self.provider.results_while_running:
                     spell = self._update(spell)  # first, for the sending cost nothing
                     spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
                 if status.away:
                     self._update(spell)
                     return self._wait(self.site.retry_no_machine_s, f"{spell.name}: {status.away}")
+                if status.phase is Phase.QUEUED and self.job.wish() == "":
+                    self._give_back(spell, End.MOVED, tries=1)
+                    if self.provider.attach(spell.name, spell.accelerator) is None:
+                        return self._settled(dataclasses.replace(spell, ended=End.MOVED))
                 if status.phase is Phase.QUEUED and self.clock() - began >= self.site.sync_every_s:
                     self._update(spell)
                     return self._wait(self.site.retry_no_machine_s, f"{spell.name} is in the queue of {self.work.site} and runs there by itself when its turn comes")
@@ -498,6 +570,7 @@ class Driver:
     def _ended(self, spell: Spell, status: Status) -> int | None:
         """The command ended and its results are home."""
         if status.refused:
+            self._began = self._began and not status.unbegun
             raise Refused(status.refused)
         if status.why:
             self.out(f"{PREFIX} {spell.name}: {status.why}")
@@ -516,12 +589,16 @@ class Driver:
                      "far are home. Do such work here, and send only what needs that machine")
             return Exit.IDLE
         if last.exit is not None:
+            for spare in (s for s in self._open_ones() if s.name != last.name):  # opened to go to, and not needed any more
+                self._give_back(spare, End.NOT_OPENED)
             self.out(f"{PREFIX} the command ended with {last.exit} on {last.name}")
             return last.exit
         if last.ended is End.REFUSED:
             return Exit.REFUSED
         if last.ended is End.TIME_UP:
             return self._after_time_up()
+        if last.ended is End.MOVED and not self._spell() and self.job.wish() is not None:
+            return self._wait(self.site.retry_no_machine_s, "its results are home, and it goes on elsewhere")
         return self._after_loss() if last.ended in (End.LOST, End.GUARD) else None
 
     def _overdue_run(self, machine: Machine, spell: Spell, trouble: str, *, ended: bool) -> int:
@@ -585,7 +662,7 @@ class Driver:
             return self._stop()
         except Refused as error:
             self.out(f"{PREFIX} REFUSED: {error}")
-            if spell := self._spell():
+            for spell in self._open_ones():
                 self._give_back(spell, End.REFUSED)
             return self._ending(Exit.REFUSED, str(error))
         finally:
@@ -593,16 +670,11 @@ class Driver:
 
     def _ending(self, code: int, why: str = "") -> int:
         """How the job ends, or goes on elsewhere. `code` is an `Exit` only where the driver ended it: a command may well end with the same number."""
-        if not (self.work.placed and isinstance(code, Exit) and code in GOES_BACK and (self.work.resumes or code is Exit.REFUSED)):
+        if not (self.work.placed and isinstance(code, Exit) and code in GOES_BACK
+                and (self.work.resumes or (code is Exit.REFUSED and not self._began))):
             return code
         self.job.leave(why or GOES_BACK[code])
         return self._wait(self.site.retry_no_machine_s, f"{why or GOES_BACK[code]}; it goes back to the line and runs elsewhere")
-
-    def claim(self) -> Machine | None:
-        """Open a machine for this job and start nothing on it: the job's own driver finds it when it runs. None when there is none now
-        (the stand-in for the job was told why, by `park`)."""
-        opened = self._open()
-        return None if isinstance(opened, int) else opened[0]
 
     def _let_next(self) -> None:
         """Whatever ended this start, a place may be free now. Nothing here may change how the job ends: a job that is not
@@ -655,6 +727,9 @@ class Driver:
         if spell is None:
             return code
         why = self.job.why_stopped()
+        if why is not Why.AGAIN:
+            for beside in self._open_ones()[1:]:  # opened to go to: nothing runs there yet
+                self._give_back(beside, End(why), tries=1)
         final = why is Why.CANCELLED or (why is Why.HELD and self.provider.results_while_running)
         home = True
         try:
