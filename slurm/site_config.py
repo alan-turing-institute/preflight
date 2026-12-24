@@ -1,7 +1,7 @@
 """The site file: every difference between one machine and another, read once and typed.
 
 The TOML layout maps one-to-one onto the dataclasses below (`[[nodes]]`, `[[nodes.gpus]]`, `[lease]`,
-`[lease.services]`, `[remote.NAME]`, `[slurm]`, `[metrics]`, `[portal]`, `[portal.auth_settings]`). Unknown keys are an error at every
+`[lease.services]`, `[remote.NAME]`, `[outside.NAME]`, `[slurm]`, `[metrics]`, `[portal]`, `[portal.auth_settings]`). Unknown keys are an error at every
 table level, so a typo cannot silently fall back to a default. `site.example.toml` documents each field.
 """
 
@@ -290,6 +290,55 @@ class Remote:
 REMOTE_MAY_BE_EMPTY = frozenset({"submit_command", "data_root", "auth_expired_text", "renew_hint"})
 
 
+class OutsideKind(StrEnum):
+    """How an outside machine is driven: one class each in the `outside` package."""
+
+    COLAB = "colab"  # Google Colab, over ssh through its own command line
+    KAGGLE = "kaggle"  # Kaggle: a run is pushed whole and its files come back when it ends
+    PULL = "pull"  # a machine that accepts no logins: its own worker fetches jobs and brings results
+
+
+class Runs(StrEnum):
+    """What a job's code must support to use an accelerator."""
+
+    CUDA = "cuda"
+    XLA = "xla"  # TPUs
+    MPS = "mps"  # Apple GPUs
+    CPU = "cpu"
+
+
+@dataclass(frozen=True)
+class Accelerator:
+    """One kind of machine an outside site offers (`[[outside.NAME.accelerators]]`)."""
+
+    name: str  # as the service names it, and as `--accel` does
+    runs: Runs
+    cores: int
+    ram_gb: float
+    memory_gb: float = 0.0  # the accelerator's own memory; 0 = none, or shared with `ram_gb`
+    rate: float = 0.0  # of the service's unit an hour, until the account book has measured it; 0 = costs nothing
+
+
+@dataclass(frozen=True)
+class Outside:
+    """A site outside every slurm (`submit.py --site NAME`): each job there is driven by a small job of this slurm."""
+
+    kind: OutsideKind
+    accelerators: tuple[Accelerator, ...]
+    max_open: int = 1  # machines open at once, over all users: slurm's licence count
+    session_max_h: float = 12.0  # the service ends a machine after this long
+    spend_required: bool = True  # a job must say the most it may use (`--spend`)
+    sync_every_s: int = 300  # results are brought home this often
+    retry_no_machine_s: int = 1800  # no machine free there: the job is held this long, then tries again
+    retry_no_credit_s: int = 21600  # too little credit, and the service names no refresh time: the same
+    projects_refused: tuple[str, ...] = ()  # projects whose code and data may not go there
+    tool: str = ""  # the service's own command line, each user's (`~` allowed)
+    env_file: str = ""  # `NAME=value` lines set for it, each user's (`~` allowed); never a key or an account name in this file
+
+    def accelerator(self, name: str) -> Accelerator | None:
+        return next((a for a in self.accelerators if a.name == name), None)
+
+
 @dataclass(frozen=True)
 class Tuning:
     """Numbers a site may tune (`[tuning]` in the site file, coding standard 3: configurable, never hard-coded). Each
@@ -386,6 +435,7 @@ class Site:
     shared_state: bool = False  # the part-time nodes see this state_dir (a shared filesystem): nothing is copied back
     node_python: str = "/usr/bin/python3"  # the interpreter a part-time job's wrapper runs with, there
     remotes: dict[str, Remote] = field(default_factory=dict)  # `[remote.NAME]` tables
+    outside: dict[str, Outside] = field(default_factory=dict)  # `[outside.NAME]` tables
     requeue_delay_s: int = 60  # slurm.conf AuthInfo=cred_expire: how long a requeued job waits before it may start again
     sharing_memory_fraction: float | None = None  # a site's own tightening of the share of a node's jobs memory that co-running shard jobs may fill
     cpus_from_history: Policy = Policy.RECOMMEND  # cores for a named CPU-only job without --cpus (D35)
@@ -631,6 +681,74 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
     return remotes
 
 
+#: A `[outside.NAME]` name is part of a slurm licence name, which ends at the first other character.
+_OUTSIDE_NAME = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)
+
+
+def _text(value: Any, where: str) -> str:
+    if not isinstance(value, str) or value != value.strip():
+        raise SiteError(f"site file: {where} = {value!r}; expected a text")
+    return value
+
+
+def _number(value: Any, where: str, *, whole: bool = False, zero: bool = False) -> float:
+    """A finite number above 0 (0 too with `zero`), whole when asked."""
+    kinds = int if whole else int | float
+    if isinstance(value, bool) or not isinstance(value, kinds) or not math.isfinite(value) or value < 0 or (value == 0 and not zero):
+        raise SiteError(f"site file: {where} = {value!r}; expected a {'whole ' if whole else ''}number {'of 0 or more' if zero else 'above 0'}")
+    return value
+
+
+def _parse_accelerator(raw: Any, where: str) -> Accelerator:
+    a = _table(raw, where, {"name", "runs", "cores", "ram_gb"}, {"memory_gb": 0.0, "rate": 0.0})
+    name = _text(a["name"], f"{where}.name")
+    if not name or "," in name:  # `--accel A,B` splits at the comma
+        raise SiteError(f"site file: {where}.name = {name!r}; expected a name without a comma")
+    return Accelerator(
+        name=name, runs=_enum(Runs, a["runs"], f"{where}.runs"), cores=int(_number(a["cores"], f"{where}.cores", whole=True)),
+        ram_gb=float(_number(a["ram_gb"], f"{where}.ram_gb")),
+        memory_gb=float(_number(a["memory_gb"], f"{where}.memory_gb", zero=True)),
+        rate=float(_number(a["rate"], f"{where}.rate", zero=True)),
+    )
+
+
+def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
+    if not isinstance(raw, dict):
+        raise SiteError(f"site file: [outside] must hold one [outside.NAME] table per site; {_HINT}")
+    defaults = {f.name: f.default for f in fields(Outside) if f.name not in {"kind", "accelerators"}}
+    found = {}
+    for name, table in raw.items():
+        where = f"outside.{name}"
+        t = _table(table, where, {"kind", "accelerators"}, defaults)
+        if not _OUTSIDE_NAME.fullmatch(name):
+            raise SiteError(f"site file: [{where}]: a name of small letters, digits and _ (it names a slurm licence)")
+        if name in remotes:
+            raise SiteError(f"site file: [{where}] and [remote.{name}] share a name, so --site {name} would mean both")
+        if not isinstance(t["accelerators"], list) or not t["accelerators"]:
+            raise SiteError(f"site file: {where}.accelerators: at least one [[{where}.accelerators]] table")
+        accelerators = tuple(_parse_accelerator(a, f"{where}.accelerators[{i}]") for i, a in enumerate(t["accelerators"]))
+        if len({a.name for a in accelerators}) < len(accelerators):
+            raise SiteError(f"site file: {where}.accelerators: two share a name")
+        refused = t["projects_refused"]
+        if not isinstance(refused, list | tuple) or not all(isinstance(p, str) and p.strip() for p in refused):
+            raise SiteError(f"site file: {where}.projects_refused = {refused!r}; expected a list of project names")
+        if not isinstance(t["spend_required"], bool):
+            raise SiteError(f"site file: {where}.spend_required = {t['spend_required']!r}; expected true or false")
+        whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
+                 for key in ("max_open", "sync_every_s", "retry_no_machine_s", "retry_no_credit_s")}
+        found[name] = Outside(
+            kind=_enum(OutsideKind, t["kind"], f"{where}.kind"), accelerators=accelerators, projects_refused=tuple(refused),
+            session_max_h=float(_number(t["session_max_h"], f"{where}.session_max_h")), spend_required=t["spend_required"],
+            tool=_text(t["tool"], f"{where}.tool"), env_file=_text(t["env_file"], f"{where}.env_file"), **whole,
+        )
+    return found
+
+
+def licence(name: str) -> str:
+    """The slurm licence a job of `[outside.NAME]` holds while it runs."""
+    return f"outside_{name}"
+
+
 def _idle_alternative(value: Any, remotes: dict[str, Remote]) -> str:
     """`idle_alternative`: "" (none) or the name of a `[remote.NAME]` that takes jobs (it has a `submit_command`)."""
     if not isinstance(value, str) or value != value.strip():
@@ -774,6 +892,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "lease": None,
             "service": None,
             "remote": {},
+            "outside": {},
             "slurm": None,
             "health_check": None,
             "maintenance": None,
@@ -891,6 +1010,7 @@ def parse(raw: dict[str, Any]) -> Site:
         shared_state=top["shared_state"],
         node_python=top["node_python"],
         remotes=remotes,
+        outside=_parse_outside(top["outside"], remotes),
         requeue_delay_s=top["requeue_delay_s"],
         sharing_memory_fraction=None if fraction is None else float(fraction),
         cpus_from_history=_enum(Policy, top["cpus_from_history"], "cpus_from_history"),

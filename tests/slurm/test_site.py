@@ -85,6 +85,18 @@ def test_gpu_check_hint_defaults_to_none_and_is_read(tmp_path: Path) -> None:
             gpujobs_site.load(write(tmp_path, MINIMAL + broken))
 
 
+OUTSIDE = "[outside.c]\nkind = 'colab'\n"
+T4 = "[[outside.c.accelerators]]\nname = 'T4'\nruns = 'cuda'\ncores = 2\nram_gb = 12\n"
+
+
+def test_outside_machines_default_to_none_and_are_read(tmp_path: Path) -> None:
+    assert gpujobs_site.load(write(tmp_path, MINIMAL)).outside == {}
+    found = gpujobs_site.load(write(tmp_path, MINIMAL + OUTSIDE + "max_open = 2\n" + T4 + "rate = 1.32\n")).outside["c"]
+    assert (found.kind, found.max_open, found.spend_required) == (gpujobs_site.OutsideKind.COLAB, 2, True)
+    assert found.accelerator("T4") == gpujobs_site.Accelerator("T4", gpujobs_site.Runs.CUDA, 2, 12.0, rate=1.32)
+    assert found.accelerator("A100") is None
+
+
 def test_fixture_site_file_loads(tmp_path: Path) -> None:
     site = gpujobs_site.load(ROOT / "tests/slurm/fixtures/site.toml")
     assert (site.name, site.cluster_name, site.account) == ("gpu-node-1", "spark", "local") and site.unified_memory and site.hostguard and site.dgx_gate
@@ -279,6 +291,16 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         ("pause_lower_levels = true\nname = 'x'\nnodes = []\n", "exactly one full node"),  # no full node: the agent needs one
         ("part_time_group = 'lent'\n" + MINIMAL, "no node is part_time"),  # a group that limits nothing would hide a typo
         ("part_time_group = 5\n" + MINIMAL + PART_TIME + "address = 'a'\n", "expected the name of a Unix group"),
+        (MINIMAL + "[outside.c]\nkind = 'colab'\naccelerators = []\n", "at least one [[outside.c.accelerators]]"),
+        (MINIMAL + OUTSIDE.replace("colab", "cloud") + T4, "outside.c.kind = 'cloud'"),
+        (MINIMAL + (OUTSIDE + T4).replace("outside.c", "outside.C-1"), "it names a slurm licence"),  # the licence would end at the '-'
+        (MINIMAL + "[remote.c]\nhost = 'h'\nroot = 'r'\n" + OUTSIDE + T4, "would mean both"),
+        (MINIMAL + OUTSIDE + "max_open = 0\n" + T4, "outside.c.max_open = 0"),
+        (MINIMAL + OUTSIDE + "projects_refused = 'p'\n" + T4, "projects_refused = 'p'"),  # would match by its letters
+        (MINIMAL + OUTSIDE + "spend_required = 'no'\n" + T4, "spend_required = 'no'"),  # a string is truthy
+        (MINIMAL + OUTSIDE + T4 + T4, "two share a name"),
+        (MINIMAL + OUTSIDE + T4.replace("'T4'", "'T4,L4'"), "a name without a comma"),
+        (MINIMAL + OUTSIDE + T4 + "rate = -1\n", "accelerators[0].rate = -1"),
         (MINIMAL + "[remote.t]\nhost = 'h'\n", "[remote.t] is missing root"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = '../x'\n", "no '..'"),
         (MINIMAL + "[remote.t]\nhost = ' '\nroot = 'r'\n", "remote.t.host = ' '"),

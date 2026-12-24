@@ -216,6 +216,14 @@ def test_sharing_card_renders_shard_lines_and_the_unshared_site_has_none():
 
 
 
+def test_outside_machines_become_slurm_licences_and_a_site_without_them_has_none():
+    colab = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0),), max_open=2)
+    plain = site_config.load(ROOT / "tests/slurm/fixtures/site.toml")
+    conf = render.render(dataclasses.replace(plain, outside={"colab": colab, "mac": dataclasses.replace(colab, max_open=1)}), "slurm")
+    assert "\nLicenses=outside_colab:2,outside_mac:1\n" in conf["/etc/slurm/slurm.conf"].content
+    assert "Licenses" not in render.render(plain, "slurm")["/etc/slurm/slurm.conf"].content
+
+
 def test_fill_fast_cores_binds_fill_slots_to_the_fast_cores_of_the_full_node_only(tmp_path, monkeypatch):
     """fill_fast_cores: the full node carries one fill slot per core per job level (a paused job keeps its slot), bound to
     its fast socket through placeholder devices; the part-time node none (gres.conf(5): File on every node that has it);

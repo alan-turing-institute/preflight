@@ -146,6 +146,22 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # renew_hint = ""                     # what to tell the user to run when it has
 # A remote this site only fetches from (its jobs are queued another way): submit_command = ""
 
+# Optional. A machine outside every slurm (README, section 4, `outside`): `submit.py --site colab` queues a small job here that
+# opens a machine there, runs the work, brings the results home and closes it. Keys and account names never go in this file.
+# [outside.colab]
+# kind = "colab"               # colab, kaggle or pull (a machine that fetches its own jobs)
+# max_open = 2                 # machines open at once, as a slurm licence
+# tool = "~/.local/bin/colab"
+# env_file = "~/.config/colab-pool/env"
+# projects_refused = ["private-project"]
+# [[outside.colab.accelerators]]
+# name = "T4"
+# runs = "cuda"                # cuda, xla, mps or cpu
+# cores = 2
+# ram_gb = 12
+# memory_gb = 15
+# rate = 1.3                   # units an hour, until the account book has measured it
+
 # Optional. Users whose jobs count at least at a level, for placing and the pause rule: `unix_user = "level"` (low, normal
 # or high). A job counts at the higher of its own level and its user's. Delete the line to remove the exception.
 # [priority_users]
