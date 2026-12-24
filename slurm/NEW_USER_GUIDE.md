@@ -136,6 +136,20 @@ One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job nu
 You can act only on your own jobs. A `resume` job you see go back to `PENDING` was requeued to make room; it
 restarts by itself from its checkpoint. Urgent work (administrators only) may requeue `resume` jobs.
 
+### Using a machine a service lends (Google Colab)
+
+Where the site offers one, `--site colab` sends a job to a machine of your own Colab account and brings its results home. You
+sign in once with your own account (README, section 7, "Running a job on an outside machine"); it serves your jobs only.
+
+    gpujobs-credit                       # what is left in your account, and what each kind of machine costs
+    gpujobs-submit --project myproj --what 'train on a T4' --class resume --resume-ok --name train1 \
+        --site colab --accel T4 --spend 5 --repo ~/myproj --entry train.py --fetch-back runs/train1 \
+        --check 'python train.py --dry-run' -- python train.py
+
+`--spend` is the most the job may use, in Colab's own units; the job is stopped when it is used up. Only the folder named by
+`--fetch-back` comes home, so write every result and checkpoint there. Your code and data leave the machine for the
+service: ask whoever owns them first.
+
 ## 6. The jobs page
 
 Your access sheet gives the page's address and how you reach it. Usually it is a web address on the site's private
@@ -172,6 +186,8 @@ Paste this block into your project's agent instructions (`CLAUDE.md`, `AGENTS.md
 - Wait for a job with `gpujobs-wait <id>`, then read its log; do not poll `squeue` in a tight loop.
 - A waiting job: read `gpujobs-status` for the reason; never resubmit a duplicate to "get it going".
 - Act only on this user's own jobs. Never pause, kill or requeue anyone else's.
+- Send work to a service such as Colab (`--site colab`) only when the user asked for that job to go there: code and data leave
+  this machine, and it uses the user's own credit.
 - A refusal from `gpujobs-submit` names its remedy: apply it; do not look for a way round it.
 ```
 
@@ -189,5 +205,5 @@ Paste this block into your project's agent instructions (`CLAUDE.md`, `AGENTS.md
 ## 9. What you cannot do, by design
 
 - Submit urgent work, or act on other people's jobs: administrators only.
-- Use another site's machines (`--site`) unless your administrator set that up for you.
+- Use another site's machines (`--site`) unless your administrator set that up for you. A service such as Colab also needs your own account there (section 5).
 - Run on lent part-time machines unless your administrator added you to them (you need an account there too).

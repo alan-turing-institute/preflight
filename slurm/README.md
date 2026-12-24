@@ -23,8 +23,8 @@ adds:
 It is for any Linux machine with NVIDIA GPUs, used by one person or by several. Everything that differs between
 machines is a field in one site file (section 4); nothing is hard-coded to a machine name.
 
-The pieces are installed by one program, `slurm/install/install.py`, in six components: `slurm`, `tools`, `agent`,
-`lease`, `metrics`, `portal` (section 5).
+The pieces are installed by one program, `slurm/install/install.py`, in eight components: `slurm`, `tools`, `agent`,
+`lease`, `fetch`, `outside`, `metrics`, `portal` (section 5).
 
 ## Quick start
 
@@ -47,6 +47,7 @@ What else the same command can do, each set out in section 7:
 | A CPU-only job to run on a spare machine as well (a "part-time" machine, if the site lists one) | nothing for a `resume` job the machine can run; `--anywhere` if you vouch for it |
 | A small CPU stand-in for a background service | `--service` |
 | A job on another site's slurm | `--site NAME` (the site file's `[remote.NAME]`); `--fetch-back DIR` brings a folder of it home when it ends. A GPU job that would wait here is refused while the site's `idle_alternative` is idle (`--local-reason 'why'` keeps it here) |
+| A job on a machine a service lends, such as Google Colab | `--site NAME --accel KIND --spend N --fetch-back DIR` (the site file's `[outside.NAME]`); `gpujobs-credit` shows what is left |
 | Urgent work (administrators only) | use `gpujobs-urgent` instead |
 
 **If you are setting up a machine:** `python3 slurm/install/install.py detect > site.toml`, edit it against the commented
@@ -192,7 +193,7 @@ and pass `--site` each time.
 
 ## 4. The site file
 
-TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `[lease.services]`, `[service]`, `[slurm]`, `[metrics]`,
+TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `[lease.services]`, `[service]`, `[outside.NAME]`, `[slurm]`, `[metrics]`,
 `[portal]` with `[portal.auth_settings]`. "required" means there is no default. The source of truth is
 `slurm/site_config.py`.
 
@@ -222,7 +223,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
 | `priority_users` | `{}` | Table `[priority_users]`, `unix_user = "level"`: the lowest level (`low`, `normal` or `high`) that user's jobs count at for placing, for the pause rule and for resuming. A job counts at the higher of its own level and its user's. Delete the line to remove the exception. The key is a Unix login name (lower case letters, digits, `_` and `-`, at most 32 characters; the account is not checked), the value one of the three levels. |
 | `refuse_jobs` | none | `[[refuse_jobs]]` tables: kinds of job this site does not queue. `submit` (with `--site` too) and `urgent` refuse a job of one of `projects` whose `--name` or `--what` matches `pattern`, and show `message`. `pattern` is a regular expression, upper and lower case alike. The optional `allow` is another: a `--what` that matches it is queued all the same, and a line says so. A rule sees only the job's own words, so the same job described differently passes. Install the new tools before adding a table: an older copy refuses a key it does not know. |
-| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use. `kind` (`colab`, `kaggle` or `pull`), `max_open` (machines open at once: a slurm licence, 1), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `tool` and `env_file` (the service's command line and its settings, each user's own). Each needs at least one `[[outside.NAME.accelerators]]` table: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `rate` (units an hour) and `check` (a shell line that must succeed there before the job starts). A new table or another `max_open` needs `apply --component slurm`, or the new `Licenses=` line and `scontrol reconfigure`. |
+| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle` or `pull`), `max_open` (machines open at once: a slurm licence, 1), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). Each needs at least one `[[outside.NAME.accelerators]]` table: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `rate` (units an hour) and `check` (a shell line that must succeed there before the job starts). A new table or another `max_open` needs `apply --component slurm`, or the new `Licenses=` line and `scontrol reconfigure`. |
 | `gpu_check_hint` | absent | Table with `pattern` (a regular expression, upper and lower case alike) and `message`. A GPU job whose `--check` command does not match `pattern`, or that has none, is shown `message` as a note by `submit` and `urgent`; it is queued all the same. For a site with its own test that GPU jobs should pass, such as one of a model's settings. Not shown for a `--site` job. |
 | `nodes` | required | One `[[nodes]]` table per compute node; at least one. |
 | `lease` | absent | Optional table; leave it out when no other service shares the GPU through the lease. Without it the `lease` component is not installed. |
@@ -547,11 +548,11 @@ Services restarted:
 `mariadb`, `munge`, `slurmdbd`, then `slurmctld`, `slurmd`, then `scontrol reconfigure` on a site with part-time machines. Slurm's own ports (6817, 6818, 6819) are slurm's
 defaults, not set by this installer.
 
-**`tools`** (always on). Copies the `*.py` files directly under `slurm/` and everything under `slurm/ood_app/`
+**`tools`** (always on). Copies the `*.py` files directly under `slurm/` and `slurm/outside/`, and everything under `slurm/ood_app/`,
 to `install_dir/slurm/` (plus `hostguard/hostguard.py` to `install_dir/hostguard/` when `hostguard` or `dgx_gate` is
 on, and `dgx/` to `install_dir/dgx/` when `dgx_gate` is on), and installs one small shim per tool in `/usr/local/bin`: `gpujobs-submit`,
 `gpujobs-status`, `gpujobs-pause`, `gpujobs-resume`, `gpujobs-kill`, `gpujobs-urgent`, `gpujobs-wait`,
-`gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`. Each runs the tool with `/usr/bin/python3`.
+`gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`, `gpujobs-fetch-back`, `gpujobs-credit`. Each runs the tool with `/usr/bin/python3`.
 
 **`agent`** (always on). A system service `gpujobs-agent.service` run as slurm's `SlurmUser` (`slurm`), plus the
 site file copy `/etc/gpujobs/site.toml`, the group `admin_group`, and the state directories (section 8). Every
@@ -569,6 +570,10 @@ hour per pair).
 **`fetch`** (only when the site file has a `[remote.*]` table). `gpujobs-fetch.service` and `gpujobs-fetch.timer`,
 systemd **user** units in `/etc/systemd/user/`, running `fetch_back.py run` every `[tuning] fetch_every_s` seconds for
 each user who enabled it (`gpujobs-fetch-back enable`); package `rsync`.
+
+**`outside`** (only when the site file has an `[outside.*]` table). `gpujobs-outside.service` and `gpujobs-outside.timer`,
+systemd **user** units in `/etc/systemd/user/`, running `credit.py guard` (section 7, "The leak guard") at a third of the
+shortest `unwatched_s`, for each user who sends jobs there: their first submission starts the timer. Package `rsync`.
 
 **`lease`** (only when `[lease]` is present). `slurm-gpu-lease-keeper.service`, a systemd **user** unit of
 `keeper_user`, written to `/etc/systemd/user/` and enabled through that user's manager (nothing is written in the
@@ -810,13 +815,13 @@ builds the model, and takes a step or two on the CPU, in seconds and under 4 min
 `submit` with a check allows it at least 300 s. When no check is possible, `--no-check` gives the reason, which
 the record and page keep. A sweep submits the same check many times: a pass of the same command from the same
 folder by the same user counts for 10 minutes. Parallel submissions of one check run it once, and the rest reuse
-its pass. `gpujobs-urgent` takes the same two flags. A `--site` submission runs its check on that site, after the
+its pass. `gpujobs-urgent` takes the same two flags. A submission to another slurm (`--site`) runs its check on that site, after the
 code and data are copied and before the job is queued there (so it sees what the job will see: the check is run as
 `env NAME=<data_root> CMD` under `--data-env`); that site's `submit.py` needs `--check` (commit 6950607 or later,
 7d2c902 for its signal handling), and a site without it is refused before anything is copied.
 
 A dry run (`--dry-run`) only prints the check (`would run ... before queuing`). `--run-check`, valid only with
-`--dry-run` (and in `submit` not with `--site`, whose check runs after the sync), runs it as a real submission does: the same
+`--dry-run` (and in `submit` not with another slurm as `--site`, whose check runs after the sync), runs it as a real submission does: the same
 limit, folder, hidden GPU and pass cache, so the real submission right after reuses the pass, and a failing check is
 refused the same way. A caller that submits a chain of jobs dry-runs every job with `--run-check` first, so one job's
 failing check is found before any earlier job is queued.
@@ -942,6 +947,70 @@ blocks and expiries go through `notify_command` once each; a fetch that worked i
 
 Limits: the check of the job's end needs a shell there for `sacct`, so a key restricted to `rrsync -ro` cannot be used.
 A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetches from: `submit.py --site` refuses it.
+
+### Running a job on an outside machine (Colab)
+
+A site file may also name machines that belong to no slurm: a service that lends them, such as Google Colab
+(`[outside.NAME]`, section 4). A job for one is an ordinary job of this queue. It asks for 1 core and 1 GB here and drives the
+machine there: it opens one, sends the code and data, starts the command, brings the results and the log home while it runs,
+and gives the machine back. So `gpujobs-status`, `gpujobs-wait`, `--after`, pausing and the jobs page work as for any job.
+
+    gpujobs-credit                       # what is left at each outside machine, what a machine costs, and who used it
+    gpujobs-submit --project myproj --what 'train on a T4' --class resume --resume-ok --name train1 \
+        --site colab --accel T4 --spend 5 --repo ~/myproj --entry train.py --data data/small \
+        --setup 'pip install -q einops' --fetch-back runs/train1 --check 'python train.py --dry-run' -- python train.py
+
+| Option | Meaning |
+|---|---|
+| `--accel A[,B]` | the kinds of machine the job may use, the preferred first (`gpujobs-credit` lists them) |
+| `--spend N` | the most the job may use, in the service's own unit. A limit, not an estimate: the command is stopped there when it is used up, even while this machine is off |
+| `--repo`, `--entry`, `--search` | the project and its entry script. The script's import closure is copied when the job is queued, so later edits do not reach it |
+| `--data DIR`, `--data-base`, `--data-env` | data folders, as for another site (above); read when a machine opens, not when the job is queued |
+| `--setup 'CMD'` | a shell line run once on each fresh machine, in the project folder, before the command: install what the machine lacks |
+| `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes and at the end (`--fetch-to` puts it elsewhere). It may not hold source files |
+
+What happens to the job:
+
+- **It waits without holding a core.** No machine free, no place in the account or too little credit: the job goes back to
+  the queue, held, and the agent releases it at the time its log and page name.
+- **A machine that is lost.** A `resume` job opens another and goes on from the results that came home; after
+  `max_lost` machines it fails. A `restart` job fails at once and is never run again by itself.
+- **Paused or killed**, it stops the command, brings the last results home and gives the machine back. It gets two
+  minutes for that: results that take longer to copy than about a minute stay behind.
+- **After a restart of this machine** the job finds its machine there, still working.
+- **The job's exit code** is the command's own. The driver's own endings are 20 (`--spend` used up), 21 (machine lost),
+  22 (the service or the machine cannot run it) and 23 (slurm would not hold it).
+
+The check (`--check`) runs here, before the job is queued, so `--dry-run --run-check` works too. `--gpu`, `--mem`, `--cpus`,
+`--size` and `--max-jobs` are refused: the machine there fixes them. A project, repository or data folder the site file
+lists under `projects_refused` or `repos_refused` is refused.
+
+**Credit.** What is left is asked from the service at each submission and before each machine is opened, never typed in.
+A job is refused when `--spend` is more than what is left after the shares promised to jobs already queued. The account
+book, `~/.local/state/gpujobs/outside/NAME.jsonl`, says which job and project used what. `gpujobs-credit` also counts
+machines opened elsewhere, such as in a browser.
+
+**The leak guard.** A driver killed too soon cannot give its machine back. A timer of the user's own (`gpujobs-outside.timer`,
+started by the first submission) gives back every machine whose job has had no running driver for `unwatched_s` (15 minutes),
+and puts its last results in `DIR.recovered-JOB` beside the result folder. It never touches a machine this layer did not open.
+It also deletes the frozen code of jobs that ended over `keep_work_days` (30) days ago. The timer needs the user's systemd to
+run without a login: `loginctl enable-linger USER`.
+
+**What is not covered.** The spend limit stops the command, not the machine: with this machine off for long, a machine
+there stays open, and costs, until the service ends it. Results are plain files only: links are not brought home.
+
+**Setting up Colab**, once per user, with that user's own account:
+
+    uv tool install google-colab-cli --with keyrings.alt     # Google's own command line; at least 0.8.1
+    mkdir -m 700 -p ~/.config/colab-pool
+    printf '%s\n' "PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring" "XDG_DATA_HOME=$HOME/.config/colab-pool" \
+        > ~/.config/colab-pool/env                           # for a machine without a desktop keyring; the site's env_file
+    env $(cat ~/.config/colab-pool/env) colab usage          # sign in: open the page it prints, paste the code it gives
+    gpujobs-credit colab                                     # must print the balance
+
+The tunnel uses `~/.ssh/id_ed25519` (or `id_ecdsa`), which must open without a passphrase: a job has no ssh agent. The
+lines of `env_file` are taken as they stand (no `$NAME` in them) and can be seen in the list of processes, so no key goes in
+it. When the sign-in runs out, a waiting job goes on waiting and names the command that renews it.
 
 ## 8. Operations and caveats
 
