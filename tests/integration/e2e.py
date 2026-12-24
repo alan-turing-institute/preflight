@@ -2695,20 +2695,29 @@ def start_standin_machine() -> None:
     check("pools: the stand-in machine's sshd runs", up.rc == 0, up.text[-200:])
 
 
+def add_the_account() -> None:
+    added = in_login(LENDER, f"gpujobs-pool add {ACCOUNT} --kind colab --tool {STANDIN_TOOL} --refuse-none --renews-day 0 --yes")
+    check(f"{LENDER} adds the stand-in Colab account", added.rc == 0, added.text[-300:])
+
+
 def squatted_socket_is_refused() -> None:
-    """Somebody else listening where the lender's socket belongs, before the lender has one."""
+    """Somebody else listening where the lender's socket belongs, before the lender has one; then the refusal's own remedy."""
     path = f"/run/gpujobs-lend/{LENDER}"
     sh(f"systemd-run --unit=squatter --uid={OUTSIDER} /usr/bin/python3 -c {shlex.quote(SQUATTER.format(path=path))}")
     wait_for(lambda: sh(f"test -S {path}").rc == 0, 10)
-    seen = cl("gpujobs-pool", "list", user=BORROWER)
-    check(f"a socket {OUTSIDER} put at {path} is refused by {BORROWER}'s tools, which say so",
-          "somebody else listens there" in seen.text, seen.text[-300:])
+    lent = in_login(LENDER, f"gpujobs-pool lend {ACCOUNT} --to {BORROWER} --credit {LOAN_CREDIT}")
+    check(f"a socket {OUTSIDER} put at {path}: {LENDER}'s `lend` is refused and names the remedy",
+          lent.rc != 0 and "an admin deletes it" in lent.text, lent.text[-400:])
+    queued = sh("squeue -h -o %i").out.split()
+    sent = sh(f"cd /home/{BORROWER}/pools-proj && gpujobs-submit --site {LENT} {job_options(BORROWER, 'pools-squat')}", user=BORROWER)
+    check(f"with that socket there, {BORROWER}'s `--site {LENT}` is refused and nothing is queued",
+          sent.rc != 0 and ACCOUNT in sent.text and sh("squeue -h -o %i").out.split() == queued, sent.text[-300:])
     sh(f"systemctl stop squatter; rm -f {path}")
+    restarted = in_login(LENDER, "systemctl --user restart gpujobs-lend.socket")
+    check("the remedy's restart of the lending socket works", restarted.rc == 0, restarted.text[-300:])
 
 
 def lend_the_account() -> None:
-    added = in_login(LENDER, f"gpujobs-pool add {ACCOUNT} --kind colab --tool {STANDIN_TOOL} --refuse-none --renews-day 0 --yes")
-    check(f"{LENDER} adds the stand-in Colab account", added.rc == 0, added.text[-300:])
     lent = in_login(LENDER, f"gpujobs-pool lend {ACCOUNT} --to {BORROWER} --credit {LOAN_CREDIT}")
     check(f"`gpujobs-pool lend {ACCOUNT} --to {BORROWER} --credit {LOAN_CREDIT}`",
           lent.rc == 0 and f"--site {LENT}" in lent.out, lent.text[-300:])
@@ -2823,9 +2832,10 @@ def stage_pools() -> None:
     prepare_first_pool()
     put_standin_account()
     start_standin_machine()
+    add_the_account()
+    make_project(cl, BORROWER)
     squatted_socket_is_refused()
     lend_the_account()
-    make_project(cl, BORROWER)
     near = job_of(sh(f"cd /home/{BORROWER}/pools-proj && gpujobs-submit --site {LENT} {job_options(BORROWER, 'pools-near')}", user=BORROWER),
                   f"{BORROWER}'s `gpujobs-submit --site {LENT}`")
     refused = sh(f"cd /tmp && gpujobs-submit --site {LENT} {job_options(BORROWER, 'pools-bob')}", user=OUTSIDER)
