@@ -45,6 +45,7 @@ def send(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callabl
     monkeypatch.setattr(site_config, "load", lambda *_: site)
     monkeypatch.setattr(gpu_jobs, "read_queue", list)
     monkeypatch.setattr(gpu_jobs, "_sacct_jobs", lambda *_a, **_k: [])
+    monkeypatch.setattr(submit.guard, "switch_on", lambda: (tmp_path / "guard").touch() or "no user systemd")  # never the real one
     credit = SimpleNamespace(credit=lambda: Credit(10.0, "units", 0))
     monkeypatch.setattr(submission.prepare, "__kwdefaults__", {**submission.prepare.__kwdefaults__, "lender": lambda *_: credit})
 
@@ -57,13 +58,13 @@ def send(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callabl
 
 
 def test_it_becomes_a_small_local_job_with_a_licence_and_a_frozen_copy(
-    send: Callable[..., str], repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    send: Callable[..., str], repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     script = send("--dry-run")
     for part in ("--partition=cpu\n", "--licenses=outside_c:1\n", "--cpus-per-task=1\n", "--mem=1G\n", "outside_run.py"):
         assert part in script, part
     assert "--gres" not in script and "--manifest" not in script  # it runs from the frozen copy, not from the live repository
-    assert not files.site_dir("c").exists()  # a dry run leaves nothing behind
+    assert not files.site_dir("c").exists() and not (tmp_path / "guard").exists()  # a dry run leaves nothing behind
     for sub in ("logs", "scripts", "jobs"):
         (tmp_path / "gj" / sub).mkdir(parents=True)
     monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path / "gj")
@@ -84,7 +85,7 @@ def test_it_becomes_a_small_local_job_with_a_licence_and_a_frozen_copy(
     assert (work.command, work.accelerators, work.spend, work.resumes) == (("python", "run.py", "a b"), ("L4", "T4"), 5.0, True)
     assert work.fetch == (("results", str(repo / "results")),) and folder.parent == files.site_dir("c")
     assert folder.stat().st_mode & 0o077 == 0 and (folder / "work.json").stat().st_mode & 0o077 == 0
-    assert len(queued) == 1
+    assert len(queued) == 1 and (tmp_path / "guard").exists() and "timer did not start (no user systemd)" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("swap", "extra", "message"), [
@@ -120,6 +121,15 @@ def test_a_private_repository_is_refused_whatever_the_project_is_called(send: Ca
     subprocess.run(["git", "-C", str(repo), "remote", "add", "x", "git@example.org/private/repo.git"], check=True)
     with pytest.raises(submit.Refused, match="git remotes holds 'example.org/Private'"):
         send()
+
+
+def test_its_check_runs_here_so_a_dry_run_can_run_it(send: Callable[..., str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    checked = {"--no-check": None, "--check": f"touch {tmp_path}/checked"}
+    send("--dry-run", **checked)
+    assert not (tmp_path / "checked").exists()
+    send("--dry-run", "--run-check", **checked)
+    assert (tmp_path / "checked").exists()
 
 
 def test_the_new_options_belong_to_outside_machines_only(send: Callable[..., str]) -> None:

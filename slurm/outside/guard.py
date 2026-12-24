@@ -7,12 +7,16 @@ answer, nothing is given back. Machines opened elsewhere (a browser) are reporte
 
 What is still on the machine comes home into `<folder>.recovered-<job>` beside the result folder, never into it: the work
 may have been sent again under a new number and be writing there.
+
+It also deletes what old submissions left on this machine (`prune`), and `switch_on` starts its timer.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import shutil
+import subprocess
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -22,8 +26,17 @@ import gpu_jobs
 from outside import book, files
 from outside.driver import STOP_GRACE_S, Spell
 from outside.provider import Machine, Provider, Refused, Unreachable, Unreadable, Work
+from outside.slurm_job import submissions
 
 SEEN = "guard.json"
+TIMER = "gpujobs-outside.timer"
+DAY_S = 86400
+
+
+def switch_on(run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
+    """Start this user's timer, now and at every start of the machine; why not, "" when it runs. Safe to repeat."""
+    done = run(["systemctl", "--user", "enable", "--now", TIMER], capture_output=True, text=True, check=False)
+    return (done.stderr.strip()[-300:] or f"systemctl ended with {done.returncode}") if done.returncode else ""
 
 
 def recovered(work: Work, job: str) -> Work:
@@ -80,6 +93,27 @@ def step(site: str, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | No
     if base.is_dir():
         gpu_jobs.write_json(base / SEEN, alone)
     return closed
+
+
+def prune(site: str, queue: Sequence[gpu_jobs.QueuedJob] | None, *, keep_days: float, now: float, out: Callable[[str], None] = print) -> int:
+    """Delete the folders (frozen code, record) of submissions that ended over `keep_days` ago; how many. The account book
+    keeps their use. Nothing goes while slurm is silent, a queued job's folder is unknown, or a machine may be open."""
+    if queue is None:
+        return 0
+    live = [folder for _, folder in submissions(queue, site)]
+    if None in live:
+        return 0
+    gone = 0
+    for folder, _ in files.works(site):
+        machines = files.spells(folder)[1]
+        newest = max(path.stat().st_mtime for path in (folder / "work.json", folder / "machines.json") if path.exists())
+        if folder in live or (machines and not machines[-1].ended) or now - newest < keep_days * DAY_S:
+            continue
+        shutil.rmtree(folder)
+        gone += 1
+    if gone:
+        out(f"[guard] {site}: deleted what {gone} submission(s) that ended over {keep_days:g} days ago had left here")
+    return gone
 
 
 def _seen(base: Path) -> dict[str, float]:

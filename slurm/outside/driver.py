@@ -5,7 +5,7 @@ Three rules hold it together:
 
 - It never waits while it runs. No machine free, no place or no credit: the job requeues itself, held, with a time at which
   the agent releases it (`pauses.py`, D62), so it keeps no core meanwhile.
-- A machine is written down before it is opened, and counts as lost only when the service's own list no longer has it. One
+- A machine is written down before it is opened, and counts as lost only when the service says it is gone. One
   that merely does not answer goes on being asked, and no second one is opened beside it.
 - Told to stop, it asks slurm why. Cancelled or paused: stop the command, bring the results home, give the machine back.
   Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it. A
@@ -49,6 +49,8 @@ STOP_GRACE_S, STOP_COPY_UNTIL_S = 30.0, 90.0
 SESSION_MARGIN_S = 600.0
 #: What `timeout --kill-after` ends with: the command stopped at SIGTERM, or needed SIGKILL (timeout(1)).
 STOPPED_BY_TIME = frozenset({124, 137})
+#: How often giving a machine back is tried, `poll_every_s` apart, before it is left to the leak guard.
+CLOSE_TRIES = 3
 #: Less than this left of --spend is nothing: a machine takes longer than that to set up.
 SPEND_LEFT_LEAST = 0.01
 
@@ -166,11 +168,21 @@ class Driver:
             opened_at=spell.opened_at, at=self.clock(), rate=spell.rate, measured=spell.measured, ended=spell.ended))
         return spell
 
-    def _give_back(self, spell: Spell, how: str) -> None:
-        with self._whole():
-            self.provider.close(spell.name, spell.accelerator)
-            self._update(dataclasses.replace(spell, ended=how))
-        self.out(f"{PREFIX} {spell.name} given back ({how})")
+    def _give_back(self, spell: Spell, how: str, *, tries: int = CLOSE_TRIES) -> None:
+        """One the service does not take back now stays open in the record: the leak guard gives it back, and the job ends
+        with its own result all the same."""
+        for left in reversed(range(tries)):
+            try:
+                with self._whole():
+                    self.provider.close(spell.name, spell.accelerator)
+                    self._update(dataclasses.replace(spell, ended=how))
+            except (Unreadable, Refused) as error:
+                self.out(f"{PREFIX} {spell.name} could not be given back: {error}" + ("" if left else "; left to the leak guard"))
+                if left:
+                    self.sleep(self.site.poll_every_s)
+            else:
+                self.out(f"{PREFIX} {spell.name} given back ({how})")
+                return
 
     # -- credit -------------------------------------------------------------------------------------------------------
 
@@ -230,7 +242,10 @@ class Driver:
             except NoPlace as error:
                 self._drop(spell)
                 return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})")
-            except (Refused, Unreadable):
+            except Unreadable as error:
+                self._drop(spell)
+                return self._wait(self.site.retry_no_machine_s, f"{accelerator} could not be asked for ({error})")
+            except Refused:
                 self._drop(spell)
                 raise
             self.out(f"{PREFIX} {spell.name} opened: {accelerator}")
@@ -244,8 +259,7 @@ class Driver:
 
     def _drop(self, spell: Spell) -> None:
         """A machine that did not open. Its name is still closed: the service may have lent it after its answer was lost."""
-        with contextlib.suppress(Unreadable, Refused):
-            self._give_back(spell, "not opened")
+        self._give_back(spell, "not opened", tries=1)
 
     def _listed_rate(self, accelerator: str) -> float:
         known = book.rate(book.read(self.ledger).values(), accelerator)
@@ -309,10 +323,12 @@ class Driver:
             self.sleep(self.site.poll_every_s)
 
     def _gone(self, spell: Spell) -> bool:
+        """Asked by the machine itself, not by the list of names: the service's own tool may forget the name of a live one.
+        Without an answer it counts as gone only once the service must have ended it."""
         try:
-            return spell.name not in self.provider.names()
+            return self.provider.attach(spell.name, spell.accelerator) is None
         except Unreadable:
-            return False
+            return self.clock() > spell.opened_at + self.site.session_max_h * HOUR_S
 
     def _after_loss(self) -> int | None:
         lost = sum(s.ended == "lost" for s in self.job.spells())
@@ -345,7 +361,7 @@ class Driver:
         except Refused as error:
             self.out(f"{PREFIX} REFUSED: {error}")
             if spell := self._spell():
-                self._drop(spell)
+                self._give_back(spell, "refused")
             return Exit.REFUSED
 
     def _one_machine(self) -> int | None:
@@ -358,8 +374,9 @@ class Driver:
             if machine:
                 self.out(f"{PREFIX} {spell.name} is still open: going on there")
                 return self._watch(machine, spell)
-            self._update(dataclasses.replace(spell, ended="lost"))
-            if (code := self._after_loss()) is not None:
+            started = spell.until > 0  # else no work was lost: its opening was cut short, or the driver was before it started
+            self._update(dataclasses.replace(spell, ended="lost" if started else "not opened"))
+            if started and (code := self._after_loss()) is not None:
                 return code
         opened = self._open()
         return opened if isinstance(opened, int) else self._watch(*opened)
@@ -382,7 +399,7 @@ class Driver:
         except (Unreachable, Unreadable, Refused) as error:
             self.out(f"{PREFIX} the last results did not come home: {error}")
         if final:
-            self._give_back(spell, str(why))
+            self._give_back(spell, str(why), tries=1)
         else:
             self.out(f"{PREFIX} {spell.name} goes on by itself: this job finds it when it starts again")
         return code

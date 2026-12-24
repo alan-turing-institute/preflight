@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ def test_each_answer_of_the_service_is_its_own_case(tmp_path: Path) -> None:
     good = answering(tmp_path, out='a warning\n{"left": 5.5, "rate": 1.3, "open": 1}\n', seen=seen)
     assert good.credit() == Credit(5.5, "units", 1, rate=1.3)
     argv, kwargs = seen[0]
+    assert kwargs["stdin"] is subprocess.DEVNULL  # else a sign-in question would wait for the person at the terminal
     assert argv[0] == str(tmp_path / "python") and kwargs["env"]["KEY"] == "a b" and kwargs["start_new_session"] is True
     for code, kind in ((Exit.NO_PLACE, NoPlace), (Exit.NO_MACHINE, NoMachine), (Exit.REFUSED, Refused), (1, Unreadable)):
         with pytest.raises(kind, match="why"):
@@ -35,6 +37,17 @@ def test_each_answer_of_the_service_is_its_own_case(tmp_path: Path) -> None:
     for out in ("", "not json", '{"left": null, "open": 0}', "{}"):  # never read as a balance of 0, nor as plenty
         with pytest.raises(Unreadable):
             answering(tmp_path, out=out).credit()
+
+
+def test_a_missing_sign_in_is_told_with_the_command_that_ends_it(tmp_path: Path) -> None:
+    package = tmp_path / "lib" / "colab_cli"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "common.py").write_text("class State:\n    @property\n    def client(self):\n        print('open this page')\n        input('code: ')\n"
+                                       "state = State()\n")
+    signed_out = colab.Colab(tmp_path / "colab", Path(sys.executable), {"PYTHONPATH": str(package.parent)})
+    with pytest.raises(Unreadable, match=f"run `env PYTHONPATH={package.parent} {tmp_path}/colab usage`"):
+        signed_out.credit()
 
 
 def test_a_machine_is_reached_by_a_route_that_never_opens_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

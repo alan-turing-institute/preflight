@@ -335,6 +335,7 @@ class Outside:
     max_lost: int = 3  # machines a job may lose before it fails instead of opening another
     retry_no_machine_s: int = 1800  # no machine free there: the job is held this long, then tries again
     retry_no_credit_s: int = 21600  # too little credit, and the service names no refresh time: the same
+    keep_work_days: int = 30  # a finished submission's frozen code and record stay on this machine this long
     projects_refused: tuple[str, ...] = ()  # projects whose code and data may not go there
     # texts, upper and lower case alike: a repository whose git remote or real path, or a data folder whose real path, holds
     # one may not go there either, whatever --project says. Required, so that leaving it empty is a decision.
@@ -742,7 +743,8 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         if not isinstance(t["spend_required"], bool):
             raise SiteError(f"site file: {where}.spend_required = {t['spend_required']!r}; expected true or false")
         whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
-                 for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s")}
+                 for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s",
+                             "keep_work_days")}
         found[name] = Outside(
             kind=_enum(OutsideKind, t["kind"], f"{where}.kind"), accelerators=accelerators, projects_refused=tuple(t["projects_refused"]),
             repos_refused=tuple(t["repos_refused"]),

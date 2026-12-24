@@ -92,6 +92,27 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
     assert not service.open_now
 
 
+def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(
+    folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gpu_jobs, "current_user", lambda: "me")
+    record: dict = {"outside": {"folder": str(folder)}}
+    monkeypatch.setattr(gpu_jobs, "read_sidecar", lambda *_: record)
+    later = (folder / "machines.json").stat().st_mtime + 30 * 86400
+
+    def pruned(queue: list | None, now: float = later + 60) -> int:
+        return guard.prune("c", queue, keep_days=30, now=now, out=lambda _: None)
+
+    assert pruned([]) == 0  # its machine may still be open
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended="ended 0")])
+    waiting = dataclasses.replace(job("7", "PENDING"), user="me")
+    assert [pruned(None), pruned([waiting]), pruned([], later - 3600)] == [0, 0, 0]
+    other = dataclasses.replace(waiting, job_id="8")
+    record.clear()  # a job whose folder is not on record yet: any of them may be its own
+    assert pruned([other]) == 0 and folder.exists()
+    assert pruned([dataclasses.replace(other, user="her")]) == 1 and not folder.exists()
+
+
 def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     site = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0, rate=9.0),
                                site_config.Accelerator("L4", site_config.Runs.CUDA, 12, 52.0, rate=4.0)), max_open=2)
@@ -105,8 +126,9 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     assert "T4: cuda" in text and "1.5 units an hour, measured" in text and "4 units an hour, listed" in text
     assert "used in 30 days by p: 1.50 units" in text
     monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: SimpleNamespace(outside={"c": site, "d": dataclasses.replace(site)}))
-    asked: list[str] = []
+    asked: list[str | int] = []
     monkeypatch.setattr(credit.guard, "step", lambda name, *_a, **_k: asked.append(name))
     monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
-    assert credit.main(["guard"]) == 0 and asked == ["c"]  # nothing was ever opened at d
+    monkeypatch.setattr(credit.guard, "prune", lambda name, *_a, keep_days, **_k: asked.append(keep_days))
+    assert credit.main(["guard"]) == 0 and asked == ["c", 30]  # nothing was ever opened at d
     assert credit.main(["nowhere"]) == 1

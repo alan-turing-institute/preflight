@@ -25,6 +25,7 @@ class Exit(IntEnum):
     NO_PLACE = 3  # HTTP 412: as many machines open as the account allows
     NO_MACHINE = 4  # HTTP 502 to 504: none of this kind is free now
     REFUSED = 5  # HTTP 400: this account may not have this kind
+    SIGN_IN = 6  # the tool wants to be signed in, which nobody can do here
 
 
 NONE_FREE = frozenset({502, 503, 504})
@@ -116,4 +117,8 @@ CALLS = {"credit": credit, "open": open_machine, "find": find, "close": close, "
 
 if __name__ == "__main__":
     os.environ.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")  # the driver decides when to ask again
-    print(json.dumps(CALLS[sys.argv[1]](*sys.argv[2:])))
+    try:
+        answer = CALLS[sys.argv[1]](*sys.argv[2:])
+    except EOFError:  # its sign-in asks for a code on standard input, which `colab.py` keeps empty
+        raise SystemExit(Exit.SIGN_IN) from None
+    print(json.dumps(answer))

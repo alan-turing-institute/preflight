@@ -71,10 +71,13 @@ class Colab:
     def _ask(self, *words: str, timeout: float | None = None) -> dict[str, object]:
         """The helper's answer. In a session of its own: a signal to the job must not cut an opening short."""
         try:
-            done = self.run([str(self.python), str(HELPER), *words], capture_output=True, text=True, check=False,
+            done = self.run([str(self.python), str(HELPER), *words], capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                             timeout=timeout or self.call_timeout_s, env={**os.environ, **self.env}, start_new_session=True)
         except subprocess.TimeoutExpired:
             raise Unreadable(f"Colab did not answer `{words[0]}` in time") from None
+        if done.returncode == Exit.SIGN_IN:  # not `Refused`: a job already there waits for the sign-in instead of failing
+            raise Unreadable(f"this user is not signed in to Colab, or the sign-in ran out: run `{shlex.join(self._tool('usage'))}` "
+                             "once in a terminal and follow it")
         if done.returncode:
             why = done.stderr.strip()[-400:]
             raise FAILURES.get(done.returncode, Unreadable)(f"Colab, `{' '.join(words)}`: {why}")
@@ -83,6 +86,10 @@ class Colab:
         except (ValueError, IndexError):
             raise Unreadable(f"Colab's answer to `{words[0]}` is not readable: {done.stdout[-200:]!r}") from None
         return answer
+
+    def _tool(self, *words: str) -> list[str]:
+        """Google's own command with this user's settings."""
+        return ["env", *(f"{key}={value}" for key, value in self.env.items()), str(self.tool), *words]
 
     def credit(self) -> Credit:
         answer = self._ask("credit")
@@ -96,11 +103,10 @@ class Colab:
 
     def _machine(self, name: str, accelerator: str) -> SshMachine:
         # `cmd` is the tool's mode that fails for a name it does not know; its default mode would open a new machine
-        proxy = shlex.join([*(f"{key}={value}" for key, value in self.env.items()), str(self.tool), "ssh", "--proxy-mode",
-                            "--colab-internal-mode", "cmd", "-s", name])
+        proxy = shlex.join(self._tool("ssh", "--proxy-mode", "--colab-internal-mode", "cmd", "-s", name))
         ssh = ("ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=15",
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",  # a new key each time; Google's TLS names the machine
-               "-o", f"ProxyCommand=env {proxy}")
+               "-o", f"ProxyCommand={proxy}")
         there = remote.There(f"{LOGIN}@{name}", (*ssh, *_shared(name)), f"{ROOT}/data")
         return SshMachine(name, accelerator, there, f"{ROOT}/work", self.call_timeout_s, self.copy_timeout_s)
 

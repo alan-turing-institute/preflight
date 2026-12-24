@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,12 +36,9 @@ class SlurmJob:
         queue = gpu_jobs.read_queue()
         if queue is None:
             raise Unreadable("slurm does not answer, so what other jobs may still use is unknown")
-        me, found = gpu_jobs.current_user(), []
-        for job in queue:
-            if job.job_id == self.id or job.user != me or not holds(job, self.site):
-                continue
-            folder = files.of_job(gpu_jobs.read_sidecar(job.job_id, me))
-            if folder is None:
+        found = []
+        for job, folder in submissions(queue, self.site):
+            if job.job_id == self.id or folder is None:
                 continue
             try:
                 work = files.load_work(folder / "work.json")
@@ -71,6 +69,14 @@ class SlurmJob:
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError):
             return Why.AGAIN
         return Why.CANCELLED if "CANCELLED" in (job.get("job_state") or []) else Why.HELD if job.get("hold") is True else Why.AGAIN
+
+
+def submissions(queue: Iterable[gpu_jobs.QueuedJob], site: str) -> Iterator[tuple[gpu_jobs.QueuedJob, Path | None]]:
+    """This user's unfinished jobs for the site, each with its folder (None when its record does not name one)."""
+    me = gpu_jobs.current_user()
+    for job in queue:
+        if job.user == me and holds(job, site):
+            yield job, files.of_job(gpu_jobs.read_sidecar(job.job_id, me))
 
 
 def holds(job: gpu_jobs.QueuedJob, site: str) -> bool:

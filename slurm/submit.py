@@ -112,8 +112,8 @@ import remote
 import site_config
 import turing_first
 import wait
+from outside import guard, submission
 from outside import provider as outside_provider
-from outside import submission
 from gpu_jobs import (  # shared with the job wrapper's advice (D37)
     AUTO_MARGIN,
     CORES_MARGIN,
@@ -806,10 +806,6 @@ def submit(argv: list[str]) -> str:
         checks.refuse_run_check_without_dry_run(arguments.run_check, arguments.dry_run)
     except checks.CheckRefused as refusal:
         raise Refused(str(refusal)) from None
-    if arguments.run_check and arguments.site:
-        msg = ("--run-check does not go with --site: that site runs the check after the sync, which a dry run does not "
-               "do; run the dry run on that site's own submit.py, or leave --run-check out")
-        raise Refused(msg)
     if ":" in arguments.project:
         # the job name is project:class:name, and tools read the class back from it (QueuedJob.job_class): a ':' here
         # could make a restart job read as one that resumes, and urgent.py would then requeue it and lose its run
@@ -843,6 +839,10 @@ def submit(argv: list[str]) -> str:
     outside = drive_outside(arguments, site) if arguments.site in site.outside else None
     if arguments.accel or arguments.spend is not None or arguments.setup:
         msg = f"--accel, --spend and --setup go with --site and an outside machine (this site has: {', '.join(sorted(site.outside)) or 'none'})"
+        raise Refused(msg)
+    if arguments.site and arguments.run_check:  # an outside machine's job is checked here, like any local one
+        msg = ("--run-check does not go with --site NAME of another slurm: that site runs the check after the sync, which a dry "
+               "run does not do; run the dry run on that site's own submit.py, or leave --run-check out")
         raise Refused(msg)
     if arguments.site:
         print(turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "--site given").line(arguments.site))
@@ -1027,6 +1027,9 @@ def drive_outside(arguments: argparse.Namespace, site: site_config.Site) -> subm
         raise Refused(str(error)) from None
     for line in prepared.lines:
         print(f"[submit] {arguments.site}: {line}")
+    if not arguments.dry_run and (why := guard.switch_on()):
+        warn(f"the leak guard's timer did not start ({why}): a machine whose job was killed would stay open until {arguments.site} "
+             "ends it. Start it with `gpujobs-credit enable`, or run `gpujobs-credit guard` from cron every 5 minutes")
     arguments.command, arguments.cpus, arguments.mem = prepared.command, submission.DRIVER_CPUS, submission.DRIVER_MEM
     arguments.site = arguments.entry = arguments.accel = arguments.spend = arguments.data_base = arguments.data_env = None
     arguments.setup, arguments.data, arguments.fetch_back, arguments.fetch_to = "", [], [], []

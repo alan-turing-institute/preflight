@@ -66,6 +66,7 @@ class Service:
         self.refreshes_at: float | None = None
         self.on_poll: Callable[[], None] = lambda: None
         self.unreadable = False
+        self.close_fails = 0
 
     def credit(self) -> Credit:
         if self.unreadable:
@@ -79,6 +80,8 @@ class Service:
         return list(self.open_now)
 
     def attach(self, name: str, accelerator: str) -> Service | None:
+        if self.unreadable:
+            raise Unreadable("no answer")
         return self if name in self.open_now else None
 
     def open(self, name: str, accelerator: str) -> Service:
@@ -90,6 +93,9 @@ class Service:
 
     def close(self, name: str, accelerator: str) -> None:
         self.seen.append(f"close {name}")
+        if self.close_fails:
+            self.close_fails -= 1
+            raise Unreadable("no answer")
         self.open_now.pop(name, None)
 
     def start(self, work: Work, *, check: str, until: float) -> None:
@@ -145,7 +151,7 @@ def test_the_next_choice_is_taken_and_no_machine_means_a_held_job_not_a_busy_one
     service = Service(ENDED, refuse={"L4": NoMachine("503")})
     assert drive(service, accelerators=("L4", "T4")).run() == 0
     assert service.seen[:2] == ["open gj-50-0 L4", "open gj-50-0 T4"]
-    for error in (NoMachine("503"), NoPlace("412")):
+    for error in (NoMachine("503"), NoPlace("412"), Unreadable("500")):
         slurm, service = Slurm(), Service(ENDED, refuse={"T4": error})
         assert drive(service, slurm).run() == 0
         assert slurm.parked[0][0] == 1000 + SITE.retry_no_machine_s and service.open_now == {}
@@ -182,11 +188,35 @@ def test_lost_is_only_what_the_service_no_longer_lists(drive: Callable[..., Driv
     assert drive(service, slurm).run() == 0
     assert [s for s in service.seen if s.startswith("open")] == ["open gj-50-0 T4", "open gj-50-1 T4"]
     assert [s.ended for s in slurm.saved] == ["lost", "ended 0"]
+    service = Service(Unreachable("x"), ENDED)
+    service.names = list  # the service's own tool forgot the name of a machine that is there: still no second one
+    assert drive(service, id="unnamed").run() == 0 and sum(s.startswith("open") for s in service.seen) == 1
     for resumes, machines in ((False, 1), (True, SITE.max_lost)):
         service = Service(Unreachable("x"))
         service.on_poll = service.open_now.clear
         assert drive(service, resumes=resumes, spend=None).run() == Exit.LOST
         assert sum(s.startswith("open") for s in service.seen) == machines
+
+
+def test_a_service_that_stops_answering_neither_fails_a_finished_job_nor_holds_one_for_ever(drive: Callable[..., Driver]) -> None:
+    for fails, how in ((2, "ended 0"), (3, "")):  # back at the third try, or left open in the record for the guard
+        service, slurm = Service(ENDED), Slurm()
+        service.close_fails = fails
+        assert drive(service, slurm, id=str(fails)).run() == 0
+        assert slurm.saved[-1].ended == how and service.seen.count("close gj-50-0") == 3
+    service, slurm = Service(UNSTARTED, Unreachable("x")), Slurm()
+    driver = drive(service, slurm, spend=None)
+    service.on_poll = lambda: setattr(service, "unreadable", len(service.script) == 1)
+    assert driver.run() == 0 and slurm.saved[-1].ended == "lost"  # nothing is there any more once the longest session is over
+    assert driver.time[0] - 1000 == pytest.approx(12 * 3600, abs=SITE.poll_every_s + 1) and "could not be read" in slurm.parked[-1][1]
+
+
+def test_a_machine_that_vanished_before_any_work_started_there_is_no_loss(drive: Callable[..., Driver]) -> None:
+    for until, code, opened in ((0.0, 0, 1), (5000.0, Exit.LOST, 0)):
+        service, slurm = Service(ENDED), Slurm()
+        slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=until)]
+        assert drive(service, slurm, resumes=False, id=str(until)).run() == code
+        assert sum(s.startswith("open") for s in service.seen) == opened
 
 
 def test_the_spend_cap_and_the_services_own_limit_end_a_machine(drive: Callable[..., Driver]) -> None:

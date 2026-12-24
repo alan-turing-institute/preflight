@@ -3,7 +3,7 @@
 
     slurm/credit.py [NAME] [--days 30]   # left, promised, open machines, rates, use by project
     slurm/credit.py guard                # give back machines no job looks after (the user timer runs this)
-    slurm/credit.py enable               # start that timer for this user, once
+    slurm/credit.py enable               # start that timer for this user (each submission does)
 
 What is left is asked from the service each time; nothing here is typed in. Use counts from this user's own account book.
 """
@@ -11,7 +11,6 @@ What is left is asked from the service each time; nothing here is typed in. Use 
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -24,7 +23,6 @@ from outside import book, guard, lenders, submission
 from outside.provider import Refused, Unreadable
 
 DAY_S = 86400
-TIMER = "gpujobs-outside.timer"
 
 
 def report(name: str, site: site_config.Outside, days: float) -> list[str]:
@@ -55,6 +53,7 @@ def run_guard(sites: dict[str, site_config.Outside]) -> int:
             continue  # this user never opened a machine there
         try:
             guard.step(name, lenders.lender(name, site), queue, grace_s=site.unwatched_s)
+            guard.prune(name, queue, keep_days=site.keep_work_days, now=time.time())
         except Refused as error:
             print(f"[guard] {name}: {error}", file=sys.stderr)
             failed = 1
@@ -67,7 +66,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--days", type=float, default=30.0, help="count use since then (default 30)")
     arguments = parser.parse_args(argv)
     if arguments.what == "enable":
-        return subprocess.run(["systemctl", "--user", "enable", "--now", TIMER], check=False).returncode
+        why = guard.switch_on()
+        print(f"[guard] {guard.TIMER} not started: {why}" if why else f"[guard] {guard.TIMER} runs", file=sys.stderr if why else sys.stdout)
+        return int(bool(why))
     sites = gpu_jobs.load_site().outside
     if arguments.what == "guard":
         return run_guard(sites)
