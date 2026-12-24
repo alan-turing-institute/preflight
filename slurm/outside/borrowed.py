@@ -42,6 +42,8 @@ AT = "@"
 LINE_BYTES = 256 * 1024
 #: How long a list may be used again, how long its asking may take, and how old the last one may be when nobody answers.
 FRESH_S, LIST_S, KEPT_S = 60.0, 3.0, 86400.0
+#: How long the way into a machine may take to be opened.
+WAY_S = 60.0
 #: Below the user's state folder: the last list of each lender.
 KEPT = Path("gpujobs") / "borrowed"
 
@@ -107,14 +109,23 @@ def send(connection: socket.socket, line: Mapping[str, object]) -> None:
     connection.sendall(json.dumps(line).encode() + b"\n")
 
 
-def answer(connection: socket.socket) -> dict[str, object]:
-    """The answer's line; raises what the other side says went wrong."""
+def _clean(said: object) -> object:
+    """With every text safe for a terminal: whoever lends writes what they like."""
+    if isinstance(said, str):
+        return gpu_jobs.printable(said)
+    if isinstance(said, dict):
+        return {gpu_jobs.printable(key): _clean(value) for key, value in said.items()}
+    return [_clean(value) for value in said] if isinstance(said, list) else said
+
+
+def answer(connection: socket.socket, within_s: float) -> dict[str, object]:
+    """The answer's line, all of it within that time; raises what the other side says went wrong."""
     try:
-        said = json.loads(line_of(connection))
+        said = _clean(json.loads(line_of(connection, within_s=within_s)))
         if "failed" in said:
             raise RAISES[Failed(said["failed"])](str(said.get("why", "")))
         return dict(said["answer"])
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise Unreadable(f"the lending service gave no answer ({type(error).__name__}: {error})") from None
 
 
@@ -123,7 +134,7 @@ def ask(owner: str, machine: str, *words: str, timeout: float, **more: object) -
     with connect(owner, timeout) as connection:
         try:
             send(connection, {"machine": machine, "words": words, **more})
-            return answer(connection)
+            return answer(connection, timeout)
         except OSError as error:
             raise Unreadable(f"the lending service of {owner} did not answer `{words[0]}` in time ({error})") from None
 
@@ -181,6 +192,8 @@ def _parsed(owner: str, said: Mapping[str, object]) -> Lent:
     for entry in said["machines"]:
         terms = _terms(entry["terms"], owner)
         machines.append((terms, _machine(terms, entry["table"])))
+    if len({terms.name for terms, _ in machines}) < len(machines):
+        raise ValueError("two accounts have one name")
     return Lent(tuple(machines), tuple(_terms(entry, owner) for entry in said["nodes"]))
 
 
@@ -199,14 +212,14 @@ def lent_by(owner: str, *, now: float | None = None, afresh: bool = False) -> Le
             gpu_jobs.write_json(path, kept)
         except (Unreadable, Refused) as error:
             problem = str(error)
-        except (site_config.SiteError, ValueError, KeyError, TypeError) as error:
-            problem = f"what {owner} lends you cannot be read: {error}"
+        except Exception as error:  # noqa: BLE001  whatever they send, it stops nothing of this user's
+            problem = f"what {owner} lends you cannot be read ({type(error).__name__}: {error})"
     if not kept or age > KEPT_S:
         return Lent(problem=problem)
     try:
         return dataclasses.replace(_parsed(owner, kept["said"]), problem=problem)
-    except (site_config.SiteError, ValueError, KeyError, TypeError) as error:
-        return Lent(problem=f"what {owner} lends you cannot be read: {error}")
+    except Exception as error:  # noqa: BLE001  whatever they send, it stops nothing of this user's
+        return Lent(problem=f"what {owner} lends you cannot be read ({type(error).__name__}: {error})")
 
 
 def lenders() -> list[str]:
@@ -224,9 +237,8 @@ def lenders() -> list[str]:
 def way(owner: str, machine: str, run: str, key: str) -> None:
     """Hand ssh the connection itself (ssh_config(5), ProxyUseFdpass): from then on this side is out of the way."""
     connection = connect(owner, LIST_S)
-    connection.settimeout(60)
     send(connection, {"machine": machine, "words": ["way", run], "key": Path(key).read_text(encoding="utf-8").strip()})
-    answer(connection)
+    answer(connection, WAY_S)
     connection.setblocking(True)  # the setting belongs to the connection, not to this process
     with socket.socket(fileno=os.dup(sys.stdout.fileno())) as ssh:
         socket.send_fds(ssh, [b"\0"], [connection.fileno()])

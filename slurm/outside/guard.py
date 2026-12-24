@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
+import machines
 from site_config import Outside
 
 from outside import book, files, lent_runs
@@ -81,7 +82,33 @@ def accounts(sites: Mapping[str, Outside]) -> list[tuple[str, str]]:
     """What a pass has to look at: each site whose account book shows that this user opened a machine there, and each submission's
     own, which may no longer be among `sites`; with the user's file it stands in ("": the site file)."""
     known = {(name, site.access.file) for name, site in sites.items() if book.path_of(name).exists()}
-    return sorted(known | {(name, work.machine_file) for name in files.sites() for _, work in files.works(name)})
+    known |= {(name, work.machine_file) for name in files.sites() for _, work in files.works(name)}
+    named = {name for name, _ in known}
+    return sorted(known | {(name, str(machines.path_of(name))) for name in files.sites() if name not in named and _may_be_lent_out(name)})
+
+
+def _may_be_lent_out(name: str) -> bool:
+    """Whether a machine may be open there for a borrower: also of an account whose settings are gone or have a mistake."""
+    try:
+        return bool(lent_runs.still_open(name))
+    except lent_runs.DAMAGED:
+        return True
+
+
+def forget_lost(name: str, machine_file: str, queue: Sequence[gpu_jobs.QueuedJob] | None) -> None:
+    """The owner of a lent account has said that it is lent to this user no more, which they say only once no machine of theirs is open there:
+    their records say so too, but those of a job whose driver still runs."""
+    if queue is None:
+        return
+    driven = {folder for job, folder in submissions(queue, name) if job.active}
+    for folder, work in files.works(name):
+        if folder in driven or work.machine_file != machine_file:
+            continue
+        job, spells = files.spells(folder)
+        for spell in (spell for spell in spells if not spell.ended):
+            files.save_spell(folder, job, dataclasses.replace(spell, ended=end_of(spell, End.LOST)))
+            if entry := book.read(book.path_of(name)).get(spell.name):
+                book.write(book.path_of(name), dataclasses.replace(entry, ended=str(End.LOST)))
 
 
 def left_open(name: str, machine_file: str) -> list[str]:
@@ -152,7 +179,7 @@ def give_back(name: str, site: Outside, provider: Provider, run: lent_runs.LentR
     """Close it, write its use down, and let the lender's own jobs that wait for a place know. Whoever calls has its `lent_runs.turn`."""
     provider.close(run.spell.name, run.spell.accelerator)
     with book.locked(book.path_of(name)):
-        lent_runs.keep(name, site, lent_runs.ended(run, how, now), now)
+        lent_runs.keep(name, lent_runs.ended(run, how, now), now)
         if (queue := gpu_jobs.read_queue()) is not None:
             let_next(name, site.max_open, queue)
 
@@ -188,7 +215,7 @@ def lent(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
             with book.locked(book.path_of(name)):
                 if (known := lent_runs.load(name, machine_name)) is None or not known.open:
                     continue
-                run = lent_runs.keep(name, site, dataclasses.replace(known, opened=True), now)
+                run = lent_runs.keep(name, dataclasses.replace(known, opened=True), now)
             if run.over_by_s(now) > LENT_LATE_S:
                 why = "it has used all it was lent for"
             elif queue is None or _with_job(run, queue):

@@ -13,12 +13,13 @@ from pathlib import Path
 
 import fetch_record
 import gpu_jobs
-from site_config import Outside
 
 from outside import book, files
 from outside.driver import End, Spell
 
 FOLDER = "lent"
+#: What reading a record that is damaged, or of another version of these tools, may raise.
+DAMAGED = (OSError, ValueError, TypeError, KeyError)
 #: Beside a record: the key its user goes there with.
 WAY = ".pub"
 
@@ -90,14 +91,14 @@ def still_open(site: str) -> list[LentRun]:
     return [run for run in every(site) if run.open]
 
 
-def keep(site: str, there: Outside, run: LentRun, at: float) -> LentRun:
-    """Save its newest state, here and in the account book."""
+def keep(site: str, run: LentRun, at: float) -> LentRun:
+    """Save its newest state, here and in the account book: all of its time, for nobody makes a borrower stop when the service's own limit is near."""
     folder(site).mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
     path = folder(site) / f"{run.spell.name}.json"
     gpu_jobs.write_json(path, dataclasses.asdict(run))
     path.chmod(fetch_record.PRIVATE_FILE)
     spell = run.spell
-    until = min(at, spell.over or at, spell.opened_at + there.session_max_h * book.HOUR_S) if run.opened else spell.opened_at
+    until = min(at, spell.over or at) if run.opened else spell.opened_at
     book.write(book.path_of(site), book.Entry(spell.name, run.work, run.job, run.project, spell.accelerator, spell.opened_at, until, spell.rate, spell.measured,
                                               str(spell.ended), run.user))
     return run

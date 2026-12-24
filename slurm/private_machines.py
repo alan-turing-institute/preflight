@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
-import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,8 +18,6 @@ import machines
 FOLDER = "private"
 #: The admin group reads it: the folder hands its group on (setgid).
 MODE = 0o640
-#: More than this is no list of machines.
-MOST_BYTES = 64 * 1024
 SLURM = "slurm"
 
 
@@ -39,13 +35,15 @@ def _folder() -> Path:
 def tell(mine: machines.Mine) -> None:
     """Write down this user's own machines, when they have changed. A site whose folder is not there, or takes no file, goes without."""
     kinds = {name: str(there.kind) if (there := mine.site.outside.get(name)) else SLURM for name in sorted(mine.own)}
-    text, path = json.dumps(kinds), _folder() / f"{gpu_jobs.current_user()}.json"
-    try:
-        if (path.read_text(encoding="utf-8") if path.exists() else "{}") == text:
-            return
-        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, MODE), "w", encoding="utf-8") as handle:
+    me = gpu_jobs.current_user()
+    path = _folder() / f"{me}.json"
+    if (gpu_jobs.read_json(path, me) or {}) == kinds:
+        return
+    try:  # anybody may have put something else under this name: it must not make the guard wait (O_NONBLOCK), nor be written to (fchmod fails)
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, MODE), "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), MODE)
-            handle.write(text)
+            handle.truncate(0)
+            json.dump(kinds, handle)
     except OSError:
         return
 
@@ -58,12 +56,4 @@ def everybodys() -> Iterator[Private]:
     except OSError:
         return
     for path in paths:
-        try:
-            with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as handle:
-                seen = os.fstat(handle.fileno())
-                if not stat.S_ISREG(seen.st_mode) or seen.st_uid != pwd.getpwnam(path.stem).pw_uid:
-                    continue
-                kinds = json.loads(handle.read(MOST_BYTES))
-            yield from (Private(path.stem, str(name), str(kind)) for name, kind in kinds.items())
-        except (OSError, ValueError, KeyError, AttributeError):
-            continue
+        yield from (Private(path.stem, str(name), str(kind)) for name, kind in (gpu_jobs.read_json(path, path.stem) or {}).items())

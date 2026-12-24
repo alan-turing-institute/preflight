@@ -30,7 +30,7 @@ import pool_view
 import private_machines
 import pytest
 import site_config
-from outside import book, borrowed, guard, lenders, lent_runs, slurm_job
+from outside import book, borrowed, files, guard, lenders, lent_runs, slurm_job
 from outside.colab import Colab
 from outside.driver import End, Exit, Spell
 from outside.provider import (
@@ -46,7 +46,7 @@ from outside.provider import (
 from site_config import Accelerator, Outside, OutsideKind, Runs
 
 ME = gpu_jobs.current_user()
-LAB = Outside(OutsideKind.COLAB, (Accelerator("T4", Runs.CUDA, 2, 12.0, 15.0, rate=1.0), Accelerator("L4", Runs.CUDA, 8, 50.0, 22.0, rate=3.0)), max_open=2,
+LAB = Outside(OutsideKind.COLAB, (Accelerator("T4", Runs.CUDA, 2, 12.0, 15.0, rate=1.25), Accelerator("L4", Runs.CUDA, 8, 50.0, 22.0, rate=3.0)), max_open=2,
               tool="~/secret-tool", env_file="~/secret-env")
 
 
@@ -251,6 +251,52 @@ def test_use_is_not_forgotten_by_opening_again_under_the_same_name(world: Simple
         lab.open("gj-7-0", "T4")
 
 
+def test_an_opening_the_service_refused_keeps_no_place_and_no_credit(world: SimpleNamespace) -> None:
+    world.service.fails = NoMachine("none")
+    with pytest.raises(NoMachine):
+        world.at().open("gj-7-0", "T4")
+    assert not lent_runs.still_open("lab") and slurm_job.places_taken("lab", []) == 0
+
+
+def test_a_price_that_cannot_be_the_kinds_own_is_not_believed(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = Service.ask
+
+    def ask(self: Service, *words: str, timeout: float | None = None) -> dict[str, object]:
+        said = real(self, *words, timeout=timeout)
+        return said | {"rate": said["rate"] / 2} if words[0] == "credit" else said  # something else went meanwhile
+
+    monkeypatch.setattr(Service, "ask", ask)
+    world.at().open("gj-7-0", "L4")
+    entry = book.read(book.path_of("lab"))["gj-7-0"]
+    assert (entry.rate, entry.measured) == (3.0, False)
+
+
+def test_hours_and_credit_bound_each_other_and_the_borrowers_tools_know(world: SimpleNamespace) -> None:
+    loans.save(loans.Loan("lab", "bob", 0.0, hours=loans.Limit(2.0)))
+    assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0
+    world.at(spend=50.0).open("gj-7-0", "T4")
+    run = lent_runs.load("lab", "gj-7-0")
+    assert (run.hours, run.cap) == (2.0, 2.5)  # at 1.25 an hour, not 50
+    assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0  # a start of its driver later does not end it early
+
+
+def test_what_an_open_machine_used_since_the_last_reading_is_not_given_twice(world: SimpleNamespace) -> None:
+    world.at(spend=5.0).open("gj-7-0", "T4")
+    later = time.time() + 2 * 3600
+    desk = lending.Desk(ME, "bob", "lab", LAB, Lab(Path(), Path()), clock=lambda: later)
+    assert desk._left(loans.load("lab", "bob"), desk._entries()).credit == pytest.approx(0.0, abs=0.01)
+
+
+def test_a_name_whose_use_is_in_the_book_is_never_opened_again(world: SimpleNamespace) -> None:
+    book.write(book.path_of("lab"), book.Entry("gj-7-0", "bob/gj-7-0", "7", "p", "T4", 0.0, 3600.0, rate=1.0, user="bob"))
+    with pytest.raises(Refused, match="was opened before"):
+        world.at().open("gj-7-0", "T4")
+
+
+def test_a_whole_loan_is_not_refused_for_a_last_digit(world: SimpleNamespace) -> None:
+    world.at(spend=5.000000001).open("gj-7-0", "T4")
+
+
 def test_the_account_and_the_lenders_places_come_before_the_loan(world: SimpleNamespace) -> None:
     world.service.left = 1.0
     with pytest.raises(NoPlace, match="1.00 units free"):
@@ -295,8 +341,38 @@ def test_only_the_known_words_are_answered(world: SimpleNamespace, words: object
     with borrowed.connect(ME, 5) as connection:
         borrowed.send(connection, {"machine": "lab", "words": words})
         with pytest.raises(Refused, match="does not know|no words"):
-            borrowed.answer(connection)
+            borrowed.answer(connection, 5)
     assert not world.service.asked
+
+
+@pytest.mark.parametrize("said", [b"[" * 100_000 + b"\n", b'{"answer": {"machines": [{"terms": 1, "table": []}], "nodes": []}}\n', b'{"answer": []}\n', b"\xff\n"])
+def test_whatever_a_lender_answers_stops_nothing_here(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, said: bytes) -> None:
+    monkeypatch.setattr(lending, "handle", lambda connection, _: connection.recv(1000) and connection.sendall(said))
+    found = borrowed.lent_by(ME)
+    assert not found.machines and found.problem
+
+
+def test_an_answer_that_never_ends_is_given_up(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    def drip(connection: socket.socket, _: object) -> None:
+        with contextlib.suppress(OSError):
+            for _ in range(40):
+                connection.sendall(b"x")
+                time.sleep(0.1)
+
+    monkeypatch.setattr(lending, "handle", drip)
+    began = time.monotonic()
+    with pytest.raises(Unreadable):
+        borrowed.ask(ME, "", "loans", timeout=0.5)
+    assert time.monotonic() - began < 2
+
+
+def test_two_accounts_of_one_name_are_not_used_and_no_text_reaches_the_terminal_raw(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = lending.lent_to
+    monkeypatch.setattr(lending, "lent_to", lambda *of: real(*of) | {"machines": real(*of)["machines"] * 2})
+    assert "one name" in borrowed.lent_by(ME).problem
+    monkeypatch.setattr(lending, "lent_to", real)
+    monkeypatch.setattr(loans.Loan, "limits", property(lambda _: ["\x1b[2J\nfake: a line"]))
+    assert borrowed.lent_by(ME).machines[0][0].limits == ("?[2J?fake: a line",)
 
 
 def test_a_socket_of_somebody_else_is_not_believed(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -316,7 +392,7 @@ def test_a_way_is_the_lenders_bridge_with_the_borrowers_key(world: SimpleNamespa
     key = Path(f"{lab.loan.key()}.pub").read_text().strip()
     with borrowed.connect(ME, 5) as connection:
         borrowed.send(connection, {"machine": "lab", "words": ["way", "gj-7-0"], "key": key})
-        assert borrowed.answer(connection) == {}
+        assert borrowed.answer(connection, 5) == {}
         assert borrowed.line_of(connection).decode().split()[:2] == ["gj-7-0", "--identity"]
         connection.sendall(b"SSH-2.0\n")
         assert borrowed.line_of(connection) == b"SSH-2.0\n"
@@ -325,7 +401,7 @@ def test_a_way_is_the_lenders_bridge_with_the_borrowers_key(world: SimpleNamespa
         with borrowed.connect(ME, 5) as connection:
             borrowed.send(connection, {"machine": "lab", "words": ["way", run], "key": bad})
             with pytest.raises(Refused):
-                borrowed.answer(connection)
+                borrowed.answer(connection, 5)
 
 
 @pytest.mark.parametrize(("fails", "kind", "told"), [
@@ -394,7 +470,7 @@ def test_the_borrower_is_told_the_places_they_could_have_and_the_measured_rate(w
     def seen() -> Outside:
         return borrowed.lent_by(ME).machines[0][1]
 
-    assert (seen().max_open, seen().accelerator("T4").rate) == (2, 1.0)
+    assert (seen().max_open, seen().accelerator("T4").rate) == (2, 1.25)
     world.at().open("gj-7-0", "T4")
     assert (seen().max_open, seen().accelerator("T4").rate) == (2, 1.5)
     monkeypatch.setattr(slurm_job, "places_taken", lambda *_: 2)  # the lender's own job has the other
@@ -519,12 +595,24 @@ def test_a_job_whose_account_was_taken_back_ends_instead_of_waiting() -> None:
     assert outside_run.refused(job, dataclasses.replace(work(), placed=True), "no more") == 0 and calls == ["no more", "parked"]
 
 
-def test_a_borrowers_machine_is_named_when_the_accounts_file_is_gone(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+def test_a_borrowers_machine_is_named_when_the_accounts_file_is_gone_or_wrong(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
     world.at().open("gj-7-0", "T4")
-    monkeypatch.setattr(guard, "accounts", lambda _: [("lab", "/gone/lab.toml")])
-    pruned: list[str] = []
-    monkeypatch.setattr(guard, "prune", lambda name, *_, **__: pruned.append(name))
-    assert credit.run_guard(world.site) == 1 and not pruned and "gj-7-0, lent to bob" in capsys.readouterr().err
+    assert credit.run_guard(dataclasses.replace(world.site, outside={})) == 1 and "gj-7-0, lent to bob" in capsys.readouterr().err
+    (lent_runs.folder("lab") / "gj-8-0.json").write_text("{}")  # damaged: it is named, and stops no other account's turn
+    seen: list[str] = []
+    monkeypatch.setattr(guard, "accounts", lambda _: [("lab", ""), ("other", "/gone")])
+    monkeypatch.setattr(guard, "prune", lambda name, *_, **__: seen.append(name))
+    assert credit.run_guard(world.site) == 1 and seen == ["other"] and "cannot be read (KeyError" in capsys.readouterr().err
+
+
+def test_a_borrowers_records_end_once_the_owner_says_it_is_lent_no_more(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    file, name = str(borrowed.SOCKETS / ME), f"lab@{ME}"
+    mine = dataclasses.replace(work(), site=name, machine_file=file)
+    folder = files.save_work(mine).parent
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 1.0)])
+    loans.forget(loans.load("lab", "bob"))
+    monkeypatch.setattr(slurm_job, "submissions", lambda *_: iter(()))
+    assert credit.run_guard(world.site) == 0 and files.spells(folder)[1][0].ended is End.LOST
 
 
 def test_only_ones_own_can_be_lent_and_not_a_computer_jobs_run_on_as_its_owner(world: SimpleNamespace) -> None:
@@ -598,7 +686,10 @@ def test_an_admin_is_told_the_name_and_kind_of_others_machines_and_no_forged_one
     assert told.stat().st_mode & 0o777 == 0o640 and not list(private_machines.everybodys())  # one's own stand on the page already
     (folder / "root.json").write_text('{"fake": "colab"}')  # not root's
     (folder / "daemon.json").symlink_to(told)
+    pipe = folder / "carol.json"
+    os.mkfifo(pipe)
     monkeypatch.setattr(gpu_jobs, "current_user", lambda: "carol")
+    private_machines.tell(mine)  # somebody put it there so that this waits for ever
     assert [(one.owner, one.name, one.kind) for one in private_machines.everybodys()] == [(ME, "far", "slurm"), (ME, "lab", "colab")]
 
 
@@ -613,6 +704,6 @@ def test_a_nodes_limits_leave_it_out_for_the_borrower() -> None:
 
 def test_a_spell_keeps_its_place_in_the_record(world: SimpleNamespace) -> None:
     run = lent_runs.LentRun("bob", "7", "p", Spell("gj-7-0", "T4", 1.0, rate=1.0), 2.0, None, True)
-    lent_runs.keep("lab", LAB, run, 3601.0)
+    lent_runs.keep("lab", run, 3601.0)
     assert lent_runs.load("lab", "gj-7-0") == run and run.promised(3601.0) == (1.0, 0.0)
     assert Credit(1.0, "units", 0).left == 1.0

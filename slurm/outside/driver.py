@@ -60,6 +60,8 @@ STOPPED_BY_TIME = frozenset({124, 137})
 CLOSE_TRIES = 3
 #: The most pieces of the log (`Machine.log`) that come home when the command has ended.
 LOG_PIECES = 16
+#: How far a machine's measured rate may be from the listed one, as a share of it. The kinds differ by a factor of two and more.
+RATE_NEAR = 0.25
 #: Less than this left of --spend is nothing: a machine takes longer than that to set up.
 SPEND_LEFT_LEAST = 0.01
 
@@ -147,9 +149,12 @@ def with_times(spell: Spell, status: Status, now: float) -> Spell:
     return dataclasses.replace(spell, over=status.over or spell.over, queued=status.phase is Phase.QUEUED, worked=worked)
 
 
-def with_rate(spell: Spell, before: Credit, now: Credit) -> Spell:
-    """The record with the machine's real rate: what the account uses an hour now, less what it used before this machine."""
+def with_rate(spell: Spell, before: Credit, now: Credit, listed: float) -> Spell:
+    """The record with the machine's real rate: what the account uses an hour now, less what it used before this machine. Not when that is far from
+    the `listed` one: then another machine came or went meanwhile, and the figure is of both."""
     if now.rate is None or before.rate is None or now.open_machines != before.open_machines + 1 or now.rate <= before.rate:
+        return spell
+    if listed and abs(now.rate - before.rate - listed) > RATE_NEAR * listed:
         return spell
     return dataclasses.replace(spell, rate=now.rate - before.rate, measured=True)
 
@@ -493,7 +498,8 @@ class Driver:
     def _measure(self, spell: Spell, before: Credit) -> Spell:
         with contextlib.suppress(Unreadable):
             now = self.provider.credit()
-            spell = with_rate(spell, before, now)
+            listed = self.site.accelerator(spell.accelerator)
+            spell = with_rate(spell, before, now, listed.rate if listed else 0.0)
         return self._update(spell)
 
     def _until(self, spell: Spell) -> float:

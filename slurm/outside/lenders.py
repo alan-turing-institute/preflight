@@ -47,7 +47,7 @@ def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
     if owner := borrowed.owner_of(site.access.file):
         return _lent(Loan(owner, name.partition(borrowed.AT)[0], work), site)
     if site.kind is OutsideKind.COLAB:
-        return Colab.of(site.tool, site.env_file, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)
+        return Colab.of(site.tool, site.env_file, site=name, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)
     if site.kind is OutsideKind.KAGGLE:
         return Kaggle.of(site.tool, site.env_file, hours=Kaggle.hours_of(site.accelerators), idle_stop_s=site.idle_stop_s)
     if site.kind is OutsideKind.PULL:
@@ -60,7 +60,7 @@ def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
 
 def _lent(loan: Loan, site: Outside) -> Provider:
     if site.kind is OutsideKind.COLAB:
-        return LentColab(Path(), Path(), loan=loan, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)
+        return LentColab(Path(), Path(), loan=loan, site=loan.name, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)
     raise Refused(f"{loan.name}: this version of the tools cannot use a lent machine of kind {site.kind.value!r}")
 
 

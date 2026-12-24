@@ -67,8 +67,13 @@ KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/=]{40,120}( [\w.@-]{1,64})?", re.ASCI
 #: The words a borrower may use and what their arguments look like. The first argument of those that have one is the machine.
 WORDS: Mapping[str, tuple[str, ...]] = {
     "credit": (), "offered": (), "names": (), "find": (RUN, r"\w+"), "open": (RUN, r"\w+"), "close": (RUN, r"\w+"), "way": (RUN,)}
-#: The keys of its table a borrower is told: none says how the lender reaches the account.
-TOLD = tuple(f.name for f in dataclasses.fields(Outside) if f.name not in {"tool", "env_file", "access", "slurm", "max_open", "accelerators"})
+#: Two sums of the same use, made in another order, may differ by less than this.
+ROUNDING = 0.005
+#: A table gives no time of 0; a loan without hours left opens nothing anyway.
+LEAST_H = 0.01
+#: The keys of its table a borrower is told: none says how the lender reaches the account, or which projects and repositories they keep from it.
+TOLD = tuple(f.name for f in dataclasses.fields(Outside)
+             if f.name not in {"tool", "env_file", "access", "slurm", "max_open", "accelerators", "session_max_h", "projects_refused", "repos_refused"})
 
 
 class Said(Exception):
@@ -141,7 +146,7 @@ class Desk:
     def _change(self, run: str, how: Callable[[LentRun], LentRun]) -> None:
         with book.locked(self._book):
             if now := self._run(run):
-                lent_runs.keep(self.name, self.there, how(now), self.clock())
+                lent_runs.keep(self.name, how(now), self.clock())
 
     # -- words ----------------------------------------------------------------------------------------------------------
 
@@ -157,8 +162,8 @@ class Desk:
             case ["open", run, kind]:
                 self.open(run, kind, cap)
                 return Reply()
-            case ["find", run, kind]:
-                return Reply({"there": True} if self.find(run, kind) else {})
+            case ["find", run, _]:
+                return Reply({"there": True} if self.find(run) else {})
             case ["close", run, _]:
                 if known := self._run(run):  # else it is not there, or not theirs: the same answer
                     guard.end_lent(self.name, self.there, self.provider, known, End.DONE, self.clock)
@@ -176,11 +181,11 @@ class Desk:
         said = "; ".join(filter(None, (f"lent by {self.me}", *loan.limits, found.note)))
         return dataclasses.replace(found, left=free, note=said)
 
-    def find(self, name: str, kind: str) -> bool:
+    def find(self, name: str) -> bool:
         run = self._run(name)
         if run is None:
             return False
-        there = self.provider.attach(name, kind) is not None
+        there = self.provider.attach(name, run.spell.accelerator) is not None
         if there or not run.opened:
             self._change(name, lambda known: dataclasses.replace(known, opened=known.opened or there))
         else:
@@ -192,9 +197,17 @@ class Desk:
     def _left(self, loan: loans.Loan, entries: list[book.Entry]) -> loans.Left:
         """What the loan still allows, less what this borrower's open machines may still use."""
         now = self.clock()
-        left, promised = loans.left(loan, entries, now), [run.promised(now) for run in self._theirs()]
-        return loans.Left(None if left.credit is None else max(left.credit - sum(credit for credit, _ in promised), 0.0),
-                          None if left.hours is None else max(left.hours - sum(hours for _, hours in promised), 0.0))
+        left, booked = loans.left(loan, entries, now), {entry.machine: entry for entry in entries}
+
+        def taken(run: LentRun) -> tuple[float, float]:
+            """All it may use or has used, less what stands in the book."""
+            (credit, hours), entry = run.used(now), booked.get(run.spell.name)
+            return (max(run.cap or 0.0, credit) - (entry.used if entry else 0.0),
+                    max(run.hours or 0.0, hours) - ((entry.at - entry.opened_at) / book.HOUR_S if entry else 0.0))
+
+        theirs = [taken(run) for run in self._theirs()]
+        return loans.Left(None if left.credit is None else max(left.credit - sum(credit for credit, _ in theirs), 0.0),
+                          None if left.hours is None else max(left.hours - sum(hours for _, hours in theirs), 0.0))
 
     def claim(self, name: str, kind: str, cap: float | None) -> tuple[LentRun, Credit]:
         """Judge the opening and write it down, with the credit as it was."""
@@ -202,7 +215,9 @@ class Desk:
         if self.there.accelerator(kind) is None:
             raise Said(Failed.REFUSED, f"{self.name} has no {kind}")
         with book.locked(self._book):
-            known = lent_runs.load(self.name, name)
+            known, entries = lent_runs.load(self.name, name), self._entries()
+            if any(entry.machine == name and entry.used for entry in entries):  # its record may be gone by now, its use never is
+                raise Said(Failed.REFUSED, f"{name} was opened before")
             if known and (known.user != self.borrower or known.opened):
                 raise Said(Failed.REFUSED, f"{name} was opened before")
             if known and known.open and known.spell.accelerator != kind:
@@ -211,13 +226,12 @@ class Desk:
             if why := loan.over(now):
                 raise Said(Failed.REFUSED, f"{self.name} is not lent to {self.borrower} any more: {why}")
             if known and known.open:  # an opening of theirs that failed; its place and its part of the loan are this one's
-                lent_runs.keep(self.name, self.there, lent_runs.ended(known, End.NOT_OPENED, now), now)
+                lent_runs.keep(self.name, lent_runs.ended(known, End.NOT_OPENED, now), now)
             job = self._job(name, loan)
-            entries = self._entries()
             hours, most = self._allowed(loan, entries, kind, cap, job.job_id)
             before = self._room(loan, most)
             spell = Spell(name, kind, now, rate_of(self.there, entries, kind))
-            return lent_runs.keep(self.name, self.there, LentRun(self.borrower, job.job_id, jobs_view.project_of(job.name), spell, most, hours), now), before
+            return lent_runs.keep(self.name, LentRun(self.borrower, job.job_id, jobs_view.project_of(job.name), spell, most, hours), now), before
 
     def _job(self, name: str, loan: loans.Loan) -> gpu_jobs.QueuedJob:
         """The borrower's running job the machine is named after."""
@@ -240,13 +254,14 @@ class Desk:
         most = None if cap is None else cap - sum(entry.used for entry in entries if entry.user == self.borrower and entry.job == job)
         if most is not None and most <= 0:
             raise Said(Failed.REFUSED, "the job has used all it was allowed (--spend)")
-        if left.credit is not None and most > left.credit:
+        if left.credit is not None and most > left.credit + ROUNDING:
             raise Said(Failed.NO_PLACE, f"{left.credit:.2f} is left of the loan and not promised to other jobs, and this job may use {most:.2f}")
         rate, hours = rate_of(self.there, entries, kind), left.hours
         if hours is not None:
             if hours <= 0:
                 raise Said(Failed.NO_PLACE, "no hours are left of the loan, or other jobs may use them")
-            hours = min(hours, most / rate) if most is not None and rate else hours
+            if most is not None and rate:  # each no more than the other allows
+                hours, most = min(hours, most / rate), min(most, hours * rate)
         return hours, most
 
     def _room(self, loan: loans.Loan, most: float | None) -> Credit:
@@ -259,19 +274,27 @@ class Desk:
             raise Said(Failed.NO_PLACE, f"all places of the account are taken, or {self.me}'s own jobs wait for them")
         credit = self.provider.credit()
         free = credit.left - submission.promised(self.name)
-        if free <= 0 or (most is not None and free < most):
+        if free <= 0 or (most is not None and free < most - ROUNDING):
             raise Said(Failed.NO_PLACE, f"the account has {max(free, 0.0):.2f} {credit.unit} free")
         return credit
 
     def open(self, name: str, kind: str, cap: float | None) -> None:
-        with lent_runs.turn(self.name, name):  # whoever closes it waits until it is known whether it is there
-            _, before = self.claim(name, kind, cap)
-            self.provider.open(name, kind)
+        # one opening of theirs at a time, so that they never keep the others from the book; and whoever closes this one waits until it is known
+        # whether it is there
+        with lent_runs.turn(self.name, f"opening-{self.borrower}"), lent_runs.turn(self.name, name):
+            run, before = self.claim(name, kind, cap)
+            try:
+                self.provider.open(name, kind)
+            except (NoMachine, NoPlace, Refused):  # it keeps no place and no credit for them
+                guard.give_back(self.name, self.there, self.provider, run, End.NOT_OPENED, self.clock())
+                raise
+
+            listed = self.there.accelerator(kind)
 
             def seen(known: LentRun) -> LentRun:
                 spell = known.spell
                 with contextlib.suppress(Unreadable):
-                    spell = with_rate(spell, before, self.provider.credit())
+                    spell = with_rate(spell, before, self.provider.credit(), listed.rate if listed else 0.0)
                 return dataclasses.replace(known, spell=spell, opened=True)
 
             self._change(name, seen)
@@ -299,10 +322,17 @@ def rate_of(there: Outside, entries: list[book.Entry], kind: str) -> float:
     return known if known is not None else listed.rate if listed else 0.0
 
 
-def table_of(there: Outside, entries: list[book.Entry]) -> dict[str, object]:
+def _longest_h(there: Outside, left: loans.Left, theirs: list[LentRun]) -> float:
+    """How long a machine may be theirs: the borrower's tools end the work in time to bring its results home. One that is open keeps its own time."""
+    if left.hours is None:
+        return there.session_max_h
+    return min(there.session_max_h, max([left.hours, LEAST_H, *(run.hours for run in theirs if run.hours is not None)]))
+
+
+def table_of(there: Outside, entries: list[book.Entry], longest_h: float) -> dict[str, object]:
     """The account's table as a site file would hold it, less what is the lender's own business."""
     kinds = [dataclasses.asdict(kind) | {"rate": rate_of(there, entries, kind.name)} for kind in there.accelerators]
-    return {name: getattr(there, name) for name in TOLD} | {"accelerators": kinds, "title": there.access.title, "projects": there.access.projects}
+    return {name: getattr(there, name) for name in TOLD} | {"accelerators": kinds, "session_max_h": longest_h, "repos_refused": [], "title": there.access.title, "projects": there.access.projects}
 
 
 def _places(name: str, there: Outside, loan: loans.Loan) -> int:
@@ -332,7 +362,9 @@ def lent_to(borrower: str, site: site_config.Site, now: float) -> dict[str, obje
         if there.kind not in borrowed.KINDS or (loan.over(now) and not any(run.user == borrower for run in lent_runs.still_open(loan.machine))):
             continue
         entries = list(book.read(book.path_of(loan.machine)).values())
-        accounts.append({"terms": _terms(loan, loans.left(loan, entries, now), now, _places(loan.machine, there, loan)), "table": table_of(there, entries)})
+        left = loans.left(loan, entries, now)
+        theirs = [run for run in lent_runs.still_open(loan.machine) if run.user == borrower]
+        accounts.append({"terms": _terms(loan, left, now, _places(loan.machine, there, loan)), "table": table_of(there, entries, _longest_h(there, left, theirs))})
     return {"machines": accounts, "nodes": nodes}
 
 
@@ -363,7 +395,11 @@ def serve(borrower: str, request: Mapping[str, object], gone: Callable[[], bool]
     words, cap = words_of(request), request.get("cap")
     if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int | float) or not 0 < cap < float("inf")):
         raise Said(Failed.REFUSED, "--spend: a number above 0")
-    return Desk(me, borrower, name, there, lenders.lender(name, there), gone).serve(words, cap=cap, key=str(request.get("key", "")))
+    try:
+        provider = lenders.lender(name, there)
+    except Refused as error:
+        raise Unreadable(f"the account cannot be used now: {error}") from None  # a mistake of the lender's, which passes: it refuses no job
+    return Desk(me, borrower, name, there, provider, gone).serve(words, cap=cap, key=str(request.get("key", "")))
 
 
 def _user(uid: int) -> str:
