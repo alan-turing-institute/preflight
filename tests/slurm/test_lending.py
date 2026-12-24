@@ -654,6 +654,14 @@ def test_the_first_site_that_names_an_offer_makes_it_ones_own_and_one_nobody_len
     monkeypatch.setattr(borrowed, "lenders", lambda: [ME])
     monkeypatch.setattr(site_config, "is_admin", lambda *_: False)
     assert f"lab@{ME}" in submit.own_machine(world.site, f"lab@{ME}").outside
+    monkeypatch.setattr(borrowed, "FRESH_S", 60.0)  # an answer is used again for a while
+    world.at(spend=1.0).open("gj-7-0", "T4")
+    loans.save(dataclasses.replace(loans.load("lab", "bob"), ended=1.0))
+    borrowed.lent_by(ME, afresh=True)
+    with pytest.raises(submit.Refused, match="lends it to you no more"):
+        submit.own_machine(world.site, f"lab@{ME}")
+    loans.save(dataclasses.replace(loans.load("lab", "bob"), ended=0.0))  # lent again: that counts at once
+    assert f"lab@{ME}" in submit.own_machine(world.site, f"lab@{ME}").outside
     for name in (f"other@{ME}", "lab@carol"):
         with pytest.raises(submit.Refused, match="lends you nothing called"):
             submit.own_machine(world.site, name)

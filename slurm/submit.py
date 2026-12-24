@@ -546,7 +546,7 @@ def own_machine(site: site_config.Site, name: str) -> site_config.Site:
     if name in site.remotes or name in site.outside:
         return site
     mine = machines.mine(site)
-    if borrowed.AT in name and name not in mine.lent and machines.choose(name):
+    if borrowed.AT in name and (name not in mine.lent or mine.lent[name].closed) and machines.choose(name):  # asked again: it may be lent since
         mine = machines.mine(site)
     if name in mine.lent and mine.lent[name].closed:
         raise Refused(f"--site {name}: {mine.lent[name].owner} lends it to you no more ({mine.lent[name].closed})")
