@@ -194,6 +194,46 @@ and pass `--site` each time.
 
    (`~/.local/state/slurm-gpu` is where the earlier version kept them.)
 
+### Set up your own pool
+
+A pool of your own is another installation of these tools, run by you and apart from everybody else's: its own queue, users and
+records. It needs one machine that does nothing but queue. That machine needs no GPU and no NVIDIA driver; the rest of
+section 2 holds for it. The machines that do the work are added afterwards, by each user for themselves.
+
+1. **Draft the site file** on that machine, in a checkout of this repository:
+
+       python3 slurm/install/install.py detect > site.toml
+
+2. **Look at the keys that must be set.** They are `name` at the top and, under `[[nodes]]`, `name`, `cpus` and
+   `real_memory_mb`; `detect` has filled in all four (`slurm/site.example.toml` explains them, and every other key has a
+   default). A job on an outside machine, such as a Colab account, is driven from here and takes 1 core and 1 GB of this
+   machine while it runs, so these figures also limit how many such jobs run at once.
+
+3. **Install**, and let each person submit (yourself too):
+
+       sudo python3 slurm/install/install.py --site site.toml apply
+       sudo python3 slurm/install/install.py --site site.toml user add USER
+
+   The walk-through above says what `apply` changes, how to look first (`render`, `check`) and how to make an administrator.
+
+4. **Add the machines and accounts.** Each user runs `gpujobs-pool add` once for each of theirs, without root; the options
+   are in "Your own machines (`gpujobs-pool`)" (section 7). Another pool like this one, on which you have a login of your
+   own, is added as another slurm:
+
+       ssh -o BatchMode=yes ME@HOST true     # must work without a question: set up an ssh key first
+       gpujobs-pool add other --kind slurm --host ME@HOST --shared-account no --yes
+
+   `ME@HOST` is your login on the machine where that pool queues (an alias of `~/.ssh/config` also does). The tools must
+   be installed there and `user add ME` run there, as in step 3.
+
+5. **Look, then send a job:**
+
+       gpujobs-pool list
+       gpujobs-submit --site other ...
+
+   The rest of the line is that of "Sending a job to another site" (section 7). Where the other pool has lent you an account,
+   `gpujobs-pool list` there names it `ACCOUNT@OWNER`, and `--site other/ACCOUNT@OWNER` from your pool sends a job to it.
+
 ## 4. The site file
 
 TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `[lease.services]`, `[service]`, `[outside.NAME]`, `[slurm]`, `[metrics]`,
