@@ -930,14 +930,15 @@ def _alert_card(label: str, texts: list[str]) -> str:
     return _notice_card(label, [esc(t) for t in texts])
 
 
-def _notice_card(label: str, lines: list[str], *, good: bool = False) -> str:
-    """A card with an icon, a label and lines that are HTML already."""
+def _notice_card(label: str, lines: list[str], *, icon: str = "") -> str:
+    """A card with an icon (a warning unless `icon` says "busy", a tick, or "plain", a clock), a label and lines that are HTML already."""
     shown = "".join(f'<div class="now-desc">{line}</div>' for line in lines)
-    icon = '<path d="M20 6L9 17l-5-5"/>' if good else '<path d="M12 8v5M12 16h.01"/><circle cx="12" cy="12" r="9"/>'
+    drawn = {"busy": '<path d="M20 6L9 17l-5-5"/>', "plain": '<path d="M12 7v5l3 2"/><circle cx="12" cy="12" r="9"/>'}.get(
+        icon, '<path d="M12 8v5M12 16h.01"/><circle cx="12" cy="12" r="9"/>')
     return (
         f'<section class="card now" aria-label="{esc(label)}">'
-        f'<div class="now-icon {"busy" if good else "blocked"}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">'
-        f'{icon}</svg></div>'
+        f'<div class="now-icon {icon or "blocked"}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">'
+        f'{drawn}</svg></div>'
         f'<div><div class="now-label">{esc(label)}</div>{shown}</div></section>'
     )
 
@@ -1855,7 +1856,7 @@ def _held_by(holders: tuple[pool_view.Holder, ...], root: str) -> str:
     """Our jobs that hold it, each linked when it is in this slurm."""
     shown = [_job_link(root, h.job, h.label, "") if h.here else f'{esc(h.label)} <span class="jobid">#{esc(h.job)}</span>' for h in holders[:HOLDERS_SHOWN]]
     more = len(holders) - len(shown)
-    return ("held by " + ", ".join(shown) + (f" and {more} more" if more else "")) if shown else ""
+    return (f"held by job{'s' if len(holders) > 1 else ''} " + ", ".join(shown) + (f" and {more} more" if more else "")) if shown else ""
 
 
 def _ticks(text: str) -> str:
@@ -1878,11 +1879,11 @@ def _going(terms: pool_view.Terms, warn_days: float, today: date) -> str:
     return _under(pill, "being removed: takes no new job" if terms.leaving else "")
 
 
-def _speed_cell(speed: pool_view.Speed | None, unit: pool_view.Speed | None, gpu: bool = True) -> str:
-    """How many times as fast as `unit`: on large networks, and below that on small ones."""
+def _speed_cell(speed: pool_view.Speed | None, unit: pool_view.Speed | None, without: str = "not timed") -> str:
+    """How many times as fast as `unit`: on large networks, and below that on small ones; `without`: what to say when it was not timed."""
     if speed is None or unit is None:
-        return f'<td class="num inline muted" data-k="speed">{"not timed" if gpu else "—"}</td>'
-    return (f'<td class="num inline" data-k="speed">{unit.large / speed.large:.1f}×'
+        return f'<td class="num inline muted" data-k="speed (this cluster = 1)">{without}</td>'
+    return (f'<td class="num inline" data-k="speed (this cluster = 1)">{unit.large / speed.large:.1f}× <span class="small">on large networks</span>'
             f'{_under(f"{unit.small / speed.small:.1f}× on small networks")}</td>')
 
 
@@ -1897,7 +1898,7 @@ def _asked(at: float | None, now: datetime, old: bool) -> str:
 
 def _machine_row(m: pool_view.Machine, unit: pool_view.Speed | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     known = bool(m.cores)
-    others = "" if not m.others else "held by others" if m.gpus == 1 else f"{m.others} held by others"
+    others = "" if not m.others else "held by others" if m.gpus == 1 else f"{jobs_view.counted(m.others, 'GPU')} held by others"
     silent = m.state is pool_view.State.SILENT
     old = ' class="stale"' if m.state in {pool_view.State.SILENT, pool_view.State.CLOSED} else ""
     todo = (f"<code>gpujobs-pool test {esc(m.name)}</code> says what is wrong. Jobs already there go on, but none can be sent until it answers." if silent and m.host
@@ -1906,16 +1907,16 @@ def _machine_row(m: pool_view.Machine, unit: pool_view.Speed | None, viewer: str
     waiting = f"{jobs_view.counted(m.waiting, 'job')} waiting" if m.waiting else ""
     count = f"{m.gpus} × " if m.gpus > 1 else ""
     memory = f"{m.gpu_gb:.0f} GB{' each' if m.gpus > 1 else ''}" if m.gpu_gb else "shares the machine's memory" if m.unified else ""
-    gpu = f"{count}{esc(m.gpu or 'GPU')}{_under(memory)}" if m.gpus else '<span class="muted">none</span>' if known else "—"
+    gpu = f"{count}{esc(m.gpu or 'GPU')}{', ' + memory if memory else ''}" if m.gpus else '<span class="muted">none</span>' if known else "—"
     place = f"another cluster ({esc(m.host)})" if m.host else "in this cluster"
-    send = f"<code>gpujobs-submit{f' --site {esc(m.name)}' if m.host else ''}</code>"
+    send = f"send a job: <code>gpujobs-submit{f' --site {esc(m.name)}' if m.host else ''}</code>"
     return (
         f'<tr{old}><td class="lead"><span class="title">{esc(m.name)}</span>{_under(place, send)}{_going(m.terms, warn_days, now.date())}</td>'
         f'<td class="state">{_badge(STATE_BADGES[m.state], m.label)}{_under(_ticks(m.note), todo, asked if silent else "", _held_by(m.ours, root), others, waiting, "" if silent else asked)}</td>'
         f'<td class="inline" data-k="GPU">{gpu}</td>'
         f'<td class="num inline" data-k="cores free">{f"{m.cores_free} of {m.cores}" if known else "—"}</td>'
         f'<td class="num inline" data-k="memory free">{f"{m.memory_free_gb:.0f} of {m.memory_gb:.0f} GB" if known else "—"}</td>'
-        f'{_speed_cell(m.speed, unit, bool(m.gpus))}'
+        f'{_speed_cell(m.speed, unit, "not timed" if m.gpus else "no GPU" if known else "—")}'
         f'<td data-k="who may use it">{_who(m.terms, viewer)}</td></tr>')
 
 
@@ -1930,7 +1931,7 @@ def _free_now(pool: pool_view.Pool) -> str:
              ("Cores", (", ".join(cores) or "none") + (". Jobs already waiting there may go first" if any(m.waiting for m in able) else ""))]
     if silent := [m.name for m in pool.machines if m.state is pool_view.State.SILENT] + [a.name for a in pool.accounts if a.failure]:
         lines.append(("No answer", f"{', '.join(silent)}: what to do is said below"))
-    return _notice_card("Free now", [f"<strong>{what}:</strong> {esc(where)}." for what, where in lines], good=bool(gpus))
+    return _notice_card("Free now", [f"<strong>{what}:</strong> {esc(where)}." for what, where in lines], icon="" if silent else "busy" if gpus else "plain")
 
 
 def _scrolling(label: str, table: str) -> str:
@@ -1957,15 +1958,15 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
     free = max(credit.left - (a.promised or 0.0), 0.0) if credit and not a.failure else None  # nothing can be opened while it does not answer
 
     def offer(o: pool_view.Offer) -> str:
-        cost = f"{o.rate:g} {esc(unit_name)} an hour{_under('measured' if o.measured else 'as listed')}" if o.rate else "free of charge"
-        lasts = _hours_left(free / o.rate) if free is not None and o.rate else "—"
+        cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'as listed'})</span>" if o.rate else "free of charge"
+        lasts = _hours_left(free / o.rate) if free is not None and o.rate else "not known" if o.rate else "no limit"
         return (
-            f'<tr><td class="lead"><span class="title">{esc(o.name)}</span>{_under(f"<code>gpujobs-submit --site {esc(a.name)} --accel {esc(o.name)}{' --spend N' if a.capped else ''}</code>", _held_by(o.ours, root))}</td>'
+            f'<tr><td class="lead"><span class="title">{esc(o.name)}</span>{_under(f"send a job: <code>gpujobs-submit --site {esc(a.name)} --accel {esc(o.name)}{' --spend N' if a.capped else ''}</code>", f'{_badge(Kind.RUNNING, f"{len(o.ours)} open")} {_held_by(o.ours, root)}' if o.ours else "")}</td>'
             f'<td class="num inline" data-k="GPU memory">{f"{o.memory_gb:g} GB" if o.memory_gb else "—"}</td>'
             f'<td class="num inline" data-k="cores">{o.cores}</td><td class="num inline" data-k="memory">{o.ram_gb:g} GB</td>'
-            f'{_speed_cell(o.speed, unit)}<td class="num inline" data-k="cost">{cost}</td><td class="num inline" data-k="free credit lasts">{lasts}</td></tr>')
+            f'{_speed_cell(o.speed, unit)}<td class="num inline" data-k="cost">{cost}</td><td class="num inline" data-k="credit lasts">{lasts}</td></tr>')
 
-    head = _head(("Kind of machine", ""), ("GPU memory", ""), ("Cores", ""), ("Memory", ""), (_speed_title(first), ""), ("Cost", ""), ("Free credit lasts", ""))
+    head = _head(("Kind of machine", ""), ("GPU memory", ""), ("Cores", ""), ("Memory", ""), (_speed_title(first), ""), ("Cost", ""), ("Credit lasts", ""))
     used = "by project: " + ", ".join(f"{project} {amount:.1f}" for project, amount in a.used.items()) if a.used else ""
     promised = (f"how much of it is promised to queued jobs is not known: {a.promised_why}" if a.promised is None
                 else f"{a.promised:.1f} of it promised to queued jobs, {max(credit.left - a.promised, 0.0):.1f} free" if a.promised and credit
@@ -1986,7 +1987,9 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
         + (f'<p class="notice err">{_ticks(a.failure)}</p>' if a.failure else "")
         + f'<div class="card-body account"><div class="pt-facts">{shown}<div class="pt-fact"><span class="meta">Who may use it</span>'
         f'<div class="who-may">{_who(a.terms, viewer)}{_going(a.terms, warn_days, now.date())}</div></div></div>'
-        '<p class="muted small">The service may have no machine of a kind free. The job then waits and asks again by itself.</p></div>'
+        '<p class="muted small">The service may have no machine of a kind free. The job then waits and asks again by itself. '
+        f'Credit is counted in the service\'s own {esc(unit_name)}; <code>--spend N</code> is the most of them the job may use. '
+        'Credit lasts: what is left and not promised to queued jobs, divided by the cost an hour, if spent on that kind alone.</p></div>'
         + _scrolling(f"Kinds of machine at {a.name}", f'<table class="stack">{head}<tbody>{"".join(map(offer, sorted(a.offers, key=lambda o: o.rate)))}</tbody></table>') + "</section>")
 
 

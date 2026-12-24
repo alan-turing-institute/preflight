@@ -583,8 +583,8 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     box, silent, lent = page[page.index(">box<"):page.index(">far<")], page[page.index(">far<"):page.index("h-account")], page[page.index("h-account"):]
     assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs waiting" in box and "<code>gpujobs-submit</code>" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
-    assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 held by others" in silent and "not timed" in silent
-    assert '<tr class="stale"><td class="lead"><span class="title">far' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100" in silent and "86 GB each" in silent
+    assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
+    assert '<tr class="stale"><td class="lead"><span class="title">far' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
     assert "Only you" in silent and "only projects ~/dev/&lt;x&gt;" in silent and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
     assert "110.0 units" in lent and "as of today 09:06" in lent and "p&lt;b&gt; 1.2" in lent and lent.index("--accel T4 --spend N") < lent.index("--accel A100")
     assert "10.0 of it promised to queued jobs, 100.0 free" in lent and "Speed, box = 1" in lent
@@ -599,6 +599,9 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "lent opens" not in page and "far, lent: what to do" in page and "being asked now" in new and "not known" in new
     free = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, machines=(app.replace(machines[0], state=view.State.FREE, label="GPU free"),))))
     assert "a GB10 on box; lent opens" in free
+    unread = view.Machine("new", terms, view.State.UNREAD, "Not read yet", host="n")
+    page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,))))
+    assert "no GPU" not in page and "It is being asked" in page  # what it has is not known
     assert "the site file cannot be read" in app.machines_page(app.replace(fake.backend, pool=lambda: None))
 
 
