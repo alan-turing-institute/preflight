@@ -254,8 +254,6 @@ def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Se
           measured: Measured) -> Machine:
     terms, target = _terms(mine, node, node.name), measuring.Target(node.name, node)
     spec = measured.spec(target, gpus=bool(node.gpus))
-    if not spec.own and node.name == gpu_jobs.this_host():  # before its first timing
-        spec = measured.spec(target, specs.here(), gpus=bool(node.gpus))
     if row is None:
         return Machine(node.name, terms, State.SILENT, "No answer", note="slurm does not answer for this machine", lent=node.part_time, gpus=len(node.gpus),
                        gpu=_types(node), spec=spec)

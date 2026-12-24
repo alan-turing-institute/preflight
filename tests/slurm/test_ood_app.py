@@ -684,6 +684,8 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     unread = view.Machine("new", view.Terms("new", "alice"), view.State.UNREAD, "Not read yet", host="n")
     new = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,)))).split('<tr id="new"')[1]
     assert "Not read yet" in new and "none for jobs" not in new and "without a GPU" not in new  # what it has is not known
+    only = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((), (account,))))
+    assert "Speed, Colab A100 = 1" in only and "The other GPUs are compared with it" in only  # somebody who has an account and no machine
     assert "No machine is open to you" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool()))
 
 

@@ -244,13 +244,16 @@ def _time_new(name: str, mine: machines.Mine, user: str) -> None:
     if isinstance(kinds[0].machine, Remote):
         sites_view.refresh(mine.site, [name])
         found = specs.figures(records, kinds[0].key, kinds[0].identity, measuring.now_there(kinds[0])[0], gpus=measuring.has_gpu(kinds[0]))
-        if measuring.why_due(found, {}, gpus=measuring.has_gpu(kinds[0])):
+        if found.own and not found.own.problem:
+            print(f"[pool] {name} was timed before; `gpujobs-pool measure {name}` does it again")
+        elif found.own or measuring.why_due(found, {}, gpus=measuring.has_gpu(kinds[0])):
             try:
                 time_now(kinds[0], mine.site, gpu_jobs.Level.NORMAL)
             except Refused as error:  # the machine is saved all the same
                 print(f"[pool] {error}\n[pool] once that is put right: `gpujobs-pool measure {name}`")
         else:
-            print(f"[pool] {found.cores.machine} has the same processor{' and GPU' if found.gpu else ''} and was timed, so its figures are shown for "
+            alike = pool_view.Measured.of(mine, user, ()).titles.get(found.cores.machine, "another machine")
+            print(f"[pool] {alike} has the same processor{' and GPU' if found.gpu else ''} and was timed, so its figures are shown for "
                   f"{name}; `gpujobs-pool measure {name}` times it itself")
         return
     known = {record.machine for record in records}

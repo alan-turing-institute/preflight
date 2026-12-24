@@ -129,9 +129,10 @@ def _clean(name: str) -> str:
 
 def core_kinds(table: str, text: str) -> tuple[CoreKind, ...]:
     """The kinds of core of `measure.FACTS["cores"]` and `["lscpu"]`, the fastest first."""
-    named, kinds = _named(text), {}
-    for core, socket, mhz in measure.cores_table(table).values():
-        kinds.setdefault(mhz, []).append((core, socket))
+    named, kinds, cores = _named(text), {}, measure.cores_table(table).values()
+    kind = measure.kinds(mhz for _, _, mhz in cores)
+    for core, socket, mhz in cores:
+        kinds.setdefault(kind[mhz], []).append((core, socket))
     found = []
     for mhz, cpus in sorted(kinds.items(), reverse=True):
         name = next((one for one, top in named if top and top == mhz), "") or " / ".join(dict.fromkeys(one for one, _ in named))

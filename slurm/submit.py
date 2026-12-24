@@ -540,12 +540,14 @@ def own_machine(site: site_config.Site, name: str) -> site_config.Site:
 
 def refuse_by_access(arguments: argparse.Namespace, site: site_config.Site, said: str = "[submit]") -> frozenset[str]:
     """The one place that asks who and which project a machine is open to (`access.py`): refuses for the machine that
-    `--site` names; without one, the names of the nodes here that do not take the job, each with a line. The tools' own project
-    (`TOOLS_PROJECT`: timing a machine) is no project of anybody's, so a machine's list of projects does not stop its owner there."""
+    `--site` names; without one, the names of the nodes here that do not take the job, each with a line. Timing a
+    machine (`measure.py`, under `TOOLS_PROJECT`) is no project of anybody's, so a machine's list of projects does not stop its owner."""
     user, project = gpu_jobs.current_user(), arguments.project
 
+    timing = project == TOOLS_PROJECT and HERE / "measure.py" in {(arguments.workdir / word).resolve() for word in arguments.command}
+
     def refusal(name: str, access: Access) -> str:
-        errand = project == TOOLS_PROJECT and (user == access.owner or site_config.is_admin(site, user))
+        errand = timing and (user == access.owner or site_config.is_admin(site, user))
         return (replace(access, projects=()) if errand else access).refusal(name, user, project, _place(arguments))
 
     named = getattr(arguments, "site", None)

@@ -77,6 +77,7 @@ def test_the_cores_timed_are_the_fastest_and_no_two_threads_of_one() -> None:
     assert set(measure.chosen({0, 1, 12, 13}, laptop)) == {0, 1, 12, 13}  # where a job holds fewer, all of them
     assert set(measure.one_of_each(range(22), laptop)) == {2300, 1800, 1000}
     assert measure.chosen({3, 5}, {}) == [3, 5]  # `lscpu` told nothing
+    assert measure.kinds([5100, 5000, 4800, 3600, 3500, 0]) == {5100: 5100, 5000: 5100, 4800: 5100, 3600: 3600, 3500: 3600, 0: 0}  # each core its own limit
 
 
 def test_without_a_pytorch_a_machine_still_tells_what_it_is(tmp_path: Path) -> None:
@@ -134,7 +135,7 @@ def test_what_a_job_sees_of_a_machine_never_has_it_timed_again(mine: machines.Mi
         lines = list(measuring.settle(only, at, run=queued("7")))
         if going := measuring.under_way().get("far"):
             Path(going.folder).mkdir(exist_ok=True)
-            (Path(going.folder) / measure.RESULT).write_text(json.dumps(a_result(at=at, torch_package="")))
+            (Path(going.folder) / measure.RESULT).write_text(json.dumps(a_result(at=at, torch_package="", run=going.run)))
         return lines
 
     now = measuring.time.time()
@@ -153,6 +154,12 @@ def test_only_what_costs_nothing_and_is_ones_own_to_time_is_timed_unasked(mine: 
     measuring._keep(measuring.UnderWay("pc", "pc", "", "", NOW, failed="it could not be queued"))
     sites_view._save("far", "far-host", sites_view.View(a_reading(host="far-host"), sites_view.Failure(1, 2, "no route")))
     assert due() == set()
+    measuring._forget(measuring.under_way()["pc"])
+    assert due() == {"pc"}
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [gpu_jobs.QueuedJob("9", "p", "PENDING", "Resources", "gpujobs:resume:measure-pc", user="another-admin")])
+    assert due() == set()  # somebody else has it timed already
+    tpu = dataclasses.replace(COLAB, accelerators=(dataclasses.replace(COLAB.accelerators[0], runs=site_config.Runs.XLA),))
+    assert [measuring.has_gpu(measuring.Target("lent", there, "T4")) for there in (COLAB, tpu)] == [True, False]
 
 
 # -- the job ------------------------------------------------------------------------------------------------------------
@@ -166,7 +173,7 @@ def test_the_job_goes_the_way_of_its_kind_of_machine_and_submit_takes_it(mine: m
         (True, None, "big", False, None, None, None), (False, 8, "pc", True, None, None, None), (True, None, None, False, "far", None, None),
         (False, None, None, False, "lent", "T4", 0.33)]
     assert all(one.project == TOOLS_PROJECT and one.no_check and one.resume_ok for one in asked.values())
-    assert asked["far"].command[1:] == ["python3", "slurm/measure.py", "--out", "measured", "--gpu", "--torch-python", "~/env/bin/python"]
+    assert asked["far"].command[1:] == ["python3", "slurm/measure.py", "--out", "measured", "--run", "home", "--gpu", "--torch-python", "~/env/bin/python"]
     assert asked["big"].local_reason and not asked["far"].local_reason  # a site that sends GPU jobs elsewhere while that is idle must not send this one
     assert asked["far"].fetch_to == [str(tmp_path / "home")] and "--gpu" not in asked["pc"].command
 
@@ -181,19 +188,19 @@ def test_a_result_is_brought_in_from_the_log_or_from_the_folder(mine: machines.M
     here = measuring.start(target(mine, "big"), mine.site, NOW, run=queued("[submit] a line\n7\n"))
     there = measuring.start(target(mine, "colab@T4"), mine.site, NOW, run=queued("8"))
     assert list(measuring.collect(mine, NOW)) == [] and set(measuring.under_way()) == {"big", "colab@T4"}
-    log.write_text(f"starting\n{measure.MARK}{json.dumps(a_result())}\n[job] exit 0\n")
+    log.write_text(f"starting\n{measure.MARK}{json.dumps(a_result(run=here.run))}\n[job] exit 0\n")
     Path(there.folder).mkdir()
     result = Path(there.folder) / measure.RESULT
-    result.write_text(json.dumps(a_result(at=NOW - 9000)))  # left in the folder there by an earlier timing
+    result.write_text(json.dumps(a_result(run="colab@T4-1")))  # left in the folder there by an earlier timing
     assert list(measuring.collect(mine, NOW + 60)) == ["big: timed"] and here.folder == ""
-    result.write_text(json.dumps(a_result(problem="the PyTorch there cannot use the GPU")))
+    result.write_text(json.dumps(a_result(at=NOW - 9000, run=there.run, problem="the PyTorch there cannot use the GPU")))  # a clock there that is slow is no fault
     assert list(measuring.collect(mine, NOW + 60)) == ["colab@T4: timed, but the PyTorch there cannot use the GPU"]
     assert {one.machine for one in specs.load()} == {"big", "colab@T4"} and not measuring.under_way() and not Path(there.folder).exists()
     assert {path.name for path in specs.shared().iterdir()} == {"big.json", "colab@T4.json"}
     own = dataclasses.replace(FAR, access=Access(owner="me", file="/x"))
     private = dataclasses.replace(mine, site=dataclasses.replace(mine.site, remotes={"own": own}))
     Path((mine_only := measuring.start(target(private, "own"), private.site, NOW, run=queued("9"))).folder).mkdir()
-    (Path(mine_only.folder) / measure.RESULT).write_text(json.dumps(a_result(at=NOW + 1)))
+    (Path(mine_only.folder) / measure.RESULT).write_text(json.dumps(a_result(at=NOW + 1, run=mine_only.run)))
     assert list(measuring.collect(private, NOW)) == ["own: timed"] and [path.name for path in specs.private().iterdir()] == ["own.json"]
     assert specs.private().stat().st_mode & 0o777 == fetch_record.PRIVATE_DIR
     assert "own.json" not in {path.name for path in specs.shared().iterdir()}  # nobody else is to see it
@@ -280,8 +287,14 @@ def test_a_new_machine_is_timed_by_itself_unless_one_like_it_was(site: list, cap
     monkeypatch.setattr(specs, "load", lambda *_: (a_record("big"),))
     capsys.readouterr()
     assert add("two") == 0 and len(site) == 1 and "big has the same processor and GPU and was timed" in capsys.readouterr().out
+    monkeypatch.setattr(specs, "load", lambda *_: (a_record("hidden"),))
+    assert add("three") == 0 and "another machine has the same" in capsys.readouterr().out  # one this user may not use is not named
+    for problem, again in (("", 1), ("no PyTorch there", 2)):  # added again: its figures were kept
+        monkeypatch.setattr(specs, "load", lambda *_, why=problem: (a_record("four", identity="four", problem=why, gpu=None, cores=None),))
+        machines.path_of("four").unlink(missing_ok=True)
+        assert add("four") == 0 and len(site) == again
     assert pool.main(["add", "gpu", "--kind", "colab", "--refuse-none", "--tool", "x", "--yes"]) == 0
-    assert len(site) == 1 and "gpujobs-pool measure gpu --accel T4" in capsys.readouterr().out  # that costs credit: it waits to be told
+    assert len(site) == 2 and "gpujobs-pool measure gpu --accel T4" in capsys.readouterr().out  # that costs credit: it waits to be told
 
 
 def test_a_job_can_be_kept_to_one_machine_and_the_tools_own_errand_is_no_project(mine: machines.Mine, tmp_path: Path) -> None:
@@ -294,8 +307,8 @@ def test_a_job_can_be_kept_to_one_machine_and_the_tools_own_errand_is_no_project
     with pytest.raises(submit.Refused, match="this slurm has big, pc"):
         submit.others_than("far", mine.site)
     limited = dataclasses.replace(mine.site, remotes={"far": dataclasses.replace(FAR, access=Access(owner="me", projects=("x",)))})
-    asked = SimpleNamespace(project=TOOLS_PROJECT, site="far", repo=None, workdir=tmp_path)
+    asked = SimpleNamespace(project=TOOLS_PROJECT, site="far", repo=None, workdir=SLURM.parent, command=["python3", "slurm/measure.py"])
     assert submit.refuse_by_access(asked, limited) == frozenset()
-    asked.project = "y"
-    with pytest.raises(submit.Refused, match="takes only jobs of x"):
-        submit.refuse_by_access(asked, limited)
+    for asked.project, asked.command in (("y", asked.command), (TOOLS_PROJECT, ["python3", "train.py"])):  # the project's name alone opens nothing
+        with pytest.raises(submit.Refused, match="takes only jobs of x"):
+            submit.refuse_by_access(asked, limited)

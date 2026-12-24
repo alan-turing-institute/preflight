@@ -73,6 +73,7 @@ class UnderWay:
     failed: str = ""  # why none will come
     over: float = 0.0  # when the job was first known to have left the queue; 0: it has not
     seen: Mapping[str, str] = field(default_factory=dict)  # `now_there` when it was queued
+    run: str = ""  # the word its result repeats: an earlier one may lie in the folder there, and no two clocks agree
 
 
 @dataclass(frozen=True)
@@ -173,7 +174,7 @@ def collect(mine: machines.Mine, now: float) -> Iterator[str]:
             continue
         raw = _result(entry)
         try:
-            if raw and float(raw["at"]) >= entry.at - sites_view.CLOCK_SLACK_S:  # an older one lay in the folder there
+            if raw and raw.get("run", "") == entry.run:
                 found = specs.save(target.store, target.key, target.identity, {**raw, "seen": dict(entry.seen)})
                 _forget(entry)
                 yield f"{entry.key}: timed" + (f", but {found.problem}" if found.problem else "")
@@ -250,7 +251,8 @@ def has_gpu(target: Target) -> bool:
     if isinstance(target.machine, Node):
         return bool(target.machine.gpus)
     if isinstance(target.machine, Outside):
-        return True
+        kind = target.machine.accelerator(target.accelerator)
+        return kind is not None and kind.runs is site_config.Runs.CUDA  # the one kind `measure.py` can time
     seen = sites_view.saved(target.name, target.machine.host).good
     return bool(seen and seen.gpus)
 
@@ -258,9 +260,9 @@ def has_gpu(target: Target) -> bool:
 def due(mine: machines.Mine, user: str) -> Iterator[tuple[Target, str]]:
     """The machines to time now, each with the reason. Never one that costs credit (D69), one that a timing is on its way for or failed on,
     or another slurm that does not answer."""
-    records, going = specs.load(), under_way()
+    records, going, queued = specs.load(), under_way(), {job.name for job in gpu_jobs.read_queue() or []}
     for target in targets(mine, user):
-        if isinstance(target.machine, Outside) or target.key in going:
+        if isinstance(target.machine, Outside) or target.key in going or _job_name(target) in queued:  # another admin's, perhaps
             continue
         if isinstance(target.machine, Remote):
             view = sites_view.saved(target.name, target.machine.host)
@@ -273,6 +275,11 @@ def due(mine: machines.Mine, user: str) -> Iterator[tuple[Target, str]]:
 
 
 # -- queueing one -------------------------------------------------------------------------------------------------------
+
+
+def _job_name(target: Target) -> str:
+    """As slurm here knows the job: project:class:name."""
+    return f"{TOOLS_PROJECT}:{gpu_jobs.JobClass.RESUME}:measure-{target.key}"
 
 
 def _words(target: Target, site: site_config.Site, level: str, folder: Path) -> list[str]:
@@ -297,7 +304,7 @@ def _words(target: Target, site: site_config.Site, level: str, folder: Path) -> 
     if isinstance(there, Outside):
         out += ["--accel", target.accelerator, *(["--spend", f"{spend(there, target.accelerator):.2f}"] if there.spend_required else [])]
     torch = ["--torch-python", there.access.torch_python] if there.access.torch_python else []
-    return [*out, "--", python, *program, *(["--gpu"] if gpu else []), *torch]
+    return [*out, "--", python, *program, "--run", folder.name, *(["--gpu"] if gpu else []), *torch]
 
 
 def spend(there: Outside, accelerator: str) -> float:
@@ -315,7 +322,7 @@ def start(target: Target, site: site_config.Site, now: float, *, level: str = gp
     if done.returncode or not gpu_jobs.JOB_ID.fullmatch(job):
         lines = [line for line in (done.stderr.strip() or done.stdout.strip()).splitlines() if line.strip()]
         raise NotQueued(lines[-1] if lines else f"submit.py ended with {done.returncode}")
-    entry = UnderWay(target.key, target.name, target.accelerator, job, now, "" if isinstance(target.machine, Node) else str(folder), seen=now_there(target)[1])
+    entry = UnderWay(target.key, target.name, target.accelerator, job, now, "" if isinstance(target.machine, Node) else str(folder), seen=now_there(target)[1], run=folder.name)
     _keep(entry)
     return entry
 

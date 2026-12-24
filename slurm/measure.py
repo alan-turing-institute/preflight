@@ -60,6 +60,7 @@ SMALL, LARGE = (240, 64, 256, 16, 2), (12, 512, 4096, 64, 4)
 WARM_STEPS, CORE_STEPS = 10, 40
 #: Larger than any processor's cache, small beside any machine's memory.
 COPY_BYTES = 512 * 2**20
+COPY_PASSES = 8
 TRIAD_NUMBERS = 2**27
 
 
@@ -82,6 +83,15 @@ def cores_table(text):
     return found
 
 
+def kinds(speeds):
+    """{speed: the top speed of its kind}: cores within a tenth of each other are of one kind, though the makers give each its own limit."""
+    found, top = {}, None
+    for mhz in sorted(set(speeds), reverse=True):
+        top = mhz if top is None or mhz < 0.9 * top else top
+        found[mhz] = top
+    return found
+
+
 def chosen(held, table):
     """The CPUs to time: the fastest of those held, a second thread of the same core last, `CORES` at most."""
     seen, order = {}, []
@@ -93,36 +103,35 @@ def chosen(held, table):
 
 
 def one_of_each(held, table):
-    """{top speed in MHz: a CPU that has it}, of the CPUs held; one entry where the cores are alike."""
-    return {table.get(cpu, ("", "", 0))[2]: cpu for cpu in sorted(held, reverse=True)}
+    """{top speed of a kind in MHz: a CPU of that kind}, of the CPUs held; one entry where the cores are alike."""
+    kind = kinds(mhz for _, _, mhz in table.values())
+    return {kind.get(table.get(cpu, ("", "", 0))[2], 0): cpu for cpu in sorted(held, reverse=True)}
 
 
-def copy_speed(threads, rounds=ROUNDS):
+def copy_speed(threads):
     """Bytes read and written each second when `threads` threads copy at once, each its own part (decimal GB/s)."""
-    part = COPY_BYTES // threads
+    part, clock = COPY_BYTES // threads, []
     buffers = [(ctypes.create_string_buffer(part), ctypes.create_string_buffer(part)) for _ in range(threads)]
     for pair in buffers:
         for buffer in pair:
             ctypes.memset(buffer, 1, part)  # memory that was never written is not there yet
-    gate, best = threading.Barrier(threads + 1), float("inf")
+    # the gate itself takes the time, before it lets anybody through: a thread of its own would start its clock late on busy cores
+    gate = threading.Barrier(threads, action=lambda: clock.append(time.perf_counter()))
 
     def work(source, target):
-        for _ in range(rounds):
+        for _ in range(ROUNDS):
             gate.wait()
-            ctypes.memmove(target, source, part)  # ctypes lets the other threads run meanwhile
+            for _ in range(COPY_PASSES):
+                ctypes.memmove(target, source, part)  # ctypes lets the other threads run meanwhile
             gate.wait()
 
     team = [threading.Thread(target=work, args=pair, daemon=True) for pair in buffers]
     for one in team:
         one.start()
-    for _ in range(rounds):
-        gate.wait()
-        began = time.perf_counter()
-        gate.wait()
-        best = min(best, time.perf_counter() - began)
     for one in team:
         one.join()
-    return 2 * part * threads / best / 1e9
+    best = min(end - began for began, end in zip(clock[::2], clock[1::2]))  # noqa: B905 - Python 3.9 has no `strict`
+    return 2 * part * threads * COPY_PASSES / best / 1e9
 
 
 # -- under the Python that has PyTorch ----------------------------------------------------------------------------------
@@ -258,15 +267,17 @@ def timed(python, asked):
     line = next((line for line in done.stdout.decode(errors="replace").splitlines() if line.startswith(MARK)), "")
     if done.returncode or not line:
         said = done.stderr.decode(errors="replace").strip().splitlines()
+        # a worker that dies leaves the others waiting, and what they say of it comes last
+        said = [line for line in said if re.match(r"\w*(Error|Exception)\b", line) and not line.startswith("threading.")] or said
         return {"problem": "timing it failed: %s" % (said[-1][-300:] if said else "exit %d" % done.returncode)}
     return json.loads(line[len(MARK):])
 
 
-def measure(named, gpu):
+def measure(named, gpu, run):
     facts = {name: told(argv) for name, argv in FACTS.items()}
     held, table = os.sched_getaffinity(0), cores_table(facts["cores"])
     cpus = chosen(held, table)
-    found = {"schema": SCHEMA, "at": time.time(), "host": os.uname().nodename, "facts": facts}
+    found = {"schema": SCHEMA, "run": run, "at": time.time(), "host": os.uname().nodename, "facts": facts}
     os.sched_setaffinity(0, cpus)
     found["copy"] = {"cores": len(cpus), "gb_s": copy_speed(len(cpus))}
     os.sched_setaffinity(0, held)
@@ -281,12 +292,13 @@ def main():
     parser.add_argument("--torch-python", default="", metavar="PATH", help="the Python here that has PyTorch (default: this one, else python3)")
     parser.add_argument("--gpu", action="store_true", help="time the GPU this job holds")
     parser.add_argument("--out", default="", metavar="DIR", help="write the result there as well")
+    parser.add_argument("--run", default="", metavar="WORD", help="repeated in the result, so that it is known which job it is of")
     parser.add_argument("--timings", default="", help=argparse.SUPPRESS)
     asked = parser.parse_args()
     if asked.timings:
         print(MARK + json.dumps(timings(json.loads(asked.timings))))
         return 0
-    line = json.dumps(measure(asked.torch_python, asked.gpu))
+    line = json.dumps(measure(asked.torch_python, asked.gpu, asked.run))
     if asked.out:
         os.makedirs(asked.out, exist_ok=True)
         with open(os.path.join(asked.out, RESULT + ".part"), "w", encoding="utf-8") as handle:

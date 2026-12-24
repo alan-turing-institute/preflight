@@ -1955,12 +1955,12 @@ def _scrolling(label: str, table: str) -> str:
     return f'<div class="table-wrap" tabindex="0" role="region" aria-label="{esc(label)}">{table}</div>'
 
 
-def _speed_title(first: pool_view.Machine | None) -> str:
+def _speed_title(first: SpecRow | None) -> str:
     """`first`: the machine whose GPU counts as 1."""
-    return f"Speed, {first.terms.title} = 1" if first else "Speed"
+    return f"Speed, {first.title} = 1" if first else "Speed"
 
 
-def _machines_table(pool: pool_view.Pool, first: pool_view.Machine | None, viewer: str, root: str, now: datetime) -> str:
+def _machines_table(pool: pool_view.Pool, first: SpecRow | None, viewer: str, root: str, now: datetime) -> str:
     if not pool.machines:
         return '<div class="empty"><strong>No machine is open to you</strong>Ask an admin, or add one of your own.</div>'
     rows = "".join(_machine_row(m, first.spec.gpu if first else None, viewer, pool.ends_warn_days, root, now) for m in pool.machines)
@@ -1968,7 +1968,7 @@ def _machines_table(pool: pool_view.Pool, first: pool_view.Machine | None, viewe
     return _scrolling("Machines at no cost", f'<table class="stack">{head}<tbody>{rows}</tbody></table>')
 
 
-def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
+def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     """One account at a service: what is left, what is open and used, and each kind of machine with its price."""
     credit, unit_name, unit = a.credit, a.credit.unit if a.credit else "units", first.spec.gpu if first else None
     stale = bool(a.failure) or a.old  # nothing can be opened while it does not answer
@@ -2016,17 +2016,17 @@ def _hours_left(hours: float) -> str:
     return f"{hours:.0f} h" if hours >= 1 else "under 1 h" if hours else "none free"
 
 
-def _speeds_note(root: str, unit: pool_view.Machine | None) -> str:
+def _speeds_note(root: str, unit: SpecRow | None) -> str:
     if unit is None:
         return ""
-    return (f'<p class="muted small">Speed: a short training run timed on each kind of GPU; {esc(unit.gpu)} in {esc(unit.terms.title)} is 1.0×, higher is faster. '
+    return (f'<p class="muted small">Speed: a short training run timed on each kind of GPU; {esc(unit.gpu)} in {esc(unit.title)} is 1.0×, higher is faster. '
             f'The first figure is for large networks, the second for many small ones. More on the page <a href="{root}{Tab.SPECIFICATIONS}">Specifications</a>.</p>')
 
 
 def machines_page(backend: Backend, root: str = "") -> str:
     """Every machine the viewer may use (D68)."""
     pool, now, viewer = backend.pool() or pool_view.Pool(problems=("the site file cannot be read, so no machine is known",)), backend.now(), backend.viewer()
-    first = _unit(pool)
+    first = _unit(_spec_rows(pool))
     body = _template("machines.html").substitute(
         updated=now.strftime("%H:%M:%S"),
         problems=_alert_card("A machine of yours is not used: correct its file, or delete it", list(pool.problems)) + _elsewhere_card(backend),
@@ -2075,16 +2075,16 @@ def _spec_link(root: str, anchor: str) -> str:
     return f"{root}{Tab.SPECIFICATIONS}#{esc(anchor)}"
 
 
-def _unit(pool: pool_view.Pool) -> pool_view.Machine | None:
-    """The machine whose GPU counts as 1: the first timed one, and those of this slurm come first."""
-    return next((m for m in pool.machines if m.spec.gpu and not m.spec.gpu_on), None) or next((m for m in pool.machines if m.spec.gpu), None)
+def _unit(rows: list[SpecRow]) -> SpecRow | None:
+    """The machine whose GPU counts as 1: the first that was timed itself; those of this slurm come first, paid ones last."""
+    return next((row for row in rows if row.spec.gpu and not row.spec.gpu_on), None) or next((row for row in rows if row.spec.gpu), None)
 
 
 def _spec_rows(pool: pool_view.Pool) -> list[SpecRow]:
     rows = [SpecRow(m.name, m.terms.title, m.name if m.terms.title != m.name else "", m.spec, m.gpus, m.gpu, m.gpu_gb, m.unified, m.cores, m.memory_gb,
                     bool(m.gpus or m.cores or m.spec.facts), room_gb=m.gpu_gb or (m.memory_gb if m.unified else None)) for m in pool.machines]
     return rows + [
-        SpecRow(f"{a.name}-{o.name}", f"{a.terms.title} {o.name}", f"paid with credit: {o.rate:g} {a.credit.unit if a.credit else 'units'} an hour" if o.rate else "", o.spec, 1,
+        SpecRow(f"{a.name}-{o.name}", f"{a.terms.title} {o.name}", f"paid with credit: {o.rate:g} {a.credit.unit if a.credit else 'units'} an hour" if o.rate else "", o.spec, int(o.runs != site_config.Runs.CPU),
                 pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name, o.memory_gb or None, False, o.cores, o.ram_gb, room_gb=o.memory_gb or None, paid=bool(o.rate))
         for a in pool.accounts for o in sorted(a.offers, key=lambda o: o.rate)]
 
@@ -2244,9 +2244,9 @@ def _charts(rows: list[SpecRow], unit: SpecRow | None) -> str:
 def specifications_page(backend: Backend, root: str = "") -> str:
     """What every machine the viewer may use is made of, and how fast it is (D73)."""
     pool = backend.pool() or pool_view.Pool(problems=("the site file cannot be read, so no machine is known",))
-    rows, first = _spec_rows(pool), _unit(pool)
+    rows = _spec_rows(pool)
+    unit = _unit(rows)
     untimed = ", ".join(row.title for row in rows if not row.spec.cores or (row.gpus and not row.spec.gpu))
-    unit = next((row for row in rows if first and row.spec is first.spec), None)
     table = "".join(_spec_table_row(row, unit) for row in rows)
     head = _head(("Machine", ""), ("Processor", ""), ("Memory", ""), ("GPU", ""), ("Timed", ""))
     (few, small_width, small_rows, _, small_layers), (some, large_width, large_rows, _, large_layers) = measure.SMALL, measure.LARGE
