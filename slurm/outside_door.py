@@ -38,6 +38,8 @@ WORKER_TEXT = Path(__file__).resolve().parent / "outside" / "pull_worker.py"
 CHUNK = 1 << 20
 #: What stays free on this disk, whatever a machine sends.
 KEEP_FREE = 5 * 10**9
+#: A call may hang this long on the way. One that seems older comes from a clock that was put back.
+LATE_S = 3600
 
 KEY_FILE = Path("~/.ssh/authorized_keys")
 #: The one line of an ssh public key file: its kind, the key, a remark.
@@ -88,8 +90,10 @@ def _in_pool(name: str) -> bool:
 def look(base: Path, said: bytes) -> dict[str, object]:
     base.mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
     told = json.loads(said)
-    held = {str(name) for name in told["runs"]}
-    gpu_jobs.write_json(base / spool.WORKER, {"root": str(told["root"]), "holds": str(told.get("holds", ""))})
+    held, at = {str(name) for name in told["runs"]}, float(told["at"])
+    if 0 < float((gpu_jobs.read_json(base / spool.WORKER) or {}).get("said_at", 0.0)) - at < LATE_S:
+        raise No("a later call came before this one")  # it hung on the way, and what it says of the runs is old
+    gpu_jobs.write_json(base / spool.WORKER, {"said_at": at, "root": str(told["root"]), "holds": str(told.get("holds", ""))})
     wanted = {}
     for folder in spool.runs(base):
         taken = folder / spool.TAKEN

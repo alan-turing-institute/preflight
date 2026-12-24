@@ -193,6 +193,14 @@ def test_a_run_deleted_there_is_lost_here(mac: Mac, lender: pull.Pull, work: Cal
     assert not mac.look() and "no longer has the run" in run.poll().why
 
 
+def test_a_call_that_hung_and_comes_late_changes_nothing(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
+    run = begin(mac, lender, work("sleep 100"))
+    before = json.loads((lender.spool / spool.WORKER).read_text())["said_at"]
+    with pytest.raises(outside_door.No, match="later call"):
+        outside_door.look(lender.spool, json.dumps({"at": before - 30, "root": "/x", "runs": []}).encode())
+    assert run.poll().phase is Phase.RUNNING
+
+
 def test_a_worker_that_starts_again_goes_on_and_a_run_that_vanished_is_lost(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
     run = begin(mac, lender, work("echo one; sleep 100"))
     until(lambda: run.log(0), mac.look)

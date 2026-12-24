@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 HOME = Path(os.environ.get("GPUJOBS_WORKER_HOME") or "~/.gpujobs").expanduser()
-SELF, SETTINGS, KEY, RUNS, OFF, SAID = (HOME / name for name in ("worker.py", "worker.json", "key", "runs", "off", "worker.log"))
+SELF, SETTINGS, KEY, RUNS, OFF, SAID, CALLED = (HOME / name for name in ("worker.py", "worker.json", "key", "runs", "off", "worker.log", "called"))
 LABEL = "org.gpujobs.worker"
 AGENT = Path("~/Library/LaunchAgents").expanduser() / f"{LABEL}.plist"
 #: Seconds between two calls, and while there is work here.
@@ -40,6 +40,8 @@ COPIES = 2
 #: So long after its start a runner may not have made its lock yet.
 START_S = 30
 UNLOAD_TRIES = 10
+#: The installer waits this long for the worker to reach the pool: macOS may refuse it what a program in a terminal may do (Apple TN3179).
+FIRST_CALL_S = 75
 #: Where a Python with PyTorch usually is, below the home folder.
 ENVIRONMENTS = (".venv/bin/python", "*/.venv/bin/python", "*/*/.venv/bin/python", "*/*/*/.venv/bin/python")
 #: One connection for many calls, where its socket's path is short enough: 104 bytes on macOS, with 41 for `%C` and 17 that ssh adds.
@@ -228,7 +230,7 @@ class Worker:
     def look(self) -> bool:
         """One round; whether there is work here."""
         holds, held = self.holds(), self.held()
-        answer = json.loads(self.call("look", data=json.dumps({"root": str(RUNS), "holds": holds, "runs": held}).encode()))
+        answer = json.loads(self.call("look", data=json.dumps({"at": time.time(), "root": str(RUNS), "holds": holds, "runs": held}).encode()))
         for name in held:
             run = RUNS / name
             wanted = answer["runs"].get(name)
@@ -254,6 +256,7 @@ class Worker:
         while True:
             try:
                 busy = self.look()
+                CALLED.touch()
                 if trouble:
                     say("the pool answers again")
                 trouble = ""
@@ -328,7 +331,14 @@ def install(asked: argparse.Namespace) -> None:
     if done.returncode:
         raise SystemExit("the pool did not take this machine: see above")
     if platform.system() == "Darwin":
+        CALLED.unlink(missing_ok=True)
         load()
+        until = time.monotonic() + FIRST_CALL_S
+        while not CALLED.exists() and time.monotonic() < until:
+            time.sleep(1)
+        if not CALLED.exists():
+            raise SystemExit(f"the worker runs but could not reach the pool:\n{told('tail', '-n', '3', str(SAID))}If {asked.host} is on your own network, allow "
+                             "Python and ssh in System Settings, Privacy & Security, Local Network; the worker goes on trying by itself")
         print(f"[worker] {asked.name} takes jobs now. `python3 {SELF} off` stops that, `on` starts it again, `uninstall` removes it")
     else:
         print(f"[worker] start it with: {shlex.join([sys.executable, str(SELF), 'run'])}")
