@@ -1113,7 +1113,7 @@ def _pool_card(pool: pool_view.Pool, rows: list[dict[str, object]], in_use: Mapp
     def on(name: str) -> list[tuple[str, str, str]]:
         """Everybody's jobs that run there, those on a GPU first. An account or a machine outside this slurm is each user's own, whatever its
         name: on the viewer's work their jobs and those of people they lend it to."""
-        there = [r for r in running if ((r["outside"], r["user"]) == (name, viewer) or r["outside"] == f"{name}{borrowed.AT}{viewer}" if r["outside"] else name in str(r["node"]).split(","))]
+        there = [r for r in running if ((r["outside"], r["user"]) == (name, viewer) or r["outside"] == f"{name}{borrowed.AT}{viewer}" if r["outside"] else name in (gpu_jobs.hostnames(str(r["node"])) or [r["node"]]))]
         return [(str(r["id"]), str(r["short"]), str(r["description"])) for r in sorted(there, key=lambda r: not (r["gpus"] or r["shards"]))]
 
     def machine(m: pool_view.Machine) -> str:
@@ -1129,7 +1129,7 @@ def _pool_card(pool: pool_view.Pool, rows: list[dict[str, object]], in_use: Mapp
 
     def account(a: pool_view.Account) -> str:
         kinds = dict.fromkeys(_offered(o) for o in sorted(a.offers, key=lambda o: o.rate) if o.runs != site_config.Runs.CPU)
-        left = f"credit left: {a.left:.0f} {a.credit.unit}{f', renews {a.renews:%-d %b}' if a.renews else ''}" if a.left is not None and not a.endless and a.credit else ""
+        left = f"credit left: {a.left:.1f} {a.credit.unit}{f', renews {a.renews:%-d %b}' if a.renews else ''}" if a.left is not None and not a.endless and a.credit else ""
         opened = f"{jobs_view.counted(a.open_here + a.open_lent, 'machine')} open" if a.open_here + a.open_lent else ""
         lent = f"{a.open_lent} for people you lend the account to" if a.open_lent else ""
         return _pool_row(a.name, a.terms, a.now, root, note=a.failure or opened, credit=left, gpu=esc(" or ".join(filter(None, (", ".join([*kinds][:-1]), *[*kinds][-1:])))) or _NOTHING,

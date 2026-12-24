@@ -662,7 +662,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "the site file cannot be read" in app.machines_page(app.replace(fake.backend, pool=lambda: None))
 
 
-def test_the_queue_page_has_every_machine_and_says_where_each_job_runs() -> None:
+def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Seen by the owner: the page still had this slurm's machines alone, and a job on a machine that calls here read "on" the node it waits at."""
     fake, view = Fake("bob"), app.pool_view
     mac = site_config.Outside(site_config.OutsideKind.PULL, (), access=site_config.Access(title="Mac <b>"))
@@ -685,7 +685,7 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs() -> None
     assert ours.index('href="/r/job/7"') < ours.index('href="/r/job/9"') and "/job/8" not in ours  # the GPU's first; not the one that only drives the Mac
     assert "p: &lt;there&gt;" in far and "3 GPUs held by others" in far and "<code>x</code>" in far and "4 × A100" in far and "0 of 0" not in far
     assert "Mac &lt;b&gt;" in there and 'href="/r/job/8"' in there and 'href="/r/machines#mac"' in there
-    assert "Opens for a job" in colab and "1 machine open<" in colab and "credit left: 100 units, renews 30 Oct<" in colab and "2 × T4 or A100<" in colab and "1 for people you lend the account to" in colab
+    assert "Opens for a job" in colab and "1 machine open<" in colab and "credit left: 100.0 units, renews 30 Oct<" in colab and "2 × T4 or A100<" in colab and "1 for people you lend the account to" in colab
     now = page[page.index("On the GPU now"):page.index('class="tiles"')]
     assert "1 CPU-only job beside it" in now and "1 on Mac &lt;b&gt;" in now and "1 on the GPU, 1 without it, 1 on other machines" in page
     queue = page[page.index('id="h-queue"'):]
@@ -704,6 +704,9 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs() -> None
     assert "Mac &lt;" not in told and told.count("a machine only bob may use") == 2 and "mac" not in {r["outside"] for r in app.job_rows(other)}
     page = app.index_page(app.replace(other, site=lambda: site), "/r/")  # the site file names it, and each user has an account of their own there
     assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and "on Mac &lt;b&gt;" in page
+    monkeypatch.setattr(gpu_jobs, "hostnames", lambda nodes: ["gpu-node-1", "gpu-node-2"] if nodes == "gpu-node-[1-2]" else [nodes])
+    page = app.index_page(app.replace(backend, queue=lambda: [app.replace(jobs[0], node="gpu-node-[1-2]")]), "/r/")
+    assert "/job/7" in page[page.index('id="h-pool"'):page.index('id="h-queue"')]  # a job on two nodes is on each
     lent = app.replace(other, queue=lambda: [app.replace(jobs[1], outside=f"mac{app.borrowed.AT}alice")])
     page = app.index_page(lent, "/r/")
     assert "/job/8" in page[page.index('id="h-pool"'):page.index('id="h-queue"')]  # the owner sees who works on what she lends
