@@ -140,7 +140,7 @@ def test_apply_then_check_against_a_temp_root(env):
     # the argv order: refusals' probes, packages, then post-install
     names = [a[0] if a[0] != "systemctl" else " ".join(a[:3]) for a in fake.calls]
     assert names.index("apt-get") < names.index("groupadd")
-    assert ["apt-get", "install", "-y", "slurm-wlm", "slurmdbd", "mariadb-server", "munge", "rsync"] in fake.calls
+    assert ["apt-get", "install", "-y", "slurm-wlm", "slurmdbd", "mariadb-server", "munge", "git", "rsync"] in fake.calls
     assert ["systemctl", "restart", "slurmctld", "slurmd"] in fake.calls
     # slurm's accounting gets the cluster and the account after slurmdbd is back and before slurmctld starts
     db, dbd, ctld = (fake.calls.index(["systemctl", "restart", *g]) for g in (["mariadb", "munge"], ["slurmdbd"], ["slurmctld", "slurmd"]))
@@ -359,7 +359,7 @@ def test_slurm_table_installs_the_built_packages_in_place_of_the_distros(env, mo
     assert run(site, root, "apply") == 0
     assert built == [("26.05.5", "ab" * 32)]
     installs = [c for c in fake.calls if c[:1] == ["apt-get"]]
-    assert installs == [["apt-get", "install", "-y", "mariadb-server", "munge", "rsync"],
+    assert installs == [["apt-get", "install", "-y", "mariadb-server", "munge", "git", "rsync"],
                         ["apt-get", "remove", "-y", "slurm-wlm", "slurmd"],  # only what is installed
                         # only the daemons, the client and the base package, not -dev, -doc, sview or debug symbols
                         ["apt-get", "install", "-y", str(debs[4]), str(debs[2])]]
@@ -759,7 +759,7 @@ def test_part_time_apply_adds_the_flag_to_the_packages_unit_and_opens_the_port_o
         components.set_runner(None)
     calls = fake.calls
     order = [c[0] for c in calls if c[0] in ("groupadd", "useradd")] + [c[:3] for c in calls if c[:1] == ["apt-get"]]
-    assert order == ["groupadd", "useradd", ["apt-get", "install", "-y"], ["apt-get", "install", "-y"]]  # slurm user first
+    assert order == ["groupadd", "useradd", *[["apt-get", "install", "-y"]] * 3]  # slurm user first
     assert ["useradd", "-r", "-u", "64030", "-g", "slurm", "-d", "/var/lib/slurm", "-s", "/bin/sh", "slurm"] in calls
     # job state (B5b): the wrapper's site file and state dirs, rrsync from the doc copy (Fedora), a home with .ssh for `slurm`
     assert ["apt-get", "install", "-y", "munge", "rsync"] in calls

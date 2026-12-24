@@ -61,7 +61,7 @@ def files(site) -> dict[str, render.FileSpec]:
 
 
 def packages(site) -> list[str]:
-    return []
+    return ["git"]  # a submission asks it which code may leave this machine, and which folder holds source files
 
 
 def refusals(site) -> list[str]:
