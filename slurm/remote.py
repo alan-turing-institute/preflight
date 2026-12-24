@@ -58,6 +58,19 @@ def shared_ssh() -> list[str]:
     return [*SSH, *sharing(Path(runtime) / "gpujobs-submit-%C")]
 
 
+@dataclass(frozen=True)
+class There:
+    """Where files go and how to reach it: what `sync`, `verify` and `check_imports` need to know of a machine."""
+
+    host: str  # ssh destination
+    ssh: tuple[str, ...]  # the ssh command and its options, the host left out
+    data_root: str = ""  # absolute folder there for data from outside the repo
+
+
+def there_of(remote: site_config.Remote) -> There:
+    return There(remote.host, tuple(shared_ssh()), remote.data_root)
+
+
 def _parity():
     spec = importlib.util.spec_from_file_location("assert_code_parity", PARITY)
     module = importlib.util.module_from_spec(spec)
@@ -178,37 +191,37 @@ def _changed_items(itemized: str) -> int:
 
 
 def sync(
-    remote: site_config.Remote, root: str, repo: Path, files: list[str], data: list[str], outside: list[tuple[Path, str]] = ()
+    there: There, root: str, repo: Path, files: list[str], data: list[str], outside: list[tuple[Path, str]] = ()
 ) -> int:
     """Copy the files and data folders under `root` there by checksum; returns how many items rsync changed."""
-    _run([*shared_ssh(), remote.host, f"mkdir -p {shlex.quote(root)}"], f"creating {root} on {remote.host}")
+    _run([*there.ssh, there.host, f"mkdir -p {shlex.quote(root)}"], f"creating {root} on {there.host}")
     sources = [f"{repo}/./{name}" for name in files] + [f"{repo}/./{name}/" for name in data]
     out = _run(
-        ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(shared_ssh()), *sources, f"{remote.host}:{root}/"],
+        ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(there.ssh), *sources, f"{there.host}:{root}/"],
         "rsync",
     )
     changed = _changed_items(out)
     if outside:
-        _run([*shared_ssh(), remote.host, f"mkdir -p {shlex.quote(remote.data_root)}"], f"creating {remote.data_root} on {remote.host}")
+        _run([*there.ssh, there.host, f"mkdir -p {shlex.quote(there.data_root)}"], f"creating {there.data_root} on {there.host}")
         for parent, name in outside:  # a folder already there, byte for byte, costs a read on each side and no transfer
-            above = shlex.quote(str(Path(remote.data_root) / Path(name).parent))
-            _run([*shared_ssh(), remote.host, f"mkdir -p {above}"], f"creating {above} on {remote.host}")
+            above = shlex.quote(str(Path(there.data_root) / Path(name).parent))
+            _run([*there.ssh, there.host, f"mkdir -p {above}"], f"creating {above} on {there.host}")
             out = _run(  # --no-implied-dirs: the shared folders above the dataset keep their owner, group and mode there
-                ["rsync", "-a", "--checksum", "--relative", "--no-implied-dirs", "--itemize-changes", "-e", shlex.join(shared_ssh()),
+                ["rsync", "-a", "--checksum", "--relative", "--no-implied-dirs", "--itemize-changes", "-e", shlex.join(there.ssh),
                  f"{parent}/./{name}/",
-                 f"{remote.host}:{remote.data_root}/"],
+                 f"{there.host}:{there.data_root}/"],
                 "rsync of data",
             )
             changed += _changed_items(out)
     return changed
 
 
-def verify(remote: site_config.Remote, root: str, repo: Path, files: list[str]) -> None:
+def verify(there: There, root: str, repo: Path, files: list[str]) -> None:
     parity = _parity()
-    there = parity.remote_digests(remote.host, root, files, ssh=shared_ssh())
-    bad = [name for name in files if there.get(name) != parity.digest(repo / name)]
+    found = parity.remote_digests(there.host, root, files, ssh=there.ssh)
+    bad = [name for name in files if found.get(name) != parity.digest(repo / name)]
     if bad:
-        raise RemoteRefused(f"after the copy, {remote.host} still differs on: {', '.join(bad)}")
+        raise RemoteRefused(f"after the copy, {there.host} still differs on: {', '.join(bad)}")
 
 
 def interpreter(arguments: argparse.Namespace) -> list[str]:
@@ -232,13 +245,13 @@ def interpreter(arguments: argparse.Namespace) -> list[str]:
     )
 
 
-def check_imports(remote: site_config.Remote, inside: str, plan_: Plan, python: list[str], to_root: str) -> None:
+def check_imports(there: There, inside: str, plan_: Plan, python: list[str], to_root: str) -> None:
     """Refuse when Python there, from the job's folder, would load a first-party name from outside the synced folder
     (`remote_import_check.py`, piped so that site cannot hold a stale copy). `to_root` is the project folder as seen
     from `inside`."""
     spec = json.dumps({"project": to_root, "roots": plan_.roots, "names": plan_.names})
-    _run([*shared_ssh(), remote.host, f"cd {shlex.quote(inside)} && {shlex.join([*python, '-', spec])}"],
-         f"the import check on {remote.host}", IMPORT_CHECK.read_text(encoding="utf-8"))
+    _run([*there.ssh, there.host, f"cd {shlex.quote(inside)} && {shlex.join([*python, '-', spec])}"],
+         f"the import check on {there.host}", IMPORT_CHECK.read_text(encoding="utf-8"))
 
 
 def require_remote_checks(remote: site_config.Remote) -> None:
@@ -322,10 +335,11 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
         return f"[remote] dry run: nothing copied or queued; would run on {remote.host}: {command}"
     if getattr(arguments, "check", None) or getattr(arguments, "no_check", None):
         require_remote_checks(remote)  # before anything is copied
-    changed = sync(remote, root, repo, files, data, outside)
-    verify(remote, root, repo, files)
+    there = there_of(remote)
+    changed = sync(there, root, repo, files, data, outside)
+    verify(there, root, repo, files)
     print(f"[remote] copied {changed} changed item(s); code on {remote.host} matches this clone")
-    check_imports(remote, inside, shipped, python, os.path.relpath(repo, workdir))
+    check_imports(there, inside, shipped, python, os.path.relpath(repo, workdir))
     print(f"[remote] Python on {remote.host} loads the code's {len(shipped.names)} top-level name(s) from {root}")
     return _run([*shared_ssh(), remote.host, command], f"{remote.submit_command} on {remote.host}").strip()
 
