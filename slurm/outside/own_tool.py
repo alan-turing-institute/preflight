@@ -1,0 +1,88 @@
+"""A service's own command line, which each user has with their own sign-in: its settings, the Python it runs with, and our helper
+run with that Python (`colab.py` and `kaggle.py` go through one)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import ClassVar, Self
+
+from outside.colab_tool import Exit
+from outside.provider import NoMachine, NoPlace, Refused, Unreadable
+
+FAILURES = {Exit.NO_PLACE: NoPlace, Exit.NO_MACHINE: NoMachine, Exit.REFUSED: Refused}
+
+
+def read_env(path: str) -> dict[str, str]:
+    """`NAME=value` lines (an `export ` before them allowed) of the user's own settings file for the tool."""
+    if not path:
+        return {}
+    try:
+        lines = Path(path).expanduser().read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise Refused(f"{path} cannot be read ({error.strerror}): this site is set up for each user, with their own sign-in") from None
+    except UnicodeDecodeError:
+        raise Refused(f"{path} is no text file: write it again, one NAME=value a line") from None
+    words = []
+    for number, line in enumerate(lines, 1):
+        try:
+            words += [word for word in shlex.split(line, comments=True) if "=" in word]
+        except ValueError:  # never the line itself: it may hold a key
+            raise Refused(f"{path}, line {number}: a quotation mark or a backslash has no partner") from None
+    return dict(word.split("=", 1) for word in words)
+
+
+@dataclass(frozen=True)
+class OwnTool:
+    SERVICE: ClassVar[str]  # as a reader calls it
+    HELPER: ClassVar[Path]  # the file run with the tool's Python; it prints one JSON object, and ends with an `Exit` of `colab_tool.py`
+    INSTALL: ClassVar[str]  # what to install when the tool is not there
+    SIGN_IN: ClassVar[tuple[str, ...]]  # the tool's words that lead through its sign-in
+
+    tool: Path  # the service's own command
+    python: Path  # the interpreter it runs with, which has its library
+    env: Mapping[str, str] = field(default_factory=dict)
+    call_timeout_s: float = 60.0
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+
+    @classmethod
+    def of(cls, tool: str, env_file: str, **limits: object) -> Self:
+        """From the site file's `tool` and `env_file`. The tool's first line names its interpreter."""
+        path = Path(tool).expanduser()
+        try:
+            with path.open(encoding="utf-8", errors="replace") as handle:
+                first = handle.readline().strip()
+        except OSError as error:
+            raise Refused(f"{tool} cannot be read ({error.strerror}): install {cls.INSTALL} for this user") from None
+        python = Path(first.removeprefix("#!").strip())
+        if not first.startswith("#!") or not python.is_absolute():
+            raise Refused(f"{tool} does not start with the path of its Python, so its library cannot be found")
+        return cls(path, python, read_env(env_file), **limits)
+
+    def _ask(self, *words: str, timeout: float | None = None) -> dict[str, object]:
+        """The helper's answer. In a session of its own: a signal to the job must not cut an opening short."""
+        try:
+            done = self.run([str(self.python), str(self.HELPER), *words], capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                            timeout=timeout or self.call_timeout_s, env={**os.environ, **self.env}, start_new_session=True)
+        except subprocess.TimeoutExpired:
+            raise Unreadable(f"{self.SERVICE} did not answer `{words[0]}` in time") from None
+        if done.returncode == Exit.SIGN_IN:  # not `Refused`: a job already there waits for the sign-in instead of failing
+            raise Unreadable(f"this user is not signed in to {self.SERVICE}, or the sign-in ran out: run `{shlex.join(self._tool(*self.SIGN_IN))}` "
+                             "once in a terminal and follow it")
+        if done.returncode:
+            why = done.stderr.strip()[-400:]
+            raise FAILURES.get(done.returncode, Unreadable)(f"{self.SERVICE}, `{' '.join(words)}`: {why}")
+        try:
+            answer = json.loads(done.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Unreadable(f"{self.SERVICE}'s answer to `{words[0]}` is not readable: {done.stdout[-200:]!r}") from None
+        return answer
+
+    def _tool(self, *words: str) -> list[str]:
+        """The service's own command with this user's settings."""
+        return ["env", *(f"{key}={value}" for key, value in self.env.items()), str(self.tool), *words]

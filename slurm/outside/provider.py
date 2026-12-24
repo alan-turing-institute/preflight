@@ -1,12 +1,13 @@
 """What the driver needs from a service that lends machines: one class per `OutsideKind`, no branch on a service's name.
 
 A service lends a machine (`open`), the driver starts the work on it (`Machine.start`), looks at it now and then (`poll`,
-`fetch`) and gives it back (`close`). A service that runs work as one batch fits as well: its `start` pushes the run and
-its `fetch` brings nothing until the run has ended.
+`fetch`) and gives it back (`close`). A service that runs work as one batch fits as well: its `open` only gives
+out the name, its `start` pushes the run, which may wait in the service's own queue, and its `fetch` brings nothing until the run has ended.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -27,11 +28,11 @@ class NotCopied(Exception):
 
 
 class NoMachine(Exception):
-    """No such machine is free there now; asking again at once does not help."""
+    """No such machine is free there now; asking again at once does not help. Out of `Provider.open`, or out of `Machine.start`."""
 
 
 class NoPlace(Exception):
-    """The account has as many machines open as the service allows."""
+    """The account has as many machines open as the service allows. Out of either, too."""
 
 
 class Refused(Exception):
@@ -40,15 +41,21 @@ class Refused(Exception):
 
 @dataclass(frozen=True)
 class Credit:
-    left: float
+    left: float  # infinite: there is no limit
     unit: str  # "units", "hours"
     open_machines: int
     rate: float | None = None  # what all open machines of the account use an hour now, if the service says so
     refreshes_at: float | None = None  # when the service fills it up again, if it says so
 
+    @property
+    def said(self) -> str:
+        """What is left, for a reader."""
+        return "no limit" if math.isinf(self.left) else f"{self.left:.2f} {self.unit} left"
+
 
 class Phase(StrEnum):
     UNSTARTED = "unstarted"  # the machine is there, but no command was started on it (a start cut short)
+    QUEUED = "queued"  # the service has the work and starts it when it can: nothing is used yet, and none of the work's time is
     RUNNING = "running"
     ENDED = "ended"  # the command ended; `Status.exit` is its own code
 
@@ -58,6 +65,11 @@ class Status:
     phase: Phase
     exit: int | None = None
     idle: bool = False  # it was stopped there because it left the accelerator unused
+    time_up: bool = False  # it was stopped there because its time was up; False also where only the code can tell
+    began: float | None = None  # when the service started it, if that was later than `Machine.start`; epoch seconds
+    over: float | None = None  # when it ended, if the service says so: it may be asked long after
+    refused: str = ""  # why the work could not be run there, where only the service could tell; the command did not end by itself then
+    why: str = ""  # what the service says of an end the command did not make itself
 
 
 @dataclass(frozen=True)

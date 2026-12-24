@@ -85,7 +85,7 @@ def refuse_source_folders(repo: Path, folders: Iterable[str], code: Iterable[str
 def enough(credit: Credit, spend: float | None, promised: float) -> str:
     """The line that says what is left; raises `Refused` when the job cannot be paid for."""
     free = credit.left - promised
-    said = f"{credit.left:.2f} {credit.unit} left, {promised:.2f} of them promised to jobs already queued"
+    said = f"{credit.said}, {promised:.2f} promised to jobs already queued"
     if free <= 0 or (spend is not None and free < spend):
         raise Refused(f"too little credit: {said}" + (f", and this job may use {spend:g}" if spend is not None else "")
                       + ". Lower --spend, wait for the service to fill it up, or run it elsewhere")

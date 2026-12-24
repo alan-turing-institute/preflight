@@ -1,7 +1,7 @@
 """The job that drives one piece of work on an outside machine, the same loop for every service.
 
 It opens a machine, starts the work there, brings results and log lines home while it runs, and gives the machine back.
-Three rules hold it together:
+These rules hold it together:
 
 - It never waits while it runs. No machine free, no place or no credit: the job requeues itself, held, with a time at which
   the agent releases it (`pauses.py`, D62), so it keeps no core meanwhile.
@@ -9,6 +9,8 @@ Three rules hold it together:
   that merely does not answer goes on being asked, and no second one is opened beside it.
 - An account has so many places (`max_open`), counted here under the lock of its book: a higher level first, then the lower
   number. A job without a place waits held like any other, and the job that ends lets the next one go.
+- Where a service queues the work itself, that wait costs neither credit nor the work's own time, and a long one is not watched:
+  the job holds itself and looks again now and then.
 - Told to stop, it asks slurm why. Cancelled or paused: stop the command, bring the results home, give the machine back.
   Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it. A
   service that gives results only at the end keeps a paused job's run as well: stopping it would lose all of it.
@@ -110,26 +112,35 @@ class Spell:
     rate: float = 0.0
     measured: bool = False
     log_offset: int = 0
-    until: float = 0.0  # when the command is stopped there; 0 before it is started
+    until: float = 0.0  # when the command is stopped there; 0 before it is started, or, for a run sent whole, before the service was seen to have it
+    over: float = 0.0  # when it ended, as the service said; 0: not yet, or it does not say
     ended: End = End.OPEN
     exit: int | None = None  # the command's own code, once it ended by itself
     stopping: End = End.OPEN  # why the command was told to stop, written before it was: its code is then not the job's
 
 
 def reading(work: Work, job: str, spell: Spell, at: float, site: Outside) -> book.Entry:
-    """The account book's line for a machine; never charged for longer than the service lends one."""
+    """The account book's line for a machine; never charged for longer than the service lends one, nor for the time after a run's end."""
     return book.Entry(machine=spell.name, work=work.id, job=job, project=work.project, accelerator=spell.accelerator, opened_at=spell.opened_at,
-                      at=min(at, spell.opened_at + site.session_max_h * book.HOUR_S), rate=spell.rate, measured=spell.measured,
+                      at=min(at, spell.over or at, spell.opened_at + site.session_max_h * book.HOUR_S), rate=spell.rate, measured=spell.measured,
                       ended=str(spell.ended))
+
+
+def with_times(spell: Spell, status: Status, now: float) -> Spell:
+    """The record with the times of the run itself: where a service starts it later than it was sent, all counts from that start."""
+    began = now if status.phase is Phase.QUEUED else status.began
+    if began is not None and began > spell.opened_at:
+        spell = dataclasses.replace(spell, opened_at=began, until=spell.until and spell.until + began - spell.opened_at)
+    return dataclasses.replace(spell, over=status.over or spell.over)
 
 
 def with_end(spell: Spell, status: Status, now: float) -> Spell:
     """The record of a machine whose command has ended: with the command's own code, unless it was stopped."""
     if spell.stopping:
         return spell
-    if status.idle:
-        return dataclasses.replace(spell, stopping=End.IDLE)
-    if status.exit in STOPPED_BY_TIME and now >= spell.until:
+    if status.refused or status.idle:
+        return dataclasses.replace(spell, stopping=End.REFUSED if status.refused else End.IDLE)
+    if status.time_up or (status.exit in STOPPED_BY_TIME and (spell.over or now) >= spell.until):
         return dataclasses.replace(spell, stopping=End.TIME_UP)
     return dataclasses.replace(spell, exit=1 if status.exit is None else status.exit)
 
@@ -138,6 +149,7 @@ def told_to_stop(machine: Machine, spell: Spell, why: End, now: float, keep: Cal
     """Stop the command, unless it has ended. `keep` saves the reason first, so that whoever finds the machine later does
     not take the code of a stopped command for the job's own."""
     status = machine.poll()
+    spell = with_times(spell, status, now)
     if status.phase is Phase.ENDED:
         spell = with_end(spell, status, now)
         keep(spell)
@@ -362,6 +374,11 @@ class Driver:
         """A machine that did not open. Its name is still closed: the service may have lent it after its answer was lost."""
         return self._give_back(spell, End.NOT_OPENED, tries=1)
 
+    def _not_taken(self, spell: Spell, why: str) -> int:
+        """The service did not take the work: nothing ran there, so nothing was used or lost."""
+        self._drop(dataclasses.replace(spell, opened_at=self.clock()))
+        return self._wait(self.site.retry_no_machine_s, f"{self.work.site} does not take the work now ({why})")
+
     def _listed_rate(self, accelerator: str) -> float:
         known = book.rate(book.read(self.ledger).values(), accelerator)
         listed = self.site.accelerator(accelerator)
@@ -384,9 +401,11 @@ class Driver:
     def _start(self, machine: Machine, spell: Spell) -> Spell:
         listed = self.site.accelerator(spell.accelerator)
         spell = self._update(spell)  # what the machine has used so far counts against the spend
-        spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
-        self.out(f"{PREFIX} starting on {spell.name}, for at most {(spell.until - self.clock()) / book.HOUR_S:.1f} h")
-        machine.start(self.work, check=listed.check if listed else "", until=spell.until)
+        until = self._until(spell)
+        if self.provider.results_while_running:  # else the start is whole or did not happen, and `_watch` sees which
+            spell = self._update(dataclasses.replace(spell, until=until))
+        self.out(f"{PREFIX} starting on {spell.name}, for at most {(until - self.clock()) / book.HOUR_S:.1f} h")
+        machine.start(self.work, check=listed.check if listed else "", until=until)
         return spell
 
     def _bring_home(self, machine: Machine, spell: Spell, *, ended: bool, limit_s: float | None = None) -> Spell:
@@ -414,7 +433,13 @@ class Driver:
                 if status.phase is Phase.UNSTARTED:
                     spell = self._start(machine, spell)
                     continue
-                ended = status.phase is Phase.ENDED
+                ended, spell = status.phase is Phase.ENDED, with_times(spell, status, self.clock())
+                if not spell.until and not self.provider.results_while_running:
+                    spell = self._update(spell)  # first, for the sending cost nothing
+                    spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
+                if status.phase is Phase.QUEUED and self.clock() - began >= self.site.sync_every_s:
+                    self._update(spell)
+                    return self._wait(self.site.retry_no_machine_s, f"{spell.name} is in the queue of {self.work.site} and runs there by itself when its turn comes")
                 if spell.stopping and not ended and self.clock() - began > 2 * STOP_GRACE_S:
                     spell = self._update(dataclasses.replace(spell, stopping=End.OPEN))  # it never heard of the stop: its code counts
                 if ended or self.clock() - synced >= self.site.sync_every_s:
@@ -424,6 +449,8 @@ class Driver:
                 if ended:
                     return self._ended(spell, status)
                 trouble = ""
+            except (NoMachine, NoPlace) as error:  # from a service that lends only once it has the work; nothing was used
+                return self._not_taken(spell, str(error))
             except (Unreachable, NotCopied) as error:
                 if isinstance(error, Unreachable) and self._gone(spell):
                     self.out(f"{PREFIX} {spell.name} is lost: {error}")
@@ -440,6 +467,10 @@ class Driver:
 
     def _ended(self, spell: Spell, status: Status) -> int | None:
         """The command ended and its results are home."""
+        if status.refused:
+            raise Refused(status.refused)
+        if status.why:
+            self.out(f"{PREFIX} {spell.name}: {status.why}")
         spell = self._update(with_end(spell, status, self.clock()))  # before the machine goes, whatever happens then
         how = end_of(spell, End.DONE)
         self._give_back(spell, how)
@@ -463,6 +494,12 @@ class Driver:
 
     def _overdue(self, spell: Spell, trouble: str, *, ended: bool) -> int | None:
         """The command's time there is over, or it never got one, and its results are not home or its machine does not answer."""
+        if not spell.until and not self.provider.results_while_running:
+            return self._not_taken(spell, f"the work could not be sent: {trouble}")
+        if ended and not self.provider.results_while_running:  # a run that has ended uses nothing, and closing it deletes its results
+            self.out(f"{PREFIX} {spell.name}: its results did not come home ({trouble}). They stay there, and the leak guard goes on trying: it "
+                     f"puts them beside the result folder, in a folder that ends with .recovered-{self.job.id}")
+            return Exit.NOT_HOME
         self.out(f"{PREFIX} {spell.name}: " + ("its time is over; the last results did not come home" if spell.until else "its work could not be started")
                  + f": {trouble or 'the command still runs'}")
         how = End.NOT_HOME if ended else End.LOST
@@ -471,6 +508,8 @@ class Driver:
 
     def _gone(self, spell: Spell) -> bool:
         """Asked by the machine itself, not by the list of names: the service's own tool may forget the name of a live one."""
+        if not spell.until and not self.provider.results_while_running:
+            return False  # nothing is there before the work is
         try:
             return self.provider.attach(spell.name, spell.accelerator) is None
         except Unreadable:

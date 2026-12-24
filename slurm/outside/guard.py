@@ -36,7 +36,7 @@ from outside.provider import (
     Unreadable,
     Work,
 )
-from outside.slurm_job import let_next, submissions
+from outside.slurm_job import let_next, submissions, was_cancelled
 
 SEEN, ELSEWHERE = "guard.json", "elsewhere.json"
 TIMER = "gpujobs-outside.timer"
@@ -82,7 +82,7 @@ def left_open(name: str, machine_file: str) -> list[str]:
 
 
 def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
-         out: Callable[[str], None] = print) -> int:
+         out: Callable[[str], None] = print, cancelled: Callable[[str], bool] = was_cancelled) -> int:
     """One pass over this user's submissions to the site called `name`; how many machines it gave back."""
     if queue is None:
         out(f"[guard] slurm does not answer: nothing is given back at {name}")
@@ -106,11 +106,14 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
         try:
             machine = provider.attach(spell.name, spell.accelerator)
             if machine:
-                if not provider.results_while_running and machine.poll().phase is Phase.RUNNING:
+                at_work = not provider.results_while_running and machine.poll().phase in (Phase.QUEUED, Phase.RUNNING)
+                if at_work and (job in queued or not cancelled(job)):
                     out(f"[guard] {spell.name}: its run ends by itself and its results come only then")
                     continue
                 spell, home = _save_last(machine, work if job in queued else recovered(work, job), spell, now,
                                    lambda s, folder=folder, job=job, earlier=spells[:-1]: files.save_spells(folder, job, [*earlier, s]), out)
+                if not home and spell.over and now - spell.over < site.keep_work_days * DAY_S:
+                    continue  # the service keeps them, and an ended run there uses nothing: tried again next time
             provider.close(spell.name, spell.accelerator)
         except (Unreachable, Unreadable, Refused) as error:
             out(f"[guard] {spell.name} could not be given back, tried again next time: {error}")

@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from outside import colab
+from outside import colab, own_tool
 from outside.colab_tool import Exit
 from outside.provider import Credit, NoMachine, NoPlace, Refused, Unreadable
 
@@ -90,7 +90,7 @@ def test_the_tool_and_its_settings_are_each_users_own(tmp_path: Path) -> None:
 def test_settings_that_cannot_be_read_are_named_and_never_quoted(tmp_path: Path, content: bytes, why: str) -> None:
     (tmp_path / "env").write_bytes(content)
     with pytest.raises(Refused, match=why) as refused:
-        colab.read_env(str(tmp_path / "env"))
+        own_tool.read_env(str(tmp_path / "env"))
     assert str(tmp_path / "env") in str(refused.value) and "abc" not in str(refused.value)
 
 

@@ -36,6 +36,8 @@ WARDEN, ASIDE = (Path(__file__).resolve().parent / name for name in ("warden.py"
 SELF_END_AFTER_S = 900
 #: Seconds a command has to save and end once its time there is up.
 TIME_UP_GRACE_S = 60
+#: How busy each NVIDIA GPU is, in percent, a line each (`warden.py`).
+GPU_USE = "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits"
 #: No links, devices or other special files are taken from a machine that is not ours: only plain files and folders.
 FROM_THERE = ("rsync", "-rt", "--partial-dir=.gpujobs-partial")
 

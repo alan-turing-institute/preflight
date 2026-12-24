@@ -1,0 +1,147 @@
+"""Runs ON Kaggle, as the run itself (`kaggle.py` sends this text with a last line that calls `main`). Standard library only, one file.
+
+It unpacks the work, sets it up, and runs the command under its time limit, with `warden.py` beside it for a GPU left unused. All that is
+printed goes to the run's own log, which can be read while it runs. Files come back only at the end, and only from `OUT`:
+
+    results-N.tar    what the command wrote into the N-th result folder: plain files, never what was sent there
+    outcome.json     how it went (`Outcome`), written last: without it the run was cut off
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+
+#: Where Kaggle puts the files of a dataset (somewhere below), and the only folder whose files it keeps.
+INPUT, OUT = Path("/kaggle/input"), Path("/kaggle/working")
+#: Here is the room: OUT holds 20 GB, the disk of /tmp much more (measured 24 December 2026).
+ROOT = Path("/tmp/gpujobs")
+PACK, OUTCOME = "work.bin", "outcome.json"
+#: Below ROOT: the project, data from outside it, our own tools, and what `warden.py` reads and writes.
+PROJECT, DATA, TOOLS, STATE = "project", "data", "tools", "run"
+#: The first line of the log; the time follows.
+BEGAN = "[there] began "
+#: The end of what a failed step printed, for the refusal.
+TAIL = 800
+#: File times are a clock tick apart at least (4 ms): what is written after this pause is newer than what was sent.
+TICK_S = 0.05
+CHUNK, GB = 65536, 10**9
+#: A process the command left behind may still be saving, or keep the log open for ever: it gets this long.
+LINGER_S = 30
+#: What `timeout` ends with when the time was up: the command stopped at SIGTERM, or needed SIGKILL (timeout(1)).
+STOPPED_BY_TIME = (124, 137)
+
+
+class CannotRun(Exception):
+    """The work cannot be run here; the message names why."""
+
+
+def say(line: str) -> None:
+    print(line, flush=True)
+
+
+def shown(argv: list[str], cwd: Path, started=lambda pid: None) -> tuple[int, bytes]:
+    """Run it, under `timeout`, with its output in the log; its code, and the end of what it printed."""
+    tail = [b""]
+    process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    started(process.pid)
+
+    def copy() -> None:
+        while piece := os.read(process.stdout.fileno(), CHUNK):
+            sys.stdout.buffer.write(piece)
+            sys.stdout.buffer.flush()
+            tail[0] = (tail[0] + piece)[-TAIL:]
+
+    copier = threading.Thread(target=copy, daemon=True)
+    copier.start()
+    code = process.wait()
+    copier.join(LINGER_S)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)  # `timeout` leads a group of its own (timeout(1))
+    return code, tail[0]
+
+
+def unpack() -> None:
+    found = next(INPUT.rglob(PACK), None)
+    if found is None:
+        raise CannotRun(f"the dataset with the work is not there: no {PACK} below {INPUT}")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(found) as pack:
+        pack.extractall(ROOT, filter="tar")
+
+
+def limited(limit_s: float, grace_s: int, argv: list[str]) -> list[str]:
+    return ["timeout", f"--kill-after={grace_s}", f"{max(int(limit_s), 1)}", *argv]
+
+
+def save(folder: Path, since_ns: int, target: Path) -> int:
+    """Pack what was written into a result folder since then, by the change time, which no program can set. How many bytes the pack has,
+    0 when there is nothing."""
+    names = [path for path in sorted(folder.rglob("*")) if path.is_file() and not path.is_symlink() and path.stat().st_ctime_ns > since_ns]
+    if not names:
+        return 0
+    beside = target.with_suffix(".part")
+    try:
+        with tarfile.open(beside, "w") as pack:
+            for path in names:
+                pack.add(path, path.relative_to(folder), recursive=False)
+    except OSError as error:
+        beside.unlink()
+        size = sum(path.stat().st_size for path in names) / GB
+        raise CannotRun(f"the command ran, but its results ({size:.1f} GB in {folder.name}) could not be saved: {error.strerror}") from None
+    beside.rename(target)
+    return target.stat().st_size
+
+
+def run(plan: dict, began: float) -> dict[str, object]:
+    unpack()
+    project, state = ROOT / PROJECT, ROOT / STATE
+    inside = project / plan["workdir"]
+    for folder in (inside, state):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    def left() -> float:
+        return plan["limit_s"] - (time.time() - began)
+
+    for what, line, where in plan["steps"]:  # shell lines that must succeed first
+        code, tail = shown(limited(left(), plan["grace_s"], ["sh", "-c", line]), project / where)
+        if code:
+            raise CannotRun(f"{what} failed (exit {code}): {tail.decode(errors='replace').strip()}")
+    if left() < 1:
+        raise CannotRun("the set-up took all the time this job had there")
+    time.sleep(TICK_S)
+    (state / "started").touch()
+    since = (state / "started").stat().st_ctime_ns
+    time.sleep(TICK_S)
+    warden = None
+    if plan["warden"]["idle_s"]:
+        (state / "warden.json").write_text(json.dumps(plan["warden"]))
+        warden = subprocess.Popen([sys.executable, str(ROOT / TOOLS / "warden.py"), str(state / "warden.json")], stdin=subprocess.DEVNULL)
+    code, _ = shown(limited(left(), plan["grace_s"], plan["command"]), inside, lambda pid: (state / "pid").write_text(str(pid)))
+    left_then = left()
+    if warden:
+        warden.kill()
+    idle = (state / "idle").exists()
+    sizes = [save(project / folder, since, OUT / f"results-{number}.tar") for number, folder in enumerate(plan["results"])]
+    return {"exit": code, "idle": idle, "time_up": code in STOPPED_BY_TIME and left_then <= 1, "sizes": sizes}
+
+
+def main(plan: dict) -> None:
+    began = time.time()
+    say(f"{BEGAN}{began:.3f}")
+    try:
+        outcome = run(plan, began)
+    except (CannotRun, OSError, tarfile.TarError) as error:  # a full OUT, for example
+        outcome = {"refused": str(error) or type(error).__name__}
+        say(f"[there] {outcome['refused']}")
+    beside = OUT / f"{OUTCOME}.part"
+    beside.write_text(json.dumps({**outcome, "began": began, "over": time.time()}))
+    beside.rename(OUT / OUTCOME)

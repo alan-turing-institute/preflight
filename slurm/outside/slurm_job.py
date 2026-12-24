@@ -18,6 +18,8 @@ from outside.driver import Rival, Spell, Why
 from outside.provider import Unreadable, Work
 
 SHOW_TIMEOUT_S = 20
+#: The state of a job that was cancelled, as scontrol and sacct write it (sacct(1), JOB STATE CODES).
+CANCELLED = "CANCELLED"
 #: In a job's folder: the record of the pause it made because no place was free.
 PARKED = "parked.json"
 #: There once a driver has ended or parked itself: slurm shows its job as running for a while yet.
@@ -85,7 +87,12 @@ class SlurmJob:
             job = json.loads(done.stdout)["jobs"][0]
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError):
             return Why.AGAIN
-        return Why.CANCELLED if "CANCELLED" in (job.get("job_state") or []) else Why.HELD if job.get("hold") is True else Why.AGAIN
+        return Why.CANCELLED if CANCELLED in (job.get("job_state") or []) else Why.HELD if job.get("hold") is True else Why.AGAIN
+
+
+def was_cancelled(job: str) -> bool:
+    """Whether a job that left the queue was cancelled; False while slurm's accounting does not say."""
+    return (gpu_jobs.completion_records([job]) or {}).get(job, {}).get("JobState") == CANCELLED
 
 
 def _queue() -> list[gpu_jobs.QueuedJob]:

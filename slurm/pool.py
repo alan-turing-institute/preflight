@@ -158,7 +158,7 @@ def _test_service(name: str, there: site_config.Outside) -> Iterator[Finding]:
     try:
         provider = lenders.lender(name, there)
         credit = provider.credit()
-        yield Finding(True, f"signed in; {credit.left:.2f} {credit.unit} left, {counted(credit.open_machines, 'machine')} open on the account")
+        yield Finding(True, f"signed in; {credit.said}, {counted(credit.open_machines, 'machine')} open on the account")
         offered = provider.offered()
     except (ServiceRefused, Unreadable) as error:
         yield Finding(False, str(error))
@@ -312,7 +312,7 @@ def values_of(arguments: argparse.Namespace) -> dict[str, object]:
             said = _asked(None, "--refuse-repo TEXT, or --refuse-none", "code or data that must never go there: texts of git remotes or paths, "
                           "separated by commas, or `none`")
             a.refuse_repo = [] if said == "none" else [text.strip() for text in said.split(",") if text.strip()]
-        table = {"kind": a.kind, "repos_refused": a.refuse_repo, "tool": _asked(a.tool, "--tool", "the service's own command", "~/.local/bin/colab")}
+        table = {"kind": a.kind, "repos_refused": a.refuse_repo, "tool": _asked(a.tool, "--tool", "the service's own command", f"~/.local/bin/{a.kind}")}
         renews = _asked(a.renews_day, "--renews-day", "on which day of the month does its credit renew? 1 to 31; just Enter when you do not know, or it does not", "0")
         if not renews.isdecimal():
             raise Refused(f"--renews-day {renews}: the day of the month, 1 to 31, or 0 for not known")

@@ -14,6 +14,7 @@ from outside import book, files, guard
 from outside.driver import Driver, End, Spell, Why
 from outside.provider import (
     Credit,
+    NoPlace,
     NotCopied,
     Phase,
     Status,
@@ -28,6 +29,8 @@ LOOKS_TILL_CALM, STARTS_TILL_CALM, LOOKS_AT_MOST = 600, 40, 4000
 #: How likely each is at one look: the command ends; that, or something stops working or works again; slurm stops the job.
 ENDS, ENDS_OR_BREAKS, STOPS = 0.08, 0.24, 0.06
 STOPPED = 128 + signal.SIGTERM
+#: How a batch service answers a push: it has no place, or the answer is lost.
+REFUSES, LOSES_ANSWER = 0.2, 0.8
 
 
 class World:
@@ -135,13 +138,59 @@ class Slurm:
         return self.why
 
 
+class BatchWorld(World):
+    """A service that takes the run whole, queues it, and gives its results only at the end; a push may be refused, or its answer lost."""
+
+    results_while_running = False
+    pushed = 0
+
+    def open(self, name: str, accelerator: str) -> Lent:
+        return Whole(self, name)
+
+    def attach(self, name: str, accelerator: str) -> Lent | None:
+        self._asked()
+        return Whole(self, name) if name in self.open_now else None
+
+    def shake(self) -> None:
+        name = next(iter(self.open_now), None)
+        if name and self.open_now[name].phase is Phase.QUEUED and self.random.random() < ENDS:
+            self.open_now[name] = Status(Phase.RUNNING, began=self.now)
+        super().shake()
+
+    def calm(self) -> None:
+        for name, status in self.open_now.items():
+            if status.phase is Phase.QUEUED:
+                self.open_now[name] = Status(Phase.RUNNING, began=self.now)
+        super().calm()
+
+
+class Whole(Lent):
+    def poll(self) -> Status:
+        if not self.world.up["ssh"]:
+            raise Unreachable("no route")
+        return self.world.open_now.get(self.name, Status(Phase.UNSTARTED))
+
+    def start(self, work: Work, *, check: str, until: float) -> None:
+        self.poll()
+        if (draw := self.world.random.random()) < REFUSES:
+            raise NoPlace("session count of 2 reached")
+        assert not self.world.open_now, "a second run beside a live one"
+        self.world.open_now[self.name], self.world.starts = Status(Phase.QUEUED), self.world.starts + 1
+        if draw > LOSES_ANSWER:
+            raise Unreachable("cut")
+
+    def stop(self, grace_s: float) -> None:
+        pytest.fail("nothing is told to stop there, but by an end of the job") if self.poll().phase is Phase.QUEUED else None
+
+
 @pytest.mark.parametrize("resumes", [True, False])
-def test_no_order_of_events_leaks_a_machine_or_reports_a_wrong_end(resumes: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("service", [World, BatchWorld])
+def test_no_order_of_events_leaks_a_machine_or_reports_a_wrong_end(service: type[World], resumes: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for seed in range(120):
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / str(seed)))
         work = Work(id="w", project="p", site="c", command=("x",), accelerators=("T4",), code=tmp_path, files=(), roots=(), names=(), python=(),
                     repo=tmp_path, workdir=".", fetch=(("out", str(tmp_path / "out")),), spend=50.0, resumes=resumes)
-        world, slurm = World(seed), Slurm(files.save_work(work).parent)
+        world, slurm = service(seed), Slurm(files.save_work(work).parent)
         code = lives(world, slurm, work)
         last = slurm.spells()[-1]
         said = f"seed {seed}: ends {code}, {[(s.name, str(s.ended), s.exit) for s in slurm.spells()]}"

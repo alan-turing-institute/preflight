@@ -284,12 +284,16 @@ def interpreter(arguments: argparse.Namespace) -> list[str]:
     )
 
 
+def import_check_line(plan_: Plan, python: list[str], to_root: str) -> str:
+    """The shell line that reads `remote_import_check.py` on its standard input and runs it, from the job's folder."""
+    return shlex.join([*python, "-", json.dumps({"project": to_root, "roots": plan_.roots, "names": plan_.names})])
+
+
 def check_imports(there: There, inside: str, plan_: Plan, python: list[str], to_root: str) -> None:
     """Refuse when Python there, from the job's folder, would load a first-party name from outside the synced folder
     (`remote_import_check.py`, piped so that site cannot hold a stale copy). `to_root` is the project folder as seen
     from `inside`."""
-    spec = json.dumps({"project": to_root, "roots": plan_.roots, "names": plan_.names})
-    _run([*there.ssh, there.host, there_line(there.setup, shlex.join([*python, "-", spec]), inside)],
+    _run([*there.ssh, there.host, there_line(there.setup, import_check_line(plan_, python, to_root), inside)],
          f"the import check on {there.host}", IMPORT_CHECK.read_text(encoding="utf-8"))
 
 

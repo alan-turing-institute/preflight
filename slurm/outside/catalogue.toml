@@ -1,6 +1,6 @@
 # The kinds of machine each service offers, as measured: what an [outside.NAME] table without accelerators of its own offers.
 # One list per `kind`; the keys are those of [[outside.NAME.accelerators]] in the site file (site.example.toml). Colab's units are
-# its credit. A kind without a measured rate stays out: without one, --spend could not stop a job on it.
+# its credit, Kaggle's are hours of the week's allowance. A kind without a measured rate stays out: without one, --spend could not stop a job on it.
 
 # Measured 24 December 2026: rates at 2 to 3 decimals (a job measures its own again each time it opens one), sizes in decimal GB.
 [[colab]]
@@ -29,3 +29,14 @@ cores = 12
 ram_gb = 57
 rate = 2.73
 check = "nvidia-smi --query-gpu=name --format=csv,noheader | grep -q L4"
+
+# Kaggle's "GPU T4 x2": two of them in each run, for one hour of the allowance an hour (24 December 2026). Its TPUs, and runs on the processor
+# alone, are counted apart: they go in an [outside.NAME] table of their own, with accelerators named there (README, section 7).
+[[kaggle]]
+name = "NvidiaTeslaT4"
+runs = "cuda"
+memory_gb = 16
+cores = 4
+ram_gb = 33
+rate = 1
+check = "nvidia-smi --query-gpu=name --format=csv,noheader | grep -q T4"

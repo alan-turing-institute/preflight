@@ -459,7 +459,7 @@ def describe(view: View) -> str:
     """How busy the site is, or what is left on the account, and when that was read, in one line."""
     parts, good = [], view.good
     if isinstance(good, Balance):
-        parts += [f"{good.credit.left:.2f} {good.credit.unit} left", f"read {clock(good.at)}"]
+        parts += [good.credit.said, f"read {clock(good.at)}"]
     elif good:
         running = sum(job.state == gpu_jobs.State.RUNNING for job in good.jobs)
         waiting = sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)

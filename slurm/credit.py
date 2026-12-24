@@ -34,7 +34,7 @@ def report(mine: machines.Mine, name: str, days: float) -> list[str]:
     seen = pool_view.account(mine, name, site, sites_view.View(sites_view.Balance(now, credit)), days=days, now=now)
     refresh = f", renews {seen.renews:%d %b %Y}" if seen.renews else ""
     promised = f"promised unknown ({seen.promised_why})" if seen.promised is None else f"{seen.promised:.2f} promised to jobs already queued"
-    lines = [f"{name}: {credit.left:.2f} {credit.unit} left{refresh}; {promised}; {credit.open_machines} machine(s) open on the account"]
+    lines = [f"{name}: {credit.said}{refresh}; {promised}; {credit.open_machines} machine(s) open on the account"]
     if strangers := guard.strangers(name, provider):
         lines.append(f"  {len(strangers)} of them opened outside this pool: {', '.join(n or 'no name (a browser)' for n in strangers)}; "
                      "they use credit until they are closed there")

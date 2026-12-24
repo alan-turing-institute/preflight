@@ -117,6 +117,28 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
     assert not service.open_now and files.spells(folder)[1][0].ended is End.GUARD  # it was at work: the job goes on from its last copy
 
 
+@pytest.mark.parametrize(("phase", "cancelled", "queue", "closed"), [
+    (Phase.RUNNING, True, [], 1),  # paused, then cancelled: nobody waits for it, and it uses hours
+    (Phase.QUEUED, True, [], 1),
+    (Phase.RUNNING, False, [], 0),  # its driver was killed: what it does may be wanted
+    (Phase.QUEUED, True, [job("7", "PENDING")], 0),
+])
+def test_a_batch_run_of_a_cancelled_job_goes(folder: Path, phase: Phase, cancelled: bool, queue: list, closed: int) -> None:
+    batch = Service("gj-7-0", live=False)
+    batch.status = Status(phase)
+    given = [guard.step("c", SITE, batch, queue, clock=lambda now=now: now, out=lambda _: None, cancelled=lambda _: cancelled) for now in (1.0, 1000.0)]
+    assert given == [0, closed] and len(batch.open_now) == 1 - closed
+
+
+def test_results_a_service_keeps_are_asked_for_again_until_the_work_is_forgotten(folder: Path) -> None:
+    batch = Service("gj-7-0", live=False)
+    batch.status = Status(Phase.ENDED, 0, began=10.0, over=20.0)
+    batch.fetch = lambda *_, **__: (_ for _ in ()).throw(NotCopied("disk full"))
+    late = 20.0 + SITE.keep_work_days * guard.DAY_S
+    assert [guard.step("c", SITE, batch, [], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0, late - 1, late + 1)] == [0, 0, 0, 1]
+    assert files.spells(folder)[1][0].ended is End.NOT_HOME
+
+
 def test_what_is_open_elsewhere_is_kept_with_the_time_it_was_first_seen(folder: Path) -> None:
     service = Service("gj-7-0", "", "mine")
     assert guard.elsewhere("c") is None
