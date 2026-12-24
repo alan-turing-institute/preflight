@@ -946,7 +946,7 @@ other machines", with how busy each site is and our jobs there. A site is read w
 reading, and since when there has been no answer. On an account that several people share, a job is ours when its number, name
 and host are those noted, or its project is in `my_projects`; the others are counted, never named. When the connection breaks
 while a job is being queued, `submit.py` says so, and the next reading looks for that job by its name and time; one it does not
-find stays unknown.
+find stays unknown, and on a shared account it does not look, since the job could be somebody else's.
 
 ### Bringing a remote job's folders home
 
@@ -1088,7 +1088,8 @@ or their own Colab account. It serves their jobs only.
 a terminal it asks for what is missing; a script gives every option and `--yes`. The common keys have options (`gpujobs-pool add
 --help`); `--set KEY=VALUE` gives any other, the value as TOML writes it. The entry is a file of yours,
 `~/.config/gpujobs/machines/NAME.toml`, and may be edited; one that somebody else owns or may write is not read. While a file
-cannot be read, jobs already sent there wait, and the leak guard names the machines it cannot judge.
+cannot be read, jobs already sent there wait, and the leak guard names the machines it cannot judge. Do not put another account in
+a file while a job or a machine of the first one is there: nobody would look after that machine any more. Add a second entry instead.
 
 `remove` keeps the file while something needs it: a job there, a machine that may be open, or results still to come home. It
 then goes by itself: the timers of the leak guard and the fetch-back look, and so does every `gpujobs-pool` command. `--stop`

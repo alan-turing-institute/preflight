@@ -289,6 +289,8 @@ def test_a_sites_own_commands_run_after_its_setup_and_keep_their_output_clean(tm
 
     for setup in ("V=1; echo noise; false", "V=1  # why", "V=1;"):
         assert run(setup, tmp_path) == (0, f"1\n{tmp_path}\n")
+    piped = subprocess.run(["sh", "-c", remote.there_line("cat >/dev/null", "sh -s")], input="exit 3", capture_output=True, text=True, check=False)
+    assert piped.returncode == 3  # the import check is piped to the same shell: `setup` must not eat it
     assert run("V=1", tmp_path / "gone")[1] == ""
     assert remote.there_line("", "x", "a b") == "cd 'a b' || exit\nx"
 
@@ -303,7 +305,7 @@ def test_every_command_of_a_site_with_a_setup_gets_it_and_the_shell_reads_its_wo
     remote.submit(arguments(repo, check="true"), site)
     remote.status(site, "turing")
     ours = [call[-1] for call in box.calls if "submit.py" in call[-1] or "status" in call[-1] or " - '{" in call[-1]]
-    assert len(ours) == len(("--help", "import check", "submit", "status")) and all("{ source ~/x; echo hello\n} >&2\n" in line for line in ours)
+    assert len(ours) == len(("--help", "import check", "submit", "status")) and all("{ source ~/x; echo hello\n} >&2 </dev/null\n" in line for line in ours)
     assert "\n~/bin/py ~/tools/submit.py --project p" in ours[2]  # not one quoted word: the shell expands ~
 
 

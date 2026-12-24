@@ -42,6 +42,11 @@ class Access:
     ends: date | None = None  # the day it goes; shown with it, and blocks nothing
     file: str = ""  # the file of its user's own it stands in (`machines.py`), "" for the site file; no key of the table
 
+    @property
+    def end(self) -> str:
+        """The day it goes, for a reader; "" without one."""
+        return f"ends {self.ends:%d %b %Y}" if self.ends else ""
+
     def admits(self, user: str) -> bool:
         return not self.users or user == self.owner or user in self.users
 

@@ -131,6 +131,12 @@ def test_a_machine_is_found_and_closed_after_the_setting_changed(google: Google,
     assert colab_tool.find("gj-1", "T4") == {"endpoint": "m-1"}
     colab_tool.close("gj-1", "T4")
     assert not google.listed and not google.records
+    google.lend("m-1")
+    google.refuse = 403  # set to a project where the API is off
+    assert colab_tool.find("gj-1", "T4") == {"endpoint": "m-1"}
+    colab_tool.close("gj-1", "T4")
+    assert not google.listed and ended(colab_tool.close, "gj-1", "T4") == ended(colab_tool.find, "gj-1", "T4") == 1  # none found: not the same as none there
+    google.refuse = 0
     endpoint = str(colab_tool.open_machine("gj-2", "T4")["endpoint"])  # and one opened by the public API, before it was taken out
     google.lend(endpoint)
     monkeypatch.delenv(colab_tool.PROJECT)

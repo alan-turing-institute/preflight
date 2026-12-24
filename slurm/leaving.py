@@ -18,13 +18,15 @@ from outside import files, guard, slurm_job
 
 
 def sent_and_open(site: site_config.Site, name: str) -> list[sites_view.Job]:
-    """The jobs this user sent to that slurm that may not have ended, as far as the last reading knows; one sent since then may not."""
+    """The jobs this user sent to that slurm that may not have ended, as far as the last reading knows; one sent since then may not.
+    One that is no longer asked about (`sent_days`) has ended unless the queue still showed it."""
     there = site.remotes[name]
     seen = sites_view.saved(name, there.host).good
-    known = {job.job: job for job in seen.jobs} if seen else {}
-    noted = [e for e in sites_view.sent(name, there.host) if e.job and e.at > time.time() - site.tuning.sent_days * sites_view.DAY_S]
-    return [known.get(e.job) or sites_view.Job(e.job, e.name, "UNKNOWN", what=e.what, submitted=e.at) for e in noted
-            if not (e.job in known and known[e.job].over)]
+    known = {(job.job, job.name): job for job in seen.jobs} if seen else {}  # both: a number may be somebody else's by now
+    noted = [e for e in sites_view.sent(name, there.host)
+             if e.job and ((e.job, e.name) in known or e.at > time.time() - site.tuning.sent_days * sites_view.DAY_S)]
+    jobs = [known.get((e.job, e.name)) or sites_view.Job(e.job, e.name, "UNKNOWN", what=e.what, submitted=e.at) for e in noted]
+    return [job for job in jobs if not job.over]
 
 
 def driving(name: str) -> list[str]:

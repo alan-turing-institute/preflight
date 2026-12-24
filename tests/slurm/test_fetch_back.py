@@ -435,6 +435,15 @@ def test_folders_of_a_users_own_machine_come_home_without_the_users_shell(there:
     assert fb.main(["run"], ctx) == 1 and f"{own} cannot be used" in capsys.readouterr().err
     assert fr.find(folder, "41").state == fr.RecordState.WAITING
     own.write_text("[remote.site-b]\nhost = 'site-b'\nroot = 'gpujobs-sync'\nlink_max_mb = 0.000001\n")
-    assert fb.main(["run"], ctx) == 0
+    of_the_site = dataclasses.replace(fr.find(folder, "41"), jobs=("40",), machine_file="")  # made while the site file had that name
+    there.states["40"] = "COMPLETED"
+    fr.save(of_the_site, folder)
+    assert fb.main(["run"], ctx) == 1 and "the site file no longer has the machine site-b" in capsys.readouterr().err
+    assert fr.find(folder, "40") == of_the_site  # another machine's settings never fetch it
     record = fr.find(folder, "41")
-    assert record.state == fr.RecordState.FAILED and "at most 1e-06 MB at once may go over that link" in record.note
+    assert record.state == fr.RecordState.BLOCKED and "at most 1e-06 MB at once may go over that link" in record.note
+    assert record.next_try > there.now  # not looked at every time: that costs, too
+    add = ["add", "--site", "site-b", "--job", "41", "--from", f"{ROOT_THERE}/out", "--to", str(tmp_path / "proj" / "out"), "--fetch-max-size", "1M"]
+    monkeypatch.setattr(gpu_jobs, "load_site", lambda: dataclasses.replace(site, remotes={"site-b": site_config.Remote("site-b", "gpujobs-sync")}))
+    assert fb.main(add, ctx) == 0 and fr.find(folder, "41").paths[0].max_size == "1M"  # the way out that the note names
+    assert fb.main(add, ctx) == 1 and "already has a fetch record" in capsys.readouterr().err

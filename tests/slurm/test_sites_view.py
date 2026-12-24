@@ -6,7 +6,6 @@ import dataclasses
 import json
 import os
 import subprocess
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +13,6 @@ import gpu_jobs
 import pytest
 import site_config
 import sites_view
-from access import Access
 from sites_view import Reading, Sent, View
 
 THERE = site_config.Remote("box", "sync")
@@ -74,6 +72,8 @@ def test_on_a_shared_account_only_what_we_sent_or_named_is_ours(there: There) ->
     sent("4", "p:resume:c", host="another-box")  # the name meant another machine then
     seen = read(there, SHARED)
     assert {job.job for job in seen.jobs if not job.over} == {"1", "3"} and seen.jobs[0].what == "why p:resume:a"
+    sent("3", "team:resume:earlier")  # its number is now that of another job of ours: both are told apart
+    assert {(job.name, job.over) for job in read(there, SHARED).jobs if job.job == "3"} == {("team:resume:x", False), ("team:resume:earlier", True)}
     assert (seen.gpus, seen.gpus_free, seen.gpus_others, seen.waiting_others, seen.closed) == (8, 1, 3, 1, ("n2",))
     assert "her-own" not in json.dumps(dataclasses.asdict(seen))  # counted, never named
     assert {job.job for job in read(there).jobs if not job.over} == {"1", "2", "3", "4"}  # an account of our own: all of its jobs
@@ -90,14 +90,19 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     assert next(job for job in first.jobs if job.job == "7").ended == 1500.0
     second = read(there, before=first)
     assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -n -P -j 8,9 ") and second.jobs == first.jobs
-    assert read(there, before=second, now=1000.0 + 15 * sites_view.DAY_S).jobs == ()  # and none for ever
+    there.jobs = [queued(8, "p:resume:b")]
+    late = read(there, SHARED, before=second, now=1000.0 + 15 * sites_view.DAY_S)
+    assert [(job.job, job.over) for job in late.jobs] == [("8", False)]  # what has ended is not shown for ever, what still runs is ours at any age
 
 
 def test_a_job_whose_number_was_never_told_is_found_by_name_and_time(there: There) -> None:
     sent("", "p:resume:a", at=1000.0, until=1030.0)
-    there.jobs = [queued(1, "p:resume:a", submitted=100), queued(2, "p:resume:a", submitted=1010)]
-    assert [job.job for job in read(there, SHARED).jobs] == ["2"]
-    assert [job.job for job in read(there, SHARED).jobs] == ["2"] and [e.job for e in sites_view.sent("far", "box")] == ["", "2"]  # noted once
+    sent("4", "p:resume:a", at=1005.0)  # another of the same name, whose number was told
+    there.jobs = [queued(1, "p:resume:a", submitted=100), queued(3, "p:resume:a", submitted=1500), queued(4, "p:resume:a", submitted=1005),
+                  queued(2, "p:resume:a", submitted=1010)]
+    assert [job.job for job in read(there, SHARED).jobs] == ["4"] and len(sites_view.sent("far", "box")) == len(("lost", "told"))  # it may be a colleague's
+    assert {job.job: job.what for job in read(there).jobs}["2"] == "why p:resume:a"
+    assert {job.job: job.what for job in read(there).jobs} == {"1": "", "3": "", "4": "why p:resume:a", "2": "why p:resume:a"} and [e.job for e in sites_view.sent("far", "box")] == ["", "4", "2"]  # noted once
 
 
 @pytest.mark.parametrize(("tool", "body", "why"), [
@@ -114,7 +119,7 @@ def test_a_part_that_failed_is_a_failed_read_and_never_an_empty_queue(there: The
 
 
 def test_a_failed_read_keeps_the_last_good_one_and_since_when(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
-    hung = dataclasses.replace(THERE, host="hung", access=Access(ends=date(2027, 1, 11)))
+    hung = dataclasses.replace(THERE, host="hung")
     fetch_only, metered = dataclasses.replace(THERE, submit_command=""), dataclasses.replace(THERE, link_max_mb=5.0)
     site = dataclasses.replace(site_config.load(), remotes={"far": THERE, "hung": hung, "fetch": fetch_only, "metered": metered})
     now = [1000.0]
@@ -138,8 +143,8 @@ def test_a_failed_read_keeps_the_last_good_one_and_since_when(there: There, monk
     now[0] += site.tuning.sites_every_s
     again = refresh()["far"]
     assert far.good == again.good and far.good.jobs and again.failure.since == far.failure.since < again.failure.at
-    assert "no answer since" in sites_view.describe(THERE, again) and "our jobs: 1 running" in sites_view.describe(THERE, again)
-    assert "within 30 s" in sites_view.describe(hung, sites_view.saved("hung", "hung")) and "ends 11 Jan 2027" in sites_view.describe(hung, View())
+    assert "no answer since" in sites_view.describe(again) and "our jobs: 1 running" in sites_view.describe(again)
+    assert "within 30 s" in sites_view.describe(sites_view.saved("hung", "hung")) and sites_view.describe(View()) == "not read yet"
     assert sites_view.saved("far", "a-new-host") == View()  # the name was given to another machine
     assert refresh() == {}  # nothing is due
     assert set(refresh("far")) == {"far"}

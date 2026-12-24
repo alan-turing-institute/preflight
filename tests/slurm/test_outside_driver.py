@@ -170,6 +170,7 @@ def test_the_next_choice_is_taken_and_no_machine_means_a_held_job_not_a_busy_one
         slurm, service = Slurm(), Service(ENDED, refuse={"T4": error})
         assert drive(service, slurm).run() == 0
         assert slurm.parked[0][0] == 1000 + SITE.retry_no_machine_s and service.open_now == {}
+        assert not slurm.for_place  # else the place counted free here wakes it at once, and it asks again, without end
         assert slurm.saved[-1].ended and service.seen[-1] == "close gj-50-0"  # one lent after its answer was lost is not kept
     slurm.holds = False
     assert drive(service, slurm).run() == Exit.NOT_PARKED
@@ -443,3 +444,12 @@ def test_no_machine_is_opened_beyond_the_places_and_whoever_ends_tells_the_other
     service.close = lambda name, accel: open_during.append(slurm.saved[-1].ended) or first_kind(name, accel)
     assert drive(service, slurm, id="fresh", accelerators=("L4", "T4")).run() == 0 and "open gj-50-0 T4" in service.seen and slurm.told == 1
     assert not any(open_during)  # its place is its own from the first kind asked for to the end
+
+
+def test_a_stop_that_comes_as_the_others_are_told_changes_nothing(drive: Callable[..., Driver]) -> None:
+    """Slurm stops a job that has parked itself while its driver still lets the next one go."""
+    slurm, service = Slurm(), Service(ENDED, refuse={"T4": NoMachine("503")})
+    driver = drive(service, slurm)
+    told = slurm.let_next
+    slurm.let_next = lambda places: driver.on_signal() or told(places)
+    assert driver.run() == 0 and slurm.parked and slurm.told == 1

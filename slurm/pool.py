@@ -70,8 +70,7 @@ class Finding:
 def _who(access: Access) -> str:
     parts = [f"open to {', '.join(dict.fromkeys(filter(None, (access.owner, *access.users))))}" if access.users else "open to everyone"]
     parts += [f"only projects {', '.join(access.projects)}"] if access.projects else []
-    parts += [f"ends {access.ends:%d %b %Y}"] if access.ends else []
-    return "; ".join(parts)
+    return "; ".join([*parts, *filter(None, [access.end])])
 
 
 def _nodes(site: site_config.Site, user: str) -> Iterator[str]:
@@ -94,7 +93,7 @@ def listing(mine: machines.Mine, user: str, *, now: bool) -> Iterator[str]:
         sites_view.refresh(site, sites_view.viewed(site))
     for name, there in site.remotes.items():
         if there.access.admits(user):
-            takes = sites_view.describe(there, sites_view.saved(name, there.host)) if there.submit_command else "takes no jobs from here: results are fetched"
+            takes = sites_view.describe(sites_view.saved(name, there.host)) if there.submit_command else "takes no jobs from here: results are fetched"
             yield f"{name}: another slurm, over ssh to {there.host} ({_owns(there.access)}); {_who(there.access)}{_leaves(mine, name)}\n    {takes}"
     for name, there in site.outside.items():
         if there.access.admits(user):
@@ -244,6 +243,8 @@ def add(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: site
     name, path = arguments.name, machines.path_of(arguments.name)
     if path.exists():
         raise Refused(f"you have a machine called {name} already: change {path}, or `gpujobs-pool remove {name}` first")
+    if still := guard.left_open(name, str(path)):  # the guard would ask the new account about it, hear of none, and look no more
+        raise Refused(f"{', '.join(still)} may still be open under an account of yours that was called {name}: choose another name")
     content = machines.text("remote" if arguments.kind == SLURM else "outside", name, values_of(arguments))
     try:
         found = machines.machine(tomllib.loads(content), path, user)
@@ -267,8 +268,11 @@ def add(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: site
 def _cancel(name: str, there: Remote, jobs: list[sites_view.Job], run: sites_view.Runner) -> None:
     """By number and name together: a number alone may be somebody else's job by now."""
     line = "; ".join(["r=0", *(f"scancel --name={shlex.quote(job.name)} {shlex.quote(job.job)} || r=1" for job in jobs), "exit $r"])
-    done = run([*remote.shared_ssh(), there.host, remote.there_line(there.setup, line)], capture_output=True, text=True, check=False,
-               stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
+    try:
+        done = run([*remote.shared_ssh(), there.host, remote.there_line(there.setup, line)], capture_output=True, text=True, check=False,
+                   stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"{name} did not answer in time, and some of its jobs may be cancelled: look with `gpujobs-status --site {name}`") from None
     if done.returncode:
         raise Refused(f"not every job at {name} could be cancelled: {done.stderr.strip()[-sites_view.ERROR_TAIL_CHARS:]}")
 
@@ -279,7 +283,10 @@ def _stop(name: str, mine: machines.Mine, arguments: argparse.Namespace, run: si
         jobs = leaving.driving(name)
         lines = [f"job {job} here, which then gives its machine back" for job in jobs]
     else:
-        if (view := sites_view.refresh(site, [name], run=run)[name]).failure:
+        view = sites_view.refresh(site, [name], run=run).get(name)
+        if view is None:  # results are fetched from there, and no job is sent
+            return
+        if view.failure:
             raise Refused(f"{name} does not answer ({view.failure.why}), so nothing there can be cancelled now")
         jobs = leaving.sent_and_open(site, name)
         lines = [f"job {job.job} there: {job.name}, {job.state.lower()}" for job in jobs]

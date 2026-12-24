@@ -129,6 +129,16 @@ def test_what_is_open_elsewhere_is_kept_with_the_time_it_was_first_seen(folder: 
     assert service.open_now == ["mine"] and guard.elsewhere("c").since == {"mine": 100.0}
 
 
+def test_a_job_number_given_out_again_does_not_close_the_machine_at_work(folder: Path) -> None:
+    service = Service("gj-7-0")
+    for name, ended in (("a", End.OPEN), ("z", End.DONE)):  # whichever submission is read last
+        other = files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), id=name)).parent
+        files.save_spells(other, "7", [Spell("gj-7-0", "T4", 0.0, ended=ended)])
+    files.save_spells(folder, "7", [])
+    guard.sweep("c", service, 100.0, out=lambda _: None)
+    assert service.open_now == ["gj-7-0"]
+
+
 def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(
     folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -198,6 +208,14 @@ def test_a_machine_whose_settings_cannot_be_read_is_named_and_the_others_are_loo
     assert not accounts[""].open_now and accounts[str(own)].open_now  # each account's machine is judged by its own
     said = capsys.readouterr().err
     assert f"{own} cannot be used" in said and "nobody looks after gj-8-0" in said
+    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={}))  # the site file gave its machine up
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    accounts[str(credit.machines.path_of("c"))] = Service()
+    credit.machines.save("c", table)  # and the user has one of that name: the old job is not that one's, and is not passed over in silence
+    files.save_spells(folder, "7", [Spell("gj-7-1", "T4", 0.0, rate=1.5, until=9e9)])
+    assert credit.main(["guard"]) == 1 and "nobody looks after gj-7-1" in capsys.readouterr().err
+    files.save_spells(folder, "7", [Spell("gj-7-1", "T4", 0.0, ended=End.DONE)])
+    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": SITE}))
     own.write_text(table)
     at[0] = 1100.0
     assert credit.main(["guard"]) == 0 and not accounts[str(own)].open_now  # the time it stood alone was not forgotten

@@ -19,6 +19,7 @@ import audit  # noqa: E402
 import fetch_back
 import gpu_jobs  # noqa: E402
 import jobs_view  # noqa: E402
+import machines
 import remote  # noqa: E402
 from wait import all_sidecars
 
@@ -171,7 +172,7 @@ def reserve_lines(site: gpu_jobs.site_config.Site, folder: Path, here: str, mem_
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--site", default=None, metavar="NAME", help="show another site's queue ([remote.NAME] in the site file)")
+    parser.add_argument("--site", default=None, metavar="NAME", help="show another site's queue ([remote.NAME] in the site file, or a machine of your own)")
     parser.add_argument("--reserve", action="store_true",
                         help="the memory each node used outside its jobs, and the jobs_memory_gb that keeps it (D44)")
     arguments = parser.parse_args()
@@ -180,8 +181,11 @@ def main() -> int:
                                       gpu_jobs.this_host(), gpu_jobs.meminfo()["MemTotal"])))
         return 0
     if arguments.site:
+        mine = machines.mine(gpu_jobs.load_site())
         try:
-            print(remote.status(gpu_jobs.load_site(), arguments.site))
+            if why := mine.problem(arguments.site):
+                raise remote.RemoteRefused(why)
+            print(remote.status(mine.site, arguments.site))
             fetched = fetch_back.summary_line(arguments.site)  # this user's records for that site (D52)
             if fetched:
                 print(fetched)

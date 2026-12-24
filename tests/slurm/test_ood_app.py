@@ -566,7 +566,7 @@ def test_our_jobs_at_other_sites_are_shown_running_then_waiting_then_ended() -> 
 
 def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    site = app.replace(site_config.load(), remotes={"far": site_config.Remote("box", "sync"), "fetch": site_config.Remote("box", "s", submit_command="")})
+    site = app.replace(site_config.load(), remotes={"far": site_config.Remote("box", "sync", access=site_config.Access(ends=date(2027, 1, 11))), "fetch": site_config.Remote("box", "s", submit_command="")})
     monkeypatch.setattr(app, "_site", lambda: site)
     monkeypatch.setattr(app.sites_view, "read", lambda *_a, **_k: pytest.fail("the page asked a site itself"))
     started = []
@@ -577,4 +577,4 @@ def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monke
         raise OSError("no more processes")
 
     monkeypatch.setattr(app.sites_view, "start_refresh", full)
-    assert [s.line for s in app._other_sites()] == ["not read yet"]
+    assert [s.line for s in app._other_sites()] == ["not read yet; ends 11 Jan 2027"]

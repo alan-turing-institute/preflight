@@ -159,9 +159,9 @@ class Settings:
     machine_file: str = ""
 
     @classmethod
-    def from_site(cls, site: site_config.Site, name: str, machine_file: str = "") -> Settings:
-        """`machine_file`: the file of the user's own that a record names, for one made while the machine stood there."""
-        r = machines.table_for(site, site_config.Remote, name, machine_file) if machine_file else remote.pick(site, name)
+    def from_site(cls, site: site_config.Site, name: str, machine_file: str | None = None) -> Settings:
+        """Of the machine that has the name now, or of the one a record was made for, whose `machine_file` that is."""
+        r = remote.pick(site, name) if machine_file is None else machines.table_for(site, site_config.Remote, name, machine_file)
         return cls(r.host, r.root, r.fetch_exclude, r.fetch_keep_free_gb, r.fetch_wait_days, r.fetch_retry_s,
                    r.fetch_lost_after_s, r.auth_expired_text, r.renew_hint, site.tuning.fetch_every_s,
                    site.tuning.fetch_then_timeout_s, r.setup, r.link_max_mb, r.access.file)
@@ -251,8 +251,8 @@ def _pull_one(record: fr.Record, path: FetchPath, settings: Settings, ssh: list[
         if need is None:  # fail closed: without the size, the free-space check cannot be made
             return dataclasses.replace(tried, state=fr.PathState.PENDING, last_error="rsync's dry run reported no size")
         if over := remote.over_link(need, settings.link_max_mb):
-            return dataclasses.replace(tried, state=fr.PathState.FAILED, last_error=f"{over}: leave files out with --fetch-exclude or "
-                                       "--fetch-max-size, or fetch the folder another way")
+            return dataclasses.replace(tried, state=fr.PathState.BLOCKED, last_error=f"{over}: raise that limit, or `fetch_back.py add` the job "
+                                       "again with --fetch-exclude or --fetch-max-size, which replaces this record")
         short = short_of_space(local, need, record.keep_free_gb)
         if short:
             return dataclasses.replace(tried, state=fr.PathState.BLOCKED, last_error=short)
@@ -284,7 +284,8 @@ def fetch_paths(record: fr.Record, settings: Settings, ssh: list[str], ctx: Cont
         return dataclasses.replace(record, state=fr.RecordState.DONE, finished_at=now, note="")
     blocked = [p for p in paths if p.state == fr.PathState.BLOCKED]
     if blocked:
-        return dataclasses.replace(record, state=fr.RecordState.BLOCKED, note=f"{blocked[0].local}: {blocked[0].last_error}")
+        held = dataclasses.replace(record, state=fr.RecordState.BLOCKED, note=f"{blocked[0].local}: {blocked[0].last_error}")
+        return fr.retry_after(held, now, settings.policy) if settings.link_max_mb else held  # each look costs something on such a link
     failed = [p for p in paths if p.state == fr.PathState.FAILED]
     if failed and fr.PathState.PENDING not in states:
         return dataclasses.replace(record, state=fr.RecordState.FAILED, finished_at=now,
@@ -423,7 +424,8 @@ def add_record(name: str, settings: Settings, jobs: list[str], pairs: list[tuple
         except ValueError as exc:
             raise FetchRefused(f"--fetch-then {options.then!r}: {exc}") from None
     folder = fr.store_dir(name, ctx.env)
-    taken = [job for job in jobs if fr.find(folder, job) or (folder / f"{job}.json").exists()]
+    stuck = {r.jobs[0] for r in fr.load_all(folder) if r.state in {fr.RecordState.BLOCKED, fr.RecordState.FAILED}}  # a new record takes its place
+    taken = [job for job in jobs if jobs[0] not in stuck and (fr.find(folder, job) or (folder / f"{job}.json").exists())]
     if taken:
         raise FetchRefused(f"job {', '.join(taken)} already has a fetch record (fetch_back.py status --site {name})")
     ssh = [*remote.shared_ssh(), "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}"]  # often right after a submission

@@ -190,8 +190,10 @@ def elsewhere(site: str) -> Elsewhere | None:
 
 
 def _opened(site: str) -> dict[str, Spell]:
-    """Every machine a submission still on this machine opened there, by name."""
-    return {spell.name: spell for folder, _ in files.works(site) for spell in files.spells(folder)[1]}
+    """Every machine a submission still on this machine opened there, by name. The name holds a job's number, which slurm may give
+    out again: then the one that is open counts."""
+    spells = [spell for folder, _ in files.works(site) for spell in files.spells(folder)[1]]
+    return {spell.name: spell for spell in sorted(spells, key=lambda spell: not spell.ended)}
 
 
 def strangers(site: str, provider: Provider) -> list[str]:

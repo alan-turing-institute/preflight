@@ -96,7 +96,8 @@ def there_line(setup: str, command: str, folder: str = "") -> str:
     kept out of the command's own output, and how it ends counts for nothing: a file that is sourced may well end on a
     test that is false (`gpujobs-pool test` shows it)."""
     into = f"cd {shlex.quote(folder)} || exit\n" if folder else ""
-    return f"{into}{{ {setup}\n}} >&2\n{command}" if setup else f"{into}{command}"
+    # its input is empty: what is piped to the command (the import check) must not be read by `setup`
+    return f"{into}{{ {setup}\n}} >&2 </dev/null\n{command}" if setup else f"{into}{command}"
 
 
 def over_link(need: int, link_max_mb: float) -> str:

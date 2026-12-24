@@ -98,6 +98,9 @@ def test_a_machine_with_a_job_there_goes_only_when_that_has_ended(monkeypatch: p
     now = [leaving.time.time()]
     monkeypatch.setattr(leaving.time, "time", lambda: now[0])
     sites_view.note("far", Sent("7", "box", "p:resume:a", "w", 1, now[0]))
+    reading(monkeypatch, fails="no route")
+    assert pool.main(["remove", "far"]) == 0 and machines.path_of("far").exists()  # never read yet: whether the job has ended is not known
+    now[0] += 1000
     asked = reading(monkeypatch, Job("7", "p:resume:a", "RUNNING"))
     assert pool.main(["remove", "far"]) == 0 and asked == ["far"]
     assert "job 7 there (p:resume:a) has not ended" in capsys.readouterr().out and machines.path_of("far").exists()
@@ -121,7 +124,9 @@ def test_stop_cancels_by_number_and_name_only_what_was_sent_from_here(monkeypatc
     pool.main(ADD)
     for number, name in (("7", "p:resume:a b"), ("8", "p:resume:done")):
         sites_view.note("far", Sent(number, "box", name, "w", 1, leaving.time.time()))
-    reading(monkeypatch, Job("7", "p:resume:a b", "RUNNING"), Job("8", "p:resume:done", "FAILED"), Job("9", "p:resume:by-hand", "RUNNING"))
+    sites_view.note("far", Sent("5", "box", "p:resume:long-gone", "w", 1, leaving.time.time()))
+    reading(monkeypatch, Job("7", "p:resume:a b", "RUNNING"), Job("8", "p:resume:done", "FAILED"), Job("9", "p:resume:by-hand", "RUNNING"),
+            Job("5", "p:resume:of-a-colleague", "RUNNING"), Job("5", "p:resume:long-gone", sites_view.GONE))  # the number was given out again
     lines: list[str] = []
 
     def run(argv: list[str], **_: object) -> SimpleNamespace:
@@ -136,9 +141,26 @@ def test_stop_cancels_by_number_and_name_only_what_was_sent_from_here(monkeypatc
     asked.yes = True
     pool.remove(asked, mine, run)
     assert lines == ["r=0; scancel --name='p:resume:a b' 7 || r=1; exit $r"]
+    def silent(argv: list[str], **_: object) -> None:
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    with pytest.raises(pool.Refused, match="some of its jobs may be cancelled"):
+        pool.remove(asked, mine, silent)
     reading(monkeypatch, fails="no route")
     with pytest.raises(pool.Refused, match="does not answer"):
         pool.remove(asked, mine, run)
+    assert pool.main(["add", "store", *ADD[2:-1], "--set", "submit_command=''", "--yes"]) == 0
+    assert pool.main(["remove", "store", "--stop"]) == 0 and not machines.path_of("store").exists()  # it takes no jobs: none to cancel
+
+
+def test_a_job_that_runs_for_weeks_keeps_its_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool.main(ADD)
+    for number in ("7", "8"):
+        sites_view.note("far", Sent(number, "box", "p:resume:a", "w", 1, leaving.time.time() - 15 * sites_view.DAY_S))
+    reading(monkeypatch, Job("7", "p:resume:a", "RUNNING"))
+    pool.main(["remove", "far"])
+    assert machines.path_of("far").exists()
+    assert [job.job for job in leaving.sent_and_open(machines.mine(gpu_jobs.load_site()).site, "far")] == ["7"]  # 8 left the queue long ago
 
 
 def test_forget_gives_up_what_is_there_but_never_a_machine_that_may_cost_credit(home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -155,6 +177,9 @@ def test_forget_gives_up_what_is_there_but_never_a_machine_that_may_cost_credit(
     folder = files.save_work(work).parent
     files.save_spells(folder, "5", [Spell("gj-5-0", "T4", 0.0)])
     assert pool.main(["remove", "gpu", "--forget"]) == 1 and "gj-5-0" in capsys.readouterr().err and machines.path_of("gpu").exists()
+    machines.path_of("gpu").rename(home / "kept")  # taken away by hand, and the name given to another account
+    assert pool.main(["add", "gpu", "--kind", "colab", "--refuse-none", "--tool", "y", "--yes"]) == 1 and "gj-5-0 may still be open" in capsys.readouterr().err
+    (home / "kept").rename(machines.path_of("gpu"))
     files.save_spells(folder, "5", [Spell("gj-5-0", "T4", 0.0, ended=End.DONE)])
     monkeypatch.setattr(gpu_jobs, "read_queue", lambda: None)
     pool.main(["list"])

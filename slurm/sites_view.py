@@ -214,12 +214,13 @@ def _found_again(name: str, noted: list[Sent], queue: Iterable[gpu_jobs.QueuedJo
 
 def read(name: str, there: site_config.Remote, before: Reading | None, sent_days: float, *, now: float, run: Runner = subprocess.run) -> Reading:
     """Ask the site once. `before`: the last good reading, so that how a job ended is asked for only once."""
-    noted = [entry for entry in sent(name, there.host) if entry.at > now - sent_days * DAY_S]
+    noted = sent(name, there.host)  # of any age: a job may run for weeks
     by_number = {entry.job: entry for entry in noted if entry.job}
-    over = {job.job: job for job in (before.jobs if before else ()) if job.over and job.state != GONE and job.job in by_number}
+    recent = {number for number, entry in by_number.items() if entry.at > now - sent_days * DAY_S}
+    over = {job.job: job for job in (before.jobs if before else ()) if job.over and job.state != GONE and job.job in recent}
     mark = uuid.uuid4().hex
     try:
-        done = run([*remote.shared_ssh(), there.host, script(there, sorted(by_number.keys() - over.keys()), mark)], capture_output=True, check=False,
+        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - over.keys()), mark)], capture_output=True, check=False,
                    stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
     except subprocess.TimeoutExpired:
         raise NoAnswer(f"no answer within {there.status_timeout_s:g} s") from None
@@ -236,7 +237,9 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise NoAnswer(f"its queue is not readable ({type(error).__name__}: {error})") from None
     nodes = gpu_jobs.node_capacity(lambda argv, **_: subprocess.CompletedProcess(argv, 0, parts["nodes"][1])) or []
-    by_number |= {entry.job: entry for entry in _found_again(name, noted, queue, login)}
+    if not there.shared_account:  # where others work under the same login, a job of the same name may well be theirs
+        again = {entry.job: entry for entry in _found_again(name, noted, queue, login)}
+        by_number, recent = by_number | again, recent | again.keys()
     ours, others = [], []
     for job in queue:
         entry = by_number.get(job.job_id)
@@ -249,9 +252,9 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
             others.append(job)
     if "ended" in parts and not parts["ended"][0]:  # a site may keep no accounting: then a job is just gone
         over |= _ended(parts["ended"][1], by_number)
-    queued = {job.job for job in ours}
-    gone = {n: Job(n, e.name, GONE, gpus=e.gpus, what=e.what, submitted=e.at) for n, e in by_number.items() if n not in over}
-    ended = sorted((job for number, job in {**over, **gone}.items() if number not in queued), key=lambda job: -job.submitted)
+    queued = {(job.job, job.name) for job in ours}
+    gone = {n: Job(n, e.name, GONE, gpus=e.gpus, what=e.what, submitted=e.at) for n, e in by_number.items() if n in recent and n not in over}
+    ended = sorted((job for job in {**over, **gone}.values() if (job.job, job.name) not in queued), key=lambda job: -job.submitted)
     usable = [node for node in nodes if not set(str(node["state"]).split("+")) & set(gpu_jobs.NodeFlag)]
     free = {kind: sum(int(node[kind]) - int(node[f"{kind}_used"]) for node in usable) for kind in ("gpus", "cpus")}
     return Reading(
@@ -348,8 +351,8 @@ def _clock(at: float) -> str:
     return time.strftime("%H:%M" if time.time() - at < DAY_S / 2 else "%d %b %H:%M", time.localtime(at))
 
 
-def describe(there: site_config.Remote, view: View) -> str:
-    """How busy the site is, when that was read and when the machine goes, in one line."""
+def describe(view: View) -> str:
+    """How busy the site is and when that was read, in one line."""
     parts, good = [], view.good
     if good:
         running = sum(job.state == gpu_jobs.State.RUNNING for job in good.jobs)
@@ -365,8 +368,6 @@ def describe(there: site_config.Remote, view: View) -> str:
         parts.append(f"no answer since {_clock(view.failure.since)}: {view.failure.why}")
     if not parts:
         parts.append("not read yet")
-    if there.access.ends:
-        parts.append(f"ends {there.access.ends:%d %b %Y}")
     return gpu_jobs.printable("; ".join(parts))
 
 

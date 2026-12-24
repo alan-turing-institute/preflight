@@ -8,6 +8,7 @@ from pathlib import Path
 import machines
 import pytest
 import site_config
+import status
 from access import Access
 
 SITE = """
@@ -68,6 +69,7 @@ def test_a_users_file_adds_a_machine_for_that_user_only(folder: Path, site: site
     me = machines.gpu_jobs.current_user()
     assert mine.own == {"lent"} and set(mine.site.remotes) == {"there", "lent"} and not mine.problems
     assert mine.site.remotes["lent"].access == Access(owner=me, users=(me,), file=str(path))
+    machines.save("lent", "leaving = false\n" + REMOTE)
     machines.mark_leaving("lent")
     machines.mark_leaving("lent")  # said twice, written once
     assert machines.mine(site).leaving == {"lent"} and machines.mine(site).site.remotes["lent"].host == "box"
@@ -100,6 +102,9 @@ def test_a_job_keeps_the_machine_it_was_sent_to(folder: Path, site: site_config.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "of-a-timer"))
     assert machines.table_for(site, site_config.Remote, "there", file).host == "box"
     assert machines.table_for(site, site_config.Remote, "there", "").host == "h"
+    alone = machines.dataclasses.replace(site, remotes={})  # and a name the site file gave up, which the user's file has now
+    with pytest.raises(site_config.SiteError, match="the site file no longer has the machine there"):
+        machines.table_for(machines.add(alone, "there", machines.table_for(site, site_config.Remote, "there", file)), site_config.Remote, "there", "")
     for kind, name, source in ((site_config.Outside, "there", file), (site_config.Remote, "gone", ""), (site_config.Remote, "there", file + "x")):
         with pytest.raises(site_config.SiteError, match=source or "the site file no longer has the machine gone"):
             machines.table_for(site, kind, name, source)
@@ -111,3 +116,13 @@ def test_what_is_written_is_what_is_read(folder: Path, site: site_config.Site) -
     found = machines.mine(site).site.remotes["lent"]
     assert {key: getattr(found, key) for key in ("host", "root", "setup", "link_max_mb", "shared_account")} == {k: v for k, v in values.items() if k != "projects"}
     assert found.access.projects == ("~/dev", "p")
+
+
+def test_the_status_of_a_users_own_machine_is_asked_there(folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    machines.save("lent", REMOTE)
+    asked = []
+    monkeypatch.setattr(status.remote, "_run", lambda argv, *_a, **_k: asked.append(argv) or "its queue")
+    monkeypatch.setattr("sys.argv", ["status.py", "--site", "lent"])
+    assert status.main() == 0 and "its queue" in capsys.readouterr().out and asked[0][-2:] == ["box", "gpujobs-status"]
+    machines.save("lent", REMOTE + "hots = 1\n")
+    assert status.main() == 1 and "unknown key(s)" in capsys.readouterr().err

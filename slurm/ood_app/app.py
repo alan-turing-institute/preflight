@@ -223,7 +223,8 @@ def _other_sites() -> list[OtherSite]:
     with contextlib.suppress(OSError):  # the page is worth more than a fresh figure
         sites_view.start_refresh(site)
     views = [(name, there, sites_view.saved(name, there.host)) for name, there in sites_view.viewed(site).items()]
-    return [OtherSite(name, sites_view.describe(there, view), view.good.jobs if view.good else ()) for name, there, view in views]
+    return [OtherSite(name, "; ".join(filter(None, (sites_view.describe(view), there.access.end))), view.good.jobs if view.good else ())
+            for name, there, view in views]
 
 
 def _github_marker() -> Path:

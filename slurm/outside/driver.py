@@ -330,7 +330,8 @@ class Driver:
                 return self._wait(self.site.retry_no_machine_s, f"whether a {accelerator} was lent is not known")
             except NoPlace as error:
                 self._drop(spell)
-                return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})", for_place=True)
+                # not `for_place`: machines opened elsewhere have it, so a place counted free here would wake this job at once, for ever
+                return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})")
             except Unreadable as error:
                 self._drop(spell)
                 return self._wait(self.site.retry_no_machine_s, f"{accelerator} could not be asked for ({error})")
@@ -513,7 +514,8 @@ class Driver:
 
     def _let_next(self) -> None:
         """Whatever ended this start, a place may be free now. Nothing here may change how the job ends: a job that is not
-        let go now starts at its own time."""
+        let go now starts at its own time. Nor may the stop that slurm sends to a job that has just parked itself."""
+        self._deferring = True  # until this process ends: this is the last thing it does
         try:
             with book.locked(self.ledger):
                 self.job.let_next(self.site.max_open)

@@ -112,10 +112,11 @@ def mine(site: site_config.Site) -> Mine:
 
 
 def table_for[M: (site_config.Remote, site_config.Outside)](site: site_config.Site, kind: type[M], name: str, file: str) -> M:
-    """The machine a job or a record was made for: of its user's own `file` when it names one, whatever the site file calls by
-    that name now. Raises `SiteError`, which names the file, when it cannot be read any more."""
+    """The machine a job or a record was made for: of its user's own `file` when it names one, else of the site file, whatever
+    has that name now. Raises `SiteError`, which names the file, when it cannot be read any more."""
     if not file:
         found = {**site.remotes, **site.outside}.get(name)
+        found = None if found and found.access.file else found  # the user has one of that name now: another account
     else:
         try:
             found = machine(_read(Path(file)), Path(file), gpu_jobs.current_user())
@@ -157,4 +158,5 @@ def mark_leaving(name: str) -> None:
     """Take no new job for it from now on. The file is kept as its owner wrote it."""
     content = path_of(name).read_text(encoding="utf-8")
     if not tomllib.loads(content).get(LEAVING):
-        save(name, f"{LEAVING} = true\n{content}")
+        rest = "".join(line for line in content.splitlines(keepends=True) if line.partition("=")[0].strip() != LEAVING)  # a `leaving = false`
+        save(name, f"{LEAVING} = true\n{rest}")

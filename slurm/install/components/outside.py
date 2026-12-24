@@ -48,8 +48,8 @@ def refusals(site) -> list[str]:
         return []
     if not any(line.startswith("SchedulerParameters") and "extra_constraints" in line for line in shown.splitlines()):
         return []
-    return ["slurm runs with SchedulerParameters=extra_constraints: it would take the mark on a job that drives an [outside.*] machine "
-            "for a condition no node meets, and never start it. Take the option out, or the [outside.*] tables"]
+    return [("slurm runs with SchedulerParameters=extra_constraints: it would take the mark on a job that drives an [outside.*] machine "
+             "for a condition no node meets, and never start it. Take the option out, or the [outside.*] tables")]
 
 
 def post_install(site) -> list[list[str]]:

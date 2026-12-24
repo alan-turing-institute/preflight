@@ -60,6 +60,10 @@ def _public() -> bool:
     return bool(os.environ.get(PROJECT))
 
 
+class NoAnswer(SystemExit):
+    """The public API answered with an error: it says nothing about a machine. Left alone, it ends this program with code 1."""
+
+
 def _call(method: str, path: str, **more) -> dict[str, object] | None:
     """One call to the public API, None for something that is not there."""
     from colab_cli.common import state
@@ -70,7 +74,7 @@ def _call(method: str, path: str, **more) -> dict[str, object] | None:
     if not answer.ok:
         # 403 too is no refusal: Google gave it for three minutes after the API was switched on (24 December 2026)
         print(f"HTTP {answer.status_code}: {answer.text[:300]}", file=sys.stderr)
-        raise SystemExit(1)
+        raise NoAnswer(1)
     return answer.json() if answer.content else {}
 
 
@@ -155,7 +159,17 @@ def _find_listed(name: str, accelerator: str) -> dict[str, object]:
 
 def find(name: str, accelerator: str) -> dict[str, object]:
     """The machine opened under this name, `{}` when there is none. Asks only; Google lends nothing for a GET."""
-    return (_find_public(name, accelerator) if _public() else {}) or _find_listed(name, accelerator)
+    failed = None
+    if _public():
+        try:
+            if found := _find_public(name, accelerator):
+                return found
+        except NoAnswer as error:  # it may have been opened the tool's own way, before the setting was made
+            failed = error
+    found = _find_listed(name, accelerator)
+    if failed and not found:
+        raise failed
+    return found
 
 
 def open_machine(name: str, accelerator: str) -> dict[str, object]:
@@ -182,12 +196,18 @@ def close(name: str, accelerator: str) -> dict[str, object]:
     """Give it back, whichever way it was opened, and also one whose opening was cut short."""
     from colab_cli.common import state
 
-    there = None
+    there = failed = None
     if _public():
-        there = _call("GET", _runtime(name))
-        _call("DELETE", _runtime(name), params={"allowMissing": "true"})  # also when it is not seen yet: its answer may have been lost
-    if not there and (found := _find_listed(name, accelerator)):
+        try:
+            there = _call("GET", _runtime(name))
+            _call("DELETE", _runtime(name), params={"allowMissing": "true"})  # also when it is not seen yet: its answer may have been lost
+        except NoAnswer as error:
+            failed = error
+    if (failed or not there) and (found := _find_listed(name, accelerator)):
         state.client.unassign(found["endpoint"])
+        failed = None
+    if failed:
+        raise failed
     if known := state.store.get(name):
         state.store.remove(name)
     return {"closed": known.endpoint if known else ""}
