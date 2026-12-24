@@ -149,12 +149,14 @@ def with_times(spell: Spell, status: Status, now: float) -> Spell:
     return dataclasses.replace(spell, over=status.over or spell.over, queued=status.phase is Phase.QUEUED, worked=worked)
 
 
-def with_rate(spell: Spell, before: Credit, now: Credit, listed: float) -> Spell:
+def with_rate(spell: Spell, before: Credit, now: Credit, listed: float, say: Callable[[str], None]) -> Spell:
     """The record with the machine's real rate: what the account uses an hour now, less what it used before this machine. Not when that is far from
-    the `listed` one: then another machine came or went meanwhile, and the figure is of both."""
+    the `listed` one while others were open: then one of them may have come or gone meanwhile, and the figure is of both."""
     if now.rate is None or before.rate is None or now.open_machines != before.open_machines + 1 or now.rate <= before.rate:
         return spell
-    if listed and abs(now.rate - before.rate - listed) > RATE_NEAR * listed:
+    if before.open_machines and listed and abs(now.rate - before.rate - listed) > RATE_NEAR * listed:
+        say(f"{spell.name} seems to cost {now.rate - before.rate:.2f} an hour, and {spell.accelerator} is listed at {listed:g}: counted at {spell.rate:g} until one "
+            "is opened while no other machine is")
         return spell
     return dataclasses.replace(spell, rate=now.rate - before.rate, measured=True)
 
@@ -499,7 +501,7 @@ class Driver:
         with contextlib.suppress(Unreadable):
             now = self.provider.credit()
             listed = self.site.accelerator(spell.accelerator)
-            spell = with_rate(spell, before, now, listed.rate if listed else 0.0)
+            spell = with_rate(spell, before, now, listed.rate if listed else 0.0, lambda line: self.out(f"{PREFIX} {line}"))
         return self._update(spell)
 
     def _until(self, spell: Spell) -> float:

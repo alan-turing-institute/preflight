@@ -58,21 +58,26 @@ def run_guard(site: site_config.Site) -> int:
             gone = machines.gone(name, file)
             if gone and borrowed.owner_of(file):
                 guard.forget_lost(name, file, queue)
-            still = [*guard.left_open(name, file), *(f"{run.spell.name}, lent to {run.user}" for run in lent_runs.still_open(name))]
-            if gone and not still:  # only its old folders are left
+            still, damaged = guard.left_open(name, file), ""
+            try:
+                still += [f"{run.spell.name}, lent to {run.user}" for run in lent_runs.still_open(name)]
+            except lent_runs.DAMAGED as error:  # this user's own machines are looked after all the same
+                damaged = str(error)
+            if gone and not still and not damaged:  # only its old folders are left
                 guard.prune(name, queue, keep_days=site_config.Outside.keep_work_days, now=time.time(), kept=kept)
                 continue
             there = lenders.terms(machines.table_for(site, machines.Machine, name, file))
             provider = lenders.lender(name, there)
             guard.step(name, there, provider, queue)
+            if damaged:
+                raise Unreadable(damaged)
             guard.lent(name, there, provider, queue)
             guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time(), kept=kept)
             guard.sweep(name, provider, time.time())
             if there.kind is not site_config.OutsideKind.SLURM:
                 balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
         except (site_config.SiteError, Refused, Unreadable, *lent_runs.DAMAGED) as error:  # one account's trouble leaves the others looked after
-            why = str(error) if isinstance(error, (site_config.SiteError, Refused, Unreadable)) else f"a record of it cannot be read ({type(error).__name__}: {error})"
-            print(f"[guard] {name}: {why}" + (f"; nobody looks after {', '.join(still)}, which may be open there" if still else ""), file=sys.stderr)
+            print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(still)}, which may be open there" if still else ""), file=sys.stderr)
             failed = 1
     placed.prune(queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
     return failed

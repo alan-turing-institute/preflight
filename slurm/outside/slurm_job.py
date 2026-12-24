@@ -64,7 +64,7 @@ class SlurmJob:
             seen.add(folder)
             first = not machine and mine is not None and _place(job) < _place(mine) and _starts(job, folder)
             found.append(Rival(work.id, int(job.job_id), work.spend, machine, first))
-        found += [Rival(run.work, int(run.job), run.cap, True) for run in _lent_out(self.site)]
+        found += [Rival(run.work, int(run.job), run.most[0] if run.cap is not None else None, True) for run in _lent_out(self.site)]
         return found + [Rival(work.id, int(files.spells(folder)[0]), None, True) for folder, work in _with_machine(self.site) if folder not in seen]
 
     def park(self, until: float, why: str, *, places: int | None = None) -> bool:

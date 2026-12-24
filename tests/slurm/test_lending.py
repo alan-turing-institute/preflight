@@ -267,9 +267,11 @@ def test_a_price_that_cannot_be_the_kinds_own_is_not_believed(world: SimpleNames
         return said | {"rate": said["rate"] / 2} if words[0] == "credit" else said  # something else went meanwhile
 
     monkeypatch.setattr(Service, "ask", ask)
-    world.at().open("gj-7-0", "L4")
-    entry = book.read(book.path_of("lab"))["gj-7-0"]
-    assert (entry.rate, entry.measured) == (3.0, False)
+    world.at(spend=1.0).open("gj-7-0", "T4")
+    world.at(spend=1.0).open("gj-8-0", "L4")
+    entries = book.read(book.path_of("lab"))
+    assert (entries["gj-8-0"].rate, entries["gj-8-0"].measured) == (3.0, False)
+    assert (entries["gj-7-0"].rate, entries["gj-7-0"].measured) == (0.75, True)  # the only one open: the list is what is wrong
 
 
 def test_hours_and_credit_bound_each_other_and_the_borrowers_tools_know(world: SimpleNamespace) -> None:
@@ -277,7 +279,7 @@ def test_hours_and_credit_bound_each_other_and_the_borrowers_tools_know(world: S
     assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0
     world.at(spend=50.0).open("gj-7-0", "T4")
     run = lent_runs.load("lab", "gj-7-0")
-    assert (run.hours, run.cap) == (2.0, 2.5)  # at 1.25 an hour, not 50
+    assert run.most == (2.0 * 1.5, 2.0)  # at the 1.5 an hour it was measured at, not 50
     assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0  # a start of its driver later does not end it early
 
 
@@ -289,9 +291,66 @@ def test_what_an_open_machine_used_since_the_last_reading_is_not_given_twice(wor
 
 
 def test_a_name_whose_use_is_in_the_book_is_never_opened_again(world: SimpleNamespace) -> None:
-    book.write(book.path_of("lab"), book.Entry("gj-7-0", "bob/gj-7-0", "7", "p", "T4", 0.0, 3600.0, rate=1.0, user="bob"))
+    book.write(book.path_of("lab"), book.Entry("gj-7-0", "bob/gj-7-0", "7", "p", "T4", 0.0, 3600.0, rate=0.0, user="bob"))
     with pytest.raises(Refused, match="was opened before"):
         world.at().open("gj-7-0", "T4")
+
+
+def test_a_used_up_loan_opens_nothing_however_little_is_asked(world: SimpleNamespace) -> None:
+    book.write(book.path_of("lab"), book.Entry("gj-6-0", "bob/gj-6-0", "6", "p", "T4", time.time() - 3600, time.time(), rate=5.0, user="bob"))
+    with pytest.raises(NoPlace, match="0.00 is left"):
+        world.at(spend=0.004).open("gj-7-0", "T4")
+
+
+def test_a_job_waits_for_the_hours_its_tools_were_told_and_for_enough_of_them_to_work(world: SimpleNamespace) -> None:
+    loans.save(loans.Loan("lab", "bob", 0.0, hours=loans.Limit(10.0)))
+    world.at(spend=10.0).open("gj-7-0", "T4")
+    with pytest.raises(NoPlace, match="this job may use 6.7"):  # at 1.5 an hour, and only 3.3 are not promised
+        world.at(spend=10.0).open("gj-8-0", "T4")
+    world.at(spend=3.0).open("gj-8-0", "T4")
+    loans.save(loans.Loan("lab", "bob", 0.0, hours=loans.Limit(0.15)))
+    lent_runs.prune("lab", 0.0, 0.0)
+    for run in lent_runs.still_open("lab"):
+        guard.end_lent("lab", LAB, Lab(Path(), Path()), run, End.DONE)
+    with pytest.raises(NoPlace, match="too few for any work"):
+        world.at(spend=0.1).open("gj-13-0", "T4")
+
+
+def test_a_machine_that_is_gone_is_charged_to_its_last_reading(world: SimpleNamespace) -> None:
+    world.at().open("gj-7-0", "T4")
+    world.service.open.clear()
+    now = time.time()
+    guard.lent("lab", LAB, Lab(Path(), Path()), world.queue, clock=lambda: now + 48 * 3600, out=lambda _: None)  # this machine was off
+    assert lent_runs.load("lab", "gj-7-0").spell.ended is End.LOST and book.read(book.path_of("lab"))["gj-7-0"].used < 0.01
+
+
+@pytest.mark.parametrize("problem", ["a mistake in the file", ""])
+def test_an_account_that_cannot_be_read_is_not_said_to_be_lent_no_more(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, problem: str) -> None:
+    lab = world.at()
+    lab.open("gj-7-0", "T4")
+    monkeypatch.setattr(gpu_jobs, "load_site", lambda: dataclasses.replace(world.site, outside={}))
+    monkeypatch.setattr(machines.Mine, "problem", lambda *_: problem)
+    monkeypatch.setattr(borrowed, "KEPT_S", -1.0)
+    assert not machines.gone(f"lab@{ME}", str(borrowed.SOCKETS / ME))
+    with pytest.raises(Unreadable):
+        lab.attach("gj-7-0", "T4")
+
+
+def test_nothing_is_opened_for_one_who_hung_up_while_waiting(world: SimpleNamespace) -> None:
+    with lent_runs.turn("lab", "opening-bob"):
+        connection = borrowed.connect(ME, 5)
+        borrowed.send(connection, {"machine": "lab", "words": ["open", "gj-7-0", "T4"], "cap": 2.0})
+        time.sleep(0.2)
+        connection.close()
+    _until(lambda: any("none was opened" in line for line in world.log))
+    assert not any(words[0] == "open" for words in world.service.asked)
+
+
+def test_the_line_that_tests_a_machine_arrives_as_it_was_written(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    check = "set -e\n\tnvidia-smi"
+    site = dataclasses.replace(world.site, outside={"lab": dataclasses.replace(LAB, accelerators=(dataclasses.replace(LAB.accelerators[0], check=check),))})
+    monkeypatch.setattr(gpu_jobs, "load_site", lambda: site)
+    assert borrowed.lent_by(ME).machines[0][1].accelerators[0].check == check
 
 
 def test_a_whole_loan_is_not_refused_for_a_last_digit(world: SimpleNamespace) -> None:
@@ -612,7 +671,7 @@ def test_a_borrowers_machine_is_named_when_the_accounts_file_is_gone_or_wrong(wo
     seen: list[str] = []
     monkeypatch.setattr(guard, "accounts", lambda _: [("lab", ""), ("other", "/gone")])
     monkeypatch.setattr(guard, "prune", lambda name, *_, **__: seen.append(name))
-    assert credit.run_guard(world.site) == 1 and seen == ["other"] and "cannot be read (KeyError" in capsys.readouterr().err
+    assert credit.run_guard(world.site) == 1 and seen == ["other"] and "gj-8-0.json cannot be read (KeyError" in capsys.readouterr().err
 
 
 def test_a_borrowers_records_end_once_the_owner_says_it_is_lent_no_more(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -715,5 +774,5 @@ def test_a_nodes_limits_leave_it_out_for_the_borrower() -> None:
 def test_a_spell_keeps_its_place_in_the_record(world: SimpleNamespace) -> None:
     run = lent_runs.LentRun("bob", "7", "p", Spell("gj-7-0", "T4", 1.0, rate=1.0), 2.0, None, True)
     lent_runs.keep("lab", run, 3601.0)
-    assert lent_runs.load("lab", "gj-7-0") == run and run.promised(3601.0) == (1.0, 0.0)
+    assert lent_runs.load("lab", "gj-7-0") == run and run.promised(3601.0) == (1.0, 1.0)
     assert Credit(1.0, "units", 0).left == 1.0

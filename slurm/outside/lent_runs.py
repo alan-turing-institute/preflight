@@ -19,7 +19,7 @@ from outside.driver import End, Spell
 
 FOLDER = "lent"
 #: What reading a record that is damaged, or of another version of these tools, may raise.
-DAMAGED = (OSError, ValueError, TypeError, KeyError)
+DAMAGED = (OSError, ValueError)
 #: Beside a record: the key its user goes there with.
 WAY = ".pub"
 
@@ -30,7 +30,7 @@ class LentRun:
     job: str  # its number in this slurm
     project: str
     spell: Spell
-    cap: float | None = None  # the most credit this machine may use; None: none was asked for
+    cap: float | None = None  # the most credit its job may use (`--spend`); None: none was asked for
     hours: float | None = None  # ... and the most time; None: no limit
     opened: bool = False  # the service was seen to have it: its name is then never given out again
 
@@ -48,10 +48,18 @@ class LentRun:
         time_h = max((self.spell.over or now) - self.spell.opened_at, 0.0) / book.HOUR_S if self.opened else 0.0
         return self.spell.rate * time_h, time_h
 
+    @property
+    def most(self) -> tuple[float, float]:
+        """The most it may use of each: at its price, as it is known now, the one bounds the other."""
+        rate, cap, hours = self.spell.rate, self.cap, self.hours
+        by_hours = hours * rate if hours is not None else None
+        by_cap = cap / rate if cap is not None and rate else None
+        return min((each for each in (cap, by_hours) if each is not None), default=0.0), min((each for each in (hours, by_cap) if each is not None), default=0.0)
+
     def promised(self, now: float) -> tuple[float, float]:
         """What it may still use of each."""
-        credit, hours = self.used(now)
-        return max((self.cap or 0.0) - credit, 0.0), max((self.hours or 0.0) - hours, 0.0)
+        (credit, hours), (most, most_hours) = self.used(now), self.most
+        return max(most - credit, 0.0), max(most_hours - hours, 0.0)
 
     def over_by_s(self, now: float) -> float:
         """How long ago it had used all it may; 0 or less: not yet."""
@@ -70,9 +78,11 @@ def load(site: str, run: str) -> LentRun | None:
     path = folder(site) / f"{run}.json"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        return LentRun(**{**raw, "spell": files.spell_of(raw["spell"])})
     except FileNotFoundError:
         return None
-    return LentRun(**{**raw, "spell": files.spell_of(raw["spell"])})
+    except (ValueError, TypeError, KeyError) as error:
+        raise ValueError(f"{path} cannot be read ({type(error).__name__}: {error})") from None
 
 
 @contextlib.contextmanager
@@ -83,7 +93,7 @@ def turn(site: str, run: str) -> Iterator[None]:
 
 
 def every(site: str) -> list[LentRun]:
-    """Raises `ValueError`, `KeyError` or `TypeError` for a record that cannot be read: a machine may be open under it."""
+    """Raises one of `DAMAGED` for a record that cannot be read: a machine may be open under it."""
     return [run for path in sorted(folder(site).glob("*.json")) if (run := load(site, path.stem))]
 
 
@@ -102,6 +112,12 @@ def keep(site: str, run: LentRun, at: float) -> LentRun:
     book.write(book.path_of(site), book.Entry(spell.name, run.work, run.job, run.project, spell.accelerator, spell.opened_at, until, spell.rate, spell.measured,
                                               str(spell.ended), run.user))
     return run
+
+
+def last_seen(site: str, run: LentRun) -> float:
+    """When the book last had a reading of it: nobody knows when one that is gone ended, so only what was seen of it counts."""
+    entry = book.read(book.path_of(site)).get(run.spell.name)
+    return max(entry.at if entry else 0.0, run.spell.opened_at)
 
 
 def ended(run: LentRun, how: End, at: float) -> LentRun:

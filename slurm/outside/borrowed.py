@@ -114,7 +114,8 @@ def _clean(said: object) -> object:
     if isinstance(said, str):
         return gpu_jobs.printable(said)
     if isinstance(said, dict):
-        return {gpu_jobs.printable(key): _clean(value) for key, value in said.items()}
+        # but the line that tests a machine there, which nobody is shown
+        return {gpu_jobs.printable(key): value if key == "check" else _clean(value) for key, value in said.items()}
     return [_clean(value) for value in said] if isinstance(said, list) else said
 
 
