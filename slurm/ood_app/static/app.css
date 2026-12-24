@@ -291,7 +291,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 @media (max-width: 640px) {
   .page { padding-top: 16px; }
   .topbar-inner { gap: 4px 16px; padding-block: 6px; }
-  .tabs { overflow-x: auto; }
+  .tabs { flex-wrap: wrap; }  /* all of them in sight, in two rows where they do not fit in one */
   .tabs a { padding: 8px 6px 8px 0; margin-right: 8px; white-space: nowrap; font-size: 13.5px; }
   .who .name, .who .role { display: none; }
   .tabs { order: 1; flex-basis: 100%; }  /* the name and "Sign out" share the first row */
@@ -332,6 +332,7 @@ tr.stale > td:not(.state, .lead), tr.stale > td.state .why + .why + .why, .card.
 .measures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 28px 44px; }
 .measure h3 { font-size: 14px; font-weight: 650; }
 .measure p { margin: 3px 0 12px; }
+.measure .borrowed { opacity: 0.45; }
 .measure .hbars + p { margin: 12px 0 0; }
 .measure .hbars { grid-template-columns: minmax(96px, max-content) minmax(60px, 1fr) minmax(8.5em, max-content); gap: 9px 12px; font-size: 13px; }
 table.specs td { vertical-align: top; }

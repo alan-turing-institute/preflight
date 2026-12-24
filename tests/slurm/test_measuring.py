@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import fetch_record
 import gpu_jobs
 import machines
 import measure
@@ -24,7 +25,7 @@ from access import TOOLS_PROJECT, Access
 from conftest import SLURM, a_reading, a_record
 from gpu_jobs import Card
 
-NOW = 2e9
+NOW = 1.7e9
 TOLD = json.loads((Path(__file__).parent / "fixtures" / "machine_facts.json").read_text())
 GPU_NODE = dataclasses.replace(site_config.load().nodes[0], name="big")
 LENT = dataclasses.replace(GPU_NODE, name="pc", gpus=(), part_time=True, cpus=22, cores_per_socket=16, keep_cpus="8-15", cores_per_gpu=None)
@@ -87,10 +88,10 @@ def test_without_a_pytorch_a_machine_still_tells_what_it_is(tmp_path: Path) -> N
     assert found.facts.cores and found.copy_gb_s > 0 and (found.gpu, found.cores) == (None, None) and "no PyTorch in" in found.problem
 
 
-@pytest.mark.parametrize("damage", [{"schema": 0}, {"at": None}, {"copy": {"cores": 8, "gb_s": float("nan")}}, {"gpu": {"name": "x", "small_ms": -1, "large_ms": 1, "gb_s": 1}},
+@pytest.mark.parametrize("damage", [{"schema": 0}, {"at": None}, {"at": 1e12}, {"facts": {"cores": "0,0,0,1e999"}}, {"copy": {"cores": 8, "gb_s": float("nan")}}, {"gpu": {"name": "x", "small_ms": -1, "large_ms": 1, "gb_s": 1}},
                                     {"facts": 3}, {"cpu": {"cores": 8}}])
 def test_a_damaged_result_is_no_record(mine: machines.Mine, damage: dict) -> None:
-    with pytest.raises((KeyError, ValueError, TypeError, AttributeError)):
+    with pytest.raises(specs.DAMAGED):
         specs.save(specs.shared(), "big", "big", a_result(**damage))
     gpu_jobs.write_json(specs.shared() / "big.json", a_result(machine="big", identity="big", **damage))
     assert specs.load() == ()
@@ -107,18 +108,38 @@ def test_figures_come_from_the_machine_itself_or_from_one_with_the_same_part() -
     larger = dataclasses.replace(own.facts, cards=(Card("NVIDIA X1", 32.0),), cores=own.facts.cores[:1])
     assert (specs.figures((other, own), "new", "new", larger).gpu, specs.figures((other, own), "new", "new", larger).cores) == (None, None)
     assert specs.figures((own,), "own", "another host").own is None  # the name was given to another machine
+    exchanged = specs.figures((other, own), "own", "own", dataclasses.replace(own.facts, cards=(Card("NVIDIA X2", 16.0),)))
+    assert (exchanged.own, exchanged.gpu, exchanged.cores) == (own, other, own)  # the old GPU's times are not the new one's
     assert specs.figures((own,), "new", "new").gpu is None and specs.figures((own,), "own", "own", gpus=False).gpu is None
 
 
-def test_a_machine_is_due_when_it_has_no_figures_or_changed(mine: machines.Mine) -> None:
-    own = a_record("own")
-    known = dataclasses.replace(own.facts, cards=(Card("NVIDIA X1", 16.0, "2"),))
-    why = lambda records, facts=None, torch="", gpus=True: measuring.why_due(specs.figures(records, "own", "own", facts, gpus=gpus), torch, gpus=gpus)  # noqa: E731
-    assert why(()) == "it has not been timed yet" and why((own,), own.facts, "2.15.0") == "" and why((own,)) == ""
-    assert "driver is 2 now" in why((own,), known) and "PyTorch is 2.16.0" in why((own,), own.facts, "2.16.0")
-    assert "another one" in why((own,), dataclasses.replace(own.facts, cards=(Card("NVIDIA X9", 16.0, "1"),)))
-    assert why((a_record("twin"),), own.facts) == ""  # one like it was timed
-    assert why((a_record("twin", gpu=None),), own.facts) and not why((a_record("twin", gpu=None),), own.facts, gpus=False)
+def test_a_machine_is_due_when_it_has_no_figures_or_changed() -> None:
+    own = a_record("own", seen={"GPU": "X1", "GPU driver": "1", "PyTorch": "2.15"})
+    why = lambda records, seen=None, facts=own.facts, gpus=True: measuring.why_due(specs.figures(records, "own", "own", facts, gpus=gpus), seen or {}, gpus=gpus)  # noqa: E731
+    assert why(()) == "it has not been timed yet" and why((own,)) == "" and why((own,), {"GPU": "X1", "GPU driver": "1", "PyTorch": ""}) == ""  # no answer is no change
+    assert why((own,), {"GPU": "X1", "GPU driver": "2"}) == "its GPU driver is 2 now" and why((own,), {"GPU": "X1", "PyTorch": "2.16"}) == "its PyTorch is 2.16 now"
+    assert why((a_record("twin"),)) == ""  # one like it was timed
+    assert why((a_record("twin", gpu=None),)) and not why((a_record("twin", gpu=None),), gpus=False)
+
+
+def test_what_a_job_sees_of_a_machine_never_has_it_timed_again(mine: machines.Mine) -> None:
+    """A job is given one GPU of four and another Python than the login machine's: compared with those, every result would ask for the next."""
+    four = dataclasses.replace(a_record("x").facts, cards=(Card("NVIDIA X1", 16.0, "1"),) * 4)
+    view = a_reading(at=NOW, host="far-host", gpus=4, facts=four, cards=four.cards, torch_package="2.15.0")
+    only = dataclasses.replace(mine, site=dataclasses.replace(mine.site, nodes=()))
+
+    def settle(at: float, driver: str = "1") -> list[str]:
+        cards = tuple(dataclasses.replace(card, driver=driver) for card in four.cards)
+        sites_view._save("far", "far-host", sites_view.View(dataclasses.replace(view, at=at, cards=cards, facts=dataclasses.replace(four, cards=cards))))
+        lines = list(measuring.settle(only, at, run=queued("7")))
+        if going := measuring.under_way().get("far"):
+            Path(going.folder).mkdir(exist_ok=True)
+            (Path(going.folder) / measure.RESULT).write_text(json.dumps(a_result(at=at, torch_package="")))
+        return lines
+
+    now = measuring.time.time()
+    assert [settle(now + n) for n in range(4)] == [["far: it has not been timed yet; queued as job 7"], ["far: timed"], [], []]
+    assert settle(now + 5, driver="2") == ["far: its GPU driver is 2 now; queued as job 7"] and settle(now + 6, driver="2") == ["far: timed"] and not settle(now + 7, driver="2")
 
 
 def test_only_what_costs_nothing_and_is_ones_own_to_time_is_timed_unasked(mine: machines.Mine, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -146,6 +167,7 @@ def test_the_job_goes_the_way_of_its_kind_of_machine_and_submit_takes_it(mine: m
         (False, None, None, False, "lent", "T4", 0.33)]
     assert all(one.project == TOOLS_PROJECT and one.no_check and one.resume_ok for one in asked.values())
     assert asked["far"].command[1:] == ["python3", "slurm/measure.py", "--out", "measured", "--gpu", "--torch-python", "~/env/bin/python"]
+    assert asked["big"].local_reason and not asked["far"].local_reason  # a site that sends GPU jobs elsewhere while that is idle must not send this one
     assert asked["far"].fetch_to == [str(tmp_path / "home")] and "--gpu" not in asked["pc"].command
 
 
@@ -168,19 +190,31 @@ def test_a_result_is_brought_in_from_the_log_or_from_the_folder(mine: machines.M
     assert list(measuring.collect(mine, NOW + 60)) == ["colab@T4: timed, but the PyTorch there cannot use the GPU"]
     assert {one.machine for one in specs.load()} == {"big", "colab@T4"} and not measuring.under_way() and not Path(there.folder).exists()
     assert {path.name for path in specs.shared().iterdir()} == {"big.json", "colab@T4.json"}
+    own = dataclasses.replace(FAR, access=Access(owner="me", file="/x"))
+    private = dataclasses.replace(mine, site=dataclasses.replace(mine.site, remotes={"own": own}))
+    Path((mine_only := measuring.start(target(private, "own"), private.site, NOW, run=queued("9"))).folder).mkdir()
+    (Path(mine_only.folder) / measure.RESULT).write_text(json.dumps(a_result(at=NOW + 1)))
+    assert list(measuring.collect(private, NOW)) == ["own: timed"] and [path.name for path in specs.private().iterdir()] == ["own.json"]
+    assert specs.private().stat().st_mode & 0o777 == fetch_record.PRIVATE_DIR
+    assert "own.json" not in {path.name for path in specs.shared().iterdir()}  # nobody else is to see it
+    assert specs.load()[0].machine == "own"  # the newest first
+    assert "own" not in {one.key for one in measuring.targets(dataclasses.replace(private, leaving=frozenset({"own"})), "me")}
 
 
 def test_a_job_that_brings_nothing_is_said_so_and_not_sent_again(mine: machines.Mine, monkeypatch: pytest.MonkeyPatch) -> None:
     going = measuring.start(target(mine, "big"), mine.site, NOW, run=queued("7"))
-    monkeypatch.setattr(measuring.jobs_view, "finished_job", lambda _: SimpleNamespace(state="OUT_OF_MEMORY", end=SimpleNamespace(timestamp=lambda: NOW)))
-    assert "on the way" in measuring.said(going, GPU_NODE, []) and list(measuring.collect(mine, NOW + measuring.TRAVEL_S)) == []
-    assert list(measuring.collect(mine, NOW + measuring.TRAVEL_S + 1)) == ["big: job 7 ended without a result"]
+    monkeypatch.setattr(measuring.jobs_view, "finished_job", lambda _: SimpleNamespace(state="OUT_OF_MEMORY"))
+    assert "on the way" in measuring.said(going, GPU_NODE, []) and list(measuring.collect(mine, NOW + 5)) == []
+    assert list(measuring.collect(mine, NOW + 5 + measuring.TRAVEL_S)) == [] and list(measuring.collect(mine, NOW + 6 + measuring.TRAVEL_S)) == ["big: job 7 ended without a result"]
     failed = measuring.under_way()["big"]
     assert "ended out of memory without a result. `gpujobs-pool measure big` tries again" in measuring.said(failed, GPU_NODE, [])
     assert "big" not in {one.key for one, _ in measuring.due(mine, "me")}
     running = gpu_jobs.QueuedJob("9", "p", "RUNNING", "None", "x")
     assert measuring.said(dataclasses.replace(failed, failed="", job="9"), GPU_NODE, [running]) == "being timed now by job 9"
-    assert measuring.said(dataclasses.replace(failed, failed="", job="9"), GPU_NODE, None) == "waits in line to be timed (job 9)"
+    away = dataclasses.replace(failed, machine="far", failed="", job="9")
+    sites_view._save("far", "far-host", sites_view.View(a_reading(at=NOW + 1, host="far-host")))  # a site without accounting: it just is not there any more
+    assert measuring._state(away, FAR, []) == ("", True) and measuring._state(dataclasses.replace(away, at=NOW + 2), FAR, []) == ("", False)
+    assert measuring.said(dataclasses.replace(failed, failed="", job="9"), GPU_NODE, None) == "waits in the queue to be timed (job 9)"
 
 
 def test_settling_queues_what_is_due_once_and_notes_what_could_not_be_queued(mine: machines.Mine) -> None:
@@ -212,7 +246,8 @@ def site(mine: machines.Mine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
     def start(one: measuring.Target, _site: object, now: float, *, level: str, **_: object) -> measuring.UnderWay:
         asked.append((one.key, str(level)))
-        return measuring.UnderWay(one.key, one.name, one.accelerator, "7", now)
+        measuring._keep(entry := measuring.UnderWay(one.key, one.name, one.accelerator, "7", now))
+        return entry
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(gpu_jobs, "load_site", lambda: mine.site)
@@ -225,6 +260,8 @@ def site(mine: machines.Mine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 def test_the_command_times_a_machine_and_refuses_what_is_not_ones_own(site: list, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     assert pool.main(["measure", "big", "--level", "high"]) == 0 and pool.main(["measure", "lent", "--accel", "T4"]) == 0
     assert site == [("big", "high"), ("colab@T4", "normal")] and "at most 0.33 of the account's credit" in capsys.readouterr().out
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: None)
+    assert pool.main(["measure", "big"]) == 0 and len(site) == 2 and "waits in the queue to be timed (job 7)" in capsys.readouterr().out  # one at a time
     for words, why in ((["lent"], "--accel is missing"), (["lent", "--accel", "H100"], "has no H100"), (["nobody"], "no machine called nobody")):
         assert pool.main(["measure", *words]) == 1 and why in capsys.readouterr().err
     monkeypatch.setattr(site_config, "is_admin", lambda *_: False)
@@ -249,6 +286,11 @@ def test_a_new_machine_is_timed_by_itself_unless_one_like_it_was(site: list, cap
 
 def test_a_job_can_be_kept_to_one_machine_and_the_tools_own_errand_is_no_project(mine: machines.Mine, tmp_path: Path) -> None:
     assert submit.others_than("pc", mine.site) == {"big"}
+    here = site_config.load()  # one full machine and a lent one
+    words = ["--project", "p", "--what", "w", "--class", "resume", "--resume-ok", "--no-check", "x", "--dry-run", "--cpus", "1", "--mem", "1G", "--workdir", str(tmp_path)]
+    assert f"--exclude={here.part_time_nodes[0].name}" in submit.submit([*words, "--node", here.full_nodes[0].name, "--", "true"])
+    with pytest.raises(submit.Refused, match="does not take this job"):
+        submit.submit([*words, "--no-anywhere", "--node", here.part_time_nodes[0].name, "--", "true"])
     with pytest.raises(submit.Refused, match="this slurm has big, pc"):
         submit.others_than("far", mine.site)
     limited = dataclasses.replace(mine.site, remotes={"far": dataclasses.replace(FAR, access=Access(owner="me", projects=("x",)))})

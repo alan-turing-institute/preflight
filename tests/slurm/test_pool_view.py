@@ -129,6 +129,7 @@ def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen,
     assert (account.credit.left, account.read_at, account.open_here, account.places) == (7.0, NOW, 1, 2) and account.used == {"q": 3.0, "p": 1.5}
     timed, new = account.offers
     assert (timed.rate, timed.measured, new.rate, new.measured, new.spec.gpu) == (1.5, True, 9.0, False, None) and timed.spec.own.machine == "colab@T4"
+    assert (timed.spec.note, new.spec.note) == ("", "")  # no admin: they are not told to time a machine of the site file
     assert [h.job for h in timed.ours] == ["2"]  # m3 has no submission that may still have it open
     assert account.terms.people == "everyone, each with their own account"
 

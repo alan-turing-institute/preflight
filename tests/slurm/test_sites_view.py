@@ -114,6 +114,8 @@ def test_what_a_site_has_and_has_free_and_what_it_is_made_of_asked_once_a_day(th
     late = read(there, before=first, now=2000.0 + site_config.Tuning().facts_every_s)
     assert (late.facts, late.torch_package, late.facts_at) == (None, "", 2000.0 + site_config.Tuning().facts_every_s)
     there.tool("nvidia-smi", "echo 'NVIDIA Y, [N/A]'")  # the login machine's own, not those of the nodes
+    there.tool("uname", "echo n1")
+    assert read(there).facts.cards == ()  # nor may they stand for the site's in what it is made of
     assert read(there).cards == () and gpu_jobs.parse_cards("NVIDIA Y, [N/A]\n") == (gpu_jobs.Card("NVIDIA Y", None),)
     there.tool("scontrol", "echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=MIXED CfgTRES=gres/gpu=2,gres/shard=8 AllocTRES=gres/shard=1'")
     assert read(there).gpus_free == 1  # a card that is shared out is no free card

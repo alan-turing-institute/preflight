@@ -229,7 +229,8 @@ def _made_of(parts: Mapping[str, tuple[int, str]], nodes: Sequence[Mapping[str, 
     host = parts["host"][1].strip().partition(".")[0]
     found = specs.facts({name: parts[name][1] for name in measure.FACTS if not parts[name][0]})
     whole = len(found.cards) == sum(int(node["gpus"]) for node in nodes)
-    return {"cards": found.cards if whole else (), "facts": found if host in {str(node["name"]) for node in nodes} else None,
+    found = found if whole else dataclasses.replace(found, cards=())
+    return {"cards": found.cards, "facts": found if host in {str(node["name"]) for node in nodes} else None,
             "torch_package": "" if parts["torch"][0] else parts["torch"][1].strip(), "facts_at": now}
 
 

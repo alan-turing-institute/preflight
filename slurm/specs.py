@@ -14,8 +14,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import fetch_record
@@ -35,6 +36,9 @@ NAME_NOISE = re.compile(r"\((?:R|TM|r|tm)\)|\bCPU\b|\bProcessor\b|@.*$")
 BASE_CLOCK = re.compile(r"@\s*([\d.]+)\s*GHz")
 #: Rounds that differ by more than this say that others worked on the machine meanwhile.
 DISTURBED = 1.25
+DAY_S = 86400
+#: What reading a result that is damaged, or that a machine made up, may raise.
+DAMAGED = (KeyError, ValueError, TypeError, AttributeError, OverflowError)
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,7 @@ class Record:
     cores: OnCores | None = None
     spread: float = 1.0  # the slowest round over the best one
     problem: str = ""  # why a part is missing
+    seen: Mapping[str, str] = field(default_factory=dict)  # what was known of the machine without a job when the timing was queued (`measuring.now_there`)
 
 
 @dataclass(frozen=True)
@@ -169,9 +174,11 @@ def _time(value: object) -> float:
 
 
 def record(machine: str, identity: str, raw: Mapping[str, object]) -> Record:
-    """What `measure.py` printed, checked; raises ValueError, KeyError, TypeError or AttributeError when it is not that."""
+    """What `measure.py` printed, checked; raises one of `DAMAGED` when it is not that."""
     if raw["schema"] != measure.SCHEMA:
         raise ValueError(f"schema {raw['schema']!r}")
+    if _time(raw["at"]) > time.time() + DAY_S:
+        raise ValueError(f"it is dated {raw['at']!r}, which is still to come")
     copy, gpu, cores = raw["copy"], raw.get("gpu"), raw.get("cpu")
     return Record(
         machine, identity, _time(raw["at"]), facts({str(k): str(v) for k, v in raw["facts"].items()}), int(_time(copy["cores"])), _time(copy["gb_s"]),
@@ -179,7 +186,8 @@ def record(machine: str, identity: str, raw: Mapping[str, object]) -> Record:
         OnGpu(str(gpu["name"]), _time(gpu["small_ms"]), _time(gpu["large_ms"]), _time(gpu["gb_s"])) if gpu else None,
         OnCores(int(_time(cores["cores"])), _time(cores["small_ms"]), 
                 {str(k): _time(v) * measure.CORES for k, v in cores["one_core_ms"].items()}) if cores else None,  # it was timed on its share of the work
-        max(_time((part or {}).get("spread", 1.0)) for part in (gpu, cores)), str(raw.get("problem", "")))
+        max(_time((part or {}).get("spread", 1.0)) for part in (gpu, cores)), str(raw.get("problem", "")),
+        {str(k): str(v) for k, v in raw.get("seen", {}).items()})
 
 
 def key(name: str, machine: site_config.Node | site_config.Remote | site_config.Outside, accelerator: str = "") -> str:
@@ -203,6 +211,7 @@ def private() -> Path:
 def save(folder: Path, machine: str, identity: str, raw: Mapping[str, object]) -> Record:
     """Keep a measurement, in place of the machine's last one; raises as `record` does, and OSError."""
     found = record(machine, identity, raw)
+    folder.mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)  # `shared` was made by the installer, with its own rights
     gpu_jobs.write_json(folder / f"{machine}.json", {**raw, "machine": machine, "identity": identity})
     return found
 
@@ -215,7 +224,7 @@ def load(folders: Iterable[Path] = ()) -> tuple[Record, ...]:
             raw = gpu_jobs.read_json(path) or {}
             try:
                 found.append(record(str(raw["machine"]), str(raw["identity"]), raw))
-            except (KeyError, ValueError, TypeError, AttributeError):
+            except DAMAGED:
                 continue
     return tuple(sorted(found, key=lambda one: -one.at))
 
@@ -236,8 +245,10 @@ def figures(records: Iterable[Record], machine: str, identity: str, known: Facts
     own = next((one for one in records if (one.machine, one.identity) == (machine, identity)), None)
     made_of = known if known and known.cores else own.facts if own else known
     kind = _one_kind(made_of.cards) if made_of and gpus else None
-    gpu = own if own and own.gpu else next((one for one in records if kind and one.gpu and _one_kind(one.facts.cards) == kind), None)
-    cores = own if own and own.cores else next((one for one in records if made_of and made_of.cores and one.cores and one.facts.cores == made_of.cores), None)
+    same_gpu = own and own.gpu and (kind is None or _one_kind(own.facts.cards) == kind)  # it may have another one since
+    same_cores = own and own.cores and (not made_of or own.facts.cores == made_of.cores)
+    gpu = own if same_gpu else next((one for one in records if kind and one.gpu and _one_kind(one.facts.cards) == kind), None)
+    cores = own if same_cores else next((one for one in records if made_of and made_of.cores and one.cores and one.facts.cores == made_of.cores), None)
     return Figures(made_of, own, gpu if gpus else None, cores)
 
 

@@ -2061,7 +2061,14 @@ class SpecRow:
     cores: int  # that jobs may have; 0: not known now
     memory_gb: float
     known: bool = True  # False: it has not answered yet, so what it has is not known
+    paid: bool = False
     room_gb: float | None = None  # what a job on one GPU has for its model and data
+
+    @property
+    def counted_in(self) -> str:
+        """What a job's processors are: threads where it gets more of them than there are cores."""
+        facts = self.spec.facts
+        return "thread" if facts and self.cores > sum(kind.number for kind in facts.cores) > 0 else "core"
 
 
 def _spec_link(root: str, anchor: str) -> str:
@@ -2075,10 +2082,10 @@ def _unit(pool: pool_view.Pool) -> pool_view.Machine | None:
 
 def _spec_rows(pool: pool_view.Pool) -> list[SpecRow]:
     rows = [SpecRow(m.name, m.terms.title, m.name if m.terms.title != m.name else "", m.spec, m.gpus, m.gpu, m.gpu_gb, m.unified, m.cores, m.memory_gb,
-                    bool(m.gpus or m.cores or m.spec.facts), m.gpu_gb or (m.memory_gb if m.unified else None)) for m in pool.machines]
+                    bool(m.gpus or m.cores or m.spec.facts), room_gb=m.gpu_gb or (m.memory_gb if m.unified else None)) for m in pool.machines]
     return rows + [
-        SpecRow(f"{a.name}-{o.name}", f"{a.terms.title} {o.name}", "paid with credit", o.spec, 1,
-                pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name, o.memory_gb or None, False, o.cores, o.ram_gb, room_gb=o.memory_gb or None)
+        SpecRow(f"{a.name}-{o.name}", f"{a.terms.title} {o.name}", f"paid with credit: {o.rate:g} {a.credit.unit if a.credit else 'units'} an hour" if o.rate else "", o.spec, 1,
+                pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name, o.memory_gb or None, False, o.cores, o.ram_gb, room_gb=o.memory_gb or None, paid=bool(o.rate))
         for a in pool.accounts for o in sorted(a.offers, key=lambda o: o.rate)]
 
 
@@ -2092,16 +2099,18 @@ def _speed_words(spec: pool_view.Spec, unit: SpecRow) -> str:
         return "Not timed yet."
     if spec is unit.spec:
         return "The other GPUs are compared with it."
+    if spec.gpu_on:
+        return f"It has the same GPU{' and processor' if spec.cores_on == spec.gpu_on else ''} as {spec.gpu_on}, so the figures are that machine's."
     large, small = unit.spec.gpu.large_ms / spec.gpu.large_ms, unit.spec.gpu.small_ms / spec.gpu.small_ms
     if max(abs(large - 1), abs(small - 1)) <= ALIKE:
-        return f"As fast as {unit.title}."
+        return f"Its GPU is as fast as that of {unit.title}."
     if large > 1 and large / small >= LEANS:
-        return f"For large networks: {_times(large)} as fast as {unit.title}. Small ones gain less: {_times(small)}."
+        return f"For large networks: its GPU is {_times(large)} as fast as that of {unit.title}. Small ones gain less: {_times(small)}."
     if small > 1 and small / large >= LEANS:
-        return f"For many small networks: {_times(small)} as fast as {unit.title}. Large ones gain less: {_times(large)}."
+        return f"For many small networks: its GPU is {_times(small)} as fast as that of {unit.title}. Large ones gain less: {_times(large)}."
     if large < 1 and small < 1:
-        return f"Slower than {unit.title}: {_times(large)} its speed on large networks, {_times(small)} on small ones."
-    return f"{_times(large)} as fast as {unit.title} on large networks, {_times(small)} on small ones."
+        return f"Its GPU is slower than that of {unit.title}: {_times(large)} its speed on large networks, {_times(small)} on small ones."
+    return f"Its GPU is {_times(large)} as fast as that of {unit.title} on large networks, {_times(small)} on small ones."
 
 
 def _suits(row: SpecRow, unit: SpecRow | None) -> str:
@@ -2111,7 +2120,7 @@ def _suits(row: SpecRow, unit: SpecRow | None) -> str:
     if not row.gpus:
         slower = (f" Small networks take {row.spec.cores.small_ms / unit.spec.gpu.small_ms:.0f} times as long to train as on the GPU of {unit.title}."
                   if row.spec.cores and unit and unit.spec.gpu else "")
-        return f"For work without a GPU{f': up to {row.cores} cores and {row.memory_gb:.0f} GB of memory' if row.cores else ''}.{slower}"
+        return f"For work without a GPU{f': up to {jobs_view.counted(row.cores, row.counted_in)} and {row.memory_gb:.0f} GB of memory' if row.cores else ''}.{slower}"
     room = f" Room for {row.room_gb:.0f} GB of model and data{' on each GPU' if row.gpus > 1 else ''}." if row.room_gb else ""
     many = f" {row.gpus} jobs with a GPU each can run at once." if row.gpus > 1 else ""
     return (_speed_words(row.spec, unit) if unit else "Not timed yet.") + room + many
@@ -2127,19 +2136,18 @@ def _core_lines(row: SpecRow) -> str:
         for kind in (kind for kind in kinds if kind.name == name):
             mhz = str(round(kind.ghz * specs.MHZ_PER_GHZ)) if kind.ghz and not kind.base else "0"
             clock = f", {'' if kind.base else 'up to '}{kind.ghz:.1f} GHz" if kind.ghz else ""
-            lines.append(_under(f"{jobs_view.counted(kind.number, 'core')}{clock}{f'; one alone: {one[mhz]:.0f} ms a step' if mhz in one else ''}"))
-    threads, whole = sum(kind.threads for kind in kinds), sum(kind.number for kind in kinds)
-    lent = f"jobs may have {row.cores} {'threads, two on each core' if threads > whole and row.cores > whole else 'cores'}" if row.cores else ""
+            lines.append(_under(f"{jobs_view.counted(kind.number, 'core')}{clock}{f'; one core alone: {one[mhz]:.0f} ms a step' if mhz in one else ''}"))
+    lent = f"jobs may have {jobs_view.counted(row.cores, row.counted_in)}{', two to a core' if row.counted_in == 'thread' else ''}" if row.cores else ""
     timed = row.spec.cores
-    together = f"{timed.cores} together: {timed.small_ms:.0f} ms a step" if timed else ""
+    together = f"{jobs_view.counted(timed.cores, row.counted_in)} sharing the work: {timed.small_ms:.0f} ms a step" if timed else ""
     return "".join(lines) + (_under(lent, together) if kinds else f"<div>{lent or '—'}</div>")
 
 
 def _whose(spec: pool_view.Spec) -> tuple[str, ...]:
     """For a machine that was not timed itself: whose figures are shown, a line each."""
     if spec.gpu_on and spec.gpu_on == spec.cores_on:
-        return (f"figures of {esc(spec.gpu_on)}, which has the same GPU and processor",)
-    return tuple(f"{part} figures of {esc(on)}, which has the same {part}" for part, on in (("GPU", spec.gpu_on), ("processor", spec.cores_on)) if on)
+        return (f"{esc(spec.gpu_on)} has the same GPU and processor: these are its figures",)
+    return tuple(f"{esc(on)} has the same {part}: these are its {part} figures" for part, on in (("GPU", spec.gpu_on), ("processor", spec.cores_on)) if on)
 
 
 def _spec_table_row(row: SpecRow, unit: SpecRow | None) -> str:
@@ -2154,9 +2162,9 @@ def _spec_table_row(row: SpecRow, unit: SpecRow | None) -> str:
     elif not row.known:
         gpu = "—"
     else:
-        gpu = f'<span class="muted">{f"{esc(facts.other_gpu)}, not lent to jobs" if facts and facts.other_gpu else "none for jobs"}</span>'
+        gpu = f'<div class="muted">{f"{esc(facts.other_gpu)}, not lent to jobs" if facts and facts.other_gpu else "none for jobs"}</div>'
     whose = _whose(spec)
-    when = f"{datetime.fromtimestamp(own.at):%-d %b %Y}" if own else "not itself" if whose else "not timed yet"  # noqa: DTZ006 - local, as slurm prints
+    when = f"{datetime.fromtimestamp(own.at):%-d %b %Y}" if own else "not timed itself" if whose else "not timed yet"  # noqa: DTZ006 - local, as slurm prints
     driver = own.facts.cards[0].driver if own and own.facts.cards else ""
     unsteady = f"unsteady: its rounds differed by up to {100 * (own.spread - 1):.0f}%" if own and own.spread > specs.DISTURBED else ""
     timed = f"<div>{when}</div>" + _under(f"PyTorch {esc(own.torch)}" if own and own.torch else "", f"driver {esc(driver)}" if driver else "", unsteady,
@@ -2165,11 +2173,37 @@ def _spec_table_row(row: SpecRow, unit: SpecRow | None) -> str:
             f'<td data-k="processor">{_core_lines(row)}</td><td data-k="memory">{memory}</td><td data-k="GPU">{gpu}</td><td data-k="timed">{timed}</td></tr>')
 
 
-def _compared(title: str, meaning: str, rows: Iterable[tuple[SpecRow, float | None, str, str]]) -> str:
+def _compared(title: str, meaning: str, rows: Iterable[tuple[SpecRow, float | None, str, str]], *, timed: bool = True) -> str:
     """One measure as bars, the longest first; a machine without a figure has no bar: the card's head names it."""
     drawn = sorted((one for one in rows if one[1]), key=lambda one: -(one[1] or 0.0))
-    bars = _bars((esc(row.title), "c1", value or 0.0, text, note) for row, value, text, note in drawn)
+    bars = _bars((esc(row.title), "c1 borrowed" if timed and (row.spec.gpu_on or row.spec.cores_on) else "c1", value or 0.0, text, note) for row, value, text, note in drawn)
     return f'<section class="measure"><h3>{esc(title)}</h3><p class="muted small">{esc(meaning)}</p>{bars or "<p>No figures yet.</p>"}</section>'
+
+
+def _set_words(shape: tuple[int, ...]) -> str:
+    """How large the networks of a timed set are."""
+    count, width, _, inputs, layers = shape
+    sizes = [inputs, *[width] * layers, 1]
+    weights = sum((before + 1) * after for before, after in zip(sizes, sizes[1:], strict=False))
+    return f"{count} at once, {float(f'{weights:.2g}'):,.0f} weights each"
+
+
+def _best_for(rows: list[SpecRow]) -> str:
+    """The first thing a visitor wants to know: which machine for which work. One at no cost, and one that costs credit where it is better."""
+    def line(work: str, better: str, measured_in: str, figure: Callable[[SpecRow], float | None]) -> str:
+        found = sorted(((figure(row), row) for row in rows if figure(row)), key=lambda one: -(one[0] or 0.0))
+        free = [one for one in found if not one[1].paid]
+        top = free[0][0] or 0.0 if free else 0.0
+        said = [", ".join(row.title for value, row in free if (value or 0.0) >= top * (1 - ALIKE))] if free else []
+        if paid := next((one for one in found if one[1].paid and (one[0] or 0.0) > top * (1 + ALIKE)), None):
+            said.append(f"{better}, for credit: {paid[1].title}" + (f" ({_times((paid[0] or 0.0) / top)} {measured_in})" if top else ""))
+        return f"<strong>{esc(work)}:</strong> {esc('; '.join(said))}." if said else ""
+
+    lines = [line("Large networks", "faster", "as fast", lambda row: 1 / row.spec.gpu.large_ms if row.gpus and row.spec.gpu else None),
+             line("Many small networks", "faster", "as fast", lambda row: 1 / row.spec.gpu.small_ms if row.gpus and row.spec.gpu else None),
+             line("The largest model on one GPU", "larger", "as much", lambda row: row.room_gb if row.gpus else None),
+             line("Work without a GPU", "faster", "as fast", lambda row: 1 / row.spec.cores.small_ms if row.spec.cores else None)]
+    return _notice_card("Best for", [one for one in lines if one], icon="busy") if any(lines) else ""
 
 
 def _charts(rows: list[SpecRow], unit: SpecRow | None) -> str:
@@ -2185,26 +2219,25 @@ def _charts(rows: list[SpecRow], unit: SpecRow | None) -> str:
     def on_gpu(size: str) -> Iterable[tuple[SpecRow, float | None, str, str]]:
         for row in gpus:
             value = getattr(base, size) / getattr(row.spec.gpu, size) if base and row.spec.gpu else None
-            yield row, value, ratio(value), f"{getattr(row.spec.gpu, size):.1f} ms" if row.spec.gpu else ""
+            yield row, value, ratio(value), f"as {row.spec.gpu_on}" if row.spec.gpu_on else f"{getattr(row.spec.gpu, size):.1f} ms" if row.spec.gpu else ""
 
     def on_cores() -> Iterable[tuple[SpecRow, float | None, str, str]]:
         for row in rows:
             value = cores_base.small_ms / row.spec.cores.small_ms if cores_base and row.spec.cores else None
-            fewer = f", {jobs_view.counted(row.spec.cores.cores, 'core')}" if row.spec.cores and row.spec.cores.cores != measure.CORES else ""
-            yield row, value, ratio(value), f"{row.spec.cores.small_ms:.0f} ms{fewer}" if row.spec.cores else ""
+            fewer = f", {jobs_view.counted(row.spec.cores.cores, row.counted_in)}" if row.spec.cores and row.spec.cores.cores != measure.CORES else ""
+            yield row, value, ratio(value), f"as {row.spec.cores_on}" if row.spec.cores_on else f"{row.spec.cores.small_ms:.0f} ms{fewer}" if row.spec.cores else ""
 
     def memory(rows: Iterable[SpecRow], figure: Callable[[SpecRow], float | None], unit_name: str) -> Iterable[tuple[SpecRow, float | None, str, str]]:
         return ((row, figure(row), f"{figure(row):,.0f} {unit_name}" if figure(row) else "", "") for row in rows)
 
-    than = f"{unit.title} = 1" if unit else "ms a training step"
-    than_cores = f"{cores_unit.title} = 1" if cores_unit else "ms a training step"
+    than, than_cores = (f"Speed, {one.title} = 1" if one else "Speed" for one in (unit, cores_unit))
     return "".join((
-        _compared("Large networks, on the GPU", f"Speed, {than}; longer is faster", on_gpu("large_ms")),
-        _compared("Many small networks, on the GPU", f"Speed, {than}; longer is faster", on_gpu("small_ms")),
-        _compared(f"Small networks, on {measure.CORES} processor cores", f"Speed, {than_cores}; longer is faster", on_cores()),
-        _compared("Room for model and data", "What a job on one GPU has for them", memory(gpus, lambda row: row.room_gb, "GB")),
+        _compared("Large networks, on the GPU", f"{than}; {_set_words(measure.LARGE)}", on_gpu("large_ms")),
+        _compared("Many small networks, on the GPU", f"{than}; {_set_words(measure.SMALL)}", on_gpu("small_ms")),
+        _compared("Many small networks, on the processor", f"{than_cores}; the same networks on {measure.CORES} cores or threads", on_cores()),
+        _compared("Memory for model and data", "What a job on one GPU may use", memory(gpus, lambda row: row.room_gb, "GB"), timed=False),
         _compared("Speed of the GPU's memory", "Read and written a second", memory(gpus, lambda row: row.spec.gpu.gb_s if row.spec.gpu else None, "GB/s")),
-        _compared("Speed of the processor's memory", f"Read and written a second by {measure.CORES} cores", memory(rows, lambda row: row.spec.copy_gb_s, "GB/s")),
+        _compared("Speed of the processor's memory", f"Read and written a second by {measure.CORES} cores or threads", memory(rows, lambda row: row.spec.copy_gb_s, "GB/s")),
     ))
 
 
@@ -2219,7 +2252,7 @@ def specifications_page(backend: Backend, root: str = "") -> str:
     (few, small_width, small_rows, _, small_layers), (some, large_width, large_rows, _, large_layers) = measure.SMALL, measure.LARGE
     body = _template("specifications.html").substitute(
         problems=_alert_card("A machine of yours is not used: correct its file, or delete it", list(pool.problems)),
-        charts=_charts(rows, unit) if rows else "", untimed=esc(f"not timed yet: {untimed}" if untimed else ""),
+        best=_best_for(rows), charts=_charts(rows, unit) if rows else "", untimed=esc(f"not timed yet: {untimed}" if untimed else ""),
         table=_scrolling("Specifications", f'<table class="stack specs">{head}<tbody>{table}</tbody></table>') if rows
         else '<div class="empty"><strong>No machine is open to you</strong>Ask an admin, or add one of your own.</div>',
         small=f"{few} networks of {small_layers} layers with {small_width} nodes, {small_rows} rows each",

@@ -3,7 +3,6 @@
 // page by fetching the page again, shows chart tooltips, runs the job actions, and loads the log (textContent only).
 
 const ROOT = document.body.dataset.root || "./";
-document.querySelector('.tabs [aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });  // a phone shows only some of the tabs
 const REFRESH_MS = 10000;
 const SOON_MS = 3000;  // the first look again while a machine is being asked ([data-soon])
 

@@ -23,8 +23,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -71,6 +71,8 @@ class UnderWay:
     at: float
     folder: str = ""  # where `--fetch-back` puts its result; "": it is in the job's log
     failed: str = ""  # why none will come
+    over: float = 0.0  # when the job was first known to have left the queue; 0: it has not
+    seen: Mapping[str, str] = field(default_factory=dict)  # `now_there` when it was queued
 
 
 @dataclass(frozen=True)
@@ -116,29 +118,31 @@ def under_way() -> dict[str, UnderWay]:
     return found
 
 
-def _state(entry: UnderWay, machine: Machine | None, queue: Sequence[gpu_jobs.QueuedJob] | None) -> tuple[str, float]:
-    """The job's state in capitals, "" when nobody knows it, and when it ended (0: it has not). `queue`: this slurm's."""
+def _state(entry: UnderWay, machine: Machine | None, queue: Sequence[gpu_jobs.QueuedJob] | None) -> tuple[str, bool]:
+    """The job's state in capitals, "" when nobody knows it, and whether it has left the queue. `queue`: this slurm's."""
     if isinstance(machine, Remote):
         seen = sites_view.saved(entry.machine, machine.host).good
-        job = next((job for job in seen.jobs if job.job == entry.job), None) if seen else None
-        return (job.state, job.ended or (seen.at if job.over else 0.0)) if job and seen else ("", 0.0)
+        if not seen or seen.at <= entry.at:  # not read since it was sent
+            return "", False
+        job = next((job for job in seen.jobs if job.job == entry.job), None)
+        return (job.state, job.over) if job else ("", True)
     if queue is None:
-        return "", 0.0
+        return "", False
     if job := next((job for job in queue if job.job_id == entry.job), None):
-        return job.state, 0.0
+        return job.state, False
     row = jobs_view.finished_job(entry.job)
-    return (row.state, row.end.timestamp()) if row and row.end else ("", 0.0)
+    return row.state if row else "", True
 
 
 def said(entry: UnderWay, machine: Machine | None, queue: Sequence[gpu_jobs.QueuedJob] | None) -> str:
     """How far a timing is, for a reader."""
     if entry.failed:
         return f"timing it failed: {entry.failed}. `gpujobs-pool measure {entry.machine}{f' --accel {entry.accelerator}' if entry.accelerator else ''}` tries again"
-    state, ended = _state(entry, machine, queue)
+    state, over = _state(entry, machine, queue)
     where = f"job {entry.job}{' there' if isinstance(machine, Remote) else ''}"
-    if ended:
+    if over:
         return f"timed by {where}; its result is on the way"
-    return f"being timed now by {where}" if state == gpu_jobs.State.RUNNING else f"waits in line to be timed ({where})"
+    return f"being timed now by {where}" if state == gpu_jobs.State.RUNNING else f"waits in the queue to be timed ({where})"
 
 
 def _result(entry: UnderWay) -> dict[str, object] | None:
@@ -170,21 +174,24 @@ def collect(mine: machines.Mine, now: float) -> Iterator[str]:
         raw = _result(entry)
         try:
             if raw and float(raw["at"]) >= entry.at - sites_view.CLOCK_SLACK_S:  # an older one lay in the folder there
-                found = specs.save(target.store, target.key, target.identity, raw)
+                found = specs.save(target.store, target.key, target.identity, {**raw, "seen": dict(entry.seen)})
                 _forget(entry)
                 yield f"{entry.key}: timed" + (f", but {found.problem}" if found.problem else "")
                 continue
-        except (KeyError, ValueError, TypeError, AttributeError) as error:
+        except specs.DAMAGED as error:
             _keep(dataclasses.replace(entry, failed=f"what job {entry.job} brought back cannot be read ({error})"))
             continue
         except OSError as error:
             yield f"{entry.key}: its result cannot be kept: {error}"
             continue
-        if not entry.failed:
-            state, ended = _state(entry, target.machine, queue)
-            if ended and now - ended > TRAVEL_S:
-                _keep(dataclasses.replace(entry, failed=f"job {entry.job} ended {state.lower().replace('_', ' ')} without a result"))
-                yield f"{entry.key}: job {entry.job} ended without a result"
+        if entry.failed:
+            continue
+        state, over = _state(entry, target.machine, queue)
+        if over and not entry.over:
+            _keep(dataclasses.replace(entry, over=now))
+        elif over and now - entry.over > TRAVEL_S:
+            _keep(dataclasses.replace(entry, failed=f"job {entry.job} ended {state.lower().replace('_', ' ') or 'in a way nobody knows'} without a result"))
+            yield f"{entry.key}: job {entry.job} ended without a result"
 
 
 # -- what is due --------------------------------------------------------------------------------------------------------
@@ -211,29 +218,31 @@ def _torch_here(python: str) -> str:
     return measure.told([python, "-c", measure.TORCH_PACKAGE]).strip() if python else ""
 
 
-def now_there(target: Target) -> tuple[specs.Facts | None, str]:
-    """What the machine is made of now, and the version of its PyTorch, as far as it is known without a job."""
+def now_there(target: Target) -> tuple[specs.Facts | None, dict[str, str]]:
+    """What the machine is made of now, and the parts whose change makes its figures old, each in words: as far as they are known
+    without a job, and empty where nothing is. A job may see another part of the machine (one GPU of four, another PyTorch), so a
+    change is one from an earlier look like this one, never from what the job told."""
     if isinstance(target.machine, Remote):
         seen = sites_view.saved(target.name, target.machine.host).good
-        return (seen.facts, seen.torch_package) if seen else (None, "")
-    if isinstance(target.machine, Node) and target.name == gpu_jobs.this_host():
-        return specs.here(), _torch_here(os.path.expanduser(target.machine.access.torch_python))
-    return None, ""
+        known, torch_package = (seen.facts, seen.torch_package) if seen else (None, "")
+        cards = seen.cards if seen else ()
+    elif isinstance(target.machine, Node) and target.name == gpu_jobs.this_host():
+        known, torch_package = specs.here(), _torch_here(os.path.expanduser(target.machine.access.torch_python))
+        cards = known.cards
+    else:
+        return None, {}
+    if not known and not cards:
+        return known, {}
+    return known, {"GPU": ", ".join(sorted({f"{card.name} {card.memory_gb or 0:.0f} GB" for card in cards})) if has_gpu(target) else "none for jobs",
+                   "GPU driver": ", ".join(sorted({card.driver for card in cards})), "PyTorch": torch_package}
 
 
-def why_due(found: specs.Figures, torch_package: str, *, gpus: bool) -> str:
-    """Why a machine has to be timed, "" when it has not."""
-    own, known = found.own, found.facts
-    if own is None:
+def why_due(found: specs.Figures, seen: Mapping[str, str], *, gpus: bool) -> str:
+    """Why a machine has to be timed, "" when it has not. `seen`: what `now_there` says of it."""
+    if found.own is None:
         return "" if found.cores and (found.gpu or not gpus) else "it has not been timed yet"
-    before, after = own.facts.cards, known.cards if known else ()
-    if gpus and after and [card.name for card in before] != [card.name for card in after]:
-        return "its GPU is another one now"
-    if gpus and after and before != after:
-        return f"its GPU driver is {after[0].driver} now"
-    if torch_package and own.torch_package != torch_package:
-        return f"its PyTorch is {torch_package} now"
-    return ""
+    changed = next((what for what, now in seen.items() if now and found.own.seen.get(what) != now), "")  # one that did not answer is no change
+    return f"its {changed} is {seen[changed]} now" if changed else ""
 
 
 def has_gpu(target: Target) -> bool:
@@ -257,9 +266,9 @@ def due(mine: machines.Mine, user: str) -> Iterator[tuple[Target, str]]:
             view = sites_view.saved(target.name, target.machine.host)
             if view.failure or not view.good:
                 continue
-        known, torch_package = now_there(target)
+        known, seen = now_there(target)
         found = specs.figures(records, target.key, target.identity, known)
-        if why := why_due(found, torch_package, gpus=has_gpu(target)):
+        if why := why_due(found, seen, gpus=has_gpu(target)):
             yield target, why
 
 
@@ -275,7 +284,7 @@ def _words(target: Target, site: site_config.Site, level: str, folder: Path) -> 
     if not isinstance(there, Outside):
         out += ["--mem", MEMORY, *(["--gpu"] if gpu else [])]
     if isinstance(there, Node):
-        out += ["--node", there.name, *(["--anywhere"] if there.part_time else [])]
+        out += ["--node", there.name, *(["--anywhere"] if there.part_time else []), *(["--local-reason", "it times this very machine"] if gpu else [])]
         out += [] if gpu else ["--cpus", str(min(measure.CORES, there.cores_lent))]
         python, program = site.node_python, [str(TOOLS / "slurm" / "measure.py")]
     else:
@@ -298,7 +307,7 @@ def spend(there: Outside, accelerator: str) -> float:
 
 
 def start(target: Target, site: site_config.Site, now: float, *, level: str = gpu_jobs.Level.NORMAL, run: Runner = subprocess.run) -> UnderWay:
-    """Queue a timing and note it; raises `NotQueued` with what `submit.py` said."""
+    """Queue a timing and note it, under `alone`; raises `NotQueued` with what `submit.py` said."""
     folder = _folder() / f"{target.key}-{int(now)}"
     done = run([sys.executable, str(TOOLS / "slurm" / "submit.py"), *_words(target, site, level, folder)], capture_output=True, text=True, check=False,
                stdin=subprocess.DEVNULL)
@@ -306,18 +315,27 @@ def start(target: Target, site: site_config.Site, now: float, *, level: str = gp
     if done.returncode or not gpu_jobs.JOB_ID.fullmatch(job):
         lines = [line for line in (done.stderr.strip() or done.stdout.strip()).splitlines() if line.strip()]
         raise NotQueued(lines[-1] if lines else f"submit.py ended with {done.returncode}")
-    entry = UnderWay(target.key, target.name, target.accelerator, job, now, "" if isinstance(target.machine, Node) else str(folder))
+    entry = UnderWay(target.key, target.name, target.accelerator, job, now, "" if isinstance(target.machine, Node) else str(folder), seen=now_there(target)[1])
     _keep(entry)
     return entry
 
 
+def order(target: Target, site: site_config.Site, *, level: str) -> tuple[UnderWay, bool]:
+    """Queue a timing that was asked for, unless one is under way; it, and whether it is a new one."""
+    with alone(wait=True):  # a page may be settling, and queue the same one
+        going = under_way().get(target.key)
+        if going and not going.failed and not going.over:
+            return going, False
+        return start(target, site, time.time(), level=level), True
+
+
 @contextlib.contextmanager
-def _alone() -> Iterator[bool]:
-    """Whether no other process of this user settles now."""
+def alone(*, wait: bool) -> Iterator[bool]:
+    """Whether no other process of this user queues timings now; with `wait`, once none does."""
     _folder().mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
     with (_folder() / ".lock").open("w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             yield False
         else:
@@ -327,8 +345,8 @@ def _alone() -> Iterator[bool]:
 def settle(mine: machines.Mine, now: float, run: Runner = subprocess.run) -> Iterator[str]:
     """Bring in what has come and queue what is due; a line for each thing done. One that cannot be queued is noted as failed, so that it
     is not tried again at every look."""
-    with _alone() as alone:
-        if not alone:
+    with alone(wait=False) as free:
+        if not free:
             return
         yield from collect(mine, now)
         for target, why in list(due(mine, gpu_jobs.current_user())):

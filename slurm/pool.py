@@ -204,9 +204,12 @@ def time_now(target: measuring.Target, site: site_config.Site, level: str) -> No
     if isinstance(target.machine, site_config.Outside) and target.machine.spend_required:
         print(f"[pool] it may use at most {measuring.spend(target.machine, target.accelerator):.2f} of the account's credit")
     try:
-        entry = measuring.start(target, site, time.time(), level=level)
+        entry, new = measuring.order(target, site, level=level)
     except measuring.NotQueued as error:
         raise Refused(f"{target.key} could not be timed: {error}") from None
+    if not new:
+        print(f"[pool] {target.name}: {measuring.said(entry, target.machine, gpu_jobs.read_queue())}")
+        return
     print(f"[pool] {target.key}: job {entry.job}{' there' if isinstance(target.machine, Remote) else ''} times it, about a minute once it starts; "
           "the Specifications page shows what it finds")
 
@@ -220,10 +223,6 @@ def measure_one(name: str, arguments: argparse.Namespace, mine: machines.Mine, u
         raise Refused(f"--accel is missing: which kind of machine there? {', '.join(kind.name for kind in known.accelerators)}")
     if not wanted:
         raise Refused(f"{name} is not open to you, or has no {arguments.accel} (`gpujobs-pool list`)")
-    going = measuring.under_way().get(wanted[0].key)
-    if going and not going.failed:
-        print(f"[pool] {name}: {measuring.said(going, known, gpu_jobs.read_queue())}")
-        return 0
     if isinstance(known, Remote) and not sites_view.saved(name, known.host).good:
         sites_view.refresh(mine.site, [name])  # whether jobs may have a GPU there
     time_now(wanted[0], mine.site, arguments.level)
@@ -245,7 +244,7 @@ def _time_new(name: str, mine: machines.Mine, user: str) -> None:
     if isinstance(kinds[0].machine, Remote):
         sites_view.refresh(mine.site, [name])
         found = specs.figures(records, kinds[0].key, kinds[0].identity, measuring.now_there(kinds[0])[0], gpus=measuring.has_gpu(kinds[0]))
-        if measuring.why_due(found, "", gpus=measuring.has_gpu(kinds[0])):
+        if measuring.why_due(found, {}, gpus=measuring.has_gpu(kinds[0])):
             try:
                 time_now(kinds[0], mine.site, gpu_jobs.Level.NORMAL)
             except Refused as error:  # the machine is saved all the same
