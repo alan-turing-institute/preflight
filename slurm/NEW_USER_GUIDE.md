@@ -159,7 +159,8 @@ jobs only.
     gpujobs-pool list                                      # every machine you may use, and how busy each is
     gpujobs-pool remove lab                                # no new jobs; it goes once its last job has ended
 
-Then send a job there with `--site lab`. `gpujobs-pool test lab` says what is missing when that does not work.
+Then send a job there with `--site lab`. `gpujobs-pool test lab` says what is missing when that does not work. The tools also read what
+the machine is made of and time it with a job of about a minute; the page "Specifications" shows both.
 
 ## 6. The jobs page
 

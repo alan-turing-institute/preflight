@@ -49,6 +49,7 @@ What else the same command can do, each set out in section 7:
 | A job on another site's slurm | `--site NAME` (the site file's `[remote.NAME]`); `--fetch-back DIR` brings a folder of it home when it ends. A GPU job that would wait here is refused while the site's `idle_alternative` is idle (`--local-reason 'why'` keeps it here) |
 | A job on a machine a service lends, such as Google Colab | `--site NAME --accel KIND --spend N --fetch-back DIR` (the site file's `[outside.NAME]`); `gpujobs-credit` shows what is left |
 | Every machine you may use: free or not, what it is, what it costs | the jobs page, "Machines", or `gpujobs-pool list` (section 7, "The Machines page") |
+| What a machine is made of, and how fast it trains | the jobs page, "Specifications"; `gpujobs-pool measure NAME` times it again (section 7, "The Specifications page") |
 | Jobs on a machine or an account of your own | `gpujobs-pool add` once, then `--site NAME` as above (section 7, "Your own machines") |
 | Urgent work (administrators only) | use `gpujobs-urgent` instead |
 
@@ -219,7 +220,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `memory_from_size` | `recommend` | Memory for a job given `--size COUNT UNIT` and no `--mem` (section 7, "Memory from a declared size"). `off`: nothing. `recommend`: `submit` prints the memory the project's earlier runs of that unit justify and asks as before. `enforce`: it asks for the larger of that figure and the name's own measured one, except a figure as large as the whole box, which is printed and never applied. |
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
-| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`) and how many days a job sent to one is shown (`sent_days`), how often what is left on an account is asked (`credit_every_s`) and written down (`balance_record_s`) and over how many days its use is counted (`credit_use_days`), after how many times that pace a reading counts as old (`stale_after`), how many days before its `ends` date a machine is marked (`ends_warn_days`), the pause rule's search bound `room_search_sets`, and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
+| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`; what its machine is made of only every `facts_every_s`) and how many days a job sent to one is shown (`sent_days`), how often what is left on an account is asked (`credit_every_s`) and written down (`balance_record_s`) and over how many days its use is counted (`credit_use_days`), after how many times that pace a reading counts as old (`stale_after`), how many days before its `ends` date a machine is marked (`ends_warn_days`), the pause rule's search bound `room_search_sets`, and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
 | `pause_lower_levels` | `false` | The pause rule (below): a waiting CPU job of a higher level gets room from running CPU jobs of a lower level, which the agent pauses (or, for memory, requeues). Must be `true` or `false`; `true` only with one full (not `part_time`) node. |
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
@@ -1091,9 +1092,34 @@ machine. `gpujobs-pool list` and `gpujobs-credit` print the same figures.
 - The page never waits for another machine or a service. It shows the last answer with its time and starts a new asking in the
   background: every `sites_every_s` for a site, `credit_every_s` for an account, and only while somebody looks. Without an
   answer the last known figures stay, in grey, with their age and what to do.
-- Speeds come from `slurm/benchmark.toml`: one PyTorch benchmark, timed on each kind of GPU, the first machine of this slurm that was timed
-  counting as 1. A GPU that was not timed says so. To add one, time it with the same benchmark and put its name, as `nvidia-smi`
-  prints it, into that file.
+- Speeds are those of the Specifications page, the first machine of this slurm that was timed counting as 1. A GPU that was not
+  timed says so.
+
+### The Specifications page
+
+What each machine of the Machines page is made of (cores and their clock, memory, GPU) and how fast it is, as bars and in a table,
+with a sentence on what it suits. Nobody types any of it. The facts are read from the machine: in the call that reads another
+slurm's queue, every `facts_every_s`, and by the measuring job elsewhere. The speeds come from that job, `slurm/measure.py`, which
+takes about a minute, holds one GPU and 8 cores, and reports the best of 5 rounds of each figure:
+
+- a training step of 240 small networks (2 layers of 64 nodes, 256 rows each) and of 12 large ones (4 layers of 512 nodes, 4,096 rows
+  each), each set trained together on the GPU, in PyTorch, float32, not compiled;
+- the small set shared out over 8 processor cores (fewer where a job gets fewer, and the page says so), and one core of each kind alone;
+- what the GPU, and the cores, read and write in memory a second.
+
+A machine is timed when it has no figures, and again when its GPU, its GPU driver or its PyTorch is no longer the one that was
+timed: by `install.py apply`, by `gpujobs-pool add`, and when somebody who may do it looks at the page. The job waits in line like any
+other, at the normal level. A machine with the same GPU and processor as one that was timed shows those figures and says whose they are.
+A machine that costs credit is timed only when asked: `gpujobs-pool measure NAME --accel KIND`, for at most a quarter of an hour of that
+kind's price. A job that ended without a result is not sent again by itself; the page names the command. For a part-time machine a new
+driver or PyTorch is not noticed by itself: `gpujobs-pool measure NAME`.
+
+The job needs a Python with PyTorch on the machine: `torch_python` in its table, else its `python3`. `gpujobs-pool add` looks for one in
+the usual places. Without one the page shows what the machine is made of and the speed of its memory, and says what is missing. Results are kept in
+`/var/lib/gpujobs/measured/` for the machines of the site file, where only admins may write, and in `~/.local/state/gpujobs/measured/`
+for one of your own. Only an admin can time a machine of the site file, since everybody reads the result.
+
+`submit.py --node NAME` keeps a job to one machine of this slurm; the timing uses it.
 
 ### Your own machines (`gpujobs-pool`)
 
@@ -1104,6 +1130,7 @@ or their own Colab account. It serves their jobs only.
     gpujobs-pool add lab --kind slurm --host lab-login --shared-account no --project ~/myproj
     gpujobs-pool add mycolab --kind colab --env-file ~/.config/colab-pool/env --refuse-none
     gpujobs-pool test lab                 # is everything there that a job needs?
+    gpujobs-pool measure lab              # time it again for the Specifications page; `add` does it once by itself
     gpujobs-pool remove lab               # no new job from now on; it goes once its last job has ended
 
 `add` builds the table the site file would hold, checks it in the same way, tries the machine and shows both before it saves. On

@@ -982,3 +982,16 @@ def test_portal_user_adds_a_github_account_by_its_number_and_keeps_a_password(en
     assert run(github, tmp, "portal-user", "add", USER, "--github", "Al-Ice") == 1
     assert run(github, tmp, "portal-user", "remove", USER) == 1  # nor does removing USER take alice's sign-in away
     assert capsys.readouterr().err.count("signs in as Linux user alice") == 2 and json.loads(users.read_text()) == alices  # add, then remove
+
+
+def test_the_machines_are_timed_as_the_admin_and_never_as_root(monkeypatch, capsys):
+    asked = []
+    monkeypatch.setattr(cli.components, "run", lambda argv: asked.append(argv) or SimpleNamespace(returncode=1, stdout="", stderr="slurm is silent"))
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    for user, runs in (("", 0), ("root", 0), (USER, 1)):
+        monkeypatch.setenv("SUDO_USER", user)
+        cli.time_machines(None)  # a failure is a warning: the installation stands
+        assert len(asked) == runs
+    said = capsys.readouterr()
+    assert "gpujobs-pool measure --due" in said.out and "slurm is silent" in said.err
+    assert asked[0][asked[0].index("-u") + 1] == USER and any(word.startswith("HOME=") and "root" not in word for word in asked[0])  # root's HOME would hold its notes

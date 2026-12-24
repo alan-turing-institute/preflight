@@ -140,12 +140,13 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # link_max_mb = 0                     # the most one submission may send, or one fetched folder bring home; 0 = no limit
 # shared_account = false              # several people log in there as one user: only jobs sent from here are shown as ours ...
 # my_projects = []                    # ... and those of these projects
-# What it is called and who may use it; the same five keys go in [[nodes]] and [outside.NAME]. All optional, the defaults let everyone:
+# What it is called and who may use it; the same six keys go in [[nodes]] and [outside.NAME]. All optional, the defaults let everyone:
 # title = "Team A100 server"         # what the pages call it; commands always use the name in the table's head. Default: that name
 # owner = "alice"                     # whose machine it is; the owner may always use it
 # users = ["bob"]                     # who else may
 # projects = ["proj-a", "~/dev/team"] # only jobs of these projects: a name, or a folder their code lies in
 # ends = 2027-01-31                   # the day it goes; shown with it
+# torch_python = "~/env/bin/python"   # the Python there that has PyTorch, to time the machine with (section 7, "The Specifications page"); default: its python3
 # Fetch-back (submit.py --site --fetch-back, fetch_back.py add); every key optional, defaults shown:
 # fetch_exclude = []                  # rsync patterns never fetched from there, e.g. ["snapshot-*.ckpt"]
 # fetch_keep_free_gb = 10             # a fetch waits rather than leave less than this free here
@@ -266,6 +267,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # fetch_then_timeout_s = 3600     # a fetch-back's --fetch-then command is stopped after this long (D52)
 # sites_every_s = 120             # another slurm's queue is read at most this often, and only while someone looks (D68)
 # sites_metered_every_s = 600     # ... over a link with link_max_mb
+# facts_every_s = 86400           # what another slurm's machine is made of, its GPU driver and its PyTorch are read again after this long
 # sent_days = 14                  # a job sent to another site is shown this many days
 # credit_every_s = 300            # what is left on an account is asked at most this often, and only while someone looks (D68)
 # balance_record_s = 3600         # what is left on an account in use is written down this often, by the guard's timer

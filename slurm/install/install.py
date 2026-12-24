@@ -52,6 +52,7 @@ import components.agent as agent_component  # noqa: E402
 import components.part_time as part_time  # noqa: E402
 import components.portal as portal_component  # noqa: E402
 import components.slurm as slurm_component  # noqa: E402
+import components.tools as tools_component  # noqa: E402
 import detect  # noqa: E402
 import render  # noqa: E402
 import site_config  # noqa: E402
@@ -363,6 +364,21 @@ def cmd_apply(site, args, modules, chown: Chown | None = _chown) -> int:
     return 0
 
 
+def time_machines(site) -> None:
+    """Queue the timing of every machine that has no figures yet, or whose GPU, driver or PyTorch is another one (`gpujobs-pool measure
+    --due`), as the admin who ran the installer. The installation stands whatever comes of it."""
+    user = os.environ.get("SUDO_USER", "")
+    if os.geteuid() != 0 or not user or user == "root":
+        print("to time the machines for the Specifications page, an admin runs: gpujobs-pool measure --due")
+        return
+    entry = pwd.getpwnam(user)
+    asked = components.run(["timeout", "-k", "5", str(TIME_MACHINES_S), "runuser", "-u", user, "--", "env", "-u", "XDG_STATE_HOME", "-u", "XDG_CONFIG_HOME",
+                            f"HOME={entry.pw_dir}", f"XDG_RUNTIME_DIR=/run/user/{entry.pw_uid}", f"{tools_component.SHIM_DIR}/gpujobs-pool", "measure", "--due"])
+    print((asked.stdout or "").strip() or ("no machine has to be timed" if asked.returncode == 0 else ""))
+    if asked.returncode:
+        print(f"WARNING: the machines could not be timed: {(asked.stderr or '').strip()[-300:]}", file=sys.stderr)
+
+
 def cmd_part_time_apply(site, args, chown: Chown | None = _chown) -> int:
     """Join this machine to the cluster as the site file's part-time node `args.part_time` (plan B5)."""
     if not args.accept_cluster_trust:
@@ -485,6 +501,8 @@ def cmd_user(site, args, modules) -> int:
 
 #: Seconds each as-the-user command of `user check` may take; `timeout` ends one that hangs (exit 124).
 USER_CHECK_TIMEOUT_S = 60
+#: Queueing a timing at another site takes about 20 s; there may be a few.
+TIME_MACHINES_S = 240
 
 
 def cmd_user_check(site, args, modules) -> int:
@@ -851,7 +869,11 @@ def main(argv: list[str] | None = None, chown: Chown | None = _chown) -> int:
     if args.command == "apply" and args.part_time:
         return cmd_part_time_apply(site, args, chown)
     if args.command == "apply":
-        return cmd_apply(site, args, modules, chown)
+        failed = cmd_apply(site, args, modules, chown)
+        if not failed and args.root == Path("/") and any(module.NAME == tools_component.NAME for module in modules) and _this_host() not in {
+                node.name for node in site.part_time_nodes}:
+            time_machines(site)
+        return failed
     if args.command == "upgrade-slurm":
         return cmd_upgrade(site, args, modules, chown)
     return COMMANDS[args.command](site, args, modules)
