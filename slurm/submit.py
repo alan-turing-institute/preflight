@@ -97,6 +97,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -114,6 +115,7 @@ import site_config
 import sites_view
 import turing_first
 import wait
+from access import TOOLS_PROJECT, Access
 from gpu_jobs import (  # shared with the job wrapper's advice (D37)
     AUTO_MARGIN,
     CORES_MARGIN,
@@ -538,18 +540,32 @@ def own_machine(site: site_config.Site, name: str) -> site_config.Site:
 
 def refuse_by_access(arguments: argparse.Namespace, site: site_config.Site, said: str = "[submit]") -> frozenset[str]:
     """The one place that asks who and which project a machine is open to (`access.py`): refuses for the machine that
-    `--site` names; without one, the names of the nodes here that do not take the job, each with a line."""
+    `--site` names; without one, the names of the nodes here that do not take the job, each with a line. The tools' own project
+    (`TOOLS_PROJECT`: timing a machine) is no project of anybody's, so a machine's list of projects does not stop its owner there."""
     user, project = gpu_jobs.current_user(), arguments.project
+
+    def refusal(name: str, access: Access) -> str:
+        errand = project == TOOLS_PROJECT and (user == access.owner or site_config.is_admin(site, user))
+        return (replace(access, projects=()) if errand else access).refusal(name, user, project, _place(arguments))
+
     named = getattr(arguments, "site", None)
     if named:
         machine = site.remotes.get(named) or site.outside.get(named)
-        if machine and (why := machine.access.refusal(named, user, project, _place(arguments))):
+        if machine and (why := refusal(named, machine.access)):
             raise Refused(why)
         return frozenset()
-    closed = {node.name: why for node in site.nodes if (why := node.access.refusal(node.name, user, project, _place(arguments)))}
+    closed = {node.name: why for node in site.nodes if (why := refusal(node.name, node.access))}
     for why in closed.values():
         print(gpu_jobs.printable(f"{said} left out: {why}"))
     return frozenset(closed)
+
+
+def others_than(name: str, site: site_config.Site) -> frozenset[str]:
+    """The machines of this slurm that a job for `--node NAME` must stay off."""
+    known = {node.name for node in site.nodes}
+    if name not in known:
+        raise Refused(f"--node {name}: this slurm has {', '.join(sorted(known))}")
+    return frozenset(known - {name})
 
 
 def refuse_without_node(site: site_config.Site, closed: frozenset[str]) -> None:
@@ -804,6 +820,7 @@ def parser() -> argparse.ArgumentParser:
                           help="vouch that this CPU-only resume job may run on a part-time machine: skips the path checks")
     anywhere.add_argument("--no-anywhere", action="store_true",
                           help="keep this job off the part-time machines, which a portable CPU-only resume job otherwise uses")
+    p.add_argument("--node", default=None, metavar="NAME", help="run on this machine of this slurm only (`scontrol show nodes` names them)")
     p.add_argument("--site", default=None, metavar="NAME",
                    help="send the job to another site's slurm ([remote.NAME] in the site file): syncs --entry's import "
                         "closure and --data by checksum, then submits there with that site's own submit.py. Or to an outside "
@@ -978,6 +995,11 @@ def submit(argv: list[str]) -> str:
         if not included:
             refuse_without_node(site, closed)
         excluded |= closed & {node.name for node in site.full_nodes}
+    if arguments.node:
+        excluded |= others_than(arguments.node, site)
+        if arguments.node in excluded or (not included and arguments.node in {n.name for n in site.part_time_nodes}):
+            raise Refused(f"--node {arguments.node} does not take this job: see the lines above"
+                          + ("" if included else "; a machine that is lent takes only --class resume jobs without a GPU"))
     partition = gpu_jobs.partition_for(
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )

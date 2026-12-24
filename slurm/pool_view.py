@@ -1,33 +1,33 @@
-"""Every machine a user may use, as facts: what it is, whether it is free, what it costs and who may use it.
+"""Every machine a user may use, as facts: what it is, whether it is free, how fast it is, what it costs and who may use it.
 
-The jobs page draws them (`/machines`); `pool.py list` and `credit.py` print from the same functions, so the three agree. Nothing
-here waits for another machine or a service: what they said last is kept by `sites_view.py`, with its time.
+The jobs page draws them (`/machines`, `/specifications`); `pool.py list` and `credit.py` print from the same functions, so they
+agree. Nothing here waits for another machine or a service: what they said last is kept by `sites_view.py`, with its time, and
+what was measured there by `specs.py`.
 """
 
 from __future__ import annotations
 
 import calendar
 import re
-import tomllib
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
-from pathlib import Path
 
 import gpu_jobs
 import jobs_view
 import machines
+import measuring
 import node_check
 import site_config
 import sites_view
+import specs
 from outside import balances, book, guard, submission
 from outside.provider import Credit, Unreadable
 
 #: The size in a GPU's name ("A100 80GB PCIe") counts in units of 2^30; every size shown here is decimal, so it is left out.
 SIZE = re.compile(r"[ -]\d+GB\b")
-BENCHMARK = Path(__file__).resolve().parent / "benchmark.toml"
 
 
 class State(StrEnum):
@@ -51,11 +51,18 @@ class Terms:
 
 
 @dataclass(frozen=True)
-class Speed:
-    """Milliseconds a training step of the benchmark, for small and for large networks."""
+class Spec:
+    """What a machine is made of and how fast it is. Times of a machine that was not timed itself are those of one with the same GPU, or
+    the same processor."""
 
-    small: float
-    large: float
+    facts: specs.Facts | None = None
+    gpu: specs.OnGpu | None = None
+    gpu_on: str = ""  # that other machine; "": it was timed itself
+    cores: specs.OnCores | None = None
+    copy_gb_s: float | None = None  # what `cores` of its cores read and write in memory a second
+    cores_on: str = ""
+    own: specs.Record | None = None
+    note: str = ""  # how far its timing is, or why a part is missing
 
 
 @dataclass(frozen=True)
@@ -85,7 +92,7 @@ class Machine:
     cores_free: int = 0
     memory_gb: float = 0.0
     memory_free_gb: float = 0.0
-    speed: Speed | None = None
+    spec: Spec = Spec()
     ours: tuple[Holder, ...] = ()
     others: int = 0  # GPUs that others hold there
     waiting: int = 0  # jobs in its queue, everybody's
@@ -104,7 +111,7 @@ class Offer:
     ram_gb: float
     rate: float  # of the account's unit an hour; 0: no cost listed
     measured: bool  # by the service itself when a job had one, else as listed
-    speed: Speed | None = None
+    spec: Spec = Spec()
     ours: tuple[Holder, ...] = ()
 
 
@@ -164,11 +171,42 @@ def _terms(mine: machines.Mine, machine: site_config.Node | machines.Machine, na
     return Terms(machine.access.title or name, people(mine.site, machine), machine.access.projects, machine.access.ends, name in mine.leaving)
 
 
+# -- how fast -----------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Measured:
+    """What the store holds, and what each machine in it is called for this viewer."""
+
+    records: tuple[specs.Record, ...] = ()
+    under_way: Mapping[str, measuring.UnderWay] = field(default_factory=dict)
+    queue: Sequence[gpu_jobs.QueuedJob] = ()
+    titles: Mapping[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, mine: machines.Mine, user: str, queue: Sequence[gpu_jobs.QueuedJob]) -> Measured:
+        titles = {}
+        for name, machine in visible(mine, user):
+            title = machine.access.title or name
+            kinds = machine.accelerators if isinstance(machine, site_config.Outside) else ()
+            titles |= {specs.key(name, machine, kind.name): f"{title} {kind.name}" for kind in kinds} or {name: title}
+        return cls(specs.load(), measuring.under_way(), queue, titles)
+
+    def spec(self, target: measuring.Target, known: specs.Facts | None = None, *, gpus: bool = True) -> Spec:
+        """What is known of a machine; `known`: its facts, when they were read without a job."""
+        found = specs.figures(self.records, target.key, target.identity, known, gpus=gpus)
+
+        def elsewhere(record: specs.Record | None) -> str:
+            """A machine this viewer may not use is not named."""
+            return "" if record is None or record is found.own else self.titles.get(record.machine, "another machine")
+
+        going = self.under_way.get(target.key)
+        note = measuring.said(going, target.machine, self.queue) if going else found.own.problem if found.own else ""
+        return Spec(found.facts, found.gpu.gpu if found.gpu else None, elsewhere(found.gpu), found.cores.cores if found.cores else None,
+                    found.cores.copy_gb_s if found.cores else found.own.copy_gb_s if found.own else None, elsewhere(found.cores), found.own, note)
+
+
 # -- machines with a slurm ----------------------------------------------------------------------------------------------
-
-
-def speeds() -> dict[str, Speed]:
-    return {entry["on"]: Speed(entry["small"], entry["large"]) for entry in tomllib.loads(BENCHMARK.read_text(encoding="utf-8"))["timed"]}
 
 
 def _gb(slurm_mb: int) -> float:
@@ -192,13 +230,17 @@ def _busy(gpus: int, gpus_free: int, cores_free: int) -> tuple[State, str]:
     return (State.FREE, "Free") if cores_free else (State.BUSY, "In use")
 
 
-def _cards(cards: Sequence[gpu_jobs.Card], timed: Mapping[str, Speed]) -> dict[str, object]:
+def gpu_name(name: str) -> str:
+    """What `nvidia-smi` calls a GPU, without its maker and its size."""
+    return SIZE.sub("", name.removeprefix("NVIDIA "))
+
+
+def _cards(cards: Sequence[gpu_jobs.Card]) -> dict[str, object]:
     """The fields of a `Machine` that its GPUs' names give."""
     names = Counter(card.name for card in cards)
     first = cards[0]
     alike = len(names) == 1
-    return {"gpu": ", ".join(SIZE.sub("", name.removeprefix("NVIDIA ")) for name in names), "gpu_gb": first.memory_gb if alike else None,
-            "unified": alike and first.memory_gb is None, "speed": timed.get(first.name) if alike else None}
+    return {"gpu": ", ".join(map(gpu_name, names)), "gpu_gb": first.memory_gb if alike else None, "unified": alike and first.memory_gb is None}
 
 
 def _types(node: site_config.Node) -> str:
@@ -207,14 +249,17 @@ def _types(node: site_config.Node) -> str:
 
 
 def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Sequence[gpu_jobs.QueuedJob], mine: machines.Mine,
-          timed: Mapping[str, Speed]) -> Machine:
-    terms = _terms(mine, node, node.name)
+          measured: Measured) -> Machine:
+    terms, target = _terms(mine, node, node.name), measuring.Target(node.name, node)
+    spec = measured.spec(target, gpus=bool(node.gpus))
+    if not spec.own and node.name == gpu_jobs.this_host():  # before its first timing
+        spec = measured.spec(target, specs.here(), gpus=bool(node.gpus))
     if row is None:
         return Machine(node.name, terms, State.SILENT, "No answer", note="slurm does not answer for this machine", lent=node.part_time, gpus=len(node.gpus),
-                       gpu=_types(node))
+                       gpu=_types(node), spec=spec)
     gpus, cores_free = int(row["gpus"]), int(row["cpus"]) - int(row["cpus_used"])
     here = gpu_jobs.cards() if row["here"] and gpus else ()
-    kind = _cards(here, timed) if gpus and len(here) == gpus else {
+    kind = _cards(here) if gpus and len(here) == gpus else {
         "gpu": _types(node), "unified": bool(gpus) and mine.site.unified_memory}
     holders = [job for job in queue if job.uses_card and job.active
                and node.name in (gpu_jobs.hostnames(job.node) or [job.node])]
@@ -226,7 +271,7 @@ def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Se
     state, label = _busy(gpus, free, cores_free) if gpu_jobs.takes_jobs(row) else (State.CLOSED, "Closed")
     partitions = set(str(row["partitions"]).split(","))
     return Machine(
-        node.name, terms, state, label, lent=node.part_time, gpus=gpus, cores=int(row["cpus"]), cores_free=cores_free, memory_gb=_gb(int(row["mem_mb"])),
+        node.name, terms, state, label, lent=node.part_time, spec=spec, gpus=gpus, cores=int(row["cpus"]), cores_free=cores_free, memory_gb=_gb(int(row["mem_mb"])),
         memory_free_gb=_gb(int(row["mem_mb"]) - int(row["mem_used_mb"])), ours=tuple(Holder(job.job_id, _label(job.name), True) for job in holders),
         waiting=sum(job.state == gpu_jobs.State.PENDING and bool(partitions & set(job.partition.split(","))) for job in queue),
         note=note or (str(row["reason"]).removeprefix(node_check.REASON_PREFIX).strip() or "slurm gives no reason") if state is State.CLOSED else note, **kind)
@@ -241,12 +286,13 @@ def _old(site: site_config.Site, there: machines.Machine, at: float, now: float)
     return now - at > site.tuning.stale_after * sites_view.every_s(site.tuning, there)
 
 
-def _remote(name: str, there: site_config.Remote, mine: machines.Mine, timed: Mapping[str, Speed], now: float) -> Machine:
+def _remote(name: str, there: site_config.Remote, mine: machines.Mine, measured: Measured, now: float) -> Machine:
     view, terms = sites_view.saved(name, sites_view.identity(there)), _terms(mine, there, name)
     good, failure = view.good, view.failure
     silent = _silence(failure)
+    spec = measured.spec(measuring.Target(name, there), good.facts if good else None, gpus=not good or bool(good.gpus))
     if not good:
-        return Machine(name, terms, State.SILENT if failure else State.UNREAD, "No answer" if failure else "Not read yet", host=there.host, note=silent,
+        return Machine(name, terms, State.SILENT if failure else State.UNREAD, "No answer" if failure else "Not read yet", host=there.host, note=silent, spec=spec,
                        read_at=failure.at if failure else None)
     held = [job for job in good.jobs if (job.gpus or job.shards) and job.state in gpu_jobs.ACTIVE_STATES]
     state, label = _busy(good.gpus, good.gpus_free, good.cpus_free)
@@ -257,11 +303,11 @@ def _remote(name: str, there: site_config.Remote, mine: machines.Mine, timed: Ma
     if failure:
         state, label = State.SILENT, "No answer"
     return Machine(
-        name, terms, state, label, host=there.host, gpus=good.gpus, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
+        name, terms, state, label, host=there.host, spec=spec, gpus=good.gpus, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
         memory_free_gb=_gb(good.mem_free_mb), ours=tuple(Holder(job.job, _label(job.name), False) for job in held), others=good.gpus_others,
         waiting=good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs),
         note=silent or (f"closed there: {', '.join(good.closed)}" if good.closed else ""), read_at=good.at,
-        **(_cards(good.cards, timed) if good.cards else {}))
+        **(_cards(good.cards) if good.cards else {}))
 
 
 # -- accounts at a service ----------------------------------------------------------------------------------------------
@@ -286,14 +332,15 @@ def renews(there: site_config.Outside, credit: Credit | None, now: float) -> dat
     return next(day for day in found if day >= today)
 
 
-def account(mine: machines.Mine, name: str, there: site_config.Outside, view: sites_view.View, *, days: float, now: float) -> Account:
+def account(mine: machines.Mine, name: str, there: site_config.Outside, view: sites_view.View, *, days: float, now: float,
+            measured: Measured | None = None) -> Account:
     """The account as `view` (what the service last said) and this user's own book show it."""
-    entries, timed = list(book.read(book.path_of(name)).values()), speeds()
+    entries, measured = list(book.read(book.path_of(name)).values()), measured or Measured()
 
     def offer(kind: site_config.Accelerator) -> Offer:
         rate = book.rate(entries, kind.name)
         return Offer(kind.name, kind.runs, kind.memory_gb, kind.cores, kind.ram_gb, kind.rate if rate is None else rate, rate is not None,
-                     timed.get(f"{there.kind}/{kind.name}"),
+                     measured.spec(measuring.Target(name, there, kind.name)),
                      tuple(Holder(entry.job, entry.project, True) for entry in entries if entry.accelerator == kind.name and entry.machine in opened))
 
     opened = guard.left_open(name, there.access.file)
@@ -320,15 +367,15 @@ def visible(mine: machines.Mine, user: str) -> Iterator[tuple[str, site_config.N
 
 def pool(mine: machines.Mine, user: str, queue: Sequence[gpu_jobs.QueuedJob], *, now: float) -> Pool:
     """What the page shows. A site that only gives back results (no `submit_command`) takes no job, so it is left out."""
-    rows, timed = {str(row["name"]): row for row in gpu_jobs.node_capacity() or []}, speeds()
+    rows, measured = {str(row["name"]): row for row in gpu_jobs.node_capacity() or []}, Measured.of(mine, user, queue)
     found: list[Machine] = []
     accounts: list[Account] = []
     for name, machine in visible(mine, user):
         if isinstance(machine, site_config.Node):
-            found.append(_node(machine, rows.get(name), queue, mine, timed))
+            found.append(_node(machine, rows.get(name), queue, mine, measured))
         elif isinstance(machine, site_config.Outside):
             view = sites_view.saved(name, sites_view.identity(machine))
-            accounts.append(account(mine, name, machine, view, days=mine.site.tuning.credit_use_days, now=now))
+            accounts.append(account(mine, name, machine, view, days=mine.site.tuning.credit_use_days, now=now, measured=measured))
         elif machine.submit_command:
-            found.append(_remote(name, machine, mine, timed, now))
+            found.append(_remote(name, machine, mine, measured, now))
     return Pool(tuple(found), tuple(accounts), mine.problems, mine.site.tuning.ends_warn_days)

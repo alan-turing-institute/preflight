@@ -328,6 +328,19 @@ td .pill { margin-top: 2px; }
 /* figures of a machine or an account that does not answer, or takes no job: all in the quiet colour */
 tr.stale > td:not(.state, .lead), tr.stale > td.state .why + .why + .why, .card.stale table, .card.stale .pt-facts { --ink: var(--muted); --ink-2: var(--muted); color: var(--muted); }
 
+/* Specifications page */
+.measures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 28px 44px; }
+.measure h3 { font-size: 14px; font-weight: 650; }
+.measure p { margin: 3px 0 12px; }
+.measure .hbars + p { margin: 12px 0 0; }
+.measure .hbars { grid-template-columns: minmax(96px, max-content) minmax(60px, 1fr) minmax(8.5em, max-content); gap: 9px 12px; font-size: 13px; }
+table.specs td { vertical-align: top; }
+table.specs td.lead { min-width: 19rem; max-width: 27rem; }
+.suits { margin: 8px 0 0; color: var(--ink-2); font-size: 13px; line-height: 1.45; white-space: normal; }
+.how p { margin: 0; max-width: 78ch; }
+.how p + p { margin-top: 10px; }
+tr:target > td { background: var(--surface-2); }
+
 /* Part-time machines card */
 .part-time { display: flex; flex-direction: column; gap: 14px; }
 .part-time + .part-time { margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--border); }

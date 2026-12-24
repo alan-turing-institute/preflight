@@ -391,6 +391,7 @@ class Tuning:
     fetch_then_timeout_s: int = 3600  # a fetch-back's --fetch-then command is stopped after this long (D52)
     sites_every_s: float = 120.0  # another slurm's queue is read at most this often, and only while someone looks (D68)
     sites_metered_every_s: float = 600.0  # ... over a link with `link_max_mb`: a page left open would read all month
+    facts_every_s: float = 86400.0  # what another slurm's machine is made of, its GPU driver and its PyTorch are read again after this long
     sent_days: int = 14  # a job sent to another site stays on the page this many days
     credit_every_s: float = 300.0  # what is left on an account is asked at most this often, and only while someone looks (D68)
     balance_record_s: float = 3600.0  # what is left on an account in use is written down this often, by the guard's timer
@@ -556,7 +557,7 @@ def _access(table: dict[str, Any], where: str) -> Access:
         raise SiteError(f"site file: {where}.owner = {owner!r}; expected a Unix user's name")
     return Access(owner, _names(table["users"], f"{where}.users", "Unix users"),
                   _names(table["projects"], f"{where}.projects", "project names or folders"), ends,
-                  _text(table["title"], f"{where}.title").strip())
+                  _text(table["title"], f"{where}.title").strip(), _text(table["torch_python"], f"{where}.torch_python"))
 
 
 def _networks(value: Any, where: str) -> tuple[str, ...]:

@@ -27,8 +27,20 @@ def a_reading(**fields: object) -> object:
     import sites_view
 
     base = {"at": 0.0, "host": "box", "login": "me", "gpus": 1, "gpus_free": 1, "gpus_ours": 0, "gpus_others": 0, "cpus": 8, "cpus_free": 8,
-            "waiting_others": 0, "mem_mb": 1000, "mem_free_mb": 1000, "cards": (), "closed": (), "all_closed": False, "jobs": ()}
+            "waiting_others": 0, "mem_mb": 1000, "mem_free_mb": 1000, "cards": (), "facts": None, "torch_package": "", "facts_at": 0.0, "closed": (), "all_closed": False, "jobs": ()}
     return sites_view.Reading(**{**base, **fields})
+
+
+def a_record(machine: str, *, card: object = None, identity: str = "", **fields: object) -> object:
+    """A `specs.Record` of a machine with two kinds of core and, with `card`, a GPU; `fields` in place of its own."""
+    import gpu_jobs
+    import specs
+
+    card = card or gpu_jobs.Card("NVIDIA X1", 16.0, "1")
+    facts = specs.Facts((specs.CoreKind(4, 8, "Fast", 3.0), specs.CoreKind(4, 4, "Slow", 2.0)), 100.0, (card,))
+    base = {"machine": machine, "identity": identity or machine, "at": 1e9, "facts": facts, "copy_cores": 8, "copy_gb_s": 90.0, "torch": "2.15.0+cu132",
+            "torch_package": "2.15.0", "gpu": specs.OnGpu(card.name, 2.0, 50.0, 200.0), "cores": specs.OnCores(8, 20.0, {"3000": 40.0, "2000": 70.0})}
+    return specs.Record(**{**base, **fields})
 
 
 @pytest.fixture

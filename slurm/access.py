@@ -1,7 +1,7 @@
 """What a machine is called, who may send jobs to it through the pool, and from which projects: one rule for every kind of machine.
 
-The same five keys stand in every machine's table of the site file (`[[nodes]]`, `[remote.NAME]`, `[outside.NAME]`):
-`title`, `owner`, `users`, `projects`, `ends`. It is a rule for jobs sent through these tools, not a lock on the machine: what
+The same keys stand in every machine's table of the site file (`[[nodes]]`, `[remote.NAME]`, `[outside.NAME]`): `title`, `owner`,
+`users`, `projects`, `ends`, and `torch_python`, with which the machine is timed (`measuring.py`). It is a rule for jobs sent through these tools, not a lock on the machine: what
 slurm or an account there allows is theirs to say.
 """
 
@@ -13,7 +13,10 @@ from datetime import date
 from pathlib import Path
 
 #: The keys an `Access` is read from, with what each means when it is left out.
-KEYS = {"title": "", "owner": "", "users": (), "projects": (), "ends": None}
+KEYS = {"title": "", "owner": "", "users": (), "projects": (), "ends": None, "torch_python": ""}
+
+#: The project of what these tools send for themselves (timing a machine): nobody's, so a machine's list of projects says nothing of it.
+TOOLS_PROJECT = "gpujobs"
 
 
 def git(repo: Path, *words: str) -> str:
@@ -41,6 +44,7 @@ class Access:
     projects: tuple[str, ...] = ()  # project names, or folders ("~/dev/x"): what lies inside counts; empty: every project
     ends: date | None = None  # the day it goes; shown with it, and blocks nothing
     title: str = ""  # what the pages call it; "": its name, which the commands always use
+    torch_python: str = ""  # the Python there that has PyTorch, to time the machine with (`~` allowed); "": its `python3`
     file: str = ""  # the file of its user's own it stands in (`machines.py`), "" for the site file; no key of the table
 
     @property

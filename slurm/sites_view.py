@@ -39,8 +39,10 @@ import fetch_record
 import gpu_jobs
 import jobs_view
 import machines
+import measure
 import remote
 import site_config
+import specs
 import transfer
 from outside import lenders
 from outside.provider import Credit, Refused, Unreadable
@@ -115,6 +117,9 @@ class Reading:
     mem_mb: int  # what jobs there may have, in slurm MB
     mem_free_mb: int
     cards: tuple[gpu_jobs.Card, ...]  # empty where the login machine is not the one with the GPUs
+    facts: specs.Facts | None  # what the machine is made of; None where the login machine is none of those that run jobs
+    torch_package: str  # the version of the PyTorch it is timed with; "" where there is none
+    facts_at: float  # when these three were read: once a day, the rest each time
     closed: tuple[str, ...]  # nodes that take no job now
     all_closed: bool
     jobs: tuple[Job, ...]
@@ -182,13 +187,22 @@ def sent(name: str, host: str) -> list[Sent]:
 # -- one reading --------------------------------------------------------------------------------------------------------
 
 
-def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, cards: bool = False) -> str:
+def python_line(path: str, code: str) -> str:
+    """The shell words that run a line of Python there; a leading `~/` is the login's home, as in a path typed there."""
+    program = f'"$HOME"/{shlex.quote(path[2:])}' if path.startswith("~/") else shlex.quote(path)
+    return f"{program} -c {shlex.quote(code)}"
+
+
+def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, facts: bool = False) -> str:
     """The shell line of one reading, compressed there: a queue is hundreds of kilobytes of JSON, and the link may be metered."""
     parts = ["part who id -un", "part queue squeue --json", "part nodes scontrol show nodes -o"]
     if asked:  # never with an empty list: `sacct -j ''` is not "nothing"
         parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,Start,End,JobName")
-    if cards:
-        parts.append(f"part cards timeout {gpu_jobs.CARDS_WAIT_S} nvidia-smi {shlex.join(gpu_jobs.CARDS_QUERY)}")
+    if facts:
+        asks = {**{name: shlex.join(argv) for name, argv in measure.FACTS.items()},
+                "torch": python_line(there.access.torch_python or "python3", measure.TORCH_PACKAGE)}
+        # a machine without a GPU or a PyTorch is no fault: what these say of it must not hide what the queue's command says
+        parts += ["part host uname -n", *(f"part {name} timeout {gpu_jobs.CARDS_WAIT_S} {words} 2>/dev/null" for name, words in asks.items())]
     line = "; ".join([PART.replace("{mark}", mark), *parts, "part whole true"])
     return remote.there_line(there.setup, f"{{ {line}; }} | gzip -c")
 
@@ -207,6 +221,16 @@ def split(blob: bytes, mark: str) -> dict[str, tuple[int, str]]:
     if "whole" not in found:
         raise NoAnswer("what came back is not whole")
     return found
+
+
+def _made_of(parts: Mapping[str, tuple[int, str]], nodes: Sequence[Mapping[str, int | str]], now: float) -> dict[str, Any]:
+    """The fields of a `Reading` about the machine itself. The login machine speaks only for itself: its facts count where it is one of
+    the machines that run jobs, and its GPUs where they are all there are."""
+    host = parts["host"][1].strip().partition(".")[0]
+    found = specs.facts({name: parts[name][1] for name in measure.FACTS if not parts[name][0]})
+    whole = len(found.cards) == sum(int(node["gpus"]) for node in nodes)
+    return {"cards": found.cards if whole else (), "facts": found if host in {str(node["name"]) for node in nodes} else None,
+            "torch_package": "" if parts["torch"][0] else parts["torch"][1].strip(), "facts_at": now}
 
 
 def _epoch(text: str) -> float:
@@ -241,16 +265,17 @@ def _found_again(name: str, noted: list[Sent], queue: Iterable[gpu_jobs.QueuedJo
     return again
 
 
-def read(name: str, there: site_config.Remote, before: Reading | None, sent_days: float, *, now: float, run: Runner = subprocess.run) -> Reading:
-    """Ask the site once. `before`: the last good reading, so that how a job ended is asked for only once."""
+def read(name: str, there: site_config.Remote, before: Reading | None, tuning: site_config.Tuning, *, now: float, run: Runner = subprocess.run) -> Reading:
+    """Ask the site once. `before`: the last good reading, so that how a job ended is asked for only once, and what the machine is
+    made of once a day."""
     noted = sent(name, there.host)  # of any age: a job may run for weeks
     by_number = {entry.job: entry for entry in noted if entry.job}
-    recent = {number for number, entry in by_number.items() if entry.at > now - sent_days * DAY_S}
+    recent = {number for number, entry in by_number.items() if entry.at > now - tuning.sent_days * DAY_S}
     over = {job.job: job for job in (before.jobs if before else ()) if job.over and job.state != GONE and job.job in recent}
     mark = uuid.uuid4().hex
-    known = before.cards if before else ()  # which GPUs a site has is asked until it is known
+    asks = not before or now - before.facts_at >= tuning.facts_every_s
     try:
-        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - over.keys()), mark, cards=not known)], capture_output=True, check=False,
+        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - over.keys()), mark, facts=asks)], capture_output=True, check=False,
                    stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
     except subprocess.TimeoutExpired:
         raise NoAnswer(f"no answer within {there.status_timeout_s:g} s") from None
@@ -287,7 +312,6 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
     gone = {n: Job(n, e.name, GONE, gpus=e.gpus, what=e.what, submitted=e.at) for n, e in by_number.items() if n in recent and n not in over}
     ended = sorted((job for job in {**over, **gone}.values() if (job.job, job.name) not in queued), key=lambda job: -job.submitted)
     usable = [node for node in nodes if gpu_jobs.takes_jobs(node)]
-    cards = known or (gpu_jobs.parse_cards(parts["cards"][1]) if "cards" in parts and not parts["cards"][0] else ())
     shown = usable or nodes
     has, free_gpus = gpu_jobs.total_capacity(shown), sum(map(gpu_jobs.whole_cards_free, usable))
     holding, per_card = [job for job in ours if job.state in gpu_jobs.ACTIVE_STATES], has["shards"] // has["gpus"] if has["gpus"] else 0
@@ -297,7 +321,8 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
         at=now, host=there.host, login=login, gpus=has["gpus"], gpus_free=free_gpus, gpus_ours=min(held, in_use), gpus_others=max(in_use - held, 0),
         cpus=has["cpus"], cpus_free=has["cpus"] - has["cpus_used"] if usable else 0,
         mem_mb=has["mem_mb"], mem_free_mb=has["mem_mb"] - has["mem_used_mb"] if usable else 0,
-        cards=cards if len(cards) == sum(int(node["gpus"]) for node in nodes) else (), all_closed=not usable,
+        **(_made_of(parts, nodes, now) if asks else {key: getattr(before, key) for key in ("cards", "facts", "torch_package", "facts_at")}),
+        all_closed=not usable,
         waiting_others=sum(job.state == gpu_jobs.State.PENDING for job in others), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
         jobs=(*ours, *ended))
 
@@ -314,10 +339,19 @@ def identity(there: machines.Machine) -> str:
     return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file))
 
 
+def _cards(raw: Iterable[Mapping[str, Any]]) -> tuple[gpu_jobs.Card, ...]:
+    return tuple(gpu_jobs.typed(gpu_jobs.Card(**card)) for card in raw)
+
+
+def _facts(raw: Mapping[str, Any] | None) -> specs.Facts | None:
+    return gpu_jobs.typed(specs.Facts(**{**raw, "cards": _cards(raw["cards"]),
+                                         "cores": tuple(gpu_jobs.typed(specs.CoreKind(**kind)) for kind in raw["cores"])})) if raw else None
+
+
 def _good(raw: Mapping[str, Any]) -> Reading | Balance:
     if "credit" in raw:
         return gpu_jobs.typed(Balance(raw["at"], gpu_jobs.typed(Credit(**raw["credit"]))))
-    return gpu_jobs.typed(Reading(**{**raw, "closed": tuple(map(str, raw["closed"])), "cards": tuple(gpu_jobs.typed(gpu_jobs.Card(**card)) for card in raw["cards"]),
+    return gpu_jobs.typed(Reading(**{**raw, "closed": tuple(map(str, raw["closed"])), "cards": _cards(raw["cards"]), "facts": _facts(raw["facts"]),
                                      "jobs": tuple(gpu_jobs.typed(Job(**job)) for job in raw["jobs"])}))
 
 
@@ -388,7 +422,7 @@ def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool
         view = saved(name, identity(there))
         try:
             view = View(_balance(name, there, now) if isinstance(there, site_config.Outside)
-                        else read(name, there, view.good, site.tuning.sent_days, now=now, run=run))
+                        else read(name, there, view.good, site.tuning, now=now, run=run))
         except Exception as error:  # noqa: BLE001  nobody sees this process: what is not kept here is never known, and asked again at each look
             why = str(error) if isinstance(error, NoAnswer | OSError) else f"{type(error).__name__}: {error}"
             view = View(view.good, Failure(view.failure.since if view.failure else now, clock(), why))

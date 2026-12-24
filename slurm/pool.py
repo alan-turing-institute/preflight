@@ -5,9 +5,12 @@
     gpujobs-pool add NAME --kind slurm --host H --shared-account yes|no [--root DIR] [--setup LINE] ...
     gpujobs-pool add NAME --kind colab --refuse-repo TEXT ... | --refuse-none [--tool PATH] [--env-file PATH] ...
     gpujobs-pool test NAME
+    gpujobs-pool measure NAME [--accel KIND] [--level L]
+    gpujobs-pool measure --due
     gpujobs-pool remove NAME [--stop] [--forget]
 
-One you add serves only you. It is kept in a file of yours (`machines.py`); one of the site file is an admin's to change.
+One you add serves only you. It is kept in a file of yours (`machines.py`); one of the site file is an admin's to change. `measure`
+queues a short job that times the machine for the Specifications page; `add` does so by itself where it costs nothing.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -31,10 +35,13 @@ import fetch_record
 import gpu_jobs
 import leaving
 import machines
+import measure
+import measuring
 import pool_view
 import remote
 import site_config
 import sites_view
+import specs
 from access import Access
 from jobs_view import counted
 from outside import guard, lenders
@@ -44,6 +51,8 @@ from site_config import Node, OutsideKind, Remote, SiteError
 
 #: A machine's name is a file name, a word of `--site` and part of the notes about it.
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*", re.ASCII)
+#: Where a Python with PyTorch usually is, beside `python3`: a folder's own environment, in the home or among the projects sent there.
+ENVIRONMENTS = ("~/.venv", "~/*/.venv", "{root}/*/.venv")
 #: `--kind` of another slurm; every other kind is a service's (`OutsideKind`).
 SLURM = "slurm"
 
@@ -135,7 +144,7 @@ def _test_slurm(name: str, there: Remote, site: site_config.Site, run: sites_vie
                       f" (this may be harmless: look whether the lines below are good): {said}"))
     yield Finding(bool(told.get("version")), told.get("version") or "no slurm on the path there: give a --setup line that puts it there")
     try:
-        seen = sites_view.read(name, there, None, site.tuning.sent_days, now=0.0, run=run)
+        seen = sites_view.read(name, there, None, site.tuning, now=0.0, run=run)
         yield Finding(True, f"{counted(seen.gpus, 'GPU')}, {counted(seen.cpus, 'core')}; you are {seen.login} there")
     except sites_view.NoAnswer as error:
         yield Finding(False, f"its queue cannot be read: {error}")
@@ -169,6 +178,86 @@ def test(name: str, found: machines.Machine, site: site_config.Site, run: sites_
         good &= finding.good
         print(gpu_jobs.printable(f"[pool] {name}: {'ok ' if finding.good else 'NOT ok '}{finding.line}"))
     return good
+
+
+# -- measure ------------------------------------------------------------------------------------------------------------
+
+
+def find_torch(there: Remote, run: sites_view.Runner = subprocess.run) -> str:
+    """The Python there with the newest PyTorch, of the usual places; "" for `python3` itself, or when none has one."""
+    code = shlex.quote(measure.TORCH_PACKAGE)
+    places = " ".join(f"{place.format(root=there.root)}/bin/python" for place in ENVIRONMENTS)  # not quoted: the shell there fills in ~ and *
+    line = f'for p in python3 {places}; do v=$("$p" -c {code} 2>/dev/null) && echo "$v $p"; done; true'
+    try:
+        done = run([*remote.shared_ssh(), there.host, remote.there_line(there.setup, line)], capture_output=True, text=True, check=False,
+                   stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
+    except subprocess.TimeoutExpired:
+        return ""
+    found = {python: tuple(map(int, re.findall(r"\d+", version.partition("+")[0])))
+             for version, _, python in (line.partition(" ") for line in done.stdout.splitlines()) if version[:1].isdigit()}
+    newest = [python for python, version in found.items() if version == max(found.values())]
+    return "" if "python3" in newest else next(iter(newest), "")
+
+
+def time_now(target: measuring.Target, site: site_config.Site, level: str) -> None:
+    """Queue the timing of one machine, and say what comes next."""
+    if isinstance(target.machine, site_config.Outside) and target.machine.spend_required:
+        print(f"[pool] it may use at most {measuring.spend(target.machine, target.accelerator):.2f} of the account's credit")
+    try:
+        entry = measuring.start(target, site, time.time(), level=level)
+    except measuring.NotQueued as error:
+        raise Refused(f"{target.key} could not be timed: {error}") from None
+    print(f"[pool] {target.key}: job {entry.job}{' there' if isinstance(target.machine, Remote) else ''} times it, about a minute once it starts; "
+          "the Specifications page shows what it finds")
+
+
+def measure_one(name: str, arguments: argparse.Namespace, mine: machines.Mine, user: str) -> int:
+    known = _known(mine, name, nodes=True)
+    if not measuring.may_time(mine.site, known, user):
+        raise Refused(f"{name} stands in the site file, so everybody reads what is measured there: an admin measures it")
+    wanted = [target for target in measuring.targets(mine, user) if target.name == name and arguments.accel in {None, target.accelerator}]
+    if isinstance(known, site_config.Outside) and not arguments.accel:
+        raise Refused(f"--accel is missing: which kind of machine there? {', '.join(kind.name for kind in known.accelerators)}")
+    if not wanted:
+        raise Refused(f"{name} is not open to you, or has no {arguments.accel} (`gpujobs-pool list`)")
+    going = measuring.under_way().get(wanted[0].key)
+    if going and not going.failed:
+        print(f"[pool] {name}: {measuring.said(going, known, gpu_jobs.read_queue())}")
+        return 0
+    if isinstance(known, Remote) and not sites_view.saved(name, known.host).good:
+        sites_view.refresh(mine.site, [name])  # whether jobs may have a GPU there
+    time_now(wanted[0], mine.site, arguments.level)
+    return 0
+
+
+def measure_due(mine: machines.Mine) -> int:
+    for line in measuring.settle(mine, time.time()):
+        print(gpu_jobs.printable(f"[pool] {line}"))
+    return 0
+
+
+def _time_new(name: str, mine: machines.Mine, user: str) -> None:
+    """What `add` does about the speed of the new machine: time it where that costs nothing and nothing alike was timed; else say so."""
+    kinds = [target for target in measuring.targets(mine, user) if target.name == name]
+    if not kinds:  # results are fetched from there, and no job is sent
+        return
+    records = specs.load()
+    if isinstance(kinds[0].machine, Remote):
+        sites_view.refresh(mine.site, [name])
+        found = specs.figures(records, kinds[0].key, kinds[0].identity, measuring.now_there(kinds[0])[0], gpus=measuring.has_gpu(kinds[0]))
+        if measuring.why_due(found, "", gpus=measuring.has_gpu(kinds[0])):
+            try:
+                time_now(kinds[0], mine.site, gpu_jobs.Level.NORMAL)
+            except Refused as error:  # the machine is saved all the same
+                print(f"[pool] {error}\n[pool] once that is put right: `gpujobs-pool measure {name}`")
+        else:
+            print(f"[pool] {found.cores.machine} has the same processor{' and GPU' if found.gpu else ''} and was timed, so its figures are shown for "
+                  f"{name}; `gpujobs-pool measure {name}` times it itself")
+        return
+    known = {record.machine for record in records}
+    if missing := [target.accelerator for target in kinds if target.key not in known]:
+        print(f"[pool] not timed yet: {', '.join(missing)}. Timing one costs a little credit, so it waits for you: "
+              f"`gpujobs-pool measure {name} --accel {missing[0]}`")
 
 
 # -- add ----------------------------------------------------------------------------------------------------------------
@@ -226,7 +315,7 @@ def values_of(arguments: argparse.Namespace) -> dict[str, object]:
         if not renews.isdecimal():
             raise Refused(f"--renews-day {renews}: the day of the month, 1 to 31, or 0 for not known")
         given = {"env_file": a.env_file, "max_open": a.max_open, "renews_day": int(renews)}
-    given |= {"title": a.title, "projects": a.project, "ends": a.ends}
+    given |= {"title": a.title, "projects": a.project, "ends": a.ends, "torch_python": a.torch_python}
     return table | {key: value for key, value in given.items() if value} | _set(a.set)
 
 
@@ -236,9 +325,13 @@ def add(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: site
         raise Refused(f"you have a machine called {name} already: change {path}, or `gpujobs-pool remove {name}` first")
     if still := guard.left_open(name, str(path)):  # the guard would ask the new account about it, hear of none, and look no more
         raise Refused(f"{', '.join(still)} may still be open under an account of yours that was called {name}: choose another name")
-    content = machines.text("remote" if arguments.kind == SLURM else "outside", name, values_of(arguments))
+    table, section = values_of(arguments), "remote" if arguments.kind == SLURM else "outside"
     try:
+        content = machines.text(section, name, table)
         found = machines.machine(tomllib.loads(content), path, user)
+        if isinstance(found, Remote) and not arguments.torch_python and (python := find_torch(found, run)):
+            content = machines.text(section, name, table | {"torch_python": python})
+            found = machines.machine(tomllib.loads(content), path, user)
         site = machines.add(mine.site, name, found)
     except (SiteError, TypeError, ValueError) as error:
         raise Refused(str(error).removeprefix("site file: ")) from None
@@ -250,6 +343,8 @@ def add(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: site
         raise Refused("nothing was saved" + ("" if sys.stdin.isatty() else ": --yes saves it without a question"))
     machines.save(name, content)
     print(f"[pool] saved; send a job there with `gpujobs-submit --site {name} ...`, take it out with `gpujobs-pool remove {name}`")
+    if good:
+        _time_new(name, machines.mine(gpu_jobs.load_site()), user)
     return 0
 
 
@@ -359,9 +454,17 @@ def parser() -> argparse.ArgumentParser:
     new.add_argument("--refuse-none", action="store_true", help="a service: any code may go there")
     new.add_argument("--project", action="append", default=[], metavar="P", help="only jobs of this project, a name or a folder, may use it (repeatable)")
     new.add_argument("--ends", type=date.fromisoformat, default=None, metavar="YYYY-MM-DD", help="the day it goes; shown with it")
+    new.add_argument("--torch-python", default="", metavar="PATH", help="the Python there that has PyTorch, to time the machine with (default: found by "
+                     "itself in the usual places)")
     new.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="any other key of its table (site.example.toml), the value as TOML writes it")
     tried = sub.add_parser("test", help="try a machine: is everything there that a job needs?")
     tried.add_argument("name", metavar="NAME")
+    timed = sub.add_parser("measure", help="time a machine for the Specifications page")
+    which = timed.add_mutually_exclusive_group(required=True)
+    which.add_argument("name", nargs="?", metavar="NAME")
+    which.add_argument("--due", action="store_true", help="every machine without cost that has no figures, or whose GPU, driver or PyTorch has changed")
+    timed.add_argument("--accel", default=None, metavar="KIND", help="a service: which kind of machine; it costs a little credit")
+    timed.add_argument("--level", choices=list(gpu_jobs.Level), default=gpu_jobs.Level.NORMAL, help="where the job waits among the others there")
     gone = sub.add_parser("remove", help="take a machine of yours out")
     gone.add_argument("name", metavar="NAME")
     gone.add_argument("--stop", action="store_true", help="cancel the jobs you sent there")
@@ -378,10 +481,11 @@ def main(argv: list[str] | None = None) -> int:
         "list": lambda: print("\n".join(map(str, listing(mine, user, now=arguments.now)))) or 0,
         "add": lambda: add(arguments, mine, user),
         "test": lambda: int(not test(arguments.name, _known(mine, arguments.name), mine.site)),
+        "measure": lambda: measure_due(mine) if arguments.due else measure_one(arguments.name, arguments, mine, user),
         "remove": lambda: remove(arguments, mine),
     }
     try:
-        if not NAME.fullmatch(getattr(arguments, "name", "x")):
+        if not NAME.fullmatch(getattr(arguments, "name", None) or "x"):
             raise Refused(f"{arguments.name!r}: a name of letters, digits, _ and -")
         done = actions[arguments.action]()
         if arguments.action != "remove":  # which looks itself
@@ -392,8 +496,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-def _known(mine: machines.Mine, name: str) -> machines.Machine:
-    found = {**mine.site.remotes, **mine.site.outside}.get(name)
+def _known(mine: machines.Mine, name: str, *, nodes: bool = False) -> Node | machines.Machine:
+    found = {**({node.name: node for node in mine.site.nodes} if nodes else {}), **mine.site.remotes, **mine.site.outside}.get(name)
     if found is None:
         raise Refused(mine.problem(name) or f"no machine called {name} (`gpujobs-pool list`)")
     return found

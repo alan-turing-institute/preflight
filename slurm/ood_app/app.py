@@ -37,11 +37,14 @@ import gpu_jobs
 import jobs_view
 import levels
 import machines
+import measure
+import measuring
 import node_check
 import pauses
 import pool_view
 import site_config
 import sites_view
+import specs
 from outside import guard
 from gpu_jobs import QueuedJob
 
@@ -144,6 +147,7 @@ class Tab(StrEnum):
     HISTORY = "history"
     PROJECTS = "projects"
     MACHINES = "machines"
+    SPECIFICATIONS = "specifications"
 
     @property
     def path(self) -> str:
@@ -151,7 +155,7 @@ class Tab(StrEnum):
 
     @property
     def label(self) -> str:
-        return {"./": "Queue", "history": "History", "projects": "Use per project", "machines": "Machines"}[self.value]
+        return {"./": "Queue", "history": "History", "projects": "Use per project", "machines": "Machines", "specifications": "Specifications"}[self.value]
 
 
 PREVIEW = "pause-preview"
@@ -237,6 +241,7 @@ def _pool() -> pool_view.Pool | None:
     mine = machines.mine(site)
     with contextlib.suppress(OSError):  # the page is worth more than a fresh figure
         sites_view.start_refresh(mine.site, accounts=True)
+        measuring.start_settle(time.time())
     return pool_view.pool(mine, _viewer(), gpu_jobs.read_queue() or [], now=time.time())
 
 
@@ -1749,14 +1754,20 @@ def _hbars(totals: Mapping[str, float], note: Callable[[str], str] = lambda _p: 
     projects = sorted((p for p in totals if totals[p] > 0), key=lambda p: -totals[p])
     if not projects:
         return f'<div class="empty">{esc(empty)}</div>'
-    peak = totals[projects[0]]
+    return _bars((_project(p), _colour(p), totals[p], _hours(totals[p]), note(p)) for p in projects)
+
+
+def _bars(rows: Iterable[tuple[str, str, float, str, str]]) -> str:
+    """One bar per row of (label as HTML, colour class, length, value, note), the longest filling the width; "" for no rows."""
+    rows = list(rows)
+    peak = max((length for _, _, length, _, _ in rows), default=0.0)
     return '<div class="hbars">' + "".join(
-        f"<div>{_project(p)}</div>"
+        f"<div>{label}</div>"
         f'<svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="10"/>'
-        f'<rect class="series {_colour(p)}" width="{max(1.0, 100 * totals[p] / peak):.1f}" height="10"/></svg>'
-        f'<div class="num">{_hours(totals[p])}{f" <span class=\"muted small\">{esc(note(p))}</span>" if note(p) else ""}</div>'
-        for p in projects
-    ) + "</div>"
+        f'<rect class="series {colour}" width="{max(1.0, 100 * length / peak):.1f}" height="10"/></svg>'
+        f'<div class="num">{value}{f" <span class=\"muted small\">{esc(note)}</span>" if note else ""}</div>'
+        for label, colour, length, value, note in rows
+    ) + "</div>" if rows else ""
 
 
 def _percent(part: float, whole: float) -> str:
@@ -1881,12 +1892,12 @@ def _going(terms: pool_view.Terms, warn_days: float, today: date) -> str:
     return _under(pill, "being removed: takes no new job" if terms.leaving else "")
 
 
-def _speed_cell(speed: pool_view.Speed | None, unit: pool_view.Speed | None, without: str = "not timed") -> str:
+def _speed_cell(speed: specs.OnGpu | None, unit: specs.OnGpu | None, without: str = "not timed") -> str:
     """How many times as fast as `unit`: on large networks, and below that on small ones; `without`: what to say when it was not timed."""
     if speed is None or unit is None:
         return f'<td class="num inline muted" data-k="speed (this cluster = 1)">{without}</td>'
-    return (f'<td class="num inline" data-k="speed (this cluster = 1)">{unit.large / speed.large:.1f}× <span class="small">on large networks</span>'
-            f'{_under(f"{unit.small / speed.small:.1f}× on small networks")}</td>')
+    return (f'<td class="num inline" data-k="speed (this cluster = 1)">{unit.large_ms / speed.large_ms:.1f}× <span class="small">on large networks</span>'
+            f'{_under(f"{unit.small_ms / speed.small_ms:.1f}× on small networks")}</td>')
 
 
 def _asked(at: float | None, now: datetime, old: bool) -> str:
@@ -1898,7 +1909,7 @@ def _asked(at: float | None, now: datetime, old: bool) -> str:
     return f"as of {_clock(datetime.fromtimestamp(at), now).lower()}"  # noqa: DTZ006 - local, as slurm prints
 
 
-def _machine_row(m: pool_view.Machine, unit: pool_view.Speed | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
+def _machine_row(m: pool_view.Machine, unit: specs.OnGpu | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     known = bool(m.cores)
     others = "" if not m.others else "held by others" if m.gpus == 1 else f"{jobs_view.counted(m.others, 'GPU')} held by others"
     silent = m.state in {pool_view.State.SILENT, pool_view.State.OLD}
@@ -1914,12 +1925,12 @@ def _machine_row(m: pool_view.Machine, unit: pool_view.Speed | None, viewer: str
     place = (f"{esc(m.name)}, " if m.terms.title != m.name else "") + (f"another cluster ({esc(m.host)})" if m.host else "in this cluster")
     send = f"send a job: <code>gpujobs-submit{f' --site {esc(m.name)}' if m.host else ''}</code>"
     return (
-        f'<tr{old}><td class="lead"><span class="title">{esc(m.terms.title)}</span>{_under(place, send)}{_going(m.terms, warn_days, now.date())}</td>'
+        f'<tr{old}><td class="lead"><span class="title"><a href="{_spec_link(root, m.name)}">{esc(m.terms.title)}</a></span>{_under(place, send)}{_going(m.terms, warn_days, now.date())}</td>'
         f'<td class="state">{_badge(STATE_BADGES[m.state], m.label)}{_under(_ticks(m.note), todo, asked if silent else "", _held_by(m.ours, root), others, waiting, "" if silent else asked)}</td>'
         f'<td class="inline" data-k="GPU">{gpu}</td>'
         f'<td class="num inline" data-k="cores free">{f"{m.cores_free} of {m.cores}" if known else "—"}</td>'
         f'<td class="num inline" data-k="memory free">{f"{m.memory_free_gb:.0f} of {m.memory_gb:.0f} GB" if known else "—"}</td>'
-        f'{_speed_cell(m.speed, unit, "not timed" if m.gpus else "—" if m.lent or not known else "no GPU")}'
+        f'{_speed_cell(m.spec.gpu, unit, "not timed" if m.gpus else "—" if m.lent or not known else "no GPU")}'
         f'<td data-k="who may use it">{_who(m.terms, viewer)}</td></tr>')
 
 
@@ -1952,14 +1963,14 @@ def _speed_title(first: pool_view.Machine | None) -> str:
 def _machines_table(pool: pool_view.Pool, first: pool_view.Machine | None, viewer: str, root: str, now: datetime) -> str:
     if not pool.machines:
         return '<div class="empty"><strong>No machine is open to you</strong>Ask an admin, or add one of your own.</div>'
-    rows = "".join(_machine_row(m, first.speed if first else None, viewer, pool.ends_warn_days, root, now) for m in pool.machines)
+    rows = "".join(_machine_row(m, first.spec.gpu if first else None, viewer, pool.ends_warn_days, root, now) for m in pool.machines)
     head = _head(("Machine", ""), ("Now", ""), ("GPU", ""), ("Cores free", ""), ("Memory free", ""), (_speed_title(first), ""), ("Who may use it", ""))
     return _scrolling("Machines at no cost", f'<table class="stack">{head}<tbody>{rows}</tbody></table>')
 
 
 def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     """One account at a service: what is left, what is open and used, and each kind of machine with its price."""
-    credit, unit_name, unit = a.credit, a.credit.unit if a.credit else "units", first.speed if first else None
+    credit, unit_name, unit = a.credit, a.credit.unit if a.credit else "units", first.spec.gpu if first else None
     stale = bool(a.failure) or a.old  # nothing can be opened while it does not answer
     free = max(credit.left - a.promised, 0.0) if credit and a.promised is not None and not stale else None
 
@@ -1967,10 +1978,10 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
         cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'from our price list, not measured yet'})</span>" if o.rate else "free of charge"
         lasts = _hours_left(free / o.rate) if free is not None and o.rate else "not known" if o.rate else "no limit"
         return (
-            f'<tr><td class="lead"><span class="title">{esc(o.name)}</span>{_under(f"send a job: <code>gpujobs-submit --site {esc(a.name)} --accel {esc(o.name)}{' --spend N' if a.capped else ''}</code>", f'{_badge(Kind.RUNNING, f"{len(o.ours)} open")} {_held_by(o.ours, root)}' if o.ours else "")}</td>'
+            f'<tr><td class="lead"><span class="title"><a href="{_spec_link(root, f"{a.name}-{o.name}")}">{esc(o.name)}</a></span>{_under(f"send a job: <code>gpujobs-submit --site {esc(a.name)} --accel {esc(o.name)}{' --spend N' if a.capped else ''}</code>", f'{_badge(Kind.RUNNING, f"{len(o.ours)} open")} {_held_by(o.ours, root)}' if o.ours else "")}</td>'
             f'<td class="num inline" data-k="GPU memory">{f"{o.memory_gb:g} GB" if o.memory_gb else "—"}</td>'
             f'<td class="num inline" data-k="cores">{o.cores}</td><td class="num inline" data-k="memory">{o.ram_gb:g} GB</td>'
-            f'{_speed_cell(o.speed, unit)}<td class="num inline" data-k="cost">{cost}</td><td class="num inline" data-k="credit lasts">{lasts}</td></tr>')
+            f'{_speed_cell(o.spec.gpu, unit)}<td class="num inline" data-k="cost">{cost}</td><td class="num inline" data-k="credit lasts">{lasts}</td></tr>')
 
     head = _head(("Kind of machine", ""), ("GPU memory", ""), ("Cores", ""), ("Memory", ""), (_speed_title(first), ""), ("Cost", ""), ("Credit lasts", ""))
     used = "by project: " + ", ".join(f"{project} {amount:.1f}" for project, amount in a.used.items()) if a.used else ""
@@ -2005,26 +2016,204 @@ def _hours_left(hours: float) -> str:
     return f"{hours:.0f} h" if hours >= 1 else "under 1 h" if hours else "none free"
 
 
-def _speeds_note(pool: pool_view.Pool, unit: pool_view.Machine | None) -> str:
+def _speeds_note(root: str, unit: pool_view.Machine | None) -> str:
     if unit is None:
         return ""
-    return (f'<p class="muted small">Speed: one PyTorch benchmark, timed once on each kind of GPU; {esc(unit.gpu)} in {esc(unit.terms.title)} is 1.0×, higher is faster. '
-            "The first figure is for large networks, the second for many small ones. Your own job may differ.</p>")
+    return (f'<p class="muted small">Speed: a short training run timed on each kind of GPU; {esc(unit.gpu)} in {esc(unit.terms.title)} is 1.0×, higher is faster. '
+            f'The first figure is for large networks, the second for many small ones. More on the page <a href="{root}{Tab.SPECIFICATIONS}">Specifications</a>.</p>')
 
 
 def machines_page(backend: Backend, root: str = "") -> str:
     """Every machine the viewer may use (D68)."""
     pool, now, viewer = backend.pool() or pool_view.Pool(problems=("the site file cannot be read, so no machine is known",)), backend.now(), backend.viewer()
-    first = next((m for m in pool.machines if m.speed), None)  # those of this slurm come first
+    first = _unit(pool)
     body = _template("machines.html").substitute(
         updated=now.strftime("%H:%M:%S"),
         problems=_alert_card("A machine of yours is not used: correct its file, or delete it", list(pool.problems)) + _elsewhere_card(backend),
         free=_free_now(pool) if pool.machines or pool.accounts else "",
         machines=_machines_table(pool, first, viewer, root, now),
         accounts="".join(_account_card(a, first, viewer, pool.ends_warn_days, root, now) for a in pool.accounts),
-        speeds=_speeds_note(pool, first),
+        speeds=_speeds_note(root, first),
     )
     return _page(backend, "Machines", body, root=root, tab=Tab.MACHINES)
+
+
+# --- specifications page ---------------------------------------------------------------------------------------------
+
+#: speeds this close to each other read as the same: a second timing of the same machine differs by as much
+ALIKE = 0.1
+#: a machine that gains this many times more on one size of network than on the other is said to be for that one
+LEANS = 1.5
+
+
+@dataclass(frozen=True)
+class SpecRow:
+    """A machine, or one kind of machine at a service, on the Specifications page."""
+
+    anchor: str
+    title: str
+    place: str
+    spec: pool_view.Spec
+    gpus: int  # that jobs may have
+    gpu: str
+    gpu_gb: float | None  # each GPU's own memory; None: not known, or it has none of its own
+    unified: bool
+    cores: int  # that jobs may have; 0: not known now
+    memory_gb: float
+    room_gb: float | None = None  # what a job on one GPU has for its model and data
+
+
+def _spec_link(root: str, anchor: str) -> str:
+    return f"{root}{Tab.SPECIFICATIONS}#{esc(anchor)}"
+
+
+def _unit(pool: pool_view.Pool) -> pool_view.Machine | None:
+    """The machine whose GPU counts as 1: the first timed one, and those of this slurm come first."""
+    return next((m for m in pool.machines if m.spec.gpu and not m.spec.gpu_on), None) or next((m for m in pool.machines if m.spec.gpu), None)
+
+
+def _spec_rows(pool: pool_view.Pool) -> list[SpecRow]:
+    rows = [SpecRow(m.name, m.terms.title, m.name if m.terms.title != m.name else "", m.spec, m.gpus, m.gpu, m.gpu_gb, m.unified, m.cores, m.memory_gb,
+                    m.gpu_gb or (m.memory_gb if m.unified else None)) for m in pool.machines]
+    return rows + [
+        SpecRow(f"{a.name}-{o.name}", f"{a.terms.title} {o.name}", "paid with credit", o.spec, 1,
+                pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name, o.memory_gb or None, False, o.cores, o.ram_gb, o.memory_gb or None)
+        for a in pool.accounts for o in sorted(a.offers, key=lambda o: o.rate)]
+
+
+def _times(ratio: float) -> str:
+    return f"{ratio:.1f} times"
+
+
+def _speed_words(spec: pool_view.Spec, unit: SpecRow) -> str:
+    """How its GPU compares with the first timed one, in a sentence."""
+    if spec.gpu is None or unit.spec.gpu is None:
+        return "Not timed yet."
+    if spec is unit.spec:
+        return "The other GPUs are compared with it."
+    large, small = unit.spec.gpu.large_ms / spec.gpu.large_ms, unit.spec.gpu.small_ms / spec.gpu.small_ms
+    if max(abs(large - 1), abs(small - 1)) <= ALIKE:
+        return f"As fast as {unit.title}."
+    if large > 1 and large / small >= LEANS:
+        return f"For large networks: {_times(large)} as fast as {unit.title}. Small ones gain less: {_times(small)}."
+    if small > 1 and small / large >= LEANS:
+        return f"For many small networks: {_times(small)} as fast as {unit.title}. Large ones gain less: {_times(large)}."
+    if large < 1 and small < 1:
+        return f"Slower than {unit.title}: {_times(large)} its speed on large networks, {_times(small)} on small ones."
+    return f"{_times(large)} as fast as {unit.title} on large networks, {_times(small)} on small ones."
+
+
+def _suits(row: SpecRow, unit: SpecRow | None) -> str:
+    """What a machine is good for, in a sentence or three, made from its figures alone."""
+    if not row.gpus:
+        slower = (f" Small networks take {row.spec.cores.small_ms / unit.spec.gpu.small_ms:.0f} times as long to train as on the GPU of {unit.title}."
+                  if row.spec.cores and unit and unit.spec.gpu else "")
+        return f"For work without a GPU{f': up to {row.cores} cores and {row.memory_gb:.0f} GB of memory' if row.cores else ''}.{slower}"
+    room = f" Room for {row.room_gb:.0f} GB of model and data{' on each GPU' if row.gpus > 1 else ''}." if row.room_gb else ""
+    many = f" {row.gpus} jobs with a GPU each can run at once." if row.gpus > 1 else ""
+    return (_speed_words(row.spec, unit) if unit else "Not timed yet.") + room + many
+
+
+def _core_lines(row: SpecRow) -> str:
+    """Each kind of core with its speed, and what one core of it does."""
+    made_of, one = row.spec.facts, row.spec.cores.one_core_ms if row.spec.cores else {}
+    lines = []
+    for kind in made_of.cores if made_of else ():
+        mhz = str(round(kind.ghz * specs.MHZ_PER_GHZ)) if kind.ghz and not kind.base else "0"
+        clock = f", {'' if kind.base else 'up to '}{kind.ghz:.1f} GHz" if kind.ghz else ""
+        lines.append(f"<div>{kind.number} × {esc(kind.name or 'core')}{clock}</div>" + _under(f"one core: {one[mhz]:.0f} ms a step" if mhz in one else ""))
+    threads = sum(kind.threads for kind in made_of.cores) if made_of else 0
+    twice = threads > sum(kind.number for kind in made_of.cores) if made_of else False
+    lent = f"jobs may have {row.cores}{' threads' if twice and row.cores > threads // 2 else ' cores'}" if row.cores else ""
+    return "".join(lines) + _under(lent, f"{row.spec.cores.cores} cores together: {row.spec.cores.small_ms:.0f} ms a step" if row.spec.cores else "") or "—"
+
+
+def _spec_table_row(row: SpecRow, unit: SpecRow | None) -> str:
+    spec, facts, own = row.spec, row.spec.facts, row.spec.own
+    whole = f"{facts.memory_gb:.0f} GB" if facts and facts.memory_gb else ""
+    lent = f"jobs may have {row.memory_gb:.0f} GB" if row.memory_gb else ""
+    memory = f"<div>{whole or lent or '—'}</div>" + _under(lent if whole else "", f"{spec.copy_gb_s:.0f} GB/s" if spec.copy_gb_s else "")
+    if row.gpus:
+        size = f"{row.gpu_gb:.0f} GB{' each' if row.gpus > 1 else ''}" if row.gpu_gb else "shares the machine's memory" if row.unified else ""
+        gpu = f"<div>{f'{row.gpus} × ' if row.gpus > 1 else ''}{esc(', '.join(filter(None, (row.gpu or 'GPU', size))))}</div>"
+        gpu += _under(f"{spec.gpu.gb_s:.0f} GB/s", f"large networks: {spec.gpu.large_ms:.1f} ms a step", f"small networks: {spec.gpu.small_ms:.1f} ms a step") if spec.gpu else ""
+    else:
+        gpu = f'<span class="muted">{f"{esc(facts.other_gpu)}, not lent to jobs" if facts and facts.other_gpu else "none for jobs"}</span>'
+    on = " and ".join(filter(None, (f"its GPU on {esc(spec.gpu_on)}, which has the same one" if spec.gpu_on else "",
+                                    f"its cores on {esc(spec.cores_on)}, which has the same ones" if spec.cores_on else "")))
+    when = f"{datetime.fromtimestamp(own.at):%-d %b %Y}" if own else "" if on else "not timed yet"  # noqa: DTZ006 - local, as slurm prints
+    driver = own.facts.cards[0].driver if own and own.facts.cards else ""
+    unsteady = f"others worked there meanwhile: the rounds differed by up to {100 * (own.spread - 1):.0f}%" if own and own.spread > specs.DISTURBED else ""
+    timed = f"<div>{when}</div>" + _under(f"PyTorch {esc(own.torch)}" if own and own.torch else "", f"driver {esc(driver)}" if driver else "", unsteady,
+                                          f"timed {on}" if on else "", _ticks(spec.note))
+    return (f'<tr id="{esc(row.anchor)}"><td class="lead"><span class="title">{esc(row.title)}</span>{_under(esc(row.place))}<p class="suits">{esc(_suits(row, unit))}</p></td>'
+            f'<td data-k="processor">{_core_lines(row)}</td><td data-k="memory">{memory}</td><td data-k="GPU">{gpu}</td><td data-k="timed">{timed}</td></tr>')
+
+
+def _compared(title: str, meaning: str, rows: Iterable[tuple[SpecRow, float | None, str, str]]) -> str:
+    """One measure as bars, the longest first; the machines without a figure are named below it."""
+    rows = list(rows)
+    drawn = sorted((one for one in rows if one[1]), key=lambda one: -(one[1] or 0.0))
+    without = ", ".join(row.title for row, value, _, _ in rows if not value)
+    bars = _bars((esc(row.title), "c1", value or 0.0, text, note) for row, value, text, note in drawn)
+    return (f'<section class="measure"><h3>{esc(title)}</h3><p class="muted small">{esc(meaning)}</p>{bars}'
+            f'{f"<p class=\"muted small\">Not timed yet: {esc(without)}</p>" if without else ""}</section>')
+
+
+def _charts(rows: list[SpecRow], unit: SpecRow | None) -> str:
+    """How the machines compare: three speeds, longer is faster, and three figures of memory."""
+    base = unit.spec.gpu if unit else None
+    cores_unit = next((row for row in rows if row.spec.cores), None)
+    cores_base = cores_unit.spec.cores if cores_unit else None
+    gpus = [row for row in rows if row.gpus]
+
+    def ratio(value: float | None) -> str:
+        return f"{value:.1f}×" if value else ""
+
+    def on_gpu(size: str) -> Iterable[tuple[SpecRow, float | None, str, str]]:
+        for row in gpus:
+            value = getattr(base, size) / getattr(row.spec.gpu, size) if base and row.spec.gpu else None
+            yield row, value, ratio(value), f"{getattr(row.spec.gpu, size):.1f} ms" if row.spec.gpu else ""
+
+    def on_cores() -> Iterable[tuple[SpecRow, float | None, str, str]]:
+        for row in rows:
+            value = cores_base.small_ms / row.spec.cores.small_ms if cores_base and row.spec.cores else None
+            fewer = f", {jobs_view.counted(row.spec.cores.cores, 'core')}" if row.spec.cores and row.spec.cores.cores != measure.CORES else ""
+            yield row, value, ratio(value), f"{row.spec.cores.small_ms:.0f} ms{fewer}" if row.spec.cores else ""
+
+    def memory(rows: Iterable[SpecRow], figure: Callable[[SpecRow], float | None], unit_name: str) -> Iterable[tuple[SpecRow, float | None, str, str]]:
+        return ((row, figure(row), f"{figure(row):,.0f} {unit_name}" if figure(row) else "", "") for row in rows)
+
+    than = f"{unit.title} = 1" if unit else "ms a training step"
+    than_cores = f"{cores_unit.title} = 1" if cores_unit else "ms a training step"
+    return "".join((
+        _compared("Large networks, on the GPU", f"Speed, {than}; longer is faster", on_gpu("large_ms")),
+        _compared("Many small networks, on the GPU", f"Speed, {than}; longer is faster", on_gpu("small_ms")),
+        _compared(f"Small networks, on {measure.CORES} processor cores", f"Speed, {than_cores}; longer is faster", on_cores()),
+        _compared("Room for model and data", "What one GPU can hold", memory(gpus, lambda row: row.room_gb, "GB")),
+        _compared("Speed of the GPU's memory", "What decides how fast large networks train", memory(gpus, lambda row: row.spec.gpu.gb_s if row.spec.gpu else None, "GB/s")),
+        _compared("Speed of the processor's memory", f"With {measure.CORES} cores reading and writing", memory(rows, lambda row: row.spec.copy_gb_s, "GB/s")),
+    ))
+
+
+def specifications_page(backend: Backend, root: str = "") -> str:
+    """What every machine the viewer may use is made of, and how fast it is (D73)."""
+    pool = backend.pool() or pool_view.Pool(problems=("the site file cannot be read, so no machine is known",))
+    rows, first = _spec_rows(pool), _unit(pool)
+    unit = next((row for row in rows if first and row.spec is first.spec), None)
+    table = "".join(_spec_table_row(row, unit) for row in rows)
+    head = _head(("Machine", ""), ("Processor", ""), ("Memory", ""), ("GPU", ""), ("Timed", ""))
+    (few, small_width, small_rows, _, small_layers), (some, large_width, large_rows, _, large_layers) = measure.SMALL, measure.LARGE
+    body = _template("specifications.html").substitute(
+        problems=_alert_card("A machine of yours is not used: correct its file, or delete it", list(pool.problems)),
+        charts=_charts(rows, unit) if rows else "",
+        table=_scrolling("Specifications", f'<table class="stack specs">{head}<tbody>{table}</tbody></table>') if rows
+        else '<div class="empty"><strong>No machine is open to you</strong>Ask an admin, or add one of your own.</div>',
+        small=f"{few} networks of {small_layers} layers with {small_width} nodes, {small_rows} rows each",
+        large=f"{some} networks of {large_layers} layers with {large_width} nodes, {large_rows:,} rows each",
+        cores=measure.CORES, rounds=measure.ROUNDS,
+    )
+    return _page(backend, "Specifications", body, root=root, tab=Tab.SPECIFICATIONS)
 
 
 @dataclass(frozen=True)
@@ -2449,6 +2638,8 @@ def handle(backend: Backend, environ: Mapping[str, object]) -> tuple[str, str, b
         page = projects_page(backend, query, root)
     elif path == "/machines":
         page = machines_page(backend, root)
+    elif path == "/specifications":
+        page = specifications_page(backend, root)
     elif match := ROUTE_JOB.fullmatch(path):
         page = job_page(backend, match[1], root)
     else:

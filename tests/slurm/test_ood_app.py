@@ -17,8 +17,9 @@ from wsgiref.util import setup_testing_defaults
 import gpu_jobs
 import jobs_view
 import site_config
+import specs
 import pytest
-from conftest import SLURM
+from conftest import SLURM, a_record
 
 sys.path.insert(0, str(SLURM / "ood_app"))
 import app
@@ -569,22 +570,23 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     fake, view = Fake("alice"), app.pool_view
     assert "No machine is open to you" in app.machines_page(fake.backend)
     at = datetime(2026, 10, 19, 9, 6).timestamp()  # noqa: DTZ001
-    unit, terms = view.Speed(2.0, 50.0), view.Terms("box", "everyone")
+    unit, terms = view.Spec(gpu=specs.OnGpu("NVIDIA GB10", 2.0, 50.0, 200.0)), view.Terms("box", "everyone")
     far = view.Terms("The <far> one", "alice", ("~/dev/<x>",), date(2026, 11, 1))
     machines = (
         view.Machine("box", terms, view.State.BUSY, "GPU in use", gpus=1, gpu="GB10", unified=True, cores=20, cores_free=13, memory_gb=87.0, memory_free_gb=56.9,
-                     speed=unit, ours=tuple(view.Holder(str(n), f"p: <job {n}>", True) for n in range(4)), waiting=16),
+                     spec=unit, ours=tuple(view.Holder(str(n), f"p: <job {n}>", True) for n in range(4)), waiting=16),
         view.Machine("far", far, view.State.SILENT, "No answer", host="lab", gpus=4, gpu="A100", gpu_gb=85.9, cores=96, cores_free=72, others=3,
                      ours=(view.Holder("9", "p: there", False),), note="No answer since 09:20: run `x <y>`", read_at=at))
-    offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, view.Speed(1.0, 20.0)), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
+    offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, view.Spec(gpu=specs.OnGpu("NVIDIA A100-SXM4-40GB", 1.0, 20.0, 1500.0))), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
     account = view.Account("lent", "colab", view.Terms("Lent <it>", "everyone"), offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), date(2026, 10, 30), at - 86400, 10.0, "", at)
     pool = view.Pool(machines, (account,), ("/x/old.toml is not used: <why>",), ends_warn_days=30)
     page = app.machines_page(app.replace(fake.backend, pool=lambda: pool), "/r/")
+    assert 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
     box, silent, lent = page[page.index(">box<"):page.index("&lt;far&gt; one<")], page[page.index("&lt;far&gt; one<"):page.index("h-account")], page[page.index("h-account"):]
     assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs waiting" in box and "<code>gpujobs-submit</code>" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
     assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
-    assert '<tr class="stale"><td class="lead"><span class="title">The &lt;far&gt; one</span><div class="why">far, another cluster (lab)' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
+    assert '<tr class="stale"><td class="lead"><span class="title"><a href="/r/specifications#far">The &lt;far&gt; one</a></span><div class="why">far, another cluster (lab)' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
     assert "Only you" in silent and "only projects ~/dev/&lt;x&gt;" in silent and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
     assert "110.0 units" in lent and "as of today 09:06" in lent and "p&lt;b&gt; 1.2" in lent and lent.index("--accel T4 --spend N") < lent.index("--accel A100")
     assert "10.0 of it promised to queued jobs, 100.0 free" in lent and "30 Oct 2026" in lent and "in 11 days" in lent and "Paid with credit: Lent &lt;it&gt;" in lent and "from our price list" in lent and "Speed, box = 1" in lent
@@ -631,3 +633,60 @@ def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monke
 
     monkeypatch.setattr(app.sites_view, "start_refresh", full)
     assert [s.line for s in app._other_sites()] == ["not read yet; ends 11 Jan 2027"]
+
+
+def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_never_guesses() -> None:
+    fake, view = Fake("alice"), app.pool_view
+    everyone = view.Terms("Our <box>", "everyone")
+
+    def spec(record: specs.Record, **more: object) -> app.pool_view.Spec:
+        return view.Spec(**{"facts": record.facts, "gpu": record.gpu, "cores": record.cores, "copy_gb_s": record.copy_gb_s, "own": record, **more})
+
+    base = a_record("box", card=gpu_jobs.Card("NVIDIA GB10", None, "580.1"), spread=1.4)
+    big = a_record("colab@A100", card=gpu_jobs.Card("NVIDIA A100-SXM4-40GB", 43.0, "620"), gpu=specs.OnGpu("NVIDIA A100-SXM4-40GB", 1.7, 17.5, 1500.0),
+                   cores=specs.OnCores(2, 40.0, {}))
+    clock = app.replace(base.facts, cores=(specs.CoreKind(48, 96, "Xeon <9>", 2.8, base=True),), cards=())
+    machines = (
+        view.Machine("box", everyone, view.State.BUSY, "GPU in use", gpus=1, gpu="GB10", unified=True, cores=20, memory_gb=87.0, spec=spec(base)),
+        view.Machine("twin", view.Terms("Twin", "alice"), view.State.BUSY, "x", host="t", gpus=1, gpu="GB10", unified=True, cores=20, memory_gb=117.0,
+                     spec=spec(base, own=None, gpu_on="Our <box>", cores_on="Our <box>")),
+        view.Machine("far", view.Terms("Far", "alice"), view.State.BUSY, "x", host="f", gpus=4, gpu="A100", gpu_gb=85.9, cores=96, memory_gb=257.0,
+                     spec=view.Spec(facts=clock, note="waits in line to be timed (job 7 there)")),
+        view.Machine("pc", view.Terms("Laptop", "everyone"), view.State.FREE, "Free", lent=True, cores=8, memory_gb=12.0,
+                     spec=spec(base, gpu=None, facts=app.replace(base.facts, cards=(), other_gpu="Arc <G>"))))
+    offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, spec(big)), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
+    account = view.Account("lent", "colab", view.Terms("Colab", "everyone"), offers, 2, 0)
+    page = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool(machines, (account,))), "/r/")
+    rows = {part.partition('"')[0]: part for part in page.split('<tr id="')[1:]}
+    assert list(rows) == ["box", "twin", "far", "pc", "lent-T4", "lent-A100"]
+    box, twin, far, laptop = rows["box"], rows["twin"], rows["far"], rows["pc"]
+    assert "4 × Fast, up to 3.0 GHz" in box and "one core: 40 ms a step" in box and "8 cores together: 20 ms a step" in box and "jobs may have 20 threads" in box
+    assert "100 GB" in box and "jobs may have 87 GB" in box and "90 GB/s" in box and "GB10, shares the machine&#x27;s memory" in box and "200 GB/s" in box
+    assert "9 Sep 2001" in box and "PyTorch 2.15.0+cu132" in box and "driver 580.1" in box and "differed by up to 40%" in box
+    assert "The other GPUs are compared with it. Room for 87 GB of model and data." in box
+    assert "As fast as Our &lt;box&gt;. Room for 117 GB" in twin and "timed its GPU on Our &lt;box&gt;, which has the same one" in twin and "2001" not in twin
+    assert "Not timed yet. Room for 86 GB of model and data on each GPU. 4 jobs with a GPU each can run at once." in far and "job 7 there" in far
+    assert "48 × Xeon &lt;9&gt;, 2.8 GHz" in far and "up to 2.8" not in far and "jobs may have 96 threads" in far and "ms a step" not in far
+    assert "For work without a GPU: up to 8 cores and 12 GB of memory. Small networks take 10 times as long to train as on the GPU of Our &lt;box&gt;." in laptop
+    assert "Arc &lt;G&gt;, not lent to jobs" in laptop
+    assert "For large networks: 2.9 times as fast as Our &lt;box&gt;. Small ones gain less: 1.2 times. Room for 43 GB" in rows["lent-A100"]
+    assert "Not timed yet. Room for 16 GB" in rows["lent-T4"]
+    charts = page.split('<section class="measure">')[1:]
+    assert [len(chart.split("<svg")) - 1 for chart in charts] == [3, 3, 4, 5, 3, 4]  # one bar for each figure, and none for a missing one
+    assert "Not timed yet: Far, Colab T4" in charts[0] and charts[0].index("Colab A100") < charts[0].index("Our &lt;box&gt;</div>") and "2.9×" in charts[0]
+    assert "40 ms, 2 cores" in charts[2] and "Laptop" not in charts[0]
+    nothing = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool(machines[2:3])))
+    assert "<svg" not in nothing.split('class="card-body measures"')[1].split("Room for model")[0] and "Not timed yet: Far" in nothing
+    assert "No machine is open to you" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool()))
+
+
+@pytest.mark.parametrize(("small", "large", "words"), [
+    (2.0, 25.0, "For large networks: 2.0 times as fast as box. Small ones gain less: 1.0 times."),
+    (1.95, 52.0, "As fast as box."), (2.5, 62.5, "Slower than box: 0.8 times its speed on large networks, 0.8 times on small ones."),
+    (1.6, 40.0, "1.2 times as fast as box on large networks, 1.2 times on small ones."), (1.0, 50.0, "For many small networks: 2.0 times as fast as box. Large ones gain less: 1.0 times."),
+])
+def test_what_is_said_of_a_gpu_follows_its_two_times(small: float, large: float, words: str) -> None:
+    def row(small: float, large: float) -> app.SpecRow:
+        return app.SpecRow("box", "box", "", app.pool_view.Spec(gpu=specs.OnGpu("X", small, large, 1.0)), 1, "X", None, False, 0, 0.0)
+
+    assert app._speed_words(row(small, large).spec, row(2.0, 50.0)) == words

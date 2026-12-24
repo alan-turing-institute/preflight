@@ -40,7 +40,7 @@ MB = 10**6  # decimal, as every size shown to people
 #: A shared connection stays this long after its last call, so submissions sent one after another use one too.
 CONTROL_PERSIST_S = 60
 #: `submit.py` options that mean something only on the site that owns the queue, so they are refused with --site.
-LOCAL_ONLY = {"service": "--service", "anywhere": "--anywhere", "suspend": "--suspend", "no_suspend": "--no-suspend", "log": "--log"}
+LOCAL_ONLY = {"node": "--node", "service": "--service", "anywhere": "--anywhere", "suspend": "--suspend", "no_suspend": "--no-suspend", "log": "--log"}
 
 
 class RemoteRefused(Exception):

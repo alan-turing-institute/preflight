@@ -20,6 +20,8 @@ STICKY = ("jobs", "events", "footprints", "requests", "logs", "scripts", "manife
 # could write there could forge a series; readers, the exporter, need only read access), remote/ each part-time machine's
 # copied-back job state (B5b: a file any user could write there could forge a record)
 AGENT_ONLY = ("agent", "metrics", "remote")
+# what each machine of the site file is made of and how fast it is (specs.py): every page believes it, so only admins write there
+ADMINS_ONLY = "measured"
 
 
 def enabled(site) -> bool:
@@ -70,7 +72,8 @@ def state_dir_commands(site) -> list[list[str]]:
     # delete it, and the agent must delete the restore-order requests it has carried out.
     dirs += [["install", "-d", "-m", "1777", *(["-o", user, "-g", user] if name == "requests" else []), str(state / name)]
              for name in STICKY]
-    return dirs + [["install", "-d", "-m", "0755", "-o", user, "-g", user, str(state / name)] for name in AGENT_ONLY]
+    dirs += [["install", "-d", "-m", "0755", "-o", user, "-g", user, str(state / name)] for name in AGENT_ONLY]
+    return [*dirs, ["install", "-d", "-m", "2775", "-o", "root", "-g", site.admin_group, str(state / ADMINS_ONLY)]]
 
 
 def post_install(site) -> list[list[str]]:

@@ -14,7 +14,7 @@ import pytest
 import site_config
 import sites_view
 from gpu_jobs import Card, QueuedJob
-from conftest import a_reading
+from conftest import a_reading, a_record
 from outside import balances, book
 from outside.provider import Credit, Unreadable
 from pool_view import State
@@ -83,7 +83,7 @@ def test_a_machine_is_shown_only_to_those_who_may_use_it(seen, monkeypatch: pyte
     assert any("fedora" in line and "open to the group lent and the admins" in line for line in pool.listing(mine, "bob", now=False))
 
 
-def test_another_site_shows_its_last_answer_and_that_it_is_old(seen) -> None:  # noqa: ANN001
+def test_another_site_shows_its_last_answer_and_that_it_is_old(seen, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
     there = site_config.Remote("lab", "r")
 
     def look(good: sites_view.Reading | None, failure: sites_view.Failure | None = None) -> pool_view.Machine:
@@ -95,9 +95,14 @@ def test_another_site_shows_its_last_answer_and_that_it_is_old(seen) -> None:  #
                      mem_free_mb=97305, cards=(Card("NVIDIA GB10", None),) * 4, jobs=jobs)
     lab = look(good)
     assert (lab.state, lab.label, lab.waiting, lab.others, [h.label for h in lab.ours]) == (State.FREE, "1 of 4 GPUs free", 6, 2, ["p: 1"])
-    assert lab.speed == pool_view.speeds()["NVIDIA GB10"] and (lab.gpu, round(lab.memory_gb), round(lab.memory_free_gb)) == ("GB10", 257, 102)
+    monkeypatch.setattr(pool_view.specs, "load", lambda: (a_record("gpu-node-1", card=Card("NVIDIA GB10", None)),))
+    lab = look(good_with_facts := dataclasses.replace(good, facts=a_record("x", card=Card("NVIDIA GB10", None, "2")).facts))
+    assert lab.spec.gpu.large_ms == 50.0 and (lab.spec.gpu_on, lab.spec.cores_on) == ("gpu-node-1",) * 2  # timed on a machine with the same GPU
+    monkeypatch.setattr(pool_view.specs, "load", lambda: (a_record("hidden", card=Card("NVIDIA GB10", None)),))
+    assert look(good_with_facts).spec.gpu_on == "another machine"  # one this viewer may not use is not named
+    assert (lab.gpu, round(lab.memory_gb), round(lab.memory_free_gb)) == ("GB10", 257, 102)
     other = look(dataclasses.replace(good, cards=(Card("NVIDIA GB10", 86.0), Card("NVIDIA A100 80GB PCIe", 86.0))))
-    assert (other.gpu, other.speed, other.gpu_gb) == ("GB10, A100 PCIe", None, None)  # two kinds: no one figure is right for both
+    assert (other.gpu, other.spec.gpu, other.gpu_gb) == ("GB10, A100 PCIe", None, None)  # two kinds: no one figure is right for both
     assert look(dataclasses.replace(good, gpus_free=0, cpus_free=0, closed=("n1",), all_closed=True)).state is State.CLOSED
     assert look(dataclasses.replace(good, gpus_free=0, cpus_free=0, closed=("n1",))).state is State.BUSY  # the others are full, not closed
     shared = look(dataclasses.replace(good, jobs=(sites_view.Job("5", "p:resume:s", "RUNNING", shards=2),)))
@@ -118,11 +123,12 @@ def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen,
     sites_view._save("gpu", sites_view.identity(lent), sites_view.View(sites_view.Balance(NOW, Credit(7.0, "units", 1))))
     for at, left in ((NOW - 9000, 1.0), (NOW - 5000, 9.0), (NOW, 7.0)):
         balances.note("gpu", "", lambda left=left: Credit(left, "units", 0), at, 1)
+    monkeypatch.setattr(pool_view.specs, "load", lambda: (a_record("colab@T4"),))
     account = seen(outside={"gpu": lent}).accounts[0]
     assert (account.rose, account.renews) == (NOW - 5000, None)
     assert (account.credit.left, account.read_at, account.open_here, account.places) == (7.0, NOW, 1, 2) and account.used == {"q": 3.0, "p": 1.5}
     timed, new = account.offers
-    assert (timed.rate, timed.measured, new.rate, new.measured, new.speed) == (1.5, True, 9.0, False, None) and timed.speed
+    assert (timed.rate, timed.measured, new.rate, new.measured, new.spec.gpu) == (1.5, True, 9.0, False, None) and timed.spec.own.machine == "colab@T4"
     assert [h.job for h in timed.ours] == ["2"]  # m3 has no submission that may still have it open
     assert account.terms.people == "everyone, each with their own account"
 

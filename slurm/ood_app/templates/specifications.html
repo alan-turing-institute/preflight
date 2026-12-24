@@ -1,0 +1,19 @@
+<div class="page-head">
+<div><h1>Specifications</h1><p class="sub">What each machine is made of and how fast it trains. The tools read and time this themselves; nobody types it in.</p></div>
+</div>
+$problems
+<section class="card" aria-labelledby="h-compare">
+<div class="card-head"><h2 id="h-compare">How they compare</h2></div>
+<div class="card-body measures">$charts</div>
+</section>
+<section class="card" aria-labelledby="h-specs">
+<div class="card-head"><h2 id="h-specs">What they are made of</h2></div>
+$table
+</section>
+<section class="card" aria-labelledby="h-how">
+<div class="card-head"><h2 id="h-how">How it is timed</h2></div>
+<div class="card-body how">
+<p>One job of about a minute holds one GPU and $cores cores of the machine and trains two sets of networks with PyTorch: small ones ($small) and large ones ($large), each set trained together. A step is one pass forward, one back and one update. Each figure is the best of $rounds rounds, since others may be working there. Memory speed counts what is read and written. Your own job may differ.</p>
+<p>A machine you add with <code>gpujobs-pool add NAME</code> is read and timed by itself. One that costs nothing is timed again when its GPU, its driver or its PyTorch changes; <code>gpujobs-pool measure NAME</code> does it at any time.</p>
+</div>
+</section>

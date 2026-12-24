@@ -29,6 +29,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(pool, "test", lambda *_a, **_k: True)
+    monkeypatch.setattr(pool, "find_torch", lambda *_a: "")
+    monkeypatch.setattr(pool, "_time_new", lambda *_a: None)  # tested in test_measuring.py
     monkeypatch.setattr(gpu_jobs, "read_queue", list)
     monkeypatch.setattr(pool.sys.stdin, "isatty", lambda: False, raising=False)
     site = dataclasses.replace(site_config.load(), remotes={"lab": site_config.Remote("lab", "r")}, outside={})
@@ -40,7 +42,7 @@ def reading(monkeypatch: pytest.MonkeyPatch, *jobs: Job, fails: str = "") -> lis
     """What the next readings find, or why they fail; the sites asked."""
     asked: list[str] = []
 
-    def read(name: str, there: site_config.Remote, _before: object, _days: float, *, now: float, run: object = None) -> Reading:
+    def read(name: str, there: site_config.Remote, _before: object, _tuning: object, *, now: float, run: object = None) -> Reading:
         asked.append(name)
         if fails:
             raise sites_view.NoAnswer(fails)

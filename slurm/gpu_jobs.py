@@ -34,6 +34,7 @@ from types import UnionType
 from typing import get_args, get_origin, get_type_hints
 
 import levels
+import measure
 import site_config
 from levels import Level, level_of  # noqa: F401 - re-exported for the tools
 from host_memory import KB_BYTES, MEMINFO, SLURM_MB, meminfo, meminfo_text, unaccounted  # noqa: F401 - re-exported for the tools
@@ -1930,26 +1931,27 @@ class Card:
 
     name: str
     memory_gb: float | None  # its own memory; None: it has none of its own, as on a GB10
+    driver: str = ""
 
 
 #: How long asking for the GPUs' names may take: a driver that hangs must cost neither a page nor a reading.
 CARDS_WAIT_S = 5
-CARDS_QUERY = ("--query-gpu=name,memory.total", "--format=csv,noheader,nounits")
 
 
 def parse_cards(text: str) -> tuple[Card, ...]:
-    """What `nvidia-smi` printed for `CARDS_QUERY` (MiB)."""
+    """What `nvidia-smi` printed for `measure.CARDS_QUERY` (MiB)."""
     found = []
     for line in text.splitlines():
-        name, comma, memory = line.rpartition(",")
+        name, comma, rest = line.partition(",")
+        memory, _, driver = (word.strip() for word in rest.partition(","))
         if comma:
-            found.append(Card(name.strip(), float(memory) / site_config.SLURM_MB_PER_GB if memory.strip().isdigit() else None))
+            found.append(Card(name.strip(), float(memory) / site_config.SLURM_MB_PER_GB if memory.isdigit() else None, driver))
     return tuple(found)
 
 
 def cards() -> tuple[Card, ...]:
     """This machine's GPUs; empty when `nvidia-smi` does not answer."""
-    return parse_cards(nvidia_smi(*CARDS_QUERY, timeout=CARDS_WAIT_S) or "")
+    return parse_cards(nvidia_smi(*measure.CARDS_QUERY, timeout=CARDS_WAIT_S) or "")
 
 
 def gpu_numbers(field_name: str, timeout: float = 10.0) -> list[float] | None:

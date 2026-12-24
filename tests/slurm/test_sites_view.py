@@ -64,7 +64,7 @@ def sent(job: str, name: str, at: float = 1000.0, host: str = "box", until: floa
 
 
 def read(there: There, remote: site_config.Remote = THERE, before: Reading | None = None, now: float = 2000.0) -> Reading:
-    return sites_view.read("far", remote, before, 14, now=now, run=there)
+    return sites_view.read("far", remote, before, site_config.Tuning(sent_days=14), now=now, run=there)
 
 
 def test_on_a_shared_account_only_what_we_sent_or_named_is_ours(there: There) -> None:
@@ -99,11 +99,20 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     assert [(job.job, job.over) for job in late.jobs] == [("8", False)]  # what has ended is not shown for ever, what still runs is ours at any age
 
 
-def test_what_a_site_has_and_has_free_and_its_gpus_asked_only_until_known(there: There) -> None:
+def test_what_a_site_has_and_has_free_and_what_it_is_made_of_asked_once_a_day(there: There) -> None:
+    there.tool("uname", "echo n1.site.example")
+    there.tool("lscpu", '[ $# = 0 ] && echo "Model name: Chip 9 @ 2.50GHz" || printf "0,0,0,\\n1,0,0,\\n"')
+    there.tool("python3", "echo 2.15.0")
     first = read(there)
     assert (first.cpus, first.cpus_free, first.mem_mb, first.mem_free_mb, first.all_closed) == (32, 24, 1000, 999, False)  # a closed node counts for nothing
     assert [round(card.memory_gb, 1) for card in first.cards] == [85.9] * 8 and "nvidia-smi" in there.asked[-1]
-    assert read(there, before=first).cards == first.cards and "nvidia-smi" not in there.asked[-1]
+    assert (first.facts.cores[0].name, first.facts.cores[0].threads, first.facts.cores[0].ghz, first.torch_package) == ("Chip 9", 2, 2.5, "2.15.0")
+    again = read(there, before=first)
+    assert (again.cards, again.facts, again.facts_at) == (first.cards, first.facts, 2000.0) and "nvidia-smi" not in there.asked[-1]
+    there.tool("uname", "echo login")  # a login machine that runs no jobs speaks only for itself
+    there.tool("python3", "echo no torch >&2; exit 1")
+    late = read(there, before=first, now=2000.0 + site_config.Tuning().facts_every_s)
+    assert (late.facts, late.torch_package, late.facts_at) == (None, "", 2000.0 + site_config.Tuning().facts_every_s)
     there.tool("nvidia-smi", "echo 'NVIDIA Y, [N/A]'")  # the login machine's own, not those of the nodes
     assert read(there).cards == () and gpu_jobs.parse_cards("NVIDIA Y, [N/A]\n") == (gpu_jobs.Card("NVIDIA Y", None),)
     there.tool("scontrol", "echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=MIXED CfgTRES=gres/gpu=2,gres/shard=8 AllocTRES=gres/shard=1'")
