@@ -17,6 +17,10 @@ class Unreadable(Exception):
     """The service did not say what is left, or which machines are open: nothing is opened on a guess."""
 
 
+class Unreachable(Exception):
+    """The machine did not answer; whether it still exists is for its provider to say (`names`)."""
+
+
 class NoMachine(Exception):
     """No such machine is free there now; asking again at once does not help."""
 
@@ -34,6 +38,7 @@ class Credit:
     left: float
     unit: str  # "units", "hours"
     open_machines: int
+    rate: float | None = None  # what all open machines of the account use an hour now, if the service says so
     refreshes_at: float | None = None  # when the service fills it up again, if it says so
 
 
@@ -79,12 +84,13 @@ class Machine(Protocol):
     name: str
     accelerator: str
 
-    def start(self, work: Work) -> None:
-        """Send the code, the data and what earlier machines produced, set it up, and start the command detached."""
+    def start(self, work: Work, *, check: str, until: float) -> None:
+        """Send the code, the data and what earlier machines produced, set it up, see that `check` succeeds, and start the
+        command detached. It is stopped there at `until` (epoch seconds), whether or not anyone here still watches."""
 
     def poll(self) -> Status: ...
 
-    def fetch(self, work: Work, *, ended: bool) -> None:
+    def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
         """Bring the results home; safe to repeat. While the command still runs, a file it wrote a moment ago is left for
         the next time, so a half-written checkpoint never replaces a whole one."""
 
@@ -96,6 +102,8 @@ class Machine(Protocol):
 
 
 class Provider(Protocol):
+    results_while_running: bool  # False: `fetch` brings nothing before the command has ended
+
     def credit(self) -> Credit: ...
 
     def names(self) -> list[str]:
@@ -106,5 +114,5 @@ class Provider(Protocol):
 
     def open(self, name: str, accelerator: str) -> Machine: ...
 
-    def close(self, name: str) -> None:
-        """Give the machine back; one already gone is no error."""
+    def close(self, name: str, accelerator: str) -> None:
+        """Give the machine back, even one whose opening was cut short; one already gone is no error."""

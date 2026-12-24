@@ -19,7 +19,7 @@ from outside.ssh_machine import SshMachine
 
 HELPER = Path(__file__).resolve().parent / "colab_tool.py"
 #: Facts of a Colab machine: its login, and the folder with the room.
-HOST, ROOT = "root@colab-runtime", "/content"
+LOGIN, ROOT = "root", "/content"
 UNIT = "units"
 FAILURES = {Exit.NO_PLACE: NoPlace, Exit.NO_MACHINE: NoMachine, Exit.REFUSED: Refused}
 
@@ -36,6 +36,13 @@ def read_env(path: str) -> dict[str, str]:
     return dict(word.split("=", 1) for word in words)
 
 
+def _shared(name: str) -> list[str]:
+    """One connection for all calls to a machine, on a socket of its own: ssh tells sockets apart by host name, never by
+    the route, so two machines under one name would share a connection."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    return remote.sharing(Path(runtime) / f"gpujobs-{name}") if runtime and Path(runtime).is_dir() else []
+
+
 @dataclass(frozen=True)
 class Colab:
     tool: Path  # the `colab` command
@@ -45,6 +52,7 @@ class Colab:
     open_timeout_s: float = 120.0
     copy_timeout_s: float = 3600.0
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+    results_while_running: bool = True
 
     @classmethod
     def of(cls, tool: str, env_file: str) -> Colab:
@@ -79,7 +87,7 @@ class Colab:
     def credit(self) -> Credit:
         answer = self._ask("credit")
         try:
-            return Credit(float(answer["left"]), UNIT, int(answer["open"]))
+            return Credit(float(answer["left"]), UNIT, int(answer["open"]), float(answer["rate"]))
         except (KeyError, TypeError, ValueError):
             raise Unreadable(f"Colab's balance is not readable: {answer}") from None
 
@@ -93,7 +101,7 @@ class Colab:
         ssh = ("ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=15",
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",  # a new key each time; Google's TLS names the machine
                "-o", f"ProxyCommand=env {proxy}")
-        there = remote.There(HOST, ssh, f"{ROOT}/data")
+        there = remote.There(f"{LOGIN}@{name}", (*ssh, *_shared(name)), f"{ROOT}/data")
         return SshMachine(name, accelerator, there, f"{ROOT}/work", self.call_timeout_s, self.copy_timeout_s)
 
     def attach(self, name: str, accelerator: str) -> SshMachine | None:
@@ -103,5 +111,6 @@ class Colab:
         self._ask("open", name, accelerator, timeout=self.open_timeout_s)
         return self._machine(name, accelerator)
 
-    def close(self, name: str) -> None:
+    def close(self, name: str, accelerator: str) -> None:
+        self._ask("find", name, accelerator)  # writes the tool's record of it, which an opening cut short never did
         self._ask("close", name)

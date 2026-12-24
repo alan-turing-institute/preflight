@@ -1,0 +1,377 @@
+"""The job that drives one piece of work on an outside machine, the same loop for every service.
+
+It opens a machine, starts the work there, brings results and log lines home while it runs, and gives the machine back.
+Three rules hold it together:
+
+- It never waits while it runs. No machine free, no place or no credit: the job requeues itself, held, with a time at which
+  the agent releases it (`pauses.py`, D62), so it keeps no core meanwhile.
+- A machine is written down before it is opened, and counts as lost only when the service's own list no longer has it. One
+  that merely does not answer goes on being asked, and no second one is opened beside it.
+- Told to stop, it asks slurm why. Cancelled or paused: stop the command, bring the results home, give the machine back.
+  Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import signal
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from enum import IntEnum
+from pathlib import Path
+from typing import Protocol
+
+from site_config import Outside
+
+from outside import book
+from outside.provider import (
+    Credit,
+    Machine,
+    NoMachine,
+    NoPlace,
+    Phase,
+    Provider,
+    Refused,
+    Unreachable,
+    Unreadable,
+    Work,
+)
+
+PREFIX = "[outside]"
+HOUR_S = 3600.0
+#: Shares of the time slurm gives a stopped job (KillWait, 120 s here): the command's grace, and when copying must end so
+#: that the machine is still given back in time.
+STOP_GRACE_S, STOP_COPY_UNTIL_S = 30.0, 90.0
+#: A machine is given up this long before the service would end it, so its last results still come home.
+SESSION_MARGIN_S = 600.0
+#: What `timeout --kill-after` ends with: the command stopped at SIGTERM, or needed SIGKILL (timeout(1)).
+STOPPED_BY_TIME = frozenset({124, 137})
+#: Less than this left of --spend is nothing: a machine takes longer than that to set up.
+SPEND_LEFT_LEAST = 0.01
+
+
+class Exit(IntEnum):
+    """The driver's own endings; any other code is the command's."""
+
+    SPENT = 20  # the job used all it was allowed
+    LOST = 21  # its machine vanished, and it may not or no longer open another
+    REFUSED = 22  # the service or the machine cannot run it
+    NOT_PARKED = 23  # it had to wait, and slurm refused to hold it
+
+
+class Stopped(BaseException):
+    """Slurm told the job to stop. Not an `Exception`: nothing between the signal and `Driver.run` may swallow it."""
+
+
+@dataclass(frozen=True)
+class Spell:
+    """One machine of this job, as its record keeps it. `ended` is empty while the machine may still be open."""
+
+    name: str
+    accelerator: str
+    opened_at: float
+    rate: float = 0.0
+    measured: bool = False
+    log_offset: int = 0
+    until: float = 0.0  # when the command is stopped there; 0 before it is started
+    ended: str = ""
+
+
+@dataclass(frozen=True)
+class Rival:
+    """Another job's claim on the same credit."""
+
+    work: str
+    job: int
+    spend: float
+    has_machine: bool
+
+
+class Job(Protocol):
+    """What the driver needs of slurm and of the job's own record; the tests stand in for it."""
+
+    id: str
+
+    def spells(self) -> list[Spell]: ...
+
+    def keep(self, spells: list[Spell]) -> None:
+        """Save the machines of this job; raises OSError when it cannot (then no machine is opened)."""
+
+    def rivals(self) -> list[Rival]:
+        """The other queued and running jobs of this site; raises Unreadable when slurm does not answer."""
+
+    def park(self, until: float, why: str) -> bool:
+        """Requeue this job held until then; False when slurm refuses."""
+
+    def ended_for_good(self) -> bool:
+        """Whether slurm is stopping the job because it was cancelled or held, not to start it again by itself."""
+
+
+@dataclass
+class Driver:
+    work: Work
+    site: Outside
+    provider: Provider
+    job: Job
+    ledger: Path
+    clock: Callable[[], float] = time.time
+    sleep: Callable[[float], None] = time.sleep
+    out: Callable[[str], None] = lambda line: print(line, flush=True)
+    _deferring: bool = field(default=False, init=False)
+    _told: bool = field(default=False, init=False)
+
+    # -- signals ----------------------------------------------------------------------------------------------------
+
+    def on_signal(self, *_: object) -> None:
+        """SIGTERM: raise at once, or at the end of a step that must not be cut (an opening, a giving back)."""
+        if self._told:
+            return
+        self._told = True
+        if not self._deferring:
+            raise Stopped
+
+    @contextlib.contextmanager
+    def _whole(self) -> Iterator[None]:
+        self._deferring, told = True, self._told
+        try:
+            yield
+        finally:
+            self._deferring = False
+        if self._told and not told:
+            raise Stopped
+
+    # -- the job's machines -------------------------------------------------------------------------------------------
+
+    def _spell(self) -> Spell | None:
+        """The machine this job may still have."""
+        spells = self.job.spells()
+        return spells[-1] if spells and not spells[-1].ended else None
+
+    def _update(self, spell: Spell) -> Spell:
+        """Save the newest state of one machine, in the job's record and in the account book."""
+        spells = self.job.spells()
+        self.job.keep([*(s for s in spells if s.name != spell.name), spell])
+        book.write(self.ledger, book.Entry(
+            machine=spell.name, work=self.work.id, job=self.job.id, project=self.work.project, accelerator=spell.accelerator,
+            opened_at=spell.opened_at, at=self.clock(), rate=spell.rate, measured=spell.measured, ended=spell.ended))
+        return spell
+
+    def _give_back(self, spell: Spell, how: str) -> None:
+        with self._whole():
+            self.provider.close(spell.name, spell.accelerator)
+            self._update(dataclasses.replace(spell, ended=how))
+        self.out(f"{PREFIX} {spell.name} given back ({how})")
+
+    # -- credit -------------------------------------------------------------------------------------------------------
+
+    def _left_to_spend(self) -> float | None:
+        if self.work.spend is None:
+            return None
+        return self.work.spend - book.used_by(book.read(self.ledger).values(), self.work.id)
+
+    def _claimed(self, rivals: list[Rival]) -> float:
+        """What must stay for others: all that jobs with a machine may still use, and jobs that wait with a lower number.
+        Every waiting job reaches the same answer, so two never wait for each other."""
+        ahead = {r.work: r.spend for r in rivals if r.has_machine or r.job < int(self.job.id)}
+        return book.promised(book.read(self.ledger).values(), ahead)
+
+    def _short_of_credit(self, credit: Credit) -> str:
+        """Why this job may not open a machine now, "" when it may."""
+        mine = self._left_to_spend()
+        if mine is None:
+            return "" if credit.left > 0 else f"no {credit.unit} left"
+        free = credit.left - self._claimed(self.job.rivals())
+        return "" if free >= mine else f"{free:.2f} {credit.unit} free of {credit.left:.2f}, and this job may use {mine:.2f}"
+
+    # -- steps --------------------------------------------------------------------------------------------------------
+
+    def _wait(self, seconds: float, why: str, until: float | None = None) -> int:
+        until = until if until is not None and until > self.clock() else self.clock() + seconds
+        self.out(f"{PREFIX} waiting: {why}; it tries again at {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
+        if self.job.park(until, why):
+            return 0
+        self.out(f"{PREFIX} slurm refused to hold the job, so it ends here")
+        return Exit.NOT_PARKED
+
+    def _open(self) -> tuple[Machine, Spell] | int:
+        """A machine for this job, or the exit code when it has to wait or cannot go on."""
+        mine = self._left_to_spend()
+        if mine is not None and mine <= 0:
+            self.out(f"{PREFIX} this job has used the {self.work.spend:g} it was allowed (--spend)")
+            return Exit.SPENT
+        try:
+            with book.locked(self.ledger):
+                credit = self.provider.credit()
+                if short := self._short_of_credit(credit):
+                    return self._wait(self.site.retry_no_credit_s, f"too little credit: {short}", credit.refreshes_at)
+                spell = self._update(self._new_spell())  # the claim, before the lock goes and before anything is opened
+        except Unreadable as error:
+            return self._wait(self.site.retry_no_machine_s, f"the credit could not be read ({error})")
+        for accelerator in self.work.accelerators:
+            spell = self._update(dataclasses.replace(spell, accelerator=accelerator, rate=self._listed_rate(accelerator), opened_at=self.clock()))
+            try:
+                with self._whole():
+                    machine = self.provider.open(spell.name, accelerator)
+            except NoMachine as error:
+                self.out(f"{PREFIX} no {accelerator} free now: {error}")
+                continue
+            except NoPlace as error:
+                self._drop(spell)
+                return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})")
+            except (Refused, Unreadable):
+                self._drop(spell)
+                raise
+            self.out(f"{PREFIX} {spell.name} opened: {accelerator}")
+            return machine, self._measure(spell, credit)
+        self._drop(spell)
+        return self._wait(self.site.retry_no_machine_s, f"none of {', '.join(self.work.accelerators)} is free")
+
+    def _new_spell(self) -> Spell:
+        first = self.work.accelerators[0]
+        return Spell(f"gj-{self.job.id}-{len(self.job.spells())}", first, self.clock(), self._listed_rate(first))
+
+    def _drop(self, spell: Spell) -> None:
+        """A machine that did not open. Its name is still closed: the service may have lent it after its answer was lost."""
+        with contextlib.suppress(Unreadable, Refused):
+            self._give_back(spell, "not opened")
+
+    def _listed_rate(self, accelerator: str) -> float:
+        known = book.rate(book.read(self.ledger).values(), accelerator)
+        listed = self.site.accelerator(accelerator)
+        return known if known is not None else listed.rate if listed else 0.0
+
+    def _measure(self, spell: Spell, before: Credit) -> Spell:
+        """Its real rate: what the account uses an hour now, less what it used before this machine."""
+        with contextlib.suppress(Unreadable):
+            now = self.provider.credit()
+            if now.rate is not None and before.rate is not None and now.open_machines == before.open_machines + 1 and now.rate > before.rate:
+                spell = dataclasses.replace(spell, rate=now.rate - before.rate, measured=True)
+        return self._update(spell)
+
+    def _until(self, spell: Spell) -> float:
+        """When the command on this machine must end: its spend is used, or the service is about to end the machine."""
+        ends = spell.opened_at + self.site.session_max_h * HOUR_S - SESSION_MARGIN_S
+        mine = self._left_to_spend()
+        return ends if mine is None or not spell.rate else min(ends, self.clock() + mine / spell.rate * HOUR_S)
+
+    def _start(self, machine: Machine, spell: Spell) -> Spell:
+        listed = self.site.accelerator(spell.accelerator)
+        spell = self._update(spell)  # what the machine has used so far counts against the spend
+        spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
+        self.out(f"{PREFIX} starting on {spell.name}, for at most {(spell.until - self.clock()) / HOUR_S:.1f} h")
+        machine.start(self.work, check=listed.check if listed else "", until=spell.until)
+        return spell
+
+    def _bring_home(self, machine: Machine, spell: Spell, *, ended: bool, limit_s: float | None = None) -> Spell:
+        machine.fetch(self.work, ended=ended, limit_s=limit_s)
+        new = machine.log(spell.log_offset)
+        if new:
+            self.out(new.decode(errors="replace").rstrip("\n"))
+        return self._update(dataclasses.replace(spell, log_offset=spell.log_offset + len(new)))
+
+    def _watch(self, machine: Machine, spell: Spell) -> int | None:
+        """Until the command ends, the machine is lost or its time is up. The exit code, None to open the next machine."""
+        synced, silent = self.clock(), False
+        while True:
+            try:
+                status = machine.poll()
+                if status.phase is Phase.UNSTARTED:
+                    spell = self._start(machine, spell)
+                    continue
+                if status.phase is Phase.ENDED:
+                    up = status.exit in STOPPED_BY_TIME and self.clock() >= spell.until
+                    spell = self._bring_home(machine, spell, ended=True)
+                    self._give_back(spell, "time up" if up else f"ended {status.exit}")
+                    return self._after_time_up() if up else 1 if status.exit is None else status.exit
+                if self.clock() - synced >= self.site.sync_every_s:
+                    spell, synced = self._bring_home(machine, spell, ended=False), self.clock()
+                silent = False
+            except Unreachable as error:
+                if self._gone(spell):
+                    self._update(dataclasses.replace(spell, ended="lost"))
+                    self.out(f"{PREFIX} {spell.name} is lost: {error}")
+                    return self._after_loss()
+                if not silent:
+                    self.out(f"{PREFIX} {spell.name} does not answer ({error}); it is still open, so it is asked again")
+                silent = True
+            self.sleep(self.site.poll_every_s)
+
+    def _gone(self, spell: Spell) -> bool:
+        try:
+            return spell.name not in self.provider.names()
+        except Unreadable:
+            return False
+
+    def _after_loss(self) -> int | None:
+        lost = sum(s.ended == "lost" for s in self.job.spells())
+        if self.work.resumes and lost < self.site.max_lost:
+            return None
+        self.out(f"{PREFIX} " + (f"{lost} machines lost: the job fails" if self.work.resumes else
+                                 "a restart job is not run again by itself: it fails"))
+        return Exit.LOST
+
+    def _after_time_up(self) -> int | None:
+        mine = self._left_to_spend()
+        if mine is not None and mine <= SPEND_LEFT_LEAST:
+            self.out(f"{PREFIX} the job used what --spend allowed before it finished; its results so far are home")
+            return Exit.SPENT
+        if self.work.resumes:
+            return None
+        self.out(f"{PREFIX} the machine's time was up before the command finished, and a restart job does not go on")
+        return Exit.LOST
+
+    # -- the whole --------------------------------------------------------------------------------------------------
+
+    def run(self) -> int:
+        try:
+            while True:
+                code = self._one_machine()
+                if code is not None:
+                    return code
+        except Stopped:
+            return self._stop()
+        except Refused as error:
+            self.out(f"{PREFIX} REFUSED: {error}")
+            if spell := self._spell():
+                self._drop(spell)
+            return Exit.REFUSED
+
+    def _one_machine(self) -> int | None:
+        spell = self._spell()
+        if spell:
+            try:
+                machine = self.provider.attach(spell.name, spell.accelerator)
+            except Unreadable as error:
+                return self._wait(self.site.retry_no_machine_s, f"{spell.name} could not be asked for ({error})")
+            if machine:
+                self.out(f"{PREFIX} {spell.name} is still open: going on there")
+                return self._watch(machine, spell)
+            self._update(dataclasses.replace(spell, ended="lost"))
+            if (code := self._after_loss()) is not None:
+                return code
+        opened = self._open()
+        return opened if isinstance(opened, int) else self._watch(*opened)
+
+    def _stop(self) -> int:
+        """Slurm gives 120 s. Results that do not come home by STOP_COPY_UNTIL_S stay behind: the machine is given back."""
+        began = self.clock()
+        code = 128 + signal.SIGTERM
+        spell = self._spell()
+        if spell is None:
+            return code
+        final = self.job.ended_for_good()
+        try:
+            machine = self.provider.attach(spell.name, spell.accelerator)
+            if machine and final:
+                machine.stop(STOP_GRACE_S)
+            if machine and self.provider.results_while_running:
+                spell = self._bring_home(machine, spell, ended=final, limit_s=max(STOP_COPY_UNTIL_S - (self.clock() - began), 1.0))
+        except (Unreachable, Unreadable, Refused) as error:
+            self.out(f"{PREFIX} the last results did not come home: {error}")
+        if final:
+            self._give_back(spell, "stopped")
+        else:
+            self.out(f"{PREFIX} {spell.name} goes on by itself: this job is started again and finds it")
+        return code

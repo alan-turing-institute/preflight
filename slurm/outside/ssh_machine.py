@@ -10,25 +10,24 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import remote
 
-from outside.provider import Phase, Refused, Status, Work
+from outside.provider import Phase, Refused, Status, Unreachable, Work
 
 RUN_DIR = ".gpujobs-run"
 #: ssh's own exit code when it could not reach the machine or lost it (ssh(1)); any other is the command's there.
 SSH_FAILED = 255
 #: While the command runs, only files unchanged for this many minutes come home (find's -mmin counts whole minutes).
 SETTLED_MIN = 1
+#: Seconds a command has to save and end once its time there is up.
+STOP_GRACE_S = 60
 #: No links, devices or other special files are taken from a machine that is not ours: only plain files and folders.
 FROM_THERE = ("rsync", "-rt", "--partial-dir=.gpujobs-partial")
-
-
-class Unreachable(Exception):
-    """The machine did not answer; whether it still exists is for its provider to say."""
 
 
 @dataclass(frozen=True)
@@ -55,9 +54,12 @@ class SshMachine:
                           f"{(done.stderr or done.stdout).decode(errors='replace').strip()[-800:]}")
         return done.stdout
 
-    def _rsync(self, argv: list[str], *, stdin: bytes | None = None) -> None:
-        done = self.run([*argv[:1], "-e", shlex.join(self.there.ssh), *argv[1:]], input=stdin, capture_output=True, check=False,
-                        timeout=self.copy_timeout_s)
+    def _rsync(self, argv: list[str], *, stdin: bytes | None = None, limit_s: float | None = None) -> None:
+        try:
+            done = self.run([*argv[:1], "-e", shlex.join(self.there.ssh), *argv[1:]], input=stdin, capture_output=True,
+                            check=False, timeout=limit_s or self.copy_timeout_s)
+        except subprocess.TimeoutExpired:
+            raise Unreachable(f"rsync with {self.name} took over {limit_s or self.copy_timeout_s:g} s") from None
         if done.returncode:
             raise Unreachable(f"rsync with {self.name} failed (exit {done.returncode}): {done.stderr.decode(errors='replace').strip()[-300:]}")
 
@@ -65,7 +67,7 @@ class SshMachine:
     def _state(self) -> str:
         return f"{self.root}/{RUN_DIR}"
 
-    def start(self, work: Work) -> None:
+    def start(self, work: Work, *, check: str, until: float) -> None:
         inside = f"{self.root}/{work.workdir}"
         try:
             remote.sync(self.there, self.root, work.code, list(work.files), [])
@@ -77,14 +79,19 @@ class SshMachine:
                 self._send_results(work)
             if work.setup:
                 self._call(f"cd {shlex.quote(self.root)} && {{ {work.setup}\n}}", timeout=self.copy_timeout_s)
+            if check:
+                self._call(check)
             plan = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
             remote.check_imports(self.there, inside, plan, list(work.python), os.path.relpath(self.root, inside))
         except remote.RemoteUnreachable as error:
             raise Unreachable(str(error)) from None
         except remote.RemoteRefused as error:
             raise Refused(str(error)) from None
+        limit_s = until - time.time()  # by the clock here, after the copy and the set-up, which use the machine too
+        if limit_s < 1:
+            raise Refused(f"the copy and set-up on {self.name} took all the time this job had there")
         env = ["env", f"{work.data_env}={self.there.data_root}"] if work.data_env else []
-        command = shlex.join([*env, *work.command])
+        command = shlex.join(["timeout", f"--kill-after={STOP_GRACE_S}", f"{limit_s:.0f}", *env, *work.command])
         state = shlex.quote(self._state)
         # `exit` appears whole (written beside, then renamed); the group's leader is the shell that writes it
         body = (f"echo $$ > {state}/pid; cd {shlex.quote(inside)} && {command}; "
@@ -111,14 +118,14 @@ class SshMachine:
     def log(self, offset: int) -> bytes:
         return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null || true")
 
-    def fetch(self, work: Work, *, ended: bool) -> None:
+    def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
         for inside, here in work.fetch:
             folder = f"{self.root}/{inside}"
             settled = "" if ended else f" -mmin +{SETTLED_MIN}"
             names = self._call(f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f{settled} -print0 || true")
             if names:
                 Path(here).mkdir(parents=True, exist_ok=True)
-                self._rsync([*FROM_THERE, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{here}/"], stdin=names)
+                self._rsync([*FROM_THERE, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{here}/"], stdin=names, limit_s=limit_s)
 
     def stop(self, grace_s: float) -> None:
         state = shlex.quote(self._state)

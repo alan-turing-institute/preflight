@@ -26,7 +26,7 @@ def answering(tmp_path: Path, *, code: int = 0, out: str = "{}", seen: list | No
 def test_each_answer_of_the_service_is_its_own_case(tmp_path: Path) -> None:
     seen: list = []
     good = answering(tmp_path, out='a warning\n{"left": 5.5, "rate": 1.3, "open": 1}\n', seen=seen)
-    assert good.credit() == Credit(5.5, "units", 1)
+    assert good.credit() == Credit(5.5, "units", 1, rate=1.3)
     argv, kwargs = seen[0]
     assert argv[0] == str(tmp_path / "python") and kwargs["env"]["KEY"] == "a b" and kwargs["start_new_session"] is True
     for code, kind in ((Exit.NO_PLACE, NoPlace), (Exit.NO_MACHINE, NoMachine), (Exit.REFUSED, Refused), (1, Unreadable)):
@@ -37,13 +37,17 @@ def test_each_answer_of_the_service_is_its_own_case(tmp_path: Path) -> None:
             answering(tmp_path, out=out).credit()
 
 
-def test_a_machine_is_reached_by_a_route_that_never_opens_one(tmp_path: Path) -> None:
+def test_a_machine_is_reached_by_a_route_that_never_opens_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     found = answering(tmp_path, out=json.dumps({"endpoint": "e"})).attach("gj-1", "T4")
     proxy = next(word for word in found.there.ssh if word.startswith("ProxyCommand=")).removeprefix("ProxyCommand=")
     words = shlex.split(proxy)
     assert words[:2] == ["env", "KEY=a b"] and words[-2:] == ["-s", "gj-1"]
     assert words[words.index("--colab-internal-mode") + 1] == "cmd"  # without it the tool opens a machine for an unknown name
     assert answering(tmp_path).attach("gj-1", "T4") is None
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    routes = {(m.there.host, *(w for w in m.there.ssh if w.startswith("ControlPath"))) for name in ("gj-1", "gj-2")
+              for m in [answering(tmp_path, out='{"endpoint": "e"}').attach(name, "T4")]}
+    assert len(routes) == 2 and len({path for _, path in routes}) == 2  # two machines never share a connection
 
 
 def test_the_tool_and_its_settings_are_each_users_own(tmp_path: Path) -> None:

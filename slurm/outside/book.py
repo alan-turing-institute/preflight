@@ -15,11 +15,9 @@ import dataclasses
 import fcntl
 import json
 import os
-import statistics
 import sys
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 
 import fetch_record
@@ -29,16 +27,9 @@ STORE = Path("gpujobs") / "outside"
 HOUR_S = 3600
 
 
-class Measured(StrEnum):
-    """How a machine's use was found."""
-
-    BALANCE = "balance"  # the fall of the service's own balance while no other machine was open
-    RATE = "rate"  # time open x units an hour
-
-
 @dataclass(frozen=True)
 class Entry:
-    """One reading of one machine; `used` counts from its opening."""
+    """One reading of one machine. Its use is its rate times the time since it was opened."""
 
     machine: str  # the name it was opened under, unique
     work: str
@@ -47,9 +38,13 @@ class Entry:
     accelerator: str
     opened_at: float
     at: float
-    used: float = 0.0
-    measured: Measured = Measured.RATE
+    rate: float = 0.0  # units an hour
+    measured: bool = False  # the rate is the service's own figure, not the site file's
     ended: str = ""  # how it ended; "" while it is open
+
+    @property
+    def used(self) -> float:
+        return self.rate * max(self.at - self.opened_at, 0.0) / HOUR_S
 
 
 def path_of(site: str, env: Mapping[str, str] = os.environ) -> Path:
@@ -85,9 +80,8 @@ def read(path: Path) -> dict[str, Entry]:
         return found
     for number, line in enumerate(lines, 1):
         try:
-            raw = json.loads(line)
-            entry = Entry(**{**raw, "measured": Measured(raw["measured"])})
-        except (ValueError, TypeError, KeyError) as error:
+            entry = Entry(**json.loads(line))
+        except (ValueError, TypeError) as error:
             print(f"[outside] skipping line {number} of {path}: {error}", file=sys.stderr)
             continue
         found[entry.machine] = entry
@@ -104,12 +98,9 @@ def promised(entries: Iterable[Entry], caps: Mapping[str, float]) -> float:
     return sum(max(cap - used_by(entries, work), 0.0) for work, cap in caps.items())
 
 
-def rate(entries: Iterable[Entry], accelerator: str, *, newest: int, least_s: float) -> float | None:
-    """Units an hour of an accelerator: the median of its `newest` machines measured by the balance and open for at least
-    `least_s` (the balance moves in steps, so a short one says little). None when there is none."""
-    seen = [e.used / (e.at - e.opened_at) * HOUR_S for e in entries
-            if e.accelerator == accelerator and e.measured is Measured.BALANCE and e.at - e.opened_at >= least_s]
-    return statistics.median(seen[-newest:]) if seen else None
+def rate(entries: Iterable[Entry], accelerator: str) -> float | None:
+    """Units an hour of an accelerator as the service last gave it, None when it never did."""
+    return next((e.rate for e in reversed(list(entries)) if e.accelerator == accelerator and e.measured), None)
 
 
 def by_project(entries: Iterable[Entry], since: float) -> dict[str, float]:

@@ -317,6 +317,7 @@ class Accelerator:
     ram_gb: float
     memory_gb: float = 0.0  # the accelerator's own memory; 0 = none, or shared with `ram_gb`
     rate: float = 0.0  # of the service's unit an hour, until the account book has measured it; 0 = costs nothing
+    check: str = ""  # a shell line that must succeed there before the job's command: that it is the machine asked for
 
 
 @dataclass(frozen=True)
@@ -328,7 +329,9 @@ class Outside:
     max_open: int = 1  # machines open at once, over all users: slurm's licence count
     session_max_h: float = 12.0  # the service ends a machine after this long
     spend_required: bool = True  # a job must say the most it may use (`--spend`)
+    poll_every_s: int = 30  # the driver looks at the command this often
     sync_every_s: int = 300  # results are brought home this often
+    max_lost: int = 3  # machines a job may lose before it fails instead of opening another
     retry_no_machine_s: int = 1800  # no machine free there: the job is held this long, then tries again
     retry_no_credit_s: int = 21600  # too little credit, and the service names no refresh time: the same
     projects_refused: tuple[str, ...] = ()  # projects whose code and data may not go there
@@ -700,7 +703,7 @@ def _number(value: Any, where: str, *, whole: bool = False, zero: bool = False) 
 
 
 def _parse_accelerator(raw: Any, where: str) -> Accelerator:
-    a = _table(raw, where, {"name", "runs", "cores", "ram_gb"}, {"memory_gb": 0.0, "rate": 0.0})
+    a = _table(raw, where, {"name", "runs", "cores", "ram_gb"}, {"memory_gb": 0.0, "rate": 0.0, "check": ""})
     name = _text(a["name"], f"{where}.name")
     if not name or "," in name:  # `--accel A,B` splits at the comma
         raise SiteError(f"site file: {where}.name = {name!r}; expected a name without a comma")
@@ -708,7 +711,7 @@ def _parse_accelerator(raw: Any, where: str) -> Accelerator:
         name=name, runs=_enum(Runs, a["runs"], f"{where}.runs"), cores=int(_number(a["cores"], f"{where}.cores", whole=True)),
         ram_gb=float(_number(a["ram_gb"], f"{where}.ram_gb")),
         memory_gb=float(_number(a["memory_gb"], f"{where}.memory_gb", zero=True)),
-        rate=float(_number(a["rate"], f"{where}.rate", zero=True)),
+        rate=float(_number(a["rate"], f"{where}.rate", zero=True)), check=_text(a["check"], f"{where}.check"),
     )
 
 
@@ -735,7 +738,7 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         if not isinstance(t["spend_required"], bool):
             raise SiteError(f"site file: {where}.spend_required = {t['spend_required']!r}; expected true or false")
         whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
-                 for key in ("max_open", "sync_every_s", "retry_no_machine_s", "retry_no_credit_s")}
+                 for key in ("max_open", "poll_every_s", "sync_every_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s")}
         found[name] = Outside(
             kind=_enum(OutsideKind, t["kind"], f"{where}.kind"), accelerators=accelerators, projects_refused=tuple(refused),
             session_max_h=float(_number(t["session_max_h"], f"{where}.session_max_h")), spend_required=t["spend_required"],

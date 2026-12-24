@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 import remote
-from outside.provider import Phase, Refused, Status, Work
-from outside.ssh_machine import RUN_DIR, SshMachine, Unreachable
+from outside.provider import Phase, Refused, Status, Unreachable, Work
+from outside.ssh_machine import RUN_DIR, SshMachine
+
+PLAIN = {"check": "", "until": time.time() + 600}
 
 #: `ssh HOST words...`: the last words run in a shell, as sshd does. A file `down` beside it is a machine that is gone.
 FAKE_SSH = '#!/bin/bash\n[ -e "$(dirname "$0")/down" ] && { echo "Connection refused" >&2; exit 255; }\nshift\nexec bash -c "$*"\n'
@@ -58,12 +60,12 @@ def wait(machine: SshMachine, *, seconds: float = 10) -> Status:
 
 
 def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(machine: SshMachine, work: Work) -> None:
-    machine.start(work)
+    machine.start(work, **PLAIN)
     assert wait(machine) == Status(Phase.ENDED, 3)
     machine.fetch(work, ended=True)
     assert (work.repo / "out" / "state").read_text() == "snapshot57!"
     assert machine.log(0) == b"said a b\n" and machine.log(5) == b"a b\n"
-    machine.start(work)  # a second machine, or a second start: it goes on from what came home
+    machine.start(work, **PLAIN)  # a second machine, or a second start: it goes on from what came home
     wait(machine)
     machine.fetch(work, ended=True)
     assert (work.repo / "out" / "state").read_text() == "snapshot57!snapshot57!"
@@ -72,7 +74,7 @@ def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(m
 def test_a_running_command_is_seen_stopped_with_its_children_and_only_settled_files_come_home(machine: SshMachine, work: Work) -> None:
     line = "mkdir -p out; echo old > out/old; touch -d '-5 minutes' out/old; echo half > out/new; sleep 60 & sleep 60"
     work = replace(work, command=("bash", "-c", line))
-    machine.start(work)
+    machine.start(work, **PLAIN)
     assert machine.poll() == Status(Phase.RUNNING)
     until = time.monotonic() + 5
     while not Path(machine.root, "out", "new").exists() and time.monotonic() < until:
@@ -92,7 +94,7 @@ def test_a_machine_cannot_plant_links_or_leave_the_result_folder(machine: SshMac
     secret = tmp_path / "secret"
     secret.write_text("mine")
     line = f"mkdir -p out/d; ln -s {secret} out/link; ln -s {tmp_path} out/dir; mkfifo out/pipe; echo x > out/d/ok; echo x > ../evil"
-    machine.start(replace(work, command=("bash", "-c", line)))
+    machine.start(replace(work, command=("bash", "-c", line)), **PLAIN)
     wait(machine)
     machine.fetch(work, ended=True)
     assert sorted(str(p.relative_to(work.repo / "out")) for p in (work.repo / "out").rglob("*")) == ["d", "d/ok"]
@@ -101,14 +103,25 @@ def test_a_machine_cannot_plant_links_or_leave_the_result_folder(machine: SshMac
 def test_a_failed_setup_a_wrong_import_and_a_dead_machine_are_told_apart(machine: SshMachine, work: Work, tmp_path: Path) -> None:
     assert machine.poll() == Status(Phase.UNSTARTED)
     with pytest.raises(Refused, match="no-such-tool"):
-        machine.start(replace(work, setup="no-such-tool"))
+        machine.start(replace(work, setup="no-such-tool"), **PLAIN)
     with pytest.raises(Refused, match="json -> "):  # a name of the project that the machine has a package for
-        machine.start(replace(work, names=("lib", "json")))
+        machine.start(replace(work, names=("lib", "json")), **PLAIN)
     assert machine.poll() == Status(Phase.UNSTARTED)  # neither started the command
     (tmp_path / "bin" / "down").touch()
-    for ask in (machine.poll, lambda: machine.start(work), lambda: machine.fetch(work, ended=True)):
+    for ask in (machine.poll, lambda: machine.start(work, **PLAIN), lambda: machine.fetch(work, ended=True)):
         with pytest.raises(Unreachable):
             ask()
+
+
+def test_the_wrong_machine_starts_nothing_and_a_command_is_ended_there_when_its_time_is_up(machine: SshMachine, work: Work) -> None:
+    with pytest.raises(Refused, match="grep -q T4"):
+        machine.start(work, check="echo K80 | grep -q T4", until=time.time() + 60)
+    assert machine.poll() == Status(Phase.UNSTARTED)
+    machine.start(replace(work, command=("sleep", "60")), check="true", until=time.time() + 3)
+    assert machine.poll() == Status(Phase.RUNNING)
+    assert wait(machine) == Status(Phase.ENDED, 124)
+    with pytest.raises(Refused, match="took all the time"):
+        machine.start(work, check="", until=time.time())
 
 
 def test_a_machine_that_hangs_is_unreachable_within_the_limit(machine: SshMachine) -> None:
