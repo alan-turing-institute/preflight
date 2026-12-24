@@ -684,6 +684,9 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     assert new.count("not read yet") == 3 and "none for jobs" not in new  # what it has is not known
     only = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((), (account,))))
     assert "Speed of training: Colab A100 = 1×<" in only  # somebody who has an account and no machine
+    plain = app.replace(base.facts, cores=(specs.CoreKind(4, 4, "Fast", 3.0),))  # one of several machines there; its cores have one thread each
+    several = app.replace(machines[0], spec=app.replace(machines[0].spec, facts=plain))
+    assert "20 cores" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((several,))))
     apart = app.replace(machines[0], spec=app.replace(machines[0].spec, cores=None))
     assert "Our &lt;box&gt; = 1× on the GPU, Laptop = 1× without it" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((apart, machines[3]))))
     assert "No machine is open to you" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool()))

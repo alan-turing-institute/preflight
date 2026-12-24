@@ -438,3 +438,10 @@ def test_host_and_root_come_from_the_environment_then_the_local_file_never_a_tra
     monkeypatch.setattr(mod, "LOCAL_DEFAULTS", tmp_path / "absent.env")
     monkeypatch.setattr("sys.argv", ["assert_code_parity.py", "some_entry.py"])
     assert main() == CANNOT_RUN and "--host and --remote-root are required" in capsys.readouterr().err
+
+
+def test_a_relative_root_on_this_machine_starts_at_home_as_it_does_over_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "sync").mkdir()
+    (tmp_path / "sync" / "a.py").write_text("x")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert mod.remote_digests("localhost", "sync", ["a.py"]) == {"a.py": mod.digest(tmp_path / "sync" / "a.py")}

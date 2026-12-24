@@ -278,6 +278,7 @@ def remote_digests(
         text=True,
         timeout=_REMOTE_TIMEOUT_S,
         check=False,
+        cwd=Path.home() if host == "localhost" else None,  # where ssh starts too, so a relative root means the same
     )
     if completed.returncode != 0 and not completed.stdout.strip():
         msg = f"ssh to {host} failed: {completed.stderr.strip()[:400]}"

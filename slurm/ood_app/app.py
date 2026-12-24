@@ -2061,9 +2061,11 @@ class SpecRow:
 
     @property
     def counted_in(self) -> str:
-        """What a job's processors are: threads where it gets more of them than there are cores."""
-        facts = self.spec.facts
-        return "thread" if facts and self.cores > sum(kind.number for kind in facts.cores) > 0 else "core"
+        """What a job's processors are: threads where it gets more of them than there are cores. Several machines behind one name have
+        more cores than the one that was read, so its cores must have threads too."""
+        kinds = self.spec.facts.cores if self.spec.facts else ()
+        cores = sum(kind.number for kind in kinds)
+        return "thread" if self.cores > cores and sum(kind.threads for kind in kinds) > cores else "core"
 
 
 def _spec_link(root: str, anchor: str) -> str:
