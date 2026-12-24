@@ -314,6 +314,9 @@ def test_sigterm_is_passed_to_the_child_which_saves_then_the_leg_is_recorded(
     printed = capsys.readouterr().out.splitlines()  # the usage report follows the exit line, and is kept in the leg (D37)
     assert printed[-2].startswith("[job] exit 0;") and printed[-1].startswith("[job] used:")
     assert json.loads((tmp_path / "state" / "jobs" / "81.json").read_text())["last_leg"]["usage"]["lines"] == printed[-1:]
+    monkeypatch.setenv("SLURM_JOB_ID", "84")  # one that drives an outside machine: what it used here would mis-size the work
+    (tmp_path / "state" / "jobs" / "84.json").write_text(json.dumps({"outside": {"folder": "f"}}))
+    assert job_wrapper.main() == 0 and capsys.readouterr().out.splitlines()[-1].startswith("[job] exit 0;")
 
     # A leg records the cores it was allowed, by top speed, on a host whose cores differ and nothing on one whose cores are alike
     # (2026-11-03: one thread ran 4 to 6 times slower on the slower cores, and no run said which it had been given).

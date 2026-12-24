@@ -5,8 +5,8 @@ down. A machine is given back once its job has had no driver running for `grace_
 after a reboot and take its machine up again. A job that is only paused counts as having no driver. When slurm does not
 answer, nothing is given back. Machines opened elsewhere (a browser) are reported, never touched.
 
-What is still on the machine comes home into `<folder>.recovered-<job>` beside the result folder, never into it: the work
-may have been sent again under a new number and be writing there.
+What is still on the machine comes home into the result folder while the job is in the queue, which then goes on from it. For
+a job that is gone it is `<folder>.recovered-<job>` beside it: the work may have been sent again and be writing there.
 
 It also deletes what old submissions left on this machine (`prune`), and `switch_on` starts its timer.
 """
@@ -23,9 +23,11 @@ from pathlib import Path
 
 import gpu_jobs
 
+from site_config import Outside
+
 from outside import book, files
-from outside.driver import STOP_GRACE_S, Spell
-from outside.provider import Machine, Provider, Refused, Unreachable, Unreadable, Work
+from outside.driver import End, Spell, end_of, reading, told_to_stop
+from outside.provider import Machine, NotCopied, Phase, Provider, Refused, Unreachable, Unreadable, Work
 from outside.slurm_job import submissions
 
 SEEN = "guard.json"
@@ -43,53 +45,55 @@ def recovered(work: Work, job: str) -> Work:
     return dataclasses.replace(work, fetch=tuple((inside, f"{here.rstrip('/')}.recovered-{job}") for inside, here in work.fetch))
 
 
-def _save_last(machine: Machine, work: Work, job: str, spell: Spell, out: Callable[[str], None]) -> None:
+def _save_last(machine: Machine, target: Work, spell: Spell, now: float, keep: Callable[[Spell], None], out: Callable[[str], None]) -> Spell:
+    """Stop the command and bring home what it left; the machine's record, with the command's own code if it had ended."""
     try:
-        machine.stop(STOP_GRACE_S)
-        machine.fetch(recovered(work, job), ended=True)
-        folder = files.folder_of(work)
-        (folder / f"{spell.name}.log").write_bytes(machine.log(spell.log_offset))
-        out(f"[guard] {spell.name}: its last results are in {', '.join(here for _, here in recovered(work, job).fetch)}")
-    except (Unreachable, Refused, OSError) as error:
+        spell = told_to_stop(machine, spell, End.GUARD, now, keep)
+        machine.fetch(target, ended=True)
+        (files.folder_of(target) / f"{spell.name}.log").write_bytes(machine.log(spell.log_offset))
+        out(f"[guard] {spell.name}: its last results are in {', '.join(here for _, here in target.fetch)}")
+    except (Unreachable, NotCopied, Refused, OSError) as error:
         out(f"[guard] {spell.name}: its last results did not come home ({error})")
+    return spell
 
 
-def step(site: str, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, grace_s: float, clock: Callable[[], float] = time.time,
+def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
          out: Callable[[str], None] = print) -> int:
-    """One pass over this user's submissions to `site`; how many machines it gave back."""
+    """One pass over this user's submissions to the site called `name`; how many machines it gave back."""
     if queue is None:
-        out(f"[guard] slurm does not answer: nothing is given back at {site}")
+        out(f"[guard] slurm does not answer: nothing is given back at {name}")
         return 0
-    driven = {job.job_id for job in queue if job.active}
-    base, now, closed = files.site_dir(site), clock(), 0
+    driven, queued = {job.job_id for job in queue if job.active}, {job.job_id for job in queue}
+    base, now, closed = files.site_dir(name), clock(), 0
     before = _seen(base)
     alone: dict[str, float] = {}
-    for folder, work in files.works(site):
+    for folder, work in files.works(name):
         job, spells = files.spells(folder)
         if not spells or spells[-1].ended or job in driven:
             continue
         spell = spells[-1]
         alone[spell.name] = before.get(spell.name, now)
-        if now - alone[spell.name] < grace_s:
+        if now - alone[spell.name] < site.unwatched_s:
             continue
         try:
             machine = provider.attach(spell.name, spell.accelerator)
             if machine:
-                if not provider.results_while_running and machine.poll().phase == "running":
+                if not provider.results_while_running and machine.poll().phase is Phase.RUNNING:
                     out(f"[guard] {spell.name}: its run ends by itself and its results come only then")
                     continue
-                _save_last(machine, work, job, spell, out)
+                spell = _save_last(machine, work if job in queued else recovered(work, job), spell, now,
+                                   lambda s, folder=folder, job=job, earlier=spells[:-1]: files.save_spells(folder, job, [*earlier, s]), out)
             provider.close(spell.name, spell.accelerator)
         except (Unreachable, Unreadable, Refused) as error:
             out(f"[guard] {spell.name} could not be given back, tried again next time: {error}")
             continue
-        how = "given back by the guard" if machine else "lost"
-        files.save_spells(folder, job, [*spells[:-1], dataclasses.replace(spell, ended=how)])
-        book.write(book.path_of(site), book.Entry(spell.name, work.id, job, work.project, spell.accelerator, spell.opened_at, now if machine else
-                                                  alone[spell.name], spell.rate, spell.measured, how))
+        why = End.NOT_OPENED if not spell.until else End.GUARD if machine else End.LOST  # without work there: no loss for the job
+        spell = dataclasses.replace(spell, ended=end_of(spell, why))
+        files.save_spells(folder, job, [*spells[:-1], spell])
+        book.write(book.path_of(name), reading(work, job, spell, now if machine else alone[spell.name], site))
         alone.pop(spell.name)
         closed += bool(machine)
-        out(f"[guard] {spell.name} of job {job} ({work.project}): {how}")
+        out(f"[guard] {spell.name} of job {job} ({work.project}) {'given back' if machine else 'is gone'}: {spell.ended}")
     if base.is_dir():
         gpu_jobs.write_json(base / SEEN, alone)
     return closed

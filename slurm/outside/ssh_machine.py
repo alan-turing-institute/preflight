@@ -1,7 +1,7 @@
 """A machine reached over ssh, whatever lends it: files go up and come down with rsync, and the command runs detached
 there, so a dropped connection costs nothing.
 
-What the machine keeps about the run is in `RUN_DIR` beside the project: `pid` (of the `timeout` that limits the command and
+What the machine keeps about the run is in `RUN_DIR` beside the project: `sent` (touched when all was sent), `pid` (of the `timeout` that limits the command and
 leads its process group), `log`, and `exit`, written when the command has ended.
 """
 
@@ -17,13 +17,15 @@ from pathlib import Path
 
 import remote
 
-from outside.provider import Phase, Refused, Status, Unreachable, Work
+from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
 
 RUN_DIR = ".gpujobs-run"
 #: ssh's own exit code when it could not reach the machine or lost it (ssh(1)); any other is the command's there.
 SSH_FAILED = 255
 #: While the command runs, only files unchanged for this many minutes come home (find's -mmin counts whole minutes).
 SETTLED_MIN = 1
+#: The most of the log one call brings: the machine is not ours, and this side holds it in memory.
+LOG_BYTES = 4_000_000
 #: Seconds a command has to save and end once its time there is up.
 TIME_UP_GRACE_S = 60
 #: No links, devices or other special files are taken from a machine that is not ours: only plain files and folders.
@@ -61,7 +63,8 @@ class SshMachine:
         except subprocess.TimeoutExpired:
             raise Unreachable(f"rsync with {self.name} took over {limit_s or self.copy_timeout_s:g} s") from None
         if done.returncode:
-            raise Unreachable(f"rsync with {self.name} failed (exit {done.returncode}): {done.stderr.decode(errors='replace').strip()[-300:]}")
+            kind = Unreachable if done.returncode in remote.CONNECTION_FAILED else NotCopied
+            raise kind(f"rsync with {self.name} failed (exit {done.returncode}): {done.stderr.decode(errors='replace').strip()[-300:]}")
 
     @property
     def _state(self) -> str:
@@ -78,14 +81,15 @@ class SshMachine:
             if work.resumes:
                 self._send_results(work)
             if work.setup:
-                self._call(f"cd {shlex.quote(self.root)} && {{ {work.setup}\n}}", timeout=self.copy_timeout_s)
+                limited = shlex.join(["timeout", f"{self.copy_timeout_s:.0f}", "sh", "-c", work.setup])  # ended there, not only given up here
+                self._call(f"cd {shlex.quote(self.root)} && {limited}", timeout=self.copy_timeout_s + self.call_timeout_s)
             if check:
                 self._call(check)
             plan = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
             remote.check_imports(self.there, inside, plan, list(work.python), os.path.relpath(self.root, inside))
         except remote.RemoteUnreachable as error:
             raise Unreachable(str(error)) from None
-        except remote.RemoteRefused as error:
+        except (remote.RemoteRefused, NotCopied) as error:
             raise Refused(str(error)) from None
         limit_s = until - time.time()  # by the clock here, after the copy and the set-up, which use the machine too
         if limit_s < 1:
@@ -96,7 +100,7 @@ class SshMachine:
         # `exit` appears whole (written beside, then renamed), by a shell that no stop reaches: `timeout` makes a group of its own
         body = (f"cd {shlex.quote(inside)} && {{ {command} & echo $! > {state}/pid; wait $!; }}; "
                 f"echo $? > {state}/exit.new; mv {state}/exit.new {state}/exit")
-        self._call(f"rm -f {state}/exit {state}/pid; setsid nohup sh -c {shlex.quote(body)} > {state}/log 2>&1 < /dev/null & "
+        self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent; setsid nohup sh -c {shlex.quote(body)} > {state}/log 2>&1 < /dev/null & "
                    f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {state}/pid ] && exit 0; sleep 0.2; done; exit 1")
 
     def _send_results(self, work: Work) -> None:
@@ -116,15 +120,19 @@ class SshMachine:
         return Status(Phase.ENDED, int(said) if said.isdigit() else None)  # None: killed with the shell that writes the code
 
     def log(self, offset: int) -> bytes:
-        return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null || true")
+        return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null | head -c {LOG_BYTES}")
 
     def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
         for inside, here in work.fetch:
             folder = f"{self.root}/{inside}"
             settled = "" if ended else f" -mmin +{SETTLED_MIN}"
-            names = self._call(f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f{settled} -print0 || true")
+            # by the change time, which no program can set: a file sent there may have changed here since
+            names = self._call(f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f -cnewer {shlex.quote(self._state)}/sent{settled} -print0 || true")
             if names:
-                Path(here).mkdir(parents=True, exist_ok=True)
+                try:
+                    Path(here).mkdir(parents=True, exist_ok=True)
+                except OSError as error:
+                    raise NotCopied(f"{here} cannot be made: {error.strerror}") from None
                 self._rsync([*FROM_THERE, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{here}/"], stdin=names, limit_s=limit_s)
 
     def stop(self, grace_s: float) -> None:

@@ -1155,6 +1155,10 @@ def own_records_where(match: Callable[[Mapping[str, object]], bool]) -> Iterator
         yield record
 
 
+#: The field of a job's record that says it drives an outside machine (`outside/files.py`).
+OUTSIDE = "outside"
+
+
 def own_records(name: str) -> Iterable[dict[str, object]]:
     """This user's sidecar records of jobs called `name` (see `own_records_where`)."""
     return own_records_where(lambda record: record.get("name") == name)

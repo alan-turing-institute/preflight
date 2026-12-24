@@ -50,7 +50,7 @@ def run_guard(sites: dict[str, site_config.Outside]) -> int:
         if not book.path_of(name).exists():
             continue  # this user never opened a machine there
         try:
-            guard.step(name, lenders.lender(name, site), queue, grace_s=site.unwatched_s)
+            guard.step(name, site, lenders.lender(name, site), queue)
             guard.prune(name, queue, keep_days=site.keep_work_days, now=time.time())
         except Refused as error:
             print(f"[guard] {name}: {error}", file=sys.stderr)

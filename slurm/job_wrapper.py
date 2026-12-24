@@ -814,19 +814,22 @@ def main() -> int:
     in_service = os.environ.get("SLURM_JOB_PARTITION") == gpu_jobs.Partition.SERVICE and site.service is not None
     gpu_job, cores_cap = cores_advice(site, card=arguments.needs_card, shard=SHARDS_ENV in os.environ, service=in_service)
     speeds = received.get("cores_by_max_mhz") if received else None
-    report = usage_lines(usage, gpu_job=gpu_job, cores_cap=cores_cap, most_mb=max((n.jobs_mb for n in site.nodes), default=None),
-                         by_speed=speeds if isinstance(speeds, dict) else None)
-    outcome.update(leg=restart, started_at=started, ended_at=ended, **({"killed_by": killed} if killed else {}),
-                   **({"cores": received} if received else {}), usage=usage_record(usage, report))
     # the local record only: legs copied back from a part-time machine must never be written into a user's own sidecar
     record = gpu_jobs.read_json(gpu_jobs.sidecar_path(job_id), gpu_jobs.current_user()) or {}
+    # none for a job that drives an outside machine: what it used here says nothing about the work, which ran there
+    report = [] if gpu_jobs.OUTSIDE in record else usage_lines(
+        usage, gpu_job=gpu_job, cores_cap=cores_cap, most_mb=max((n.jobs_mb for n in site.nodes), default=None),
+        by_speed=speeds if isinstance(speeds, dict) else None)
+    outcome.update(leg=restart, started_at=started, ended_at=ended, **({"killed_by": killed} if killed else {}),
+                   **({"cores": received} if received else {}), usage=usage_record(usage, report))
     earlier = record.get("legs")
     legs = [*(earlier if isinstance(earlier, list) else []), outcome]
     best_effort("sidecar", lambda: gpu_jobs.update_sidecar(job_id, legs=legs, last_leg=outcome))
     sent_by = f" sent by {outcome['senders']}" if outcome.get("senders") else ""
     print(f"[job] exit {outcome['exit']}; signals {outcome['signals']}{sent_by}; peak GPU {outcome['peak_gpu_mib']:.0f} MiB",
           flush=True)
-    print("\n".join(report), flush=True)  # what the run used, and what to ask for next time (D37)
+    if report:
+        print("\n".join(report), flush=True)  # what the run used, and what to ask for next time (D37)
     if outcome["signals"] and outcome["docker"]:  # slurm is ending the job: its containers get the rest of KillWait to stop
         wait_for_containers(job_id, leg_started, poll_s=STOP_POLL_S)
     if killed:

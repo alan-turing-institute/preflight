@@ -11,13 +11,17 @@ import gpu_jobs
 import pytest
 import site_config
 from outside import book, files, guard, submission
-from outside.driver import Spell
+from outside.driver import End, Spell
 from outside.provider import Credit, Phase, Status, Unreachable, Unreadable, Work
+
+
+SITE = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0),), unwatched_s=900)
 
 
 class Service:
     def __init__(self, *open_now: str, live: bool = True) -> None:
         self.open_now, self.results_while_running, self.seen, self.dead = list(open_now), live, [], False
+        self.status = Status(Phase.RUNNING)
 
     def attach(self, name: str, accelerator: str) -> Service | None:
         if self.dead:
@@ -34,7 +38,7 @@ class Service:
         return Credit(9.0, "units", len(self.open_now))
 
     def poll(self) -> Status:
-        return Status(Phase.RUNNING)
+        return self.status
 
     def stop(self, grace_s: float) -> None:
         self.seen.append("stop")
@@ -56,7 +60,7 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     work = Work(id="w", project="p", site="c", command=("x",), accelerators=("T4",), code=tmp_path, files=(), roots=(), names=(), python=(),
                 repo=tmp_path, workdir=".", fetch=(("out", str(tmp_path / "out")),), spend=5.0)
     folder = files.save_work(work).parent
-    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, rate=1.5)])
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, rate=1.5, until=9e9)])
     return folder
 
 
@@ -66,15 +70,29 @@ def test_a_machine_is_given_back_only_after_its_job_had_no_driver_for_the_grace(
 
     def step(queue: list | None) -> int:
         at[0] += 600
-        return guard.step("c", service, queue, grace_s=900, clock=lambda: at[0], out=lambda _: None)
+        return guard.step("c", SITE, service, queue, clock=lambda: at[0], out=lambda _: None)
 
     assert [step([job("7")]), step([job("7", "PENDING")]), step(None), step([job("7")])] == [0, 0, 0, 0]  # started again in time
     assert [step([job("7", "PENDING")]), step([])] == [0, 0]  # the wait starts anew; slurm's silence never counts as an absence
     assert step([job("8")]) == 1 and service.open_now == [""]  # the one opened in a browser stays
     assert service.seen == ["stop", str(tmp_path / "out.recovered-7")]  # beside the results: a newer run may be writing there
-    assert files.spells(folder)[1][0].ended == "given back by the guard" and (folder / "gj-7-0.log").read_bytes() == b"tail"
+    assert files.spells(folder)[1][0].ended is End.GUARD and (folder / "gj-7-0.log").read_bytes() == b"tail"
     assert book.read(book.path_of("c"))["gj-7-0"].used == pytest.approx(1.5 * at[0] / 3600)
     assert step([]) == 0
+
+
+def test_a_job_still_in_the_queue_gets_its_results_in_place_and_its_commands_own_code(folder: Path, tmp_path: Path) -> None:
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, until=9e9)])
+    service = Service("gj-7-0")
+    service.status = Status(Phase.ENDED, 5)
+    assert [guard.step("c", SITE, service, [job("7", "PENDING")], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
+    assert service.seen == [str(tmp_path / "out")]  # not stopped, and nobody else writes there: the job itself waits
+    assert (files.spells(folder)[1][0].ended, files.spells(folder)[1][0].exit) == (End.DONE, 5)
+    files.save_spells(folder, "7", [Spell("gj-7-1", "T4", 0.0)])  # its driver was gone before any work started there
+    service = Service("gj-7-1")
+    service.status = Status(Phase.UNSTARTED)
+    assert [guard.step("c", SITE, service, [], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
+    assert files.spells(folder)[1][0].ended is End.NOT_OPENED
 
 
 def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_to_end(folder: Path) -> None:
@@ -82,13 +100,13 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
     service = Service("gj-7-0")
     service.dead = True
     for now in (0.0, 1000.0):
-        guard.step("c", service, [], grace_s=900, clock=lambda now=now: now, out=said.append)
+        guard.step("c", SITE, service, [], clock=lambda now=now: now, out=said.append)
     assert "tried again next time" in said[-1] and not files.spells(folder)[1][0].ended
     batch = Service("gj-7-0", live=False)
-    assert guard.step("c", batch, [], grace_s=900, clock=lambda: 2000.0, out=said.append) == 0 and batch.open_now
+    assert guard.step("c", SITE, batch, [], clock=lambda: 2000.0, out=said.append) == 0 and batch.open_now
     service.dead = False
     service.stop = lambda _: (_ for _ in ()).throw(Unreachable("x"))
-    assert guard.step("c", service, [], grace_s=900, clock=lambda: 3000.0, out=said.append) == 1  # given back all the same
+    assert guard.step("c", SITE, service, [], clock=lambda: 3000.0, out=said.append) == 1  # given back all the same
     assert not service.open_now
 
 
@@ -104,7 +122,7 @@ def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(
         return guard.prune("c", queue, keep_days=30, now=now, out=lambda _: None)
 
     assert pruned([]) == 0  # its machine may still be open
-    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended="ended 0")])
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended=End.DONE)])
     waiting = dataclasses.replace(job("7", "PENDING"), user="me")
     assert [pruned(None), pruned([waiting]), pruned([], later - 3600)] == [0, 0, 0]
     other = dataclasses.replace(waiting, job_id="8")

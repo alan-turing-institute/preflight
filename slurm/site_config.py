@@ -316,7 +316,7 @@ class Accelerator:
     cores: int
     ram_gb: float
     memory_gb: float = 0.0  # the accelerator's own memory; 0 = none, or shared with `ram_gb`
-    rate: float = 0.0  # of the service's unit an hour, until the account book has measured it; 0 = costs nothing
+    rate: float = 0.0  # of the service's unit an hour, until the account book has measured it; 0 = costs nothing (only without `spend_required`)
     check: str = ""  # a shell line that must succeed there before the job's command: that it is the machine asked for
 
 
@@ -742,6 +742,9 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
                 raise SiteError(f"site file: {where}.{key} = {t[key]!r}; expected a list of {what}")
         if not isinstance(t["spend_required"], bool):
             raise SiteError(f"site file: {where}.spend_required = {t['spend_required']!r}; expected true or false")
+        if t["spend_required"] and (free := [a.name for a in accelerators if not a.rate]):
+            raise SiteError(f"site file: {where}.accelerators: {', '.join(free)} without a rate, so --spend could not stop a job there; "
+                            "give the units an hour, or spend_required = false for a site that costs nothing")
         whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
                  for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s",
                              "keep_work_days")}

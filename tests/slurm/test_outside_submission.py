@@ -80,6 +80,7 @@ def test_it_becomes_a_small_local_job_with_a_licence_and_a_frozen_copy(
     assert submit.submit(["--site", "c", "--project", "p", "--what", "w", "--class", "resume", "--resume-ok", "--repo", str(repo), "--entry",
                           "run.py", "--search", "src", "--workdir", str(repo), "--accel", "L4,T4", "--spend", "5", "--fetch-back", "results",
                           "--no-check", "x", "--name", "a/b c", "--", "python", "run.py", "a b"]) == "77"
+    assert recorded["name"] == "a/b c@c"  # never the name whose history sizes this user's local jobs
     folder = files.of_job(recorded)
     (repo / "src" / "lib.py").write_text("X = 2\n")
     work = files.load_work(folder / "work.json")
@@ -118,6 +119,8 @@ def test_a_private_repository_is_refused_whatever_the_project_is_called(send: Ca
     data.mkdir(parents=True)
     with pytest.raises(submit.Refused, match="--data .* holds '/customers/'"):
         send("--data", str(data))
+    with pytest.raises(submit.Refused, match="the result folder .* holds '/customers/'"):
+        send("--fetch-to", str(data))  # a job that resumes sends it there
     (repo / "in").symlink_to(data)  # the real path counts, not the one given
     with pytest.raises(submit.Refused, match="/customers/"):
         send("--data", "in")

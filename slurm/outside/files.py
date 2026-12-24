@@ -16,11 +16,8 @@ import fetch_record
 import gpu_jobs
 
 from outside import book
-from outside.driver import Spell
+from outside.driver import End, Spell
 from outside.provider import Work
-
-#: The sidecar field that names the folder.
-FIELD = "outside"
 
 
 def site_dir(site: str) -> Path:
@@ -54,7 +51,7 @@ def spells(folder: Path) -> tuple[str, list[Spell]]:
         raw = json.loads((folder / "machines.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return "", []
-    return str(raw["job"]), [Spell(**spell) for spell in raw["machines"]]
+    return str(raw["job"]), [Spell(**{**s, "ended": End(s["ended"]), "stopping": End(s["stopping"])}) for s in raw["machines"]]
 
 
 def save_spells(folder: Path, job: str, machines: list[Spell]) -> None:
@@ -73,6 +70,6 @@ def works(site: str) -> Iterator[tuple[Path, Work]]:
 
 def of_job(record: Mapping[str, object] | None) -> Path | None:
     """The folder a job's record names, None for a job that drives no outside machine."""
-    field = (record or {}).get(FIELD)
+    field = (record or {}).get(gpu_jobs.OUTSIDE)
     folder = field.get("folder") if isinstance(field, dict) else None
     return Path(folder) if isinstance(folder, str) else None

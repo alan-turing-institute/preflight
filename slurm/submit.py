@@ -993,7 +993,7 @@ def submit(argv: list[str]) -> str:
         **({"part_time": {v.node: v.reason or "included" for v in placed.verdicts}} if placed else {}),
         **({"cores_from_history": history_cores} if history_cores else {}),
         check=checked.record,
-        **({"outside": {"site": outside.work.site, "folder": str(outside.folder), "work": outside.work.id,
+        **({gpu_jobs.OUTSIDE: {"site": outside.work.site, "folder": str(outside.folder), "work": outside.work.id,
                         "accelerators": outside.work.accelerators, "spend": outside.work.spend}} if outside else {}),
         **({"turing_first": {"verdict": str(first.verdict), "alternative": site.idle_alternative,
                              "local_reason": arguments.local_reason}}
@@ -1030,6 +1030,8 @@ def drive_outside(arguments: argparse.Namespace, site: site_config.Site) -> subm
     if not arguments.dry_run and (why := guard.switch_on()):
         warn(f"the leak guard's timer did not start ({why}): a machine whose job was killed would stay open until {arguments.site} "
              "ends it. Start it with `gpujobs-credit enable`, or run `gpujobs-credit guard` from cron every 5 minutes")
+    # a name of its own: this small job's memory and cores must never size the user's local jobs of that name
+    arguments.name = f"{arguments.name}@{arguments.site}"
     arguments.command, arguments.cpus, arguments.mem = prepared.command, submission.DRIVER_CPUS, submission.DRIVER_MEM
     arguments.site = arguments.entry = arguments.accel = arguments.spend = arguments.data_base = arguments.data_env = None
     arguments.setup, arguments.data, arguments.fetch_back, arguments.fetch_to = "", [], [], []

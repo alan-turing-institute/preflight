@@ -32,6 +32,7 @@ from outside.provider import (
     Machine,
     NoMachine,
     NoPlace,
+    NotCopied,
     Phase,
     Provider,
     Refused,
@@ -44,12 +45,15 @@ PREFIX = "[outside]"
 #: Shares of the time slurm gives a stopped job (KillWait, 120 s here): the command's grace, and when copying must end so
 #: that the machine is still given back in time.
 STOP_GRACE_S, STOP_COPY_UNTIL_S = 30.0, 90.0
-#: A machine is given up this long before the service would end it, so its last results still come home.
+#: The command is stopped this long before the service would end the machine; and how long after that stop, or after the
+#: spend is used, results may still come home before the machine is given back without them.
 SESSION_MARGIN_S = 600.0
 #: What `timeout --kill-after` ends with: the command stopped at SIGTERM, or needed SIGKILL (timeout(1)).
 STOPPED_BY_TIME = frozenset({124, 137})
 #: How often giving a machine back is tried, `poll_every_s` apart, before it is left to the leak guard.
 CLOSE_TRIES = 3
+#: The most pieces of the log (`Machine.log`) that come home when the command has ended.
+LOG_PIECES = 16
 #: Less than this left of --spend is nothing: a machine takes longer than that to set up.
 SPEND_LEFT_LEAST = 0.01
 
@@ -61,6 +65,7 @@ class Exit(IntEnum):
     LOST = 21  # its machine vanished, and it may not or no longer open another
     REFUSED = 22  # the service or the machine cannot run it
     NOT_PARKED = 23  # it had to wait, and slurm refused to hold it
+    NOT_HOME = 24  # the command ended, but its results could not be copied here
 
 
 class Why(StrEnum):
@@ -71,13 +76,28 @@ class Why(StrEnum):
     AGAIN = "again"  # requeued, or the box goes down, or slurm does not say: it is started again by itself
 
 
+class End(StrEnum):
+    """How a machine of a job ended, as its record keeps it."""
+
+    OPEN = ""  # it may still be open
+    DONE = "done"  # the command ended by itself, with `Spell.exit`
+    TIME_UP = "time up"  # the spend was used, or the service was about to end the machine
+    LOST = "lost"
+    NOT_HOME = "results not home"
+    NOT_OPENED = "not opened"
+    REFUSED = "refused"
+    CANCELLED = "cancelled"
+    HELD = "held"
+    GUARD = "given back by the guard"
+
+
 class Stopped(BaseException):
     """Slurm told the job to stop. Not an `Exception`: nothing between the signal and `Driver.run` may swallow it."""
 
 
 @dataclass(frozen=True)
 class Spell:
-    """One machine of this job, as its record keeps it. `ended` is empty while the machine may still be open."""
+    """One machine of this job, as its record keeps it."""
 
     name: str
     accelerator: str
@@ -86,7 +106,44 @@ class Spell:
     measured: bool = False
     log_offset: int = 0
     until: float = 0.0  # when the command is stopped there; 0 before it is started
-    ended: str = ""
+    ended: End = End.OPEN
+    exit: int | None = None  # the command's own code, once it ended by itself
+    stopping: End = End.OPEN  # why the command was told to stop, written before it was: its code is then not the job's
+
+
+def reading(work: Work, job: str, spell: Spell, at: float, site: Outside) -> book.Entry:
+    """The account book's line for a machine; never charged for longer than the service lends one."""
+    return book.Entry(machine=spell.name, work=work.id, job=job, project=work.project, accelerator=spell.accelerator, opened_at=spell.opened_at,
+                      at=min(at, spell.opened_at + site.session_max_h * book.HOUR_S), rate=spell.rate, measured=spell.measured,
+                      ended=str(spell.ended))
+
+
+def with_end(spell: Spell, status: Status, now: float) -> Spell:
+    """The record of a machine whose command has ended: with the command's own code, unless it was stopped."""
+    if spell.stopping:
+        return spell
+    if status.exit in STOPPED_BY_TIME and now >= spell.until:
+        return dataclasses.replace(spell, stopping=End.TIME_UP)
+    return dataclasses.replace(spell, exit=1 if status.exit is None else status.exit)
+
+
+def told_to_stop(machine: Machine, spell: Spell, why: End, now: float, keep: Callable[[Spell], object]) -> Spell:
+    """Stop the command, unless it has ended. `keep` saves the reason first, so that whoever finds the machine later does
+    not take the code of a stopped command for the job's own."""
+    status = machine.poll()
+    if status.phase is Phase.ENDED:
+        spell = with_end(spell, status, now)
+        keep(spell)
+    elif status.phase is Phase.RUNNING:
+        spell = dataclasses.replace(spell, stopping=why)
+        keep(spell)
+        machine.stop(STOP_GRACE_S)
+    return spell
+
+
+def end_of(spell: Spell, why: End) -> End:
+    """How a machine ended that goes for `why`: what its command came to counts first."""
+    return End.DONE if spell.exit is not None else spell.stopping or why
 
 
 @dataclass(frozen=True)
@@ -162,12 +219,10 @@ class Driver:
         """Save the newest state of one machine, in the job's record and in the account book."""
         spells = self.job.spells()
         self.job.keep([*(s for s in spells if s.name != spell.name), spell])
-        book.write(self.ledger, book.Entry(
-            machine=spell.name, work=self.work.id, job=self.job.id, project=self.work.project, accelerator=spell.accelerator,
-            opened_at=spell.opened_at, at=self.clock(), rate=spell.rate, measured=spell.measured, ended=spell.ended))
+        book.write(self.ledger, reading(self.work, self.job.id, spell, self.clock(), self.site))
         return spell
 
-    def _give_back(self, spell: Spell, how: str, *, tries: int = CLOSE_TRIES) -> None:
+    def _give_back(self, spell: Spell, how: End, *, tries: int = CLOSE_TRIES) -> bool:
         """One the service does not take back now stays open in the record: the leak guard gives it back, and the job ends
         with its own result all the same."""
         for left in reversed(range(tries)):
@@ -180,8 +235,10 @@ class Driver:
                 if left:
                     self.sleep(self.site.poll_every_s)
             else:
-                self.out(f"{PREFIX} {spell.name} given back ({how})")
-                return
+                used = book.used_by(book.read(self.ledger).values(), self.work.id)
+                self.out(f"{PREFIX} {spell.name} given back ({how}); this job has used {used:.2f}" + (f" of {self.work.spend:g}" if self.work.spend else ""))
+                return True
+        return False
 
     # -- credit -------------------------------------------------------------------------------------------------------
 
@@ -237,7 +294,9 @@ class Driver:
                     machine = self.provider.open(spell.name, accelerator)
             except NoMachine as error:
                 self.out(f"{PREFIX} no {accelerator} free now: {error}")
-                continue
+                if self._drop(spell):  # else the next kind would be asked for beside one that may be open under this name
+                    continue
+                return self._wait(self.site.retry_no_machine_s, f"whether a {accelerator} was lent is not known")
             except NoPlace as error:
                 self._drop(spell)
                 return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})")
@@ -249,16 +308,15 @@ class Driver:
                 raise
             self.out(f"{PREFIX} {spell.name} opened: {accelerator}")
             return machine, self._measure(spell, credit)
-        self._drop(spell)
         return self._wait(self.site.retry_no_machine_s, f"none of {', '.join(self.work.accelerators)} is free")
 
     def _new_spell(self) -> Spell:
         first = self.work.accelerators[0]
         return Spell(f"gj-{self.job.id}-{len(self.job.spells())}", first, self.clock(), self._listed_rate(first))
 
-    def _drop(self, spell: Spell) -> None:
+    def _drop(self, spell: Spell) -> bool:
         """A machine that did not open. Its name is still closed: the service may have lent it after its answer was lost."""
-        self._give_back(spell, "not opened", tries=1)
+        return self._give_back(spell, End.NOT_OPENED, tries=1)
 
     def _listed_rate(self, accelerator: str) -> float:
         known = book.rate(book.read(self.ledger).values(), accelerator)
@@ -288,49 +346,88 @@ class Driver:
         return spell
 
     def _bring_home(self, machine: Machine, spell: Spell, *, ended: bool, limit_s: float | None = None) -> Spell:
-        machine.fetch(self.work, ended=ended, limit_s=limit_s)
-        new = machine.log(spell.log_offset)
-        if new:
+        failed: NotCopied | None = None
+        try:
+            machine.fetch(self.work, ended=ended, limit_s=limit_s)
+        except NotCopied as error:
+            failed = error  # what the command said comes home all the same
+        for _ in range(LOG_PIECES if ended and limit_s is None else 1):
+            if not (new := machine.log(spell.log_offset)):
+                break
             self.out(new.decode(errors="replace").rstrip("\n"))
-        return self._update(dataclasses.replace(spell, log_offset=spell.log_offset + len(new)))
+            spell = dataclasses.replace(spell, log_offset=spell.log_offset + len(new))
+        spell = self._update(spell)
+        if failed:
+            raise failed
+        return spell
 
     def _watch(self, machine: Machine, spell: Spell) -> int | None:
         """Until the command ends, the machine is lost or its time is up. The exit code, None to open the next machine."""
-        synced, silent = self.clock(), False
+        synced, booked, trouble = self.clock(), self.clock(), ""
         while True:
+            ended = False
             try:
                 status = machine.poll()
                 if status.phase is Phase.UNSTARTED:
                     spell = self._start(machine, spell)
                     continue
-                if status.phase is Phase.ENDED:
-                    up = status.exit in STOPPED_BY_TIME and self.clock() >= spell.until
-                    spell = self._bring_home(machine, spell, ended=True)
-                    self._give_back(spell, "time up" if up else f"ended {status.exit}")
-                    return self._after_time_up() if up else 1 if status.exit is None else status.exit
-                if self.clock() - synced >= self.site.sync_every_s:
-                    spell, synced = self._bring_home(machine, spell, ended=False), self.clock()
-                silent = False
-            except Unreachable as error:
-                if self._gone(spell):
-                    self._update(dataclasses.replace(spell, ended="lost"))
+                ended = status.phase is Phase.ENDED
+                if ended or self.clock() - synced >= self.site.sync_every_s:
+                    synced = self.clock()  # one that fails is not tried again at once while the command runs
+                    spell = self._bring_home(machine, spell, ended=ended)
+                    booked = synced
+                if ended:
+                    return self._ended(spell, status)
+                trouble = ""
+            except (Unreachable, NotCopied) as error:
+                if isinstance(error, Unreachable) and self._gone(spell):
                     self.out(f"{PREFIX} {spell.name} is lost: {error}")
-                    return self._after_loss()
-                if not silent:
-                    self.out(f"{PREFIX} {spell.name} does not answer ({error}); it is still open, so it is asked again")
-                silent = True
+                    return self._settled(self._update(dataclasses.replace(spell, ended=end_of(spell, End.LOST))))
+                if str(error) != trouble:
+                    self.out(f"{PREFIX} {spell.name}: {error}; it is tried again")
+                trouble = str(error)
+                spell = self._spell() or spell  # a start that failed on the way has already set its `until`
+            if spell.until and self.clock() > spell.until + SESSION_MARGIN_S:
+                return self._overdue(spell, trouble, ended=ended)
+            if self.clock() - booked >= self.site.sync_every_s:
+                spell, booked = self._update(spell), self.clock()  # what it uses counts for other jobs, whatever fails here
             self.sleep(self.site.poll_every_s)
 
+    def _ended(self, spell: Spell, status: Status) -> int | None:
+        """The command ended and its results are home."""
+        spell = self._update(with_end(spell, status, self.clock()))  # before the machine goes, whatever happens then
+        how = end_of(spell, End.DONE)
+        self._give_back(spell, how)
+        return self._settled(dataclasses.replace(spell, ended=how))
+
+    def _settled(self, last: Spell) -> int | None:
+        """What the end of its last machine means for the job, also for a driver that starts again after it: the job's exit
+        code, None when it goes on, on another machine."""
+        if last.exit is not None:
+            self.out(f"{PREFIX} the command ended with {last.exit} on {last.name}")
+            return last.exit
+        if last.ended is End.TIME_UP:
+            return self._after_time_up()
+        if last.ended is End.NOT_HOME:
+            return Exit.NOT_HOME
+        return self._after_loss() if last.ended in (End.LOST, End.GUARD) else None
+
+    def _overdue(self, spell: Spell, trouble: str, *, ended: bool) -> int | None:
+        """The command's time there is over, and still its results are not home or its machine does not answer."""
+        self.out(f"{PREFIX} {spell.name}: its time is over; the last results did not come home: {trouble or 'the command still runs'}")
+        how = End.NOT_HOME if ended else End.LOST
+        self._give_back(spell, how)
+        return self._settled(dataclasses.replace(spell, ended=how))
+
     def _gone(self, spell: Spell) -> bool:
-        """Asked by the machine itself, not by the list of names: the service's own tool may forget the name of a live one.
-        Without an answer it counts as gone only once the service must have ended it."""
+        """Asked by the machine itself, not by the list of names: the service's own tool may forget the name of a live one."""
         try:
             return self.provider.attach(spell.name, spell.accelerator) is None
         except Unreadable:
-            return self.clock() > spell.opened_at + self.site.session_max_h * book.HOUR_S
+            return False
 
     def _after_loss(self) -> int | None:
-        lost = sum(s.ended == "lost" for s in self.job.spells())
+        lost = sum(s.ended in (End.LOST, End.GUARD) for s in self.job.spells())
         if self.work.resumes and lost < self.site.max_lost:
             return None
         self.out(f"{PREFIX} " + (f"{lost} machines lost: the job fails" if self.work.resumes else
@@ -360,25 +457,38 @@ class Driver:
         except Refused as error:
             self.out(f"{PREFIX} REFUSED: {error}")
             if spell := self._spell():
-                self._give_back(spell, "refused")
+                self._give_back(spell, End.REFUSED)
             return Exit.REFUSED
 
     def _one_machine(self) -> int | None:
         spell = self._spell()
         if spell:
             try:
-                machine = self.provider.attach(spell.name, spell.accelerator)
+                machine = self._find(spell)
             except Unreadable as error:
                 return self._wait(self.site.retry_no_machine_s, f"{spell.name} could not be asked for ({error})")
             if machine:
                 self.out(f"{PREFIX} {spell.name} is still open: going on there")
                 return self._watch(machine, spell)
-            started = spell.until > 0  # else no work was lost: its opening was cut short, or the driver was before it started
-            self._update(dataclasses.replace(spell, ended="lost" if started else "not opened"))
-            if started and (code := self._after_loss()) is not None:
-                return code
+            # one that never got its work is no loss: its opening was cut short, or the driver was before it started
+            self._update(dataclasses.replace(spell, ended=end_of(spell, End.LOST if spell.until else End.NOT_OPENED)))
+        before = self.job.spells()
+        if before and (code := self._settled(before[-1])) is not None:
+            return code
         opened = self._open()
         return opened if isinstance(opened, int) else self._watch(*opened)
+
+    def _find(self, spell: Spell) -> Machine | None:
+        """The machine of an earlier start, None when it is gone. One that has work is asked for until there is an answer or
+        its time is over: a job that held itself meanwhile would leave it unwatched, for the guard to give back."""
+        while True:
+            try:
+                return self.provider.attach(spell.name, spell.accelerator)
+            except Unreadable as error:
+                if not spell.until or self.clock() > spell.until + SESSION_MARGIN_S:
+                    raise
+                self.out(f"{PREFIX} {spell.name} may be at work, but {error}; asked again")
+            self.sleep(self.site.poll_every_s)
 
     def _stop(self) -> int:
         """Slurm gives 120 s. Results that do not come home by STOP_COPY_UNTIL_S stay behind: the machine is given back."""
@@ -392,13 +502,13 @@ class Driver:
         try:
             machine = self.provider.attach(spell.name, spell.accelerator)
             if machine and final:
-                machine.stop(STOP_GRACE_S)
+                spell = told_to_stop(machine, spell, End(why), self.clock(), self._update)
             if machine and self.provider.results_while_running:
                 spell = self._bring_home(machine, spell, ended=final, limit_s=max(STOP_COPY_UNTIL_S - (self.clock() - began), 1.0))
-        except (Unreachable, Unreadable, Refused) as error:
+        except (Unreachable, Unreadable, NotCopied, Refused) as error:
             self.out(f"{PREFIX} the last results did not come home: {error}")
         if final:
-            self._give_back(spell, str(why), tries=1)
+            self._give_back(spell, end_of(spell, End(why)), tries=1)
         else:
             self.out(f"{PREFIX} {spell.name} goes on by itself: this job finds it when it starts again")
         return code

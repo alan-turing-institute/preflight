@@ -62,13 +62,14 @@ def _git(repo: Path, *words: str) -> str:
     return done.stdout if done.returncode == 0 else ""
 
 
-def refuse_private(site: site_config.Outside, name: str, project: str, repo: Path, data: Iterable[Path]) -> None:
+def refuse_private(site: site_config.Outside, name: str, project: str, repo: Path, data: Iterable[Path], results: Iterable[Path]) -> None:
     """Code and data that may not go there: by the project's name, by the repository's git remotes, and by real paths, so
     that the same repository under another project name is refused too."""
     if project in site.projects_refused:
         raise Refused(f"project {project} may not go to {name} (projects_refused in the site file)")
     places = {"the repository's git remotes": _git(repo, "remote", "-v"), "--repo": str(repo.resolve()),
-              **{f"--data {path}": str(path.resolve()) for path in data}}
+              **{f"--data {path}": str(path.resolve()) for path in data},
+              **{f"the result folder {path}": str(path.resolve()) for path in results}}  # sent there too, for a job that resumes
     for what, text in places.items():
         for refused in site.repos_refused:
             if refused.lower() in text.lower():
@@ -127,7 +128,8 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     if not workdir.is_relative_to(shipped.repo):
         raise Refused(f"--workdir {workdir} is outside --repo {shipped.repo}: the command runs from the same place there")
     refuse_private(there, name, arguments.project, shipped.repo,
-                   [*(shipped.repo / d for d in shipped.data), *(parent / d for parent, d in shipped.outside)])
+                   [*(shipped.repo / d for d in shipped.data), *(parent / d for parent, d in shipped.outside)],
+                   [Path(here) for _, here in folders])
     refuse_source_folders(shipped.repo, [inside for inside, _ in folders], shipped.files)
     provider = lender(name, there)
     work_id = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', arguments.name)}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"

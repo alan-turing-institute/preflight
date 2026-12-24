@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 import remote
-from outside.provider import Phase, Refused, Status, Unreachable, Work
+from outside import ssh_machine
+from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
 from outside.ssh_machine import RUN_DIR, SshMachine
 
 PLAIN = {"check": "", "until": time.time() + 600}
@@ -60,12 +61,16 @@ def wait(machine: SshMachine, *, seconds: float = 10) -> Status:
     return status
 
 
-def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(machine: SshMachine, work: Work) -> None:
+def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(
+    machine: SshMachine, work: Work, monkeypatch: pytest.MonkeyPatch
+) -> None:
     machine.start(work, **PLAIN)
     assert wait(machine) == Status(Phase.ENDED, 3)
     machine.fetch(work, ended=True)
     assert (work.repo / "out" / "state").read_text() == "snapshot57!"
     assert machine.log(0) == b"said a b\n" and machine.log(5) == b"a b\n"
+    monkeypatch.setattr(ssh_machine, "LOG_BYTES", 4)
+    assert machine.log(5) == b"a b\n"[:4] and machine.log(0) == b"said"  # a machine that is not ours cannot fill the memory here
     shutil.rmtree(machine.root)  # a second machine: it goes on from what came home
     machine.start(work, **PLAIN)
     wait(machine)
@@ -96,6 +101,30 @@ def test_a_running_command_is_seen_stopped_with_its_children_and_only_settled_fi
         time.sleep(0.05)
     machine.stop(1)
     assert machine.poll().phase is Phase.ENDED  # it would not listen, so it was ended
+
+
+def test_only_what_the_command_wrote_comes_home_and_a_copy_that_fails_says_why(machine: SshMachine, work: Work) -> None:
+    out = work.repo / "out"
+    out.mkdir()
+    for name in ("other", "mine"):
+        (out / name).write_text("sent")
+    line = "touch -d 2020-01-01 a; cp -p a out/dated; echo newer > out/mine; mkdir out/x; echo 1 > out/x/y"
+    machine.start(replace(work, command=("bash", "-c", line)), **PLAIN)
+    wait(machine)
+    (out / "other").write_text("newer here")
+    machine.fetch(work, ended=True)
+    assert {p.name: p.read_text() for p in out.iterdir() if p.is_file()} == {"other": "newer here", "mine": "newer\n", "dated": ""}
+    Path(machine.root, "out", "x", "y").chmod(0)
+    (out / "x" / "y").unlink()
+    with pytest.raises(NotCopied, match="Permission denied"):
+        machine.fetch(work, ended=True)
+    shutil.rmtree(out)
+    out.write_text("a file where the folder should be")
+    with pytest.raises(NotCopied, match="cannot be made: File exists"):
+        machine.fetch(work, ended=True)
+    out.unlink()
+    with pytest.raises(Refused, match="exit 124"):  # a set-up that hangs is ended there too
+        replace(machine, copy_timeout_s=1).start(replace(work, setup="sleep 30"), **PLAIN)
 
 
 def test_a_machine_cannot_plant_links_or_leave_the_result_folder(machine: SshMachine, work: Work, tmp_path: Path) -> None:

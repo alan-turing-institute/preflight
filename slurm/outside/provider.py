@@ -21,6 +21,10 @@ class Unreachable(Exception):
     """The machine did not answer; whether it still exists is for its provider to say (`names`)."""
 
 
+class NotCopied(Exception):
+    """The machine answers, but files did not come home (a full disk here, a file that cannot be written); names the reason."""
+
+
 class NoMachine(Exception):
     """No such machine is free there now; asking again at once does not help."""
 
@@ -46,7 +50,6 @@ class Phase(StrEnum):
     UNSTARTED = "unstarted"  # the machine is there, but no command was started on it (a start cut short)
     RUNNING = "running"
     ENDED = "ended"  # the command ended; `Status.exit` is its own code
-    LOST = "lost"  # the machine is gone
 
 
 @dataclass(frozen=True)
@@ -91,11 +94,11 @@ class Machine(Protocol):
     def poll(self) -> Status: ...
 
     def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
-        """Bring the results home; safe to repeat. While the command still runs, a file it wrote a moment ago is left for
+        """Bring home what the command wrote, never what was sent there; safe to repeat. While the command still runs, a file it wrote a moment ago is left for
         the next time, so a half-written checkpoint never replaces a whole one."""
 
     def log(self, offset: int) -> bytes:
-        """What the command printed from this byte on."""
+        """What the command printed from this byte on, a few MB at most; the caller asks again for the rest."""
 
     def stop(self, grace_s: float) -> None:
         """Ask the command to end (SIGTERM), and end it after `grace_s`."""
