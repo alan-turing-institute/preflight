@@ -659,7 +659,7 @@ def history(
 
 def legs(since: str, user: str, runner: Runner = run_command) -> list[HistoryRow]:
     """Every leg of this user's jobs since then, those that ended in a requeue too."""
-    return [row for row in map(_row, _sacct(runner, "-D", "-S", since)) if row.user == user]
+    return [row for row in map(_row, sacct(runner, "-D", "-S", since)) if row.user == user]
 
 
 def usage_rows(rows: Iterable[HistoryRow], bucket: Bucket = Bucket.DAY) -> list[UsageRow]:
