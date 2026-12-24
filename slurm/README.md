@@ -1013,6 +1013,10 @@ option of the job changes it: prepare data here, not there.
 
 **What is not covered.** Results are plain files only: links are not brought home.
 
+**How long Colab lets a job run.** Google's FAQ says at most 12 hours in general, up to 24 with Pro+, less at busy times, and that
+idle limits apply only once nothing runs there. In a test on 24 December 2026 a detached job on a machine without a GPU, looked
+at every five minutes, ran for 100 minutes undisturbed; nothing longer was tested. `session_max_h` is the limit this layer plans by.
+
 **Setting up Colab**, once per user, with that user's own account:
 
     uv tool install google-colab-cli --with keyrings.alt     # Google's own command line; at least 0.8.1
