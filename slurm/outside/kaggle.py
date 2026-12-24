@@ -53,6 +53,10 @@ PARTS = ".gpujobs-partial"
 PHASES = {"none": Phase.UNSTARTED, "waits": Phase.QUEUED, "runs": Phase.RUNNING}
 #: Kaggle's word for a run whose script came to its end: it has then written its outcome, which may show a little later.
 COMPLETE = "COMPLETE"
+#: ... and for one that was stopped at its page there. What is not an end of these two is Kaggle's own doing.
+STOPPED = "CANCEL_ACKNOWLEDGED"
+#: How long the files of a run that has ended may take to show, before it counts as one that wrote none.
+SHOW_S = 600
 #: Room for a pack and what is in it.
 COPIES = 2
 
@@ -112,6 +116,7 @@ class KaggleRun:
     idle_stop_s: float = 0.0
     clock: Callable[[], float] = time.time
     _began: float | None = field(default=None, init=False)
+    _bare_since: float | None = field(default=None, init=False)  # when it was first seen ended without an outcome
 
     def start(self, work: Work, *, check: str, until: float) -> None:
         plan = plan_of(work, check=check, limit_s=until - self.clock(), use=self.use, idle_s=self.idle_stop_s)
@@ -140,17 +145,20 @@ class KaggleRun:
         if phase is not Phase.ENDED:
             return Status(phase, began=self._began if phase is Phase.RUNNING else None)
         outcome, word = found.get("outcome"), found.get("word")
-        if outcome is None and word == COMPLETE:
-            raise Unreachable(f"{self.name} has ended, but its files do not show yet")
-        if outcome is None:  # nobody there could write one
-            return Status(phase, began=self._began, why=f"Kaggle ended the run ({word}) {found.get('why') or 'without a reason'}; its files are lost")
+        if outcome is None and word == STOPPED:
+            return Status(phase, began=self._began, refused="the run was stopped at its page on Kaggle, and what it wrote is lost")
+        if outcome is None:
+            self._bare_since = self._bare_since or self.clock()
+            if word == COMPLETE and self.clock() - self._bare_since < SHOW_S:
+                raise Unreachable(f"{self.name} has ended, but its files do not show yet")
+            return Status(phase, began=self._began, why=f"Kaggle ended the run ({word}, {found.get('why') or 'no reason given'}); what it wrote is lost")
         return Status(phase, outcome.get("exit"), idle=bool(outcome.get("idle")), time_up=bool(outcome.get("time_up")), began=outcome["began"],
                       over=outcome["over"], refused=str(outcome.get("refused", "")))
 
     def _first_line(self) -> float | None:
-        """When the run began, None while its log does not say."""
-        first = self.log(0)[:HEAD].decode(errors="replace").partition("\n")[0]
-        with contextlib.suppress(ValueError):
+        """When the run began, None while its log does not say or cannot be read: the run is at work all the same."""
+        with contextlib.suppress(ValueError, Unreachable):
+            first = self.log(0)[:HEAD].decode(errors="replace").partition("\n")[0]
             return float(first.removeprefix(kaggle_run.BEGAN)) if first.startswith(kaggle_run.BEGAN) else None
         return None
 

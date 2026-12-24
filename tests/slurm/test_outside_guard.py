@@ -134,6 +134,8 @@ def test_results_a_service_keeps_are_asked_for_again_until_the_work_is_forgotten
     batch = Service("gj-7-0", live=False)
     batch.status = Status(Phase.ENDED, 0, began=10.0, over=20.0)
     batch.fetch = lambda *_, **__: (_ for _ in ()).throw(NotCopied("disk full"))
+    looks = iter([batch.status, Unreadable("cut")])  # one look fails, before it is known when the run ended
+    batch.poll = lambda: (_ for _ in ()).throw(said) if isinstance(said := next(looks, batch.status), Exception) else said
     late = 20.0 + SITE.keep_work_days * guard.DAY_S
     assert [guard.step("c", SITE, batch, [], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0, late - 1, late + 1)] == [0, 0, 0, 1]
     assert files.spells(folder)[1][0].ended is End.NOT_HOME

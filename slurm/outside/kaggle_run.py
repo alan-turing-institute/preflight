@@ -31,7 +31,7 @@ PROJECT, DATA, TOOLS, STATE = "project", "data", "tools", "run"
 BEGAN = "[there] began "
 #: The end of what a failed step printed, for the refusal.
 TAIL = 800
-#: File times are a clock tick apart at least (4 ms): what is written after this pause is newer than what was sent.
+#: File times are a clock tick apart at least (4 ms): what is written after this pause has another one than what was sent.
 TICK_S = 0.05
 CHUNK, GB = 65536, 10**9
 #: A process the command left behind may still be saving, or keep the log open for ever: it gets this long.
@@ -82,21 +82,25 @@ def limited(limit_s: float, grace_s: int, argv: list[str]) -> list[str]:
     return ["timeout", f"--kill-after={grace_s}", f"{max(int(limit_s), 1)}", *argv]
 
 
-def save(folder: Path, since_ns: int, target: Path) -> int:
-    """Pack what was written into a result folder since then, by the change time, which no program can set. How many bytes the pack has,
-    0 when there is nothing."""
-    names = [path for path in sorted(folder.rglob("*")) if path.is_file() and not path.is_symlink() and path.stat().st_ctime_ns > since_ns]
+def files(folder: Path) -> dict[Path, int]:
+    """The plain files of a result folder, each with its change time, which no program can set."""
+    return {path: path.stat().st_ctime_ns for path in sorted(folder.rglob("*")) if path.is_file() and not path.is_symlink()}
+
+
+def save(folder: Path, before: dict[Path, int], target: Path) -> int:
+    """Pack what the command wrote into a result folder: files that were not there before under that name, or have changed since. How many
+    bytes the pack has, 0 when there is nothing."""
+    names = [path for path, changed in files(folder).items() if before.get(path) != changed]
     if not names:
         return 0
     beside = target.with_suffix(".part")
     try:
-        with tarfile.open(beside, "w") as pack:
+        with tarfile.open(beside, "w", dereference=True) as pack:  # so a second name of a file is packed as a file, not as a link
             for path in names:
                 pack.add(path, path.relative_to(folder), recursive=False)
-    except OSError as error:
-        beside.unlink()
-        size = sum(path.stat().st_size for path in names) / GB
-        raise CannotRun(f"the command ran, but its results ({size:.1f} GB in {folder.name}) could not be saved: {error.strerror}") from None
+    except OSError:
+        beside.unlink(missing_ok=True)
+        raise
     beside.rename(target)
     return target.stat().st_size
 
@@ -117,9 +121,8 @@ def run(plan: dict, began: float) -> dict[str, object]:
             raise CannotRun(f"{what} failed (exit {code}): {tail.decode(errors='replace').strip()}")
     if left() < 1:
         raise CannotRun("the set-up took all the time this job had there")
-    time.sleep(TICK_S)
+    before = [files(project / folder) for folder in plan["results"]]
     (state / "started").touch()
-    since = (state / "started").stat().st_ctime_ns
     time.sleep(TICK_S)
     warden = None
     if plan["warden"]["idle_s"]:
@@ -130,8 +133,16 @@ def run(plan: dict, began: float) -> dict[str, object]:
     if warden:
         warden.kill()
     idle = (state / "idle").exists()
-    sizes = [save(project / folder, since, OUT / f"results-{number}.tar") for number, folder in enumerate(plan["results"])]
-    return {"exit": code, "idle": idle, "time_up": code in STOPPED_BY_TIME and left_then <= 1, "sizes": sizes}
+    outcome = {"exit": code, "idle": idle, "time_up": code in STOPPED_BY_TIME and left_then <= 1, "sizes": []}
+    for number, folder in enumerate(plan["results"]):
+        try:
+            outcome["sizes"].append(save(project / folder, before[number], OUT / f"results-{number}.tar"))
+        except OSError as error:  # the others are saved all the same
+            outcome["sizes"].append(0)
+            size = sum(path.stat().st_size for path in files(project / folder)) / GB
+            outcome["refused"] = f"the command ended with {code}, but its results in {folder} ({size:.1f} GB) could not be saved there: {error}"
+            say(f"[there] {outcome['refused']}")
+    return outcome
 
 
 def main(plan: dict) -> None:

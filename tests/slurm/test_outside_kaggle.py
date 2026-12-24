@@ -97,8 +97,10 @@ def work(tmp_path: Path) -> Work:
         code / "job" / "go.py": ("import os, sys\nfrom pathlib import Path\nsys.path.insert(0, '..')\nfrom pkg.tool import NAME\n"
                                  "print('héllo', NAME, Path('../inside/a.txt').read_text(), Path(os.environ['DATA'], 'far/b.txt').read_text(), flush=True)\n"
                                  "out = Path('../out')\nstep = int((out / 'step').read_text()) + 1\n(out / 'step').write_text(str(step))\n"
+                                 "(out / 'was').rename(out / 'now')\nos.link(out / 'step', out / 'same')\n"
                                  "(out / 'deep').mkdir()\n(out / 'deep' / 'new').write_text('new')\n(out / 'link').symlink_to('/etc/passwd')\nsys.exit(3)\n"),
         repo / "inside" / "a.txt": "A", tmp_path / "else" / "far" / "b.txt": "B", repo / "out" / "step": "7", repo / "out" / "old": "old",
+        repo / "out" / "was" / "kept": "kept",
         repo / "out" / kaggle.PARTS / "half": "x",
     }.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,6 +124,7 @@ def test_a_run_from_the_pack_to_its_results_at_home(service: Service, work: Work
     assert (out / "step").read_text() == "7"
     run.fetch(work, ended=True)
     assert (out / "step").read_text() == "8" and (out / "deep" / "new").read_text() == "new"
+    assert (out / "same").read_text() == "8" and (out / "now" / "kept").read_text() == "kept"  # a second name of a file, a folder renamed
     assert (out / "old").read_text() == "changed here since"  # what was only sent there never comes back
     assert not (out / "link").exists() and not (out / kaggle.PARTS).exists() and not (service.base / "there" / "project" / "out" / kaggle.PARTS).exists()
     assert not list(work.code.parent.glob("to-kaggle-*"))  # nothing of the packing stays
@@ -152,6 +155,16 @@ def test_work_that_cannot_run_there_is_refused_with_the_reason(service: Service,
     run.fetch(work, ended=True)  # nothing to bring, and no error
 
 
+def test_results_that_cannot_be_saved_there_take_no_others_with_them(service: Service, work: Work) -> None:
+    command = "echo 1 > ../out/x; mkdir ../empty; echo 1 > ../empty/y; chmod 0 ../empty/y; exit 5"
+    run = run_of(service)
+    run.start(Work(**{**work.__dict__, "command": ("sh", "-c", command)}), check="", until=time.time() + 100)
+    status = run.poll()
+    assert status.exit == 5 and "ended with 5, but its results in empty" in status.refused
+    run.fetch(work, ended=True)
+    assert (Path(work.fetch[0][1]) / "x").exists()
+
+
 def test_a_package_of_the_machine_does_not_stand_in_for_the_jobs(service: Service, work: Work) -> None:
     run_of(service).start(Work(**{**work.__dict__, "names": ("pkg", "json")}), check="", until=time.time() + 100)
     assert "the import check failed" in service.outcome["refused"] and "json ->" in service.outcome["refused"]
@@ -176,9 +189,16 @@ def test_each_state_of_a_run_is_its_own_case(service: Service) -> None:
     assert run.poll() == Status(Phase.RUNNING)  # its log says nothing yet
     service.said = b"[there] began 123.5\nmore"
     assert [run.poll().began, service.calls.count("log"), run.poll().began, service.calls.count("log")] == [123.5, 2, 123.5, 2]
+    silent = run_of(service)
+    service.fails["log"] = Unreadable("cut")
+    assert silent.poll() == Status(Phase.RUNNING)  # at work all the same
     service.state = {"phase": "over", "word": "COMPLETE", "outcome": None}
     with pytest.raises(Unreachable, match="do not show yet"):  # never taken for an end without results
         run.poll()
+    run.clock = lambda: time.time() + kaggle.SHOW_S + 1
+    assert "no reason given" in run.poll().why
+    service.state = {"phase": "over", "word": "CANCEL_ACKNOWLEDGED", "outcome": None}
+    assert "stopped at its page" in run.poll().refused  # by a person: it is not started over
     service.state = {"phase": "over", "word": "ERROR", "why": "out of memory", "outcome": None}
     ended = run.poll()
     assert (ended.phase, ended.exit) == (Phase.ENDED, None) and "out of memory" in ended.why

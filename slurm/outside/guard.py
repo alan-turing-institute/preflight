@@ -112,7 +112,8 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
                     continue
                 spell, home = _save_last(machine, work if job in queued else recovered(work, job), spell, now,
                                    lambda s, folder=folder, job=job, earlier=spells[:-1]: files.save_spells(folder, job, [*earlier, s]), out)
-                if not home and spell.over and now - spell.over < site.keep_work_days * DAY_S:
+                kept = not (home or at_work or provider.results_while_running)
+                if kept and now - (spell.over or alone[spell.name]) < site.keep_work_days * DAY_S:
                     continue  # the service keeps them, and an ended run there uses nothing: tried again next time
             provider.close(spell.name, spell.accelerator)
         except (Unreachable, Unreadable, Refused) as error:

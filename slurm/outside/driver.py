@@ -92,6 +92,7 @@ class End(StrEnum):
     LOST = "lost"
     NOT_HOME = "results not home"
     NOT_OPENED = "not opened"
+    NOT_SENT = "work not sent"
     REFUSED = "refused"
     CANCELLED = "cancelled"
     HELD = "held"
@@ -138,8 +139,8 @@ def with_end(spell: Spell, status: Status, now: float) -> Spell:
     """The record of a machine whose command has ended: with the command's own code, unless it was stopped."""
     if spell.stopping:
         return spell
-    if status.refused or status.idle:
-        return dataclasses.replace(spell, stopping=End.REFUSED if status.refused else End.IDLE)
+    if status.refused or status.why or status.idle:
+        return dataclasses.replace(spell, stopping=End.REFUSED if status.refused else End.LOST if status.why else End.IDLE)
     if status.time_up or (status.exit in STOPPED_BY_TIME and (spell.over or now) >= spell.until):
         return dataclasses.replace(spell, stopping=End.TIME_UP)
     return dataclasses.replace(spell, exit=1 if status.exit is None else status.exit)
@@ -374,9 +375,12 @@ class Driver:
         """A machine that did not open. Its name is still closed: the service may have lent it after its answer was lost."""
         return self._give_back(spell, End.NOT_OPENED, tries=1)
 
-    def _not_taken(self, spell: Spell, why: str) -> int:
-        """The service did not take the work: nothing ran there, so nothing was used or lost."""
-        self._drop(dataclasses.replace(spell, opened_at=self.clock()))
+    def _not_taken(self, spell: Spell, why: str, how: End = End.NOT_OPENED) -> int:
+        """The service did not take the work: nothing ran there, so nothing was used or lost. Work that cannot be sent (`NOT_SENT`),
+        while the service answers, is not tried for ever."""
+        self._give_back(dataclasses.replace(spell, opened_at=self.clock()), how, tries=1)
+        if sum(s.ended is End.NOT_SENT for s in self.job.spells()) >= self.site.max_lost:
+            raise Refused(f"{self.site.max_lost} times {why}")
         return self._wait(self.site.retry_no_machine_s, f"{self.work.site} does not take the work now ({why})")
 
     def _listed_rate(self, accelerator: str) -> float:
@@ -440,6 +444,8 @@ class Driver:
                 if status.phase is Phase.QUEUED and self.clock() - began >= self.site.sync_every_s:
                     self._update(spell)
                     return self._wait(self.site.retry_no_machine_s, f"{spell.name} is in the queue of {self.work.site} and runs there by itself when its turn comes")
+                if status.why and not spell.over:  # nobody knows when it ended: only what was seen of it counts
+                    spell = dataclasses.replace(spell, over=max(book.read(self.ledger)[spell.name].at, spell.opened_at))
                 if spell.stopping and not ended and self.clock() - began > 2 * STOP_GRACE_S:
                     spell = self._update(dataclasses.replace(spell, stopping=End.OPEN))  # it never heard of the stop: its code counts
                 if ended or self.clock() - synced >= self.site.sync_every_s:
@@ -460,7 +466,7 @@ class Driver:
                 trouble = str(error)
                 spell = self._spell() or spell  # a start that failed on the way has already set its `until`
             if self.clock() > (spell.until or spell.opened_at) + SESSION_MARGIN_S:  # one that never answered never got an `until`
-                return self._overdue(spell, trouble, ended=ended)
+                return self._overdue(machine, spell, trouble, ended=ended)
             if self.clock() - booked >= self.site.sync_every_s:
                 spell, booked = self._update(spell), self.clock()  # what it uses counts for other jobs, whatever fails here
             self.sleep(self.site.poll_every_s)
@@ -488,18 +494,28 @@ class Driver:
         if last.exit is not None:
             self.out(f"{PREFIX} the command ended with {last.exit} on {last.name}")
             return last.exit
+        if last.ended is End.REFUSED:
+            return Exit.REFUSED
         if last.ended is End.TIME_UP:
             return self._after_time_up()
         return self._after_loss() if last.ended in (End.LOST, End.GUARD) else None
 
-    def _overdue(self, spell: Spell, trouble: str, *, ended: bool) -> int | None:
-        """The command's time there is over, or it never got one, and its results are not home or its machine does not answer."""
-        if not spell.until and not self.provider.results_while_running:
-            return self._not_taken(spell, f"the work could not be sent: {trouble}")
-        if ended and not self.provider.results_while_running:  # a run that has ended uses nothing, and closing it deletes its results
+    def _overdue_run(self, machine: Machine, spell: Spell, trouble: str, *, ended: bool) -> int:
+        """The same for a run that was sent whole. It ends by itself, uses nothing then, and keeps its results: it is not given back
+        unless nothing is there."""
+        if ended:
             self.out(f"{PREFIX} {spell.name}: its results did not come home ({trouble}). They stay there, and the leak guard goes on trying: it "
                      f"puts them beside the result folder, in a folder that ends with .recovered-{self.job.id}")
             return Exit.NOT_HOME
+        with contextlib.suppress(Unreachable):
+            if machine.poll().phase is Phase.UNSTARTED:
+                return self._not_taken(spell, f"the work could not be sent: {trouble}", End.NOT_SENT)
+        return self._wait(self.site.retry_no_machine_s, f"{spell.name} does not answer ({trouble or 'it still runs'})")
+
+    def _overdue(self, machine: Machine, spell: Spell, trouble: str, *, ended: bool) -> int | None:
+        """The command's time there is over, or it never got one, and its results are not home or its machine does not answer."""
+        if not self.provider.results_while_running:
+            return self._overdue_run(machine, spell, trouble, ended=ended)
         self.out(f"{PREFIX} {spell.name}: " + ("its time is over; the last results did not come home" if spell.until else "its work could not be started")
                  + f": {trouble or 'the command still runs'}")
         how = End.NOT_HOME if ended else End.LOST

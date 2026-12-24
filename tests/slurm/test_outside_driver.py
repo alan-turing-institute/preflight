@@ -278,6 +278,7 @@ def test_a_machine_that_vanished_before_any_work_started_there_is_no_loss(drive:
     ({"ended": End.TIME_UP}, False, Exit.LOST, 0),
     ({"ended": End.IDLE}, True, Exit.IDLE, 0),  # another machine would stand idle as well
     ({"ended": End.NOT_HOME, "exit": 0}, True, Exit.NOT_HOME, 0),  # the results count before the code
+    ({"ended": End.REFUSED}, True, Exit.REFUSED, 0),  # the command may have run already
     ({"ended": End.HELD}, False, 0, 1),  # a paused restart job starts over: whoever paused it was told
     ({"stopping": End.HELD}, True, 0, 1),  # we stopped it, and the machine could not be given back: its code is not the job's
     ({"stopping": End.GUARD}, False, Exit.LOST, 0),
@@ -451,7 +452,7 @@ def test_a_long_wait_in_that_queue_keeps_no_core_and_the_run_is_found_again(driv
     service, slurm = Batch(UNSTARTED, QUEUED), Slurm()
     first = drive(service, slurm)
     assert first.run() == 0 and slurm.parked == [(1000 + SITE.sync_every_s + SITE.retry_no_machine_s, slurm.parked[0][1])] and "in the queue" in slurm.parked[0][1]
-    assert service.open_now and not slurm.saved[-1].ended
+    assert service.open_now and not slurm.saved[-1].ended and next(iter(book.read(tmp_path / "book.jsonl").values())).used == 0
     service.script = [Status(Phase.ENDED, 7, began=5000.0, over=5600.0)]  # it began and ended while nobody looked
     later = drive(service, slurm)
     later.time[0] = 90000.0
@@ -475,12 +476,33 @@ def test_a_service_that_does_not_take_the_run_now_is_asked_later_and_nothing_cou
     assert drive(service, slurm, resumes=False).run() == 0 and slurm.saved[-1].ended is End.DONE  # a restart job too: nothing had run
 
 
-def test_work_that_cannot_be_sent_is_no_lost_machine(drive: Callable[..., Driver]) -> None:
+def test_work_that_cannot_be_sent_is_no_lost_machine_and_is_not_tried_for_ever(drive: Callable[..., Driver]) -> None:
     service, slurm = Batch(UNSTARTED), Slurm()
     service.start = lambda *_, **__: (_ for _ in ()).throw(Unreachable("cut"))
     driver = drive(service, slurm, resumes=False)
     assert driver.run() == 0 and driver.time[0] - 1000 < 800 and "could not be sent" in slurm.parked[0][1]
-    assert slurm.saved[-1].ended is End.NOT_OPENED
+    assert [drive(service, slurm, resumes=False).run() for _ in range(2)] == [0, Exit.REFUSED] and [s.ended for s in slurm.saved] == [End.NOT_SENT] * 3
+
+
+def test_a_run_that_does_not_answer_is_kept_and_asked_again_later(drive: Callable[..., Driver]) -> None:
+    for until in (0.0, 1500.0):  # it was sent, but never seen; or its time is over
+        service, slurm = Batch(Unreachable("cut")), Slurm()
+        service.open_now, slurm.saved = {"gj-50-0": "T4"}, [Spell("gj-50-0", "T4", 900.0, until=until)]
+        assert drive(service, slurm, id=str(until)).run() == 0 and slurm.parked and service.open_now and not slurm.saved[-1].ended
+
+
+def test_a_run_the_service_itself_cut_off_is_a_lost_machine_not_a_failed_command(drive: Callable[..., Driver], tmp_path: Path) -> None:
+    cut = Status(Phase.ENDED, began=1100.0, why="Kaggle ended the run (ERROR)")
+    for resumes, runs, code in ((False, 1, Exit.LOST), (True, SITE.max_lost, Exit.LOST)):
+        service, slurm = Batch(*[UNSTARTED, cut] * runs), Slurm()
+        driver = drive(service, slurm, resumes=resumes, id=str(resumes))
+        assert driver.run() == code and [s.ended for s in slurm.saved] == [End.LOST] * runs
+    service, slurm = Batch(cut), Slurm()  # found eight hours after the last look at it
+    service.open_now, slurm.saved = {"gj-50-0": "T4"}, [Spell("gj-50-0", "T4", 1000.0, rate=1.0, until=9000.0)]
+    book.write(tmp_path / "book.jsonl", reading(drive(service).work, "50", slurm.saved[0], 1400.0, SITE))
+    driver = drive(service, slurm, resumes=False)
+    driver.time[0] = 30000.0
+    assert driver.run() == Exit.LOST and book.read(tmp_path / "book.jsonl")["gj-50-0"].used == pytest.approx(300 / 3600)
 
 
 def test_results_that_do_not_come_home_are_left_where_they_cost_nothing(drive: Callable[..., Driver]) -> None:

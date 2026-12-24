@@ -1088,9 +1088,11 @@ takes whole:
   both named `gj-JOB-N`. Both are deleted when the job has its results. Nothing else in the account is touched.
 - **Results come home only when the run has ended**, the log all the time. The command is stopped a little before Kaggle would end the
   run, so what it wrote until then is saved; a `resume` job goes on from there in a new run. All results together may take 20 GB.
-  When a run is cut off before its end, by running out of memory for example, its files are lost, and the log names Kaggle's reason.
+  When Kaggle cuts a run off, its files are lost and the log names Kaggle's reason: that counts as a lost machine. A run that somebody
+  stops at its page on Kaggle ends the job with exit code 22.
 - **A run may wait in Kaggle's own queue.** That uses no hours and none of the job's time. After `sync_every_s` the job holds itself
-  and looks again every `retry_no_machine_s`, so a long wait keeps no core here.
+  and looks again every `retry_no_machine_s`, so a long wait keeps no core here. On 24 December 2026 two GPU runs waited about 4 minutes;
+  users report waits of many hours that month.
 - **A paused job's run goes on**, since stopping it would lose all it did; the job finds it when it goes on. **Killing the job deletes
   the run** with everything on it. Kaggle offers no other way to stop one.
 - **Results that cannot be copied here** stay at Kaggle, where they cost nothing: the job ends with exit code 24, and the leak guard goes
