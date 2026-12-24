@@ -13,8 +13,12 @@ subcommand that changes a job or a node. A test that needs one of them to succee
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import signal
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -63,3 +67,24 @@ def slurm_stub_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def no_real_slurm_changes(slurm_stub_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Put the refusing stubs first on the ``PATH`` of every test."""
     monkeypatch.setenv("PATH", f"{slurm_stub_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+
+@pytest.fixture(autouse=True)
+def nothing_outlives_its_test(no_real_slurm_changes: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """End what a test started in a session of its own. 24 Dec 2026: a page under test started the real timing helper detached;
+    the stubs were deleted while it ran, and it queued jobs 4920 and 4947 on the live queue."""
+    started: list[subprocess.Popen] = []
+
+    class Noted(subprocess.Popen):
+        def __init__(self, *args: object, **more: object) -> None:
+            super().__init__(*args, **more)
+            if more.get("start_new_session"):
+                started.append(self)
+
+    monkeypatch.setattr(subprocess, "Popen", Noted)
+    yield
+    for child in started:
+        if child.returncode is None:  # not waited for, so its number is still its own
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            child.wait()

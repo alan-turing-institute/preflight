@@ -47,9 +47,9 @@ class Slurm:
     def rivals(self) -> list[Rival]:
         return self.others
 
-    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
+    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
         self.parked.append((until, why))
-        self.for_place = for_place
+        self.places = places
         return self.holds
 
     def let_next(self, places: int) -> None:
@@ -170,7 +170,7 @@ def test_the_next_choice_is_taken_and_no_machine_means_a_held_job_not_a_busy_one
         slurm, service = Slurm(), Service(ENDED, refuse={"T4": error})
         assert drive(service, slurm).run() == 0
         assert slurm.parked[0][0] == 1000 + SITE.retry_no_machine_s and service.open_now == {}
-        assert not slurm.for_place  # else the place counted free here wakes it at once, and it asks again, without end
+        assert slurm.places is None  # none of ours is open: one counted free here would wake it at once, and it asks again, without end
         assert slurm.saved[-1].ended and service.seen[-1] == "close gj-50-0"  # one lent after its answer was lost is not kept
     slurm.holds = False
     assert drive(service, slurm).run() == Exit.NOT_PARKED
@@ -536,7 +536,7 @@ def test_no_machine_is_opened_beyond_the_places_and_whoever_ends_tells_the_other
     has, first, behind = Rival("a", 9, None, has_machine=True), Rival("b", 60, 5.0, has_machine=False, first=True), Rival("c", 70, 5.0, has_machine=False)
     slurm, service = Slurm(), Service(ENDED)
     slurm.others = [has, first, behind]
-    assert drive(service, slurm).run() == 0 and not service.seen and slurm.for_place and slurm.told == 1  # two places
+    assert drive(service, slurm).run() == 0 and not service.seen and slurm.places == SITE.max_open and slurm.told == 1  # two places
     assert slurm.parked[0][0] == 1000.0 + SITE.retry_no_machine_s and "9, 60 have them" in slurm.parked[0][1]
     slurm, service = Slurm(), Service(ENDED)
     slurm.others = [has, behind]
@@ -547,6 +547,14 @@ def test_no_machine_is_opened_beyond_the_places_and_whoever_ends_tells_the_other
     service.close = lambda name, accel: open_during.append(slurm.saved[-1].ended) or first_kind(name, accel)
     assert drive(service, slurm, id="fresh", accelerators=("L4", "T4")).run() == 0 and "open gj-50-0 T4" in service.seen and slurm.told == 1
     assert not any(open_during)  # its place is its own from the first kind asked for to the end
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_a_refusal_beside_a_machine_of_ours_waits_for_its_end(drive: Callable[..., Driver], whole: bool) -> None:
+    slurm, service = Slurm(), Service(NoPlace("full"), refuse={} if whole else {"T4": NoPlace("full")})
+    service.results_while_running = not whole  # a service that takes the work whole refuses it only when it is sent
+    slurm.others = [Rival("a", 9, None, has_machine=True), Rival("b", 70, None, has_machine=False)]
+    assert drive(service, slurm).run() == 0 and len(slurm.parked) == slurm.places == 1 < SITE.max_open
 
 
 def test_a_stop_that_comes_as_the_others_are_told_changes_nothing(drive: Callable[..., Driver]) -> None:

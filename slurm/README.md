@@ -584,7 +584,7 @@ defaults, not set by this installer.
 
 **`tools`** (always on). Copies the `*.py` files directly under `slurm/` and `slurm/outside/`, and everything under `slurm/ood_app/`,
 to `install_dir/slurm/` (plus `hostguard/hostguard.py` to `install_dir/hostguard/` when `hostguard` or `dgx_gate` is
-on, and `dgx/` to `install_dir/dgx/` when `dgx_gate` is on), and installs one small shim per tool in `/usr/local/bin`: `gpujobs-submit`,
+on, and `dgx/assert_code_parity.py`, by which `--site` finds the code a job needs, to `install_dir/dgx/`, with the rest of `dgx/` when `dgx_gate` is on), and installs one small shim per tool in `/usr/local/bin`: `gpujobs-submit`,
 `gpujobs-status`, `gpujobs-pause`, `gpujobs-resume`, `gpujobs-kill`, `gpujobs-urgent`, `gpujobs-wait`,
 `gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`, `gpujobs-fetch-back`, `gpujobs-credit`, `gpujobs-pool`. Each runs the tool with `/usr/bin/python3`.
 

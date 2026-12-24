@@ -101,6 +101,7 @@ def test_a_machine_is_opened_in_the_standard_shape_and_found_and_closed_by_its_n
 
 @pytest.mark.parametrize(("answer", "code"), [
     ({"done": True, "error": {"code": 9, "message": "none", "details": [{"reason": "NO_RUNTIMES"}]}}, Exit.NO_MACHINE),
+    ({"done": True, "error": {"code": 9, "message": "full", "details": [{"reason": "TOO_MANY_ACTIVE_RUNTIMES"}]}}, Exit.NO_PLACE),
     ({"done": True, "error": {"code": 9, "message": "too many", "details": [{"reason": "OTHER"}]}}, 1),  # only that reason says none is free
     ({"done": False}, Exit.NO_MACHINE),  # not ready in time
 ])

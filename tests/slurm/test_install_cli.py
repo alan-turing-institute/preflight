@@ -110,6 +110,10 @@ def test_apply_then_check_against_a_temp_root(env):
     job = dict(os.environ, GPUJOBS_SITE=str(site), SLURM_GPU_STATE_DIR=str(tmp / "state"), SLURM_JOB_ID="1")
     wrapper = [sys.executable, str(root / "opt/gpujobs/slurm/job_wrapper.py"), "--", "true"]
     assert subprocess.run(wrapper, env=job, check=False).returncode == 0
+    # and `submit.py --site` finds the code to send, without the rest of the gate, which this site leaves off too
+    assert [p.name for p in (root / "opt/gpujobs/dgx").iterdir()] == ["assert_code_parity.py"]
+    closure = [sys.executable, "-c", "import remote; remote._parity().closure"]
+    assert subprocess.run(closure, env=job, cwd=root / "opt/gpujobs/slurm", check=False).returncode == 0
     gated = SimpleNamespace(install_dir=Path("/opt/gpujobs"), hostguard=False, dgx_gate=True, health_check=None)
     shipped = components.load(gated, ["tools"])[0].files(gated)
     guard = {f"/opt/gpujobs/hostguard/{name}" for name in ("hostguard.py", "sitecustomize.py")}

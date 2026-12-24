@@ -20,8 +20,8 @@ os.environ["XDG_CONFIG_HOME"] = str(SLURM.parent / "tests" / "slurm" / "fixtures
 # Nor may one write into that person's own records (`submit.py --site` notes what it sent).
 _STATE = tempfile.TemporaryDirectory(prefix="gpujobs-tests-")
 os.environ["XDG_STATE_HOME"] = _STATE.name
-# Nor may one queue or cancel a job here, or reach another machine, also from a process that outlives it (a page starts timings by
-# itself; 24 December 2026: a test's page queued one in the real queue). A test that needs these commands puts its own before them.
+# Nor may one queue or cancel a job here, or reach another machine. These stand-ins go when the tests end, so nothing a test starts may
+# outlive it (`tests/conftest.py`). A test that needs these commands puts its own before them.
 _GUARD = Path(_STATE.name) / "no-real-commands"
 _GUARD.mkdir()
 for _command in ("sbatch", "scancel", "ssh", "systemctl"):  # rsync stays: between two folders here it is real, and elsewhere it needs ssh

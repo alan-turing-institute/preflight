@@ -631,10 +631,11 @@ def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monke
     site = app.replace(site_config.load(), remotes={"far": site_config.Remote("box", "sync", access=site_config.Access(ends=date(2027, 1, 11))), "fetch": site_config.Remote("box", "s", submit_command="")})
     monkeypatch.setattr(app, "_site", lambda: site)
     monkeypatch.setattr(app.sites_view, "read", lambda *_a, **_k: pytest.fail("the page asked a site itself"))
-    started = []
+    started, settled = [], []
     monkeypatch.setattr(app.sites_view, "start_refresh", lambda s, **kw: started.append((s, kw)))
+    monkeypatch.setattr(app.measuring, "start_settle", settled.append)
     assert [s.name for s in app._other_sites()] == ["far"] and started == [(site, {})]
-    assert "far" in {m.name for m in app._pool().machines} and started[1:] == [(site, {"accounts": True})]
+    assert "far" in {m.name for m in app._pool().machines} and started[1:] == [(site, {"accounts": True})] and len(settled) == 1
 
     def full(_site: object, **_: object) -> None:
         raise OSError("no more processes")

@@ -127,7 +127,7 @@ class Slurm:
     def rivals(self) -> list:
         return []
 
-    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
+    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
         self.parked = True
         return True
 

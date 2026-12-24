@@ -231,7 +231,7 @@ def test_one_place_goes_to_the_highest_level_first_and_a_hand_pause_stays(tmp_pa
     assert [r.job for r in low.rivals() if r.has_machine] == [60] and firsts(low) == [62, 58] and firsts(high) == [58]
     records = {}
     for me in (low, high, hand):
-        assert me.park(9e9, "full", for_place=True)
+        assert me.park(9e9, "full", places=2)
         queue[me.id] = replace(queue[me.id], state="PENDING", reason="JobHeldUser")
         records[me.id] = pauses.folder() / next(p.name for p in pauses.folder().glob(f"pause-{me.id}-*"))
     assert firsts(low) == []  # held jobs are not on their way
@@ -250,6 +250,23 @@ def test_one_place_goes_to_the_highest_level_first_and_a_hand_pause_stays(tmp_pa
     queue["64"] = replace(queue["59"], job_id="64", reason="Priority", priority=0)  # held, though its reason does not say so yet
     folders["64"] = folders["59"]
     assert firsts(low) == [62]
+    # the service allows fewer beside the open one than the site file says: who was told so waits on, and keeps nobody else waiting
+    queue.clear()
+    holder, told, late, other = (add(number, "RUNNING") for number in ("70", "71", "72", "73"))
+    holder.keep([Spell("gj-70-0", "T4", 0.0)])
+    records = {}
+    for me, places in ((told, 1), (late, 1), (other, 2)):
+        assert me.park(9e9, "full", places=places)
+        queue[me.id] = replace(queue[me.id], state="PENDING", reason="JobHeldUser")
+        records[me.id] = pauses.folder() / next(p.name for p in pauses.folder().glob(f"pause-{me.id}-*"))
+    woken = lambda: [n for n, at in ends().items() if at < 9e9]  # noqa: E731
+    gpu_jobs.write_json(folders["73"] / slurm_job.PARKED, {"pause": str(records["73"])})  # as the tools before this one wrote it
+    told.let_next(2)
+    assert woken() == ["73"]
+    del queue["73"]
+    holder.keep([Spell("gj-70-0", "T4", 0.0, ended=End.DONE)])
+    holder.let_next(2)
+    assert woken() == ["71", "73"]  # one place for the two, so the second is not sent to be refused
 
 
 def test_a_driver_waits_while_its_machines_settings_cannot_be_read(tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

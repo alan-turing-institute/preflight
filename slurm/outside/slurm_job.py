@@ -20,7 +20,7 @@ from outside.provider import Unreadable, Work
 SHOW_TIMEOUT_S = 20
 #: The state of a job that was cancelled, as scontrol and sacct write it (sacct(1), JOB STATE CODES).
 CANCELLED = "CANCELLED"
-#: In a job's folder: the record of the pause it made because no place was free.
+#: In a job's folder: the record of the pause it made because no place was free, and how many places there are for it.
 PARKED = "parked.json"
 #: There once a driver has ended or parked itself: slurm shows its job as running for a while yet.
 OVER = "over.json"
@@ -57,12 +57,12 @@ class SlurmJob:
             found.append(Rival(work.id, int(job.job_id), work.spend, machine, first))
         return found + [Rival(work.id, int(files.spells(folder)[0]), None, True) for folder, work in _with_machine(self.site) if folder not in seen]
 
-    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
+    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
         """The record of the pause's end goes first (`pause.py`): a job held without one would stay held."""
         try:
             record = pauses.arm(self.id, pauses.PauseEnd(at=int(until) + 1))
-            if for_place:
-                gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record)})
+            if places is not None:
+                gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), "places": places})
         except OSError as error:
             print(f"[outside] could not record when to try again: {error}", flush=True)
             return False
@@ -120,12 +120,16 @@ def _place(job: gpu_jobs.QueuedJob) -> tuple[int, int]:
     return -levels.rank(job.level), int(job.job_id)
 
 
-def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> Path | None:
-    """The record of the pause this job made because no place was free, None when it is not (or no longer) in that pause: one
-    who pauses the job by hand writes a newer record, one who resumes it removes this."""
+def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> tuple[Path, int | None] | None:
+    """The record of the pause this job made because no place was free, and how many places the service allowed when it asked (None:
+    not told). None when the job is not (or no longer) in that pause: one who pauses it by hand writes a newer record, one who
+    resumes it removes this."""
     raw = gpu_jobs.read_json(folder / PARKED) or {}
     records = sorted(pauses.folder().glob(f"pause-{job.job_id}-*.json"))  # named by the time they were made
-    return records[-1] if records and str(records[-1]) == raw.get("pause") else None
+    if not records or str(records[-1]) != raw.get("pause"):
+        return None
+    places = raw.get("places")
+    return records[-1], places if isinstance(places, int) else None
 
 
 def _starts(job: gpu_jobs.QueuedJob, folder: Path) -> bool:
@@ -136,8 +140,8 @@ def _starts(job: gpu_jobs.QueuedJob, folder: Path) -> bool:
         return not (folder / OVER).exists()
     if job.waiting:  # priority 0: slurm holds it, whatever the reason it still shows
         return bool(job.priority) and not job.depends_on and job.reason != gpu_jobs.Reason.DEPENDENCY
-    record = _waits(job, folder)
-    end = pauses.PauseEnd.parse(gpu_jobs.read_json(record)) if record else None
+    waits = _waits(job, folder)
+    end = pauses.PauseEnd.parse(gpu_jobs.read_json(waits[0])) if waits else None
     return end is not None and end.at is not None and end.at <= time.time()
 
 
@@ -147,9 +151,12 @@ def let_next(site: str, places: int, queue: Iterable[gpu_jobs.QueuedJob]) -> Non
     open_now = {folder for folder, _ in _with_machine(site)}
     jobs = [(job, folder) for job, folder in submissions(queue, site) if folder is not None and folder not in open_now]
     coming = [job for job, folder in jobs if _starts(job, folder)]
-    waiting = sorted((_place(job), record) for job, folder in jobs if job not in coming and not job.active and (record := _waits(job, folder)))
-    for _, record in waiting[:max(places - len(open_now) - len(coming), 0)]:
-        gpu_jobs.write_json(record, pauses.PauseEnd(at=int(time.time())).saved())
+    waiting = sorted((_place(job), *waits) for job, folder in jobs if job not in coming and not job.active and (waits := _waits(job, folder)))
+    taken = len(open_now) + len(coming)
+    for _, record, allowed in waiting:
+        if taken < min(places, places if allowed is None else allowed):
+            gpu_jobs.write_json(record, pauses.PauseEnd(at=int(time.time())).saved())
+            taken += 1
 
 
 def submissions(queue: Iterable[gpu_jobs.QueuedJob], site: str) -> Iterator[tuple[gpu_jobs.QueuedJob, Path | None]]:

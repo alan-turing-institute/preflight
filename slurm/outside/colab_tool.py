@@ -31,7 +31,7 @@ NAMESPACE = uuid.UUID("6f1d5c1e-6f0b-4b53-9a55-0d2c1c7c1f65")
 class Exit(IntEnum):
     """What the caller can tell apart without reading a message."""
 
-    NO_PLACE = 3  # HTTP 412: as many machines open as the account allows
+    NO_PLACE = 3  # HTTP 412, or `TOO_MANY`: as many machines open as the account allows
     NO_MACHINE = 4  # HTTP 502 to 504: none of this kind is free now
     REFUSED = 5  # HTTP 400: this account may not have this kind
     SIGN_IN = 6  # the tool wants to be signed in, which nobody can do here
@@ -40,8 +40,9 @@ class Exit(IntEnum):
 NONE_FREE = frozenset({502, 503, 504})
 BAD_REQUEST, NOT_FOUND = 400, 404
 PROJECT, API = "GPUJOBS_COLAB_PROJECT", "https://colaboratory.googleapis.com/v1beta/"
-#: Errors of an operation (google.rpc.Code), and Google's reason for "none of this kind is free now".
-ALREADY_EXISTS, NO_RUNTIMES = 6, "NO_RUNTIMES"
+#: Errors of an operation (google.rpc.Code), and Google's reasons for "none of this kind is free now" and "not beside those you have
+#: open" (24 December 2026: an L4 beside a T4, though the account may have two machines).
+ALREADY_EXISTS, NO_RUNTIMES, TOO_MANY = 6, "NO_RUNTIMES", "TOO_MANY_ACTIVE_RUNTIMES"
 #: One call's limit; how long an opening may take before it is given up, and how often it is looked at. An L4 took 16 s and a
 #: refusal 32 s (24 December 2026); the whole must end within `Colab.open_timeout_s`.
 CALL_S, READY_S, LOOK_S = 20, 75, 3
@@ -122,7 +123,7 @@ def _open_public(name: str, accelerator: str) -> dict[str, object]:
     reasons = [detail.get("reason") for detail in error.get("details", [])]
     print(f"code {error.get('code')} {reasons}: {error.get('message', f'not ready within {READY_S} s')}", file=sys.stderr)
     close(name, accelerator)
-    raise SystemExit(Exit.NO_MACHINE if NO_RUNTIMES in reasons or not step.get("done") else 1)
+    raise SystemExit(Exit.NO_PLACE if TOO_MANY in reasons else Exit.NO_MACHINE if NO_RUNTIMES in reasons or not step.get("done") else 1)
 
 
 def _kind(accelerator: str):

@@ -199,8 +199,9 @@ class Job(Protocol):
     def rivals(self) -> list[Rival]:
         """The other queued and running jobs of this site; raises Unreadable when slurm does not answer."""
 
-    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
-        """Requeue this job held until then, or with `for_place` until `let_next` picks it; False when slurm refuses."""
+    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
+        """Requeue this job held until then, or, with `places`, until `let_next` picks it once fewer machines than that are open here; False
+        when slurm refuses."""
 
     def let_next(self, places: int) -> None:
         """Start the jobs that wait for a place, as many as there are places free, now that this job may have left one."""
@@ -220,6 +221,7 @@ class Driver:
     out: Callable[[str], None] = lambda line: print(line, flush=True)
     _deferring: bool = field(default=False, init=False)
     _told: bool = field(default=False, init=False)
+    _beside: int = field(default=0, init=False)  # machines open for other jobs here when this one asked for its own
 
     # -- signals ----------------------------------------------------------------------------------------------------
 
@@ -303,12 +305,12 @@ class Driver:
 
     # -- steps --------------------------------------------------------------------------------------------------------
 
-    def _wait(self, seconds: float, why: str, until: float | None = None, *, for_place: bool = False) -> int:
+    def _wait(self, seconds: float, why: str, until: float | None = None, *, places: int | None = None) -> int:
         until = until if until is not None and until > self.clock() else self.clock() + seconds
-        self.out(f"{PREFIX} waiting: {why}; it tries again {'when one of them ends, or ' if for_place else ''}at "
+        self.out(f"{PREFIX} waiting: {why}; it tries again {'when one of those here closes, or ' if places else ''}at "
                  f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
         with self._whole():  # holding the job makes slurm stop it, this very process included
-            held = self.job.park(until, why, for_place=for_place)
+            held = self.job.park(until, why, places=places)
         if held:
             return 0
         self.out(f"{PREFIX} slurm refused to hold the job, so it ends here")
@@ -323,8 +325,9 @@ class Driver:
         try:
             with book.locked(self.ledger):  # until this job has its claim or is parked, so `let_next` never comes in between
                 rivals = self.job.rivals()
+                self._beside = sum(r.has_machine for r in rivals)
                 if full := self._no_place(rivals):
-                    return self._wait(self.site.retry_no_machine_s, full, for_place=True)
+                    return self._wait(self.site.retry_no_machine_s, full, places=self.site.max_open)
                 credit = self.provider.credit()
                 if short := self._short_of_credit(credit, rivals):
                     return self._wait(self.site.retry_no_credit_s, f"too little credit: {short}", credit.refreshes_at)
@@ -343,8 +346,7 @@ class Driver:
                 return self._wait(self.site.retry_no_machine_s, f"whether a {accelerator} was lent is not known")
             except NoPlace as error:
                 self._drop(spell)
-                # not `for_place`: machines opened elsewhere have it, so a place counted free here would wake this job at once, for ever
-                return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})")
+                return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})", places=self._beside_ours)
             except Unreadable as error:
                 self._drop(spell)
                 return self._wait(self.site.retry_no_machine_s, f"{accelerator} could not be asked for ({error})")
@@ -355,6 +357,12 @@ class Driver:
             return machine, self._measure(spell, credit)
         self._update(dataclasses.replace(spell, ended=End.NOT_OPENED))
         return self._wait(self.site.retry_no_machine_s, f"none of {', '.join(self.work.accelerators)} is free")
+
+    @property
+    def _beside_ours(self) -> int | None:
+        """The places there are, as a refusal shows: no more than were open here, whatever `max_open` says. None when none was: a machine opened
+        elsewhere has the place, and a job waiting for one of ours would be woken at once, for ever."""
+        return self._beside or None
 
     def _new_spell(self) -> Spell:
         first = self.work.accelerators[0]
@@ -375,13 +383,13 @@ class Driver:
         """A machine that did not open. Its name is still closed: the service may have lent it after its answer was lost."""
         return self._give_back(spell, End.NOT_OPENED, tries=1)
 
-    def _not_taken(self, spell: Spell, why: str, how: End = End.NOT_OPENED) -> int:
+    def _not_taken(self, spell: Spell, why: str, how: End = End.NOT_OPENED, *, places: int | None = None) -> int:
         """The service did not take the work: nothing ran there, so nothing was used or lost. Work that cannot be sent (`NOT_SENT`),
         while the service answers, is not tried for ever."""
         self._give_back(dataclasses.replace(spell, opened_at=self.clock()), how, tries=1)
         if sum(s.ended is End.NOT_SENT for s in self.job.spells()) >= self.site.max_lost:
             raise Refused(f"{self.site.max_lost} times {why}")
-        return self._wait(self.site.retry_no_machine_s, f"{self.work.site} does not take the work now ({why})")
+        return self._wait(self.site.retry_no_machine_s, f"{self.work.site} does not take the work now ({why})", places=places)
 
     def _listed_rate(self, accelerator: str) -> float:
         known = book.rate(book.read(self.ledger).values(), accelerator)
@@ -456,7 +464,7 @@ class Driver:
                     return self._ended(spell, status)
                 trouble = ""
             except (NoMachine, NoPlace) as error:  # from a service that lends only once it has the work; nothing was used
-                return self._not_taken(spell, str(error))
+                return self._not_taken(spell, str(error), places=self._beside_ours if isinstance(error, NoPlace) else None)
             except (Unreachable, NotCopied) as error:
                 if isinstance(error, Unreachable) and self._gone(spell):
                     self.out(f"{PREFIX} {spell.name} is lost: {error}")
