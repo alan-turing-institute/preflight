@@ -610,8 +610,10 @@ Pick local ports nothing else on people's own machines uses; any port works for 
 
 **`slurm`** (always on). Packages `slurm-wlm`, `slurmdbd`, `mariadb-server`, `munge`. Files:
 `/etc/slurm/slurm.conf`, `cgroup.conf`, `gres.conf`, `/etc/slurm/slurmdbd.conf` (0600, owned by `slurm`),
-`/etc/mysql/mariadb.conf.d/90-slurm.cnf`, and a `10-restart-protect.conf` drop-in for the `slurmctld`, `slurmd`,
-`munge` and `slurmdbd` services (restart on failure, kept away from the kernel's out-of-memory killer). Four
+`/etc/mysql/mariadb.conf.d/90-slurm.cnf`, a `10-restart-protect.conf` drop-in for the `slurmctld`, `slurmd`,
+`munge` and `slurmdbd` services (restart on failure, kept away from the kernel's out-of-memory killer), and `20-after-accounting.conf`
+for `slurmctld` (it starts once `slurmdbd` answers, or after a minute: started without it, slurm 26.11.1 drops node and GPU from the
+records of jobs that had ended). Four
 partitions: `normal` (default; pre-emptable, resumes from its checkpoint), `steady` (never pre-empted), `cpu`
 (every job without GPUs, either class, which `submit.py` sends there; capped by `cores_per_gpu`, as one partition
 because slurm counts `MaxCPUsPerNode` per partition; never pre-empted by slurm, so `urgent.py` requeues a

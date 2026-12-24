@@ -4,8 +4,11 @@ import importlib
 import importlib.util
 import json
 import re
+import shlex
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -127,6 +130,23 @@ def _changed_lines(tracked: str, rendered: str) -> list[str]:
     return [line for line in diff if line[:1] in "+-" and line[:3] not in ("+++", "---")]
 
 
+def test_the_controller_waits_until_the_accounting_answers_but_not_for_ever(monkeypatch):
+    """Started before slurmdbd listened, slurmctld wrote 430 finished jobs' records again without node and GPU (24 December 2026)."""
+    with socket.socket() as accounting:
+        accounting.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(render, "ACCOUNTING_PORT", accounting.getsockname()[1])
+        monkeypatch.setattr(render, "ACCOUNTING_WAIT_S", 2)
+        unit = render.render(site_config.load(ROOT / "tests/slurm/fixtures/site.toml"), "slurm")[f"/etc/systemd/system/slurmctld.service.d/{render.AFTER_ACCOUNTING}"].content
+        (command,) = [line.removeprefix("ExecStartPre=-") for line in unit.splitlines() if line.startswith("ExecStartPre=")]
+        began = time.monotonic()
+        assert subprocess.run(shlex.split(command), check=False).returncode == 124 and time.monotonic() - began < 4  # nobody listens: given up
+        waiting = subprocess.Popen(shlex.split(command))
+        time.sleep(0.7)
+        assert waiting.poll() is None
+        accounting.listen()
+        assert waiting.wait(timeout=2) == 0
+
+
 def test_golden_matches_tracked_files_except_the_planned_lines():
     site = site_config.load(ROOT / "tests/slurm/fixtures/site.toml")
     site = dataclasses.replace(site, nodes=site.full_nodes, health_check=None)  # the golden files predate part-time machines
@@ -134,6 +154,7 @@ def test_golden_matches_tracked_files_except_the_planned_lines():
     epilog = files.pop(render.JOB_CONTAINERS_EPILOG)  # D45: on every site, newer than the golden files
     assert (epilog.mode, epilog.owner) == (0o755, "root") and epilog.content.startswith("#!/bin/sh\n")
     assert "Environment" not in files.pop(render.CORE_KINDS_DROPIN).content  # D46: no fast_cpus, no layout file
+    assert "After=slurmdbd.service" in files.pop(f"/etc/systemd/system/slurmctld.service.d/{render.AFTER_ACCOUNTING}").content  # newer too
     assert set(files) == set(TRACKED)
     for target, name in TRACKED.items():
         got = _changed_lines((GOLDEN / name).read_text(), files[target].content)

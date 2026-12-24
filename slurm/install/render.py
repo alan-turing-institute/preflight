@@ -23,6 +23,10 @@ if TYPE_CHECKING:
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 UNITS = ("slurmctld", "slurmd", "munge", "slurmdbd")
 DROPIN = "10-restart-protect.conf"
+#: The controller's order after its accounting. The port is slurm's own default (slurmdbd.conf(5), DbdPort), which our slurmdbd.conf keeps;
+#: the wait stays below systemd's own limit for a start (90 s).
+AFTER_ACCOUNTING = "20-after-accounting.conf"
+ACCOUNTING_PORT, ACCOUNTING_WAIT_S = 6819, 60
 FILE_MODE = 0o644
 #: In the first line of every slurm.conf this installer writes: a slurm.conf without it was set up by someone else.
 RENDERED_MARK = "Rendered from the site file by slurm/install/render.py"
@@ -337,6 +341,8 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         out[FILL_TMPFILES] = FileSpec(fill_tmpfiles(site), FILE_MODE, "root")
     if site.part_time_nodes:  # owned by SlurmUser: the agent, which runs as it, rewrites the file in place
         out[PART_TIME_CONF_PATH] = FileSpec(part_time_nodes_conf(site), FILE_MODE, SLURM_USER)
+    out[f"/etc/systemd/system/slurmctld.service.d/{AFTER_ACCOUNTING}"] = FileSpec(
+        _template("slurm", AFTER_ACCOUNTING).substitute(accounting_port=ACCOUNTING_PORT, accounting_wait_s=ACCOUNTING_WAIT_S), FILE_MODE, "root")
     dropin = _template("slurm", DROPIN).substitute(values)
     for unit in UNITS:
         out[f"/etc/systemd/system/{unit}.service.d/{DROPIN}"] = FileSpec(dropin, FILE_MODE, "root")

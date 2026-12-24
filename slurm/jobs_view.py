@@ -520,9 +520,9 @@ def _tres(tres: object) -> dict[tuple[str, str], int]:
 
 
 def held(job: Mapping[str, object]) -> dict[tuple[str, str], int]:
-    """What one leg held, by (type, name): the allocated TRES. A restart of slurm's daemons can drop the node and the GPU from these
-    for a job that goes on running; where they name no node, the requested ones fill in what they lack. A job that never ran held
-    only what they say."""
+    """What one leg held, by (type, name): the allocated TRES. Those of a job that had ended when slurmctld started without its accounting
+    may lack the node and the GPU (`install/templates/slurm/20-after-accounting.conf`); where they name no node, the requested ones fill
+    in what they lack. A job that never ran held only what they say."""
     allocated = _tres(_field(job, "tres", "allocated"))
     if not allocated or ("node", "") in allocated or str(job.get("nodes") or "") == NO_NODE:
         return allocated
