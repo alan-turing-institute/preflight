@@ -38,6 +38,7 @@ import site_config
 import sites_view
 import specs
 from access import TOOLS_PROJECT
+from outside import borrowed
 from site_config import Node, Outside, Remote
 
 #: Below the user's state folder: a file for each job on its way, and the folder its result comes home to.
@@ -201,6 +202,8 @@ def collect(mine: machines.Mine, now: float) -> Iterator[str]:
 
 def may_time(site: site_config.Site, machine: Machine, user: str) -> bool:
     """Everybody reads what is kept about a machine of the site file, so only an admin writes it; a machine of one's own is one's own."""
+    if borrowed.owner_of(machine.access.file):  # its owner times it, on their own account
+        return False
     return bool(machine.access.file) or site_config.is_admin(site, user)
 
 

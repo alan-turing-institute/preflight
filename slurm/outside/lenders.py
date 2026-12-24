@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import gpu_jobs
 from site_config import Accelerator, Outside, OutsideKind, Remote, Runs
 
-from outside import spool
+from outside import borrowed, spool
 from outside.colab import Colab
 from outside.kaggle import Kaggle
+from outside.lent import LentColab, LentKaggle, Loan
 from outside.other_slurm import OtherSlurm
-from outside.provider import Provider, Refused
+from outside.provider import Provider, Refused, Work
 from outside.pull import Pull
 
 #: Another slurm gives a job one of its GPUs, whichever kind it has.
@@ -40,7 +42,10 @@ def sends_whole(kind: OutsideKind) -> bool:
     return kind is OutsideKind.KAGGLE and not Kaggle.results_while_running
 
 
-def lender(name: str, site: Outside) -> Provider:
+def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
+    """`work`: what it is asked for, when a machine may be opened; a lent account's owner is told its cap."""
+    if owner := borrowed.owner_of(site.access.file):
+        return _lent(Loan(owner, name.partition(borrowed.AT)[0], work), site)
     if site.kind is OutsideKind.COLAB:
         return Colab.of(site.tool, site.env_file, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)
     if site.kind is OutsideKind.KAGGLE:
@@ -51,6 +56,14 @@ def lender(name: str, site: Outside) -> Provider:
         whose = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{gpu_jobs.load_site().cluster_name}-{gpu_jobs.current_user()}")
         return OtherSlurm(site.slurm, whose, lambda: _busy(name, site.slurm))
     raise Refused(f"[outside.{name}] kind = {site.kind.value!r}: this version of the tools cannot drive it yet")
+
+
+def _lent(loan: Loan, site: Outside) -> Provider:
+    if site.kind is OutsideKind.COLAB:
+        return LentColab(Path(), Path(), loan=loan, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)
+    if site.kind is OutsideKind.KAGGLE:
+        return LentKaggle(Path(), Path(), loan=loan, hours=Kaggle.hours_of(site.accelerators), idle_stop_s=site.idle_stop_s)
+    raise Refused(f"{loan.name}: this version of the tools cannot use a lent machine of kind {site.kind.value!r}")
 
 
 def _busy(name: str, there: Remote) -> str:

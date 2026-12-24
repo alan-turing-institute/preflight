@@ -15,7 +15,7 @@ import gpu_jobs
 import levels
 import pauses
 
-from outside import files
+from outside import files, lent_runs
 from outside.driver import Rival, Spell, Why
 from outside.provider import Unreadable, Work
 
@@ -64,6 +64,7 @@ class SlurmJob:
             seen.add(folder)
             first = not machine and mine is not None and _place(job) < _place(mine) and _starts(job, folder)
             found.append(Rival(work.id, int(job.job_id), work.spend, machine, first))
+        found += [Rival(run.work, int(run.job), run.cap, True) for run in _lent_out(self.site)]
         return found + [Rival(work.id, int(files.spells(folder)[0]), None, True) for folder, work in _with_machine(self.site) if folder not in seen]
 
     def park(self, until: float, why: str, *, places: int | None = None) -> bool:
@@ -144,6 +145,14 @@ def _with_machine(site: str) -> list[tuple[Path, Work]]:
         raise Unreadable(f"which machines are open for jobs of this user cannot be read ({error})") from None
 
 
+def _lent_out(site: str) -> list[lent_runs.LentRun]:
+    """The machines that may be open for people the account is lent to."""
+    try:
+        return lent_runs.still_open(site)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise Unreadable(f"which machines are open for those the account is lent to cannot be read ({error})") from None
+
+
 def _place(job: gpu_jobs.QueuedJob) -> tuple[int, int]:
     """Its place among jobs that wait for the same thing, the first the smallest: a higher level, then the lower number."""
     return -levels.rank(job.level), int(job.job_id)
@@ -197,7 +206,7 @@ def let_next(site: str, places: int, queue: Iterable[gpu_jobs.QueuedJob]) -> Non
     jobs = [(job, folder) for job, folder in submissions(queue, site) if folder is not None and folder not in open_now]
     coming = [job for job, folder in jobs if _starts(job, folder)]
     waiting = sorted((_place(job), job.job_id, folder, waits[1]) for job, folder in jobs if job not in coming and not job.active and (waits := _waits(job, folder)))
-    taken = len(open_now) + len(coming)
+    taken = len(open_now) + len(coming) + len(_lent_out(site))
     for _, job_id, folder, allowed in waiting:
         if taken < min(places, places if allowed is None else allowed):
             end_pause(job_id, folder)
@@ -208,7 +217,7 @@ def places_taken(site: str, queue: Iterable[gpu_jobs.QueuedJob], but: str = "") 
     """How many places of the site have a machine that may be open or a job, `but` aside, that is to have the next one. Not a job that
     holds itself for `placement`: where that goes is not settled."""
     open_now = {folder for folder, _ in _with_machine(site)}
-    return len(open_now) + sum(job.job_id != but and (folder is None or (folder not in open_now and (_starts(job, folder) or _waits(job, folder) is not None)))
+    return len(open_now) + len(_lent_out(site)) + sum(job.job_id != but and (folder is None or (folder not in open_now and (_starts(job, folder) or _waits(job, folder) is not None)))
                                for job, folder in submissions(queue, site))
 
 

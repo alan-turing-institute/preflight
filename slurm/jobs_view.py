@@ -639,6 +639,11 @@ def history(
     ]
 
 
+def legs(since: str, user: str, runner: Runner = run_command) -> list[HistoryRow]:
+    """Every leg of this user's jobs since then, those that ended in a requeue too."""
+    return [row for row in map(_row, _sacct(runner, "-D", "-S", since)) if row.user == user]
+
+
 def usage_rows(rows: Iterable[HistoryRow], bucket: Bucket = Bucket.DAY) -> list[UsageRow]:
     """GPU-hours (GPUs held x hours) and core-hours (cores held x hours; for ended jobs also the CPU time they spent)
     per project per day or week, by the day the job started. 4 cores held for an hour are 4 core-hours."""

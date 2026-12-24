@@ -35,7 +35,7 @@ def main(argv: list[str]) -> int:
     job.begin()
     try:
         site = lenders.terms(machines.table_for(gpu_jobs.load_site(), machines.Machine, work.site, work.machine_file))
-        provider = lenders.lender(work.site, site)
+        provider = lenders.lender(work.site, site, work)
     except (SiteError, Refused) as error:
         return wait_for_settings(job, str(error))
     driver = Driver(work, site, provider, job, book.path_of(work.site))

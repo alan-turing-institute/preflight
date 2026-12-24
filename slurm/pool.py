@@ -9,9 +9,12 @@
     gpujobs-pool measure NAME [--accel KIND] [--level L]
     gpujobs-pool measure --due
     gpujobs-pool remove NAME [--stop] [--forget]
+    gpujobs-pool lend NAME --to USER [--credit N[/week|/month]] [--hours N[/week|/month]] [--at-once N] [--until DATE] [--project P]
+    gpujobs-pool take-back NAME --from USER [--stop]
+    gpujobs-pool who                                                           # what is lent to whom, and what is left
     gpujobs-pool paid JOB|PROJECT now|no|default [--why TEXT]                  # may placed jobs use machines that cost credit
 
-One you add serves only you. It is kept in a file of yours (`machines.py`); one of the site file is an admin's to change. `measure`
+One you add serves only you, until you lend it (`lend.py`). It is kept in a file of yours (`machines.py`); one of the site file is an admin's to change. `measure`
 queues a short job that times the machine for the Specifications page; `add` does so by itself where it costs nothing.
 """
 
@@ -38,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_record
 import gpu_jobs
 import leaving
+import lend
 import machines
 import measure
 import measuring
@@ -49,7 +53,7 @@ import sites_view
 import specs
 from access import Access
 from jobs_view import counted
-from outside import guard, lenders
+from outside import borrowed, guard, lenders
 from outside.provider import Refused as ServiceRefused
 from outside.provider import Unreadable
 from placement import record as placed_record
@@ -114,16 +118,18 @@ def listing(mine: machines.Mine, user: str, *, now: bool) -> Iterator[str]:
                 what = f"a service, {machine.kind}"
                 use = (f"{len(guard.left_open(name, machine.access.file))} of {counted(machine.max_open, 'machine')} open for your jobs; "
                        f"kinds: {', '.join(a.name for a in machine.accelerators)}; {use}")
-        yield f"{name}{f' ({machine.access.title})' if machine.access.title else ''}: {what} ({_owns(machine.access)}); {_who(site, machine)}{_leaves(mine, name)}\n    {use}"
+        yield f"{name}{f' ({machine.access.title})' if machine.access.title else ''}: {what} ({_owns(machine.access)}); {lend.said(mine.lent[name]) if name in mine.lent else _who(site, machine)}{_leaves(mine, name)}\n    {use}"
     yield from mine.problems
 
 
-def _owns(access: Access) -> Owns:
+def _owns(access: Access) -> str:
+    if owner := borrowed.owner_of(access.file):
+        return f"lent by {owner}"
     return Owns.USER if access.file else Owns.SITE
 
 
 def _leaves(mine: machines.Mine, name: str) -> str:
-    return "; being removed, takes no new job" if name in mine.leaving else ""
+    return "; being removed, takes no new job" if name in mine.leaving and name not in mine.lent else ""
 
 
 # -- test ---------------------------------------------------------------------------------------------------------------
@@ -436,6 +442,8 @@ def _forget(name: str, mine: machines.Mine) -> None:
 
 def remove(arguments: argparse.Namespace, mine: machines.Mine, run: sites_view.Runner = subprocess.run) -> int:
     name = arguments.name
+    if name in mine.lent:
+        raise Refused(f"{name} is {mine.lent[name].owner}'s; use it or not, as you like")
     if name not in mine.own:
         if why := mine.problem(name):
             raise Refused(f"{why}. Put that right first, so that its jobs can be found")
@@ -444,6 +452,8 @@ def remove(arguments: argparse.Namespace, mine: machines.Mine, run: sites_view.R
                           "an admin takes it out there")
         raise Refused(f"you have no machine called {name} (`gpujobs-pool list`)")
     machines.mark_leaving(name)
+    if to := lend.end_all(name):
+        print(f"[pool] it is no longer lent to {', '.join(to)}")
     if arguments.stop:
         _stop(name, mine, arguments, run)
     if arguments.forget:
@@ -538,6 +548,7 @@ def parser() -> argparse.ArgumentParser:
     paid.add_argument("target", metavar="JOB|PROJECT", help="a number: that job; else all jobs of this project")
     paid.add_argument("choice", type=Paid, choices=list(Paid), help="now: at once when nothing free is left; no: never; default: a cheap kind, after waiting")
     paid.add_argument("--why", default="", metavar="TEXT", help="now: what waits for the result")
+    lend.add_parsers(sub)
     for command in (new, gone):
         command.add_argument("--yes", action="store_true", help="do not ask")
     return p
@@ -553,18 +564,22 @@ def main(argv: list[str] | None = None) -> int:
         "test": lambda: int(not test(arguments.name, _known(mine, arguments.name), mine.site)),
         "measure": lambda: measure_due(mine) if arguments.due else measure_one(arguments.name, arguments, mine, user),
         "remove": lambda: remove(arguments, mine),
+        "lend": lambda: lend.lend(arguments, mine, user),
+        "take-back": lambda: lend.take_back(arguments, mine, user),
+        "who": lambda: print("\n".join(map(gpu_jobs.printable, lend.who(mine)))) or 0,
         "paid": lambda: set_paid(arguments.target, arguments.choice, arguments.why),
     }
     try:
         if arguments.action == "add" and arguments.worker_key and not outside_door.WORKER_KEY.fullmatch(arguments.worker_key):
             raise Refused(f"--worker-key {arguments.worker_key!r}: the line of an ssh public key file")
-        if not NAME.fullmatch(getattr(arguments, "name", None) or "x"):
+        plain, _, owner = (getattr(arguments, "name", None) or "x").partition(borrowed.AT)
+        if not NAME.fullmatch(plain) or (owner and arguments.name not in mine.lent):
             raise Refused(f"{arguments.name!r}: a name of letters, digits, _ and -")
         done = actions[arguments.action]()
         if arguments.action not in {"remove", "worker"}:  # the first looks itself
             leaving.settle(mine)
         return done
-    except (Refused, SiteError) as error:
+    except (Refused, ServiceRefused, Unreadable, SiteError, ValueError) as error:
         print(f"[pool] REFUSED: {error}", file=sys.stderr)
         return 1
 

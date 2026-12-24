@@ -112,6 +112,7 @@ import cores
 import fetch_back
 import gpu_jobs  # noqa: E402
 import jobs_view
+import lend
 import machines
 import portability
 import remote
@@ -545,6 +546,8 @@ def own_machine(site: site_config.Site, name: str) -> site_config.Site:
     if name in site.remotes or name in site.outside:
         return site
     mine = machines.mine(site)
+    if name in mine.lent and mine.lent[name].closed:
+        raise Refused(f"--site {name}: {mine.lent[name].owner} lends it to you no more ({mine.lent[name].closed})")
     if name in mine.leaving:
         raise Refused(f"--site {name}: it is being removed and takes no new job (`gpujobs-pool list`)")
     if why := mine.problem(name):
@@ -590,6 +593,18 @@ def refuse_without_node(site: site_config.Site, closed: frozenset[str]) -> None:
         raise Refused("no machine of this site takes the job: see the lines above for who and which projects each is open to")
 
 
+def beyond_loan(project: str, user: str, site: site_config.Site) -> frozenset[str]:
+    """The part-time nodes lent to this user with limits that this job would pass, each with a line. Slurm keeps who may run there; the limits
+    are kept here."""
+    lent = machines.mine(site).nodes
+    queue = gpu_jobs.read_queue() if lent else None
+    closed = {name: why for name, theirs in lent.items() if not site_config.is_admin(site, user)
+              for terms in theirs if (why := lend.node_refusal(terms, user, project, queue))}
+    for name, why in closed.items():
+        print(gpu_jobs.printable(f"[submit] part_time: {name} is left out: {why}"))
+    return frozenset(closed)
+
+
 def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, mem: str | None,
                        closed: frozenset[str] = frozenset()) -> portability.Decision | None:
     """The part-time nodes this job may use, `closed` ones aside, and why not the others (printed, one line each); None when the job is not
@@ -606,7 +621,7 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
                           "user id on those machines")
         print(f"[submit] part_time: {user} is not in group {site.part_time_group}, so this job stays on the full machines")
         return None
-    nodes = [n for n in site.part_time_nodes if (arguments.anywhere or n.default_jobs) and n.name not in closed]
+    nodes = [n for n in site.part_time_nodes if (arguments.anywhere or n.default_jobs) and n.name not in closed | beyond_loan(arguments.project, user, site)]
     try:
         memory_mb = None if mem is None else gpu_jobs.mem_mb(mem)
     except (ValueError, IndexError):

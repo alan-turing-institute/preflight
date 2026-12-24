@@ -54,13 +54,17 @@ def load_work(path: Path) -> Work:
     return Work(**{**raw, "code": Path(raw["code"]), "repo": Path(raw["repo"])})
 
 
+def spell_of(raw: Mapping[str, object]) -> Spell:
+    return Spell(**{**raw, "ended": End(raw["ended"]), "stopping": End(raw["stopping"])})
+
+
 def spells(folder: Path) -> tuple[str, list[Spell]]:
     """The job that opened machines for this work ("" before the first) and those machines, oldest first."""
     try:
         raw = json.loads((folder / "machines.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return "", []
-    return str(raw["job"]), [Spell(**{**s, "ended": End(s["ended"]), "stopping": End(s["stopping"])}) for s in raw["machines"]]
+    return str(raw["job"]), list(map(spell_of, raw["machines"]))
 
 
 def save_spells(folder: Path, job: str, machines: list[Spell]) -> None:

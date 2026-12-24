@@ -44,7 +44,7 @@ import remote
 import site_config
 import specs
 import transfer
-from outside import lenders
+from outside import borrowed, lenders
 from outside.provider import Credit, Refused, Unreadable
 
 SENT, SITES = Path("gpujobs") / "sent", Path("gpujobs") / "sites"
@@ -337,7 +337,7 @@ def _folder() -> Path:
 
 def identity(there: machines.Machine) -> str:
     """What a reading is kept under beside the name, which may be given to another machine or account later."""
-    return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file))
+    return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file, *filter(None, [borrowed.owner_of(there.access.file)])))
 
 
 def _cards(raw: Iterable[Mapping[str, Any]]) -> tuple[gpu_jobs.Card, ...]:

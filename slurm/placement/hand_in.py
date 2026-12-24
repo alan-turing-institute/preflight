@@ -184,7 +184,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
         raise Refused(f"--fetch-back without --site: {why}. Name the machine with --site")
     user, site = gpu_jobs.current_user(), mine.site
     there = {each: found for each, found in {**site.remotes, **site.outside}.items()
-             if found.access.admits(user) and each not in mine.leaving and (not isinstance(found, Remote) or found.submit_command)}
+             if found.access.admits(user) and each not in mine.leaving | mine.unasked and (not isinstance(found, Remote) or found.submit_command)}
     runs, paid = _runs(arguments.runs), arguments.paid or Paid.DEFAULT
     there = {each: found for each, found in there.items() if any(kind.runs in runs for kind in lenders.terms(found).accelerators)}
     named, spends, pythons = _named(arguments, there, paid), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
@@ -236,7 +236,7 @@ def where_else(mine: machines.Mine) -> str:
     """The line for an ordinary GPU job that will wait: how it could run on another machine; "" for a user who has none."""
     user, site = gpu_jobs.current_user(), mine.site
     lent = {name: there for name, there in site.outside.items() if any(kind.runs is Runs.CUDA for kind in there.accelerators)}
-    others = [name for name, there in {**site.remotes, **lent}.items() if there.access.admits(user) and name not in mine.leaving]
+    others = [name for name, there in {**site.remotes, **lent}.items() if there.access.admits(user) and name not in mine.leaving | mine.unasked]
     if not others or too_old():
         return ""
     pays = [name for name in others if name in lent and lent[name].cheap]

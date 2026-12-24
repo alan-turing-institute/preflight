@@ -1,0 +1,12 @@
+# Where the people a user lends machines to ask for them. A user unit: `gpujobs-pool lend` switches it on. Rendered by
+# slurm/install/components/outside.py; do not edit by hand.
+[Unit]
+Description=lending service of this user's machines (gpujobs-pool lend)
+
+[Socket]
+ListenStream=$lend_dir/%u
+# anyone may ask: who asks is what the kernel says, and what they get is what they were lent
+SocketMode=0666
+
+[Install]
+WantedBy=sockets.target

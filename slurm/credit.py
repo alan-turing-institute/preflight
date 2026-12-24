@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs
 import leaving
+import lend
 import machines
 import pool_view
 import site_config
@@ -58,6 +59,7 @@ def run_guard(site: site_config.Site) -> int:
             there = lenders.terms(machines.table_for(site, machines.Machine, name, file))
             provider = lenders.lender(name, there)
             guard.step(name, there, provider, queue)
+            guard.lent(name, there, provider, queue)
             guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time(), kept=kept)
             guard.sweep(name, provider, time.time())
             if there.kind is not site_config.OutsideKind.SLURM:
@@ -83,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.what == "guard":
         failed = run_guard(mine.site)
         leaving.settle(mine)
+        lend.settle(mine)
         return failed
     for problem in mine.problems:
         print(f"[credit] {problem}", file=sys.stderr)

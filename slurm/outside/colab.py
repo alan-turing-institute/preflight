@@ -59,12 +59,19 @@ class Colab(OwnTool):
     def names(self, ours: Iterable[str] = ()) -> list[str]:
         return [str(name) for name in self._ask("names", *ours).values()]
 
-    def _machine(self, name: str, accelerator: str) -> SshMachine:
+    def bridge(self, name: str, *more: str) -> list[str]:
+        """The command that carries ssh to the machine and back."""
         # `cmd` is the tool's mode that fails for a name it does not know; its default mode would open a new machine
-        proxy = shlex.join(self._tool("ssh", "--proxy-mode", "--colab-internal-mode", "cmd", "-s", name))
+        return self._tool("ssh", "--proxy-mode", "--colab-internal-mode", "cmd", "-s", name, *more)
+
+    def _way(self, name: str) -> tuple[str, ...]:
+        """ssh's options that lead there."""
+        return "-o", f"ProxyCommand={shlex.join(self.bridge(name))}"
+
+    def _machine(self, name: str, accelerator: str) -> SshMachine:
         ssh = ("ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=15",
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",  # a new key each time; Google's TLS names the machine
-               "-o", f"ProxyCommand={proxy}")
+               *self._way(name))
         there = remote.There(f"{LOGIN}@{name}", (*ssh, *_shared(name)), f"{ROOT}/data")
         return SshMachine(name, accelerator, there, f"{ROOT}/work", self.call_timeout_s, self.copy_timeout_s,
                           SelfEnd(ADDRESS, UNASSIGN, self.uncollected_s, "" if accelerator == NO_ACCELERATOR else GPU_USE, self.idle_stop_s))

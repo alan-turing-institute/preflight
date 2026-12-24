@@ -17,12 +17,13 @@ import dataclasses
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import fetch_record
 import gpu_jobs
 import site_config
+from outside import borrowed
 
 #: Below the user's settings folder.
 FOLDER = Path("gpujobs") / "machines"
@@ -43,6 +44,9 @@ class Mine:
     own: frozenset[str] = frozenset()  # the names that came from the user's files
     leaving: frozenset[str] = frozenset()  # of those, the ones that take no new job
     problems: tuple[str, ...] = ()  # files that could not be used, and why
+    lent: Mapping[str, borrowed.Terms] = field(default_factory=dict)  # what others lend this user, by the name it has here
+    nodes: Mapping[str, tuple[borrowed.Terms, ...]] = field(default_factory=dict)  # of this slurm, those lent with limits
+    unasked: frozenset[str] = frozenset()  # lent by somebody whose machines this user never named: no job goes there by itself
 
     def problem(self, name: str) -> str:
         """Why the user's file for the machine `name` is not used, "" when it is or there is none."""
@@ -96,7 +100,31 @@ def _read(path: Path) -> dict[str, object]:
 
 
 def mine(site: site_config.Site) -> Mine:
-    """The site with this user's own machines."""
+    """The site with this user's own machines and those others lend them."""
+    return _with_lent(own(site))
+
+
+def _with_lent(found: Mine) -> Mine:
+    site, lent, nodes, leaving, problems = found.site, {}, {}, set(found.leaving), list(found.problems)
+    for owner in borrowed.lenders():
+        theirs = borrowed.lent_by(owner)
+        problems += [theirs.problem] if theirs.problem else []
+        for terms, there in theirs.machines:
+            site, lent[terms.name] = add(site, terms.name, there), terms
+            leaving |= {terms.name} if terms.closed else set()
+        for terms in theirs.nodes:
+            nodes[terms.machine] = (*nodes.get(terms.machine, ()), terms)
+    unasked = {name for name, terms in lent.items() if not (site_config.is_admin(site, terms.owner) or named_before(name))}
+    return dataclasses.replace(found, site=site, leaving=frozenset(leaving), problems=tuple(problems), lent=lent, nodes=nodes, unasked=frozenset(unasked))
+
+
+def named_before(name: str) -> bool:
+    """Whether a job of this user has gone to that lent machine: the first goes there only by its name (`--site`)."""
+    return (fetch_record.user_state_home() / borrowed.STORE / name).is_dir()
+
+
+def own(site: site_config.Site) -> Mine:
+    """The site with the machines this user added."""
     own, leaving, problems = set(), set(), []
     for path in sorted(folder().glob("*.toml")):
         try:
@@ -114,7 +142,11 @@ def mine(site: site_config.Site) -> Mine:
 def table_for[M: (site_config.Remote, site_config.Outside, site_config.Remote | site_config.Outside)](site: site_config.Site, kind: type[M], name: str, file: str) -> M:
     """The machine a job or a record was made for: of its user's own `file` when it names one, else of the site file, whatever
     has that name now. Raises `SiteError`, which names the file, when it cannot be read any more."""
-    if not file:
+    if owner := borrowed.owner_of(file):
+        found = next((there for terms, there in borrowed.lent_by(owner).machines if terms.name == name), None)
+        if found is None:
+            raise site_config.SiteError(f"{name}: {borrowed.lent_by(owner).problem or f'{owner} lends it to you no more'}")
+    elif not file:
         found = {**site.remotes, **site.outside}.get(name)
         found = None if found and found.access.file else found  # the user has one of that name now: another account
     else:

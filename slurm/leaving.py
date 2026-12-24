@@ -15,7 +15,7 @@ import machines
 import outside_door
 import site_config
 import sites_view
-from outside import files, guard, slurm_job
+from outside import files, guard, lent_runs, slurm_job
 
 
 def sent_and_open(site: site_config.Site, name: str) -> list[sites_view.Job]:
@@ -50,7 +50,8 @@ def needed_by(site: site_config.Site, name: str) -> list[str]:
     """What still needs the user's own machine `name`, a line each; empty when its file may go."""
     if name in site.outside:
         lines = [f"job {job} here drives a machine there, or waits for one" for job in driving(name)]
-        return lines + [f"machine {machine} may still be open" for machine in guard.left_open(name, str(machines.path_of(name)))]
+        return lines + [f"machine {machine} may still be open" for machine in (
+            *guard.left_open(name, str(machines.path_of(name))), *(f"{run.spell.name}, lent to {run.user}," for run in lent_runs.still_open(name)))]
     lines = [f"job {job.job} there ({job.name}) has not ended, as far as is known" for job in sent_and_open(site, name)]
     return lines + [f"the results of job {', '.join(r.jobs)} are still to be brought home ({', '.join(p.local for p in r.paths)})" for r in fetches(name)]
 

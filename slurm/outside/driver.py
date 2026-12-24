@@ -147,6 +147,13 @@ def with_times(spell: Spell, status: Status, now: float) -> Spell:
     return dataclasses.replace(spell, over=status.over or spell.over, queued=status.phase is Phase.QUEUED, worked=worked)
 
 
+def with_rate(spell: Spell, before: Credit, now: Credit) -> Spell:
+    """The record with the machine's real rate: what the account uses an hour now, less what it used before this machine."""
+    if now.rate is None or before.rate is None or now.open_machines != before.open_machines + 1 or now.rate <= before.rate:
+        return spell
+    return dataclasses.replace(spell, rate=now.rate - before.rate, measured=True)
+
+
 def with_end(spell: Spell, status: Status, now: float) -> Spell:
     """The record of a machine whose command has ended: with the command's own code, unless it was stopped."""
     if spell.stopping:
@@ -482,11 +489,9 @@ class Driver:
         return known if known is not None else listed.rate if listed else 0.0
 
     def _measure(self, spell: Spell, before: Credit) -> Spell:
-        """Its real rate: what the account uses an hour now, less what it used before this machine."""
         with contextlib.suppress(Unreadable):
             now = self.provider.credit()
-            if now.rate is not None and before.rate is not None and now.open_machines == before.open_machines + 1 and now.rate > before.rate:
-                spell = dataclasses.replace(spell, rate=now.rate - before.rate, measured=True)
+            spell = with_rate(spell, before, now)
         return self._update(spell)
 
     def _until(self, spell: Spell) -> float:

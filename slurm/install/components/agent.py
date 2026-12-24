@@ -77,10 +77,12 @@ def state_dir_commands(site) -> list[list[str]]:
 
 
 def post_install(site) -> list[list[str]]:
+    owners = sorted({node.access.owner for node in site.part_time_nodes} - {""})  # each lends their own machine (`lend.py`), without root
     return [
         ["groupadd", "-f", site.admin_group],
         *([["groupadd", "-f", site.service.group]] if site.service else []),
         *([["groupadd", "-f", site.part_time_group]] if site.part_time_group else []),
+        *([["gpasswd", "-A", ",".join(owners), site.part_time_group]] if site.part_time_group and owners else []),
         *state_dir_commands(site),
         ["systemctl", "daemon-reload"],
         ["systemctl", "enable", UNIT],

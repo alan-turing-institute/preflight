@@ -25,8 +25,16 @@ from pathlib import Path
 import gpu_jobs
 from site_config import Outside
 
-from outside import book, files
-from outside.driver import End, Spell, end_of, reading, rest_of_log, told_to_stop
+from outside import book, files, lent_runs
+from outside.driver import (
+    End,
+    Spell,
+    end_of,
+    reading,
+    rest_of_log,
+    told_to_stop,
+    with_times,
+)
 from outside.provider import (
     Machine,
     Phase,
@@ -38,7 +46,9 @@ from outside.provider import (
 )
 from outside.slurm_job import let_next, submissions, was_cancelled
 
-SEEN, ELSEWHERE = "guard.json", "elsewhere.json"
+SEEN, ELSEWHERE, LENT_SEEN = "guard.json", "elsewhere.json", "guard-lent.json"
+#: A borrower's job ends by itself when it has used what it may; one that has not so long after is ended by the lender's guard.
+LENT_LATE_S = 900
 TIMER = "gpujobs-outside.timer"
 DAY_S = 86400
 
@@ -136,6 +146,71 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
     return closed
 
 
+# -- machines opened for somebody the account is lent to ----------------------------------------------------------------
+
+
+def end_lent(name: str, site: Outside, provider: Provider, run: lent_runs.LentRun, how: End, now: float) -> None:
+    """Give it back, write its use down, and let the lender's own jobs that wait for a place know."""
+    provider.close(run.spell.name, run.spell.accelerator)
+    with book.locked(book.path_of(name)):
+        lent_runs.keep(name, site, lent_runs.ended(run, how, now), now)
+        if (queue := gpu_jobs.read_queue()) is not None:
+            let_next(name, site.max_open, queue)
+
+
+def _with_job(run: lent_runs.LentRun, queue: Sequence[gpu_jobs.QueuedJob]) -> bool:
+    return any(job.job_id == run.job and job.user == run.user and job.active for job in queue)
+
+
+def lent(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
+         out: Callable[[str], None] = print, cancelled: Callable[[str], bool] = was_cancelled) -> int:
+    """One pass over the machines open for borrowers: note what they use, and give back those nobody looks after any more, or that have used all
+    they may. The borrower's own guard comes first, at `unwatched_s`, and brings their results home. How many were given back."""
+    if queue is None:
+        return 0
+    now, closed, alone = clock(), 0, {}
+    seen = files.site_dir(name) / LENT_SEEN
+    before = _times(seen)
+    for run in lent_runs.still_open(name):
+        machine_name = run.spell.name
+        try:
+            machine = provider.attach(machine_name, run.spell.accelerator)
+            if machine is None:
+                if run.opened or now - run.spell.opened_at > site.unwatched_s:
+                    end_lent(name, site, provider, run, End.LOST, now)
+                continue
+            at_work = False
+            if provider.goes_on_alone:  # what it uses is its own time, not the wait before it or after
+                status = machine.poll()
+                run = dataclasses.replace(run, spell=with_times(run.spell, status, now))
+                at_work = status.phase in (Phase.QUEUED, Phase.RUNNING)
+            with book.locked(book.path_of(name)):
+                if (known := lent_runs.load(name, machine_name)) is None or not known.open:
+                    continue
+                run = lent_runs.keep(name, site, dataclasses.replace(run, opened=run.opened or not provider.goes_on_alone or at_work), now)
+            if run.over_by_s(now) > LENT_LATE_S:
+                why = "it has used all it was lent for"
+            elif _with_job(run, queue):
+                continue
+            else:
+                alone[machine_name] = before.get(machine_name, now)
+                kept = provider.goes_on_alone and not cancelled(run.job)
+                if now - alone[machine_name] < (site.keep_work_days * DAY_S if kept else 2 * site.unwatched_s):
+                    continue  # a run sent whole ends by itself, and its owner may still want its results
+                why = "no job of theirs looks after it"
+            end_lent(name, site, provider, run, End.GUARD, now)
+        except (Unreachable, Unreadable, Refused) as error:
+            out(f"[guard] {machine_name}, lent to {run.user}, could not be looked at, tried again next time: {error}")
+            continue
+        alone.pop(machine_name, None)
+        closed += 1
+        out(f"[guard] {machine_name}, lent to {run.user} for job {run.job}, given back: {why}")
+    if before or alone:
+        gpu_jobs.write_json(seen, alone)
+    lent_runs.prune(name, site.keep_work_days, now)
+    return closed
+
+
 def prune(site: str, queue: Sequence[gpu_jobs.QueuedJob] | None, *, keep_days: float, now: float, out: Callable[[str], None] = print,
           kept: Collection[Path] = ()) -> int:
     """Delete the folders (frozen code, record) of submissions that ended over `keep_days` ago; how many. The account book
@@ -161,8 +236,12 @@ def prune(site: str, queue: Sequence[gpu_jobs.QueuedJob] | None, *, keep_days: f
 
 def _seen(base: Path) -> dict[str, float]:
     """Since when each machine has had no driver, as the last pass left it."""
+    return _times(base / SEEN)
+
+
+def _times(path: Path) -> dict[str, float]:
     try:
-        raw = json.loads((base / SEEN).read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
         return {str(name): float(at) for name, at in raw.items()}
     except (OSError, ValueError, TypeError, AttributeError):
         return {}
@@ -200,7 +279,7 @@ def elsewhere(site: str) -> Elsewhere | None:
 def _opened(site: str) -> dict[str, Spell]:
     """Every machine a submission still on this machine opened there, by name. The name holds a job's number, which slurm may give
     out again: then the one that is open counts."""
-    spells = [spell for folder, _ in files.works(site) for spell in files.spells(folder)[1]]
+    spells = [spell for folder, _ in files.works(site) for spell in files.spells(folder)[1]] + [run.spell for run in lent_runs.every(site)]
     return {spell.name: spell for spell in sorted(spells, key=lambda spell: not spell.ended)}
 
 

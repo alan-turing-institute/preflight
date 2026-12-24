@@ -1,0 +1,6 @@
+# Answers for the machines this user lends; it ends itself when nobody asks. Rendered by slurm/install/components/outside.py.
+[Unit]
+Description=lifecycle=service lending service ($install_dir/slurm/lending.py)
+
+[Service]
+ExecStart=/usr/bin/python3 $install_dir/slurm/lending.py
