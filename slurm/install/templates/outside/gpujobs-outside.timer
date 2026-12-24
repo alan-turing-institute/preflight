@@ -1,0 +1,10 @@
+# Runs gpujobs-outside.service every $every_s s. Rendered by slurm/install/components/outside.py.
+[Unit]
+Description=give back unwatched outside machines every $every_s s
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=${every_s}s
+
+[Install]
+WantedBy=timers.target

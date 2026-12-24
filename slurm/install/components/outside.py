@@ -1,0 +1,43 @@
+"""Outside machines (`[outside.NAME]`): a user timer that runs `credit.py guard`, which gives back machines no job looks after.
+
+The unit runs as each user, since the sign-in at the service is theirs; a user starts it once with `gpujobs-credit enable`.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from string import Template
+
+import render
+
+NAME = "outside"
+UNITS = ("gpujobs-outside.service", "gpujobs-outside.timer")
+UNIT_DIR = Path("/etc/systemd/user")
+
+
+def enabled(site) -> bool:
+    return bool(site.outside)
+
+
+def files(site) -> dict[str, render.FileSpec]:
+    # looked at three times within the shortest time a machine may stay unwatched
+    values = {"install_dir": site.install_dir, "every_s": max(60, min(o.unwatched_s for o in site.outside.values()) // 3)}
+    return {
+        str(UNIT_DIR / unit): render.FileSpec(
+            Template((render.TEMPLATES / NAME / unit).read_text()).substitute(values), render.FILE_MODE, "root"
+        )
+        for unit in UNITS
+    }
+
+
+def packages(site) -> list[str]:
+    return ["rsync"]
+
+
+def refusals(site) -> list[str]:
+    return []
+
+
+def post_install(site) -> list[list[str]]:
+    print("[install] outside machines: each user who sends jobs to one runs `gpujobs-credit enable` once (the leak guard)")
+    return []

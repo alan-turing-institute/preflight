@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from outside import book
-from outside.driver import Driver, Exit, Rival, Spell, Stopped
+from outside.driver import Driver, Exit, Rival, Spell, Stopped, Why
 from outside.provider import (
     Credit,
     NoMachine,
@@ -35,7 +35,7 @@ class Slurm:
         self.saved: list[Spell] = []
         self.others: list[Rival] = []
         self.parked: list[tuple[float, str]] = []
-        self.holds, self.for_good = True, True
+        self.holds, self.why = True, Why.CANCELLED
 
     def spells(self) -> list[Spell]:
         return list(self.saved)
@@ -50,8 +50,8 @@ class Slurm:
         self.parked.append((until, why))
         return self.holds
 
-    def ended_for_good(self) -> bool:
-        return self.for_good
+    def why_stopped(self) -> Why:
+        return self.why
 
 
 class Service:
@@ -212,22 +212,25 @@ def test_the_spend_cap_and_the_services_own_limit_end_a_machine(drive: Callable[
 
 
 def test_a_stop_gives_the_machine_back_only_when_the_job_does_not_come_back(drive: Callable[..., Driver]) -> None:
-    def stopped(for_good: bool, *, live_results: bool = True) -> tuple[Service, Slurm, int]:
+    def stopped(why: Why, *, live_results: bool = True) -> tuple[Service, Slurm, int]:
         service, slurm = Service(RUNNING), Slurm()
-        service.results_while_running, slurm.for_good = live_results, for_good
-        driver = drive(service, slurm, id=f"{for_good}{live_results}")
+        service.results_while_running, slurm.why = live_results, why
+        driver = drive(service, slurm, id=f"{why}{live_results}")
         service.on_poll = lambda: driver.on_signal(signal.SIGTERM) if driver.time[0] > 1100 else None
         return service, slurm, driver.run()
 
-    service, slurm, code = stopped(True)
-    assert code == 143 and service.seen[-3:] == ["stop", "fetch ended=True", "close gj-50-0"]
-    service, slurm, code = stopped(False)
+    for why in (Why.CANCELLED, Why.HELD):
+        service, slurm, code = stopped(why)
+        assert code == 143 and service.seen[-3:] == ["stop", "fetch ended=True", "close gj-50-0"]
+    service, slurm, code = stopped(Why.AGAIN)
     assert code == 143 and service.seen[-1] == "fetch ended=False" and service.open_now == {"gj-50-0": "T4"}
     service.script, service.on_poll = [ENDED], lambda: None  # started again after the reboot: the same machine, nothing new
     assert drive(service, slurm).run() == 0
     assert sum(s.startswith("open") for s in service.seen) == 1 and service.open_now == {}
-    service, _, _ = stopped(False, live_results=False)
-    assert not any(s.startswith(("fetch", "stop", "close")) for s in service.seen)  # a batch run is left whole
+    for why in (Why.AGAIN, Why.HELD):  # results come only at the end there: a pause must not throw the run away
+        service, _, _ = stopped(why, live_results=False)
+        assert not any(s.startswith(("fetch", "stop", "close")) for s in service.seen)
+    assert "close gj-50-0" in stopped(Why.CANCELLED, live_results=False)[0].seen
 
 
 def test_a_signal_while_a_machine_opens_waits_for_the_answer_and_closes_it(drive: Callable[..., Driver]) -> None:
@@ -241,7 +244,7 @@ def test_a_signal_while_a_machine_opens_waits_for_the_answer_and_closes_it(drive
 
     service.open = told_while_opening
     assert driver.run() == 143
-    assert service.open_now == {} and slurm.saved[-1].ended == "stopped"
+    assert service.open_now == {} and slurm.saved[-1].ended == "cancelled"
     with pytest.raises(Stopped):
         drive(service).on_signal(signal.SIGTERM)
 

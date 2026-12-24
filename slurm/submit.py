@@ -112,6 +112,8 @@ import remote
 import site_config
 import turing_first
 import wait
+from outside import provider as outside_provider
+from outside import submission
 from gpu_jobs import (  # shared with the job wrapper's advice (D37)
     AUTO_MARGIN,
     CORES_MARGIN,
@@ -760,7 +762,8 @@ def parser() -> argparse.ArgumentParser:
                           help="keep this job off the part-time machines, which a portable CPU-only resume job otherwise uses")
     p.add_argument("--site", default=None, metavar="NAME",
                    help="send the job to another site's slurm ([remote.NAME] in the site file): syncs --entry's import "
-                        "closure and --data by checksum, then submits there with that site's own submit.py")
+                        "closure and --data by checksum, then submits there with that site's own submit.py. Or to an outside "
+                        "machine ([outside.NAME]): a small job here drives it (--accel, --spend, --setup)")
     p.add_argument("--data", action="append", default=[], metavar="DIR",
                    help="with --site: a folder inside --repo to sync by checksum (repeatable)")
     p.add_argument("--data-base", type=Path, default=None, metavar="DIR",
@@ -773,6 +776,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--fetch-to", action="append", default=[], metavar="DIR",
                    help="with --fetch-back: where that folder lands here instead (absolute; one per --fetch-back, in order)")
     fetch_back.add_fetch_arguments(p)
+    submission.add_arguments(p)
     p.add_argument("--remote-python", default=None, metavar="PATH",
                    help="with --site: the Python the job runs there (relative to --workdir), used to check that its imports "
                         "load from the synced folder; default: the command's first word when it is a Python")
@@ -836,6 +840,10 @@ def submit(argv: list[str]) -> str:
         raise Refused(str(refusal)) from None
     if ruled:
         print(gpu_jobs.printable(f"[submit] {ruled}"), file=sys.stderr)
+    outside = drive_outside(arguments, site) if arguments.site in site.outside else None
+    if arguments.accel or arguments.spend is not None or arguments.setup:
+        msg = f"--accel, --spend and --setup go with --site and an outside machine (this site has: {', '.join(sorted(site.outside)) or 'none'})"
+        raise Refused(msg)
     if arguments.site:
         print(turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "--site given").line(arguments.site))
         arguments.name = arguments.name or Path(arguments.command[0]).name
@@ -910,16 +918,20 @@ def submit(argv: list[str]) -> str:
     gated = bool(arguments.entry) and site.dgx_gate
     manifest = gpu_jobs.STATE_DIR / "manifests" / f"{arguments.name}-{stamp}.json" if gated else None
     consent = may_suspend(arguments) if arguments.service else None
-    placed = place_on_part_time(arguments, site, mem)
+    placed = None if outside else place_on_part_time(arguments, site, mem)
     included = bool(placed and placed.included)
     partition = gpu_jobs.partition_for(
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )
+    if outside:  # never requeued to make room: the machine there goes on meanwhile
+        partition = gpu_jobs.Partition.CPU
     told = None if arguments.service else priority_line(site, pwd.getpwuid(os.getuid()).pw_name, cpu_only=not arguments.gpus)
     if told:
         print(told)
     barred = (f"--exclude={','.join(placed.excluded)}",) if included and placed.excluded else ()
     barred += bound + fill_request(partition, site)
+    if outside:
+        barred += (f"--licenses={site_config.licence(outside.work.site)}:1",)
     script = sbatch_script(
         arguments, mem=mem, log=log, manifest=manifest, node_python=site.node_python, partition=partition, extra=barred,
         requirements=placed.requirements if included else (), shards=packing.shards,
@@ -981,6 +993,8 @@ def submit(argv: list[str]) -> str:
         **({"part_time": {v.node: v.reason or "included" for v in placed.verdicts}} if placed else {}),
         **({"cores_from_history": history_cores} if history_cores else {}),
         check=checked.record,
+        **({"outside": {"site": outside.work.site, "folder": str(outside.folder), "work": outside.work.id,
+                        "accelerators": outside.work.accelerators, "spend": outside.work.spend}} if outside else {}),
         **({"turing_first": {"verdict": str(first.verdict), "alternative": site.idle_alternative,
                              "local_reason": arguments.local_reason}}
            if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
@@ -999,6 +1013,24 @@ def submit(argv: list[str]) -> str:
     )
     print(f"[submit] job {job_id} ({partition}: {pauses}); log {log}")
     return job_id
+
+
+def drive_outside(arguments: argparse.Namespace, site: site_config.Site) -> submission.Prepared:
+    """Freeze the work for the outside machine and make `arguments` those of the local job that drives it."""
+    if arguments.job_class == gpu_jobs.JobClass.RESUME and not arguments.resume_ok:
+        msg = "a resume job needs --resume-ok: running its command again must continue from the results already brought home"
+        raise Refused(msg)
+    arguments.name = arguments.name or Path(arguments.command[0]).name
+    try:
+        prepared = submission.prepare(arguments, site, dry_run=arguments.dry_run)
+    except outside_provider.Refused as error:
+        raise Refused(str(error)) from None
+    for line in prepared.lines:
+        print(f"[submit] {arguments.site}: {line}")
+    arguments.command, arguments.cpus, arguments.mem = prepared.command, submission.DRIVER_CPUS, submission.DRIVER_MEM
+    arguments.site = arguments.entry = arguments.accel = arguments.spend = arguments.data_base = arguments.data_env = None
+    arguments.setup, arguments.data, arguments.fetch_back, arguments.fetch_to = "", [], [], []
+    return prepared
 
 
 def may_suspend(arguments: argparse.Namespace) -> frozenset[str] | None:

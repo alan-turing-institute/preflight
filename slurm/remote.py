@@ -308,8 +308,14 @@ def forwarded(arguments: argparse.Namespace, env: list[str] = ()) -> list[str]:
 
 
 def fetch_pairs(arguments: argparse.Namespace, remote: site_config.Remote) -> list[tuple[str, str]]:
-    """`--fetch-back PATH` (and `--fetch-to DIR`) as (folder there, folder here) pairs, refused before anything is sent:
-    each PATH is inside --repo and not the repo itself; it lands at the same place in the repo or at its --fetch-to."""
+    """`fetch_folders` as (folder there, folder here) pairs."""
+    root = project_root(remote, arguments.project)
+    return [(f"{root}/{inside}", here) for inside, here in fetch_folders(arguments)]
+
+
+def fetch_folders(arguments: argparse.Namespace) -> list[tuple[str, str]]:
+    """`--fetch-back PATH` (and `--fetch-to DIR`) as (folder relative to the repo, folder here), refused before anything is
+    sent: each PATH is inside --repo and not the repo itself; it lands at the same place in the repo or at its --fetch-to."""
     targets = getattr(arguments, "fetch_to", None) or []
     if targets and len(targets) != len(arguments.fetch_back):
         raise RemoteRefused("give one --fetch-to for each --fetch-back, in the same order, or none")
@@ -324,7 +330,7 @@ def fetch_pairs(arguments: argparse.Namespace, remote: site_config.Remote) -> li
         here = targets[index] if targets else str(path)
         if not Path(here).is_absolute():
             raise RemoteRefused(f"--fetch-to {here}: give an absolute path")
-        pairs.append((f"{project_root(remote, arguments.project)}/{path.relative_to(repo)}", here))
+        pairs.append((str(path.relative_to(repo)), here))
     return pairs
 
 

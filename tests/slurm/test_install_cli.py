@@ -833,6 +833,17 @@ def test_fast_cpus_must_be_the_hosts_fastest_cores_and_an_unset_two_kind_gpu_nod
     assert cli.core_kind_warnings(unset, alike, "n1") == []
 
 
+def test_a_site_with_outside_machines_gets_the_guards_timer_and_the_package():
+    site = SimpleNamespace(outside={"c": SimpleNamespace(unwatched_s=900), "d": SimpleNamespace(unwatched_s=600)}, install_dir=Path("/opt/gpujobs"))
+    (outside,) = components.load(site, ["outside"])
+    units = outside.files(site)
+    assert "OnUnitActiveSec=200s" in units["/etc/systemd/user/gpujobs-outside.timer"].content
+    assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/credit.py guard" in units["/etc/systemd/user/gpujobs-outside.service"].content
+    tools = components.load(SimpleNamespace(outside={}), ["tools"])[0]
+    shipped = {p.name for p in tools._tree(SimpleNamespace(hostguard=False, dgx_gate=False)) if p.parent.name == "outside"}
+    assert {"driver.py", "colab_tool.py", "__init__.py"} <= shipped  # submit.py imports the package: without it no tool starts
+
+
 def test_a_site_with_a_remote_gets_the_fetch_timer_at_its_pace():
     site = SimpleNamespace(remotes={"b": object()}, install_dir=Path("/opt/gpujobs"), tuning=SimpleNamespace(fetch_every_s=120))
     (fetch,) = components.load(site, ["fetch"])

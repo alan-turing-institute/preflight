@@ -648,6 +648,8 @@ def test_room_for_a_service_job_comes_from_the_newest_cpu_jobs_and_is_given_back
     full = [q("1", "normal", cpus=4, gpus=1), q("2", "cpu"), q("3", "cpu")]  # 8 cores, all taken
     waiting = q("9", "service", "PENDING", reason="Resources")
     assert plan([*full, waiting], set()) == (["3"], [])  # the newest cpu job, enough for its 2 cores
+    outside = dataclasses.replace(full[2], licences="outside_c:1")  # it drives a machine elsewhere, which would go on unwatched
+    assert plan([*full[:2], outside, waiting], set()) == (["2"], [])
     assert plan([*full, q("9", "service", "PENDING", cpus=6, reason="Resources")], set()) == ([], [])  # cannot cover 6
     assert plan([*full, q("9", "service", "PENDING", mem=950, reason="Resources")], set()) == ([], [])  # no memory
     for reason in ("Dependency", "ReqNodeNotAvail", "PartitionConfig", "QOSMaxCpuPerUserLimit"):  # not cores
@@ -994,6 +996,7 @@ def test_a_higher_level_pauses_the_fewest_lower_jobs_fast_cores_first_and_never_
     full = [lq("1", LOW, "0,1"), lq("2", LOW, "4,5"), lq("3", LOW, "2,3"), lq("4", LOW, "6,7")]
     room = room_for([*full, wait])
     assert (room.suspend, room.helping, room.level, room.requeue) == (("4",), "9", NORMAL, ())  # fast, then the newest
+    assert room_for([*full[:3], dataclasses.replace(full[3], licences="outside_c:1"), wait]).suspend == ("2",)  # drives a machine elsewhere
     plain = dataclasses.replace(NODE8, fast_cpus=None)  # alike cores: socket 1 is not "fast", nothing to prefer
     assert [gpu_jobs.fast_cores_held(j, plain) for j in full] == [0, 0, 0, 0] and gpu_jobs.fast_cores_held(full[1], NODE8) == 2
     wide = lq("9", NORMAL, state="PENDING", cpus=4, reason="Resources")

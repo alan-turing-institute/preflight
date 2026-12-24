@@ -85,7 +85,7 @@ def test_gpu_check_hint_defaults_to_none_and_is_read(tmp_path: Path) -> None:
             gpujobs_site.load(write(tmp_path, MINIMAL + broken))
 
 
-OUTSIDE = "[outside.c]\nkind = 'colab'\n"
+OUTSIDE = "[outside.c]\nkind = 'colab'\nrepos_refused = []\n"
 T4 = "[[outside.c.accelerators]]\nname = 'T4'\nruns = 'cuda'\ncores = 2\nram_gb = 12\n"
 
 
@@ -291,7 +291,8 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         ("pause_lower_levels = true\nname = 'x'\nnodes = []\n", "exactly one full node"),  # no full node: the agent needs one
         ("part_time_group = 'lent'\n" + MINIMAL, "no node is part_time"),  # a group that limits nothing would hide a typo
         ("part_time_group = 5\n" + MINIMAL + PART_TIME + "address = 'a'\n", "expected the name of a Unix group"),
-        (MINIMAL + "[outside.c]\nkind = 'colab'\naccelerators = []\n", "at least one [[outside.c.accelerators]]"),
+        (MINIMAL + OUTSIDE.replace("repos_refused = []\n", "") + T4, "missing repos_refused"),  # an empty list is a decision
+        (MINIMAL + OUTSIDE + "accelerators = []\n", "at least one [[outside.c.accelerators]]"),
         (MINIMAL + OUTSIDE.replace("colab", "cloud") + T4, "outside.c.kind = 'cloud'"),
         (MINIMAL + (OUTSIDE + T4).replace("outside.c", "outside.C-1"), "it names a slurm licence"),  # the licence would end at the '-'
         (MINIMAL + "[remote.c]\nhost = 'h'\nroot = 'r'\n" + OUTSIDE + T4, "would mean both"),

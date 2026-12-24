@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""What is left at the outside machines (`[outside.NAME]` in the site file), and who used it.
+
+    slurm/credit.py [NAME] [--days 30]   # left, promised, open machines, rates, use by project
+    slurm/credit.py guard                # give back machines no job looks after (the user timer runs this)
+    slurm/credit.py enable               # start that timer for this user, once
+
+What is left is asked from the service each time; nothing here is typed in. Use counts from this user's own account book.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gpu_jobs
+import site_config
+from outside import book, guard, lenders, submission
+from outside.provider import Refused, Unreadable
+
+DAY_S = 86400
+TIMER = "gpujobs-outside.timer"
+
+
+def report(name: str, site: site_config.Outside, days: float) -> list[str]:
+    provider = lenders.lender(name, site)
+    credit = provider.credit()
+    entries = list(book.read(book.path_of(name)).values())
+    refresh = f", filled up again {time.strftime('%d %b %H:%M %Z', time.localtime(credit.refreshes_at))}" if credit.refreshes_at else ""
+    try:
+        promised = f"{submission.promised(name):.2f} promised to jobs already queued"
+    except Unreadable as error:
+        promised = f"promised unknown ({error})"
+    lines = [f"{name}: {credit.left:.2f} {credit.unit} left{refresh}; {promised}; {credit.open_machines} of {site.max_open} machines open"]
+    if elsewhere := guard.strangers(name, provider):
+        lines.append(f"  {len(elsewhere)} of them opened outside this pool: {', '.join(n or 'no name (a browser)' for n in elsewhere)}")
+    for a in site.accelerators:
+        rate = book.rate(entries, a.name)
+        cost = f"{rate:g} {credit.unit} an hour, measured" if rate is not None else f"{a.rate:g} {credit.unit} an hour, listed" if a.rate else "no cost listed"
+        lines.append(f"  {a.name}: {a.runs}, {a.memory_gb:g} GB, {a.cores} cores, {a.ram_gb:g} GB beside it; {cost}")
+    used = book.by_project(entries, time.time() - days * DAY_S)
+    lines += [f"  used in {days:g} days by {project}: {amount:.2f} {credit.unit}" for project, amount in used.items()]
+    return lines
+
+
+def run_guard(sites: dict[str, site_config.Outside]) -> int:
+    queue, failed = gpu_jobs.read_queue(), 0
+    for name, site in sites.items():
+        if not book.path_of(name).exists():
+            continue  # this user never opened a machine there
+        try:
+            guard.step(name, lenders.lender(name, site), queue, grace_s=site.unwatched_s)
+        except Refused as error:
+            print(f"[guard] {name}: {error}", file=sys.stderr)
+            failed = 1
+    return failed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("what", nargs="?", default=None, metavar="NAME|guard|enable")
+    parser.add_argument("--days", type=float, default=30.0, help="count use since then (default 30)")
+    arguments = parser.parse_args(argv)
+    if arguments.what == "enable":
+        return subprocess.run(["systemctl", "--user", "enable", "--now", TIMER], check=False).returncode
+    sites = gpu_jobs.load_site().outside
+    if arguments.what == "guard":
+        return run_guard(sites)
+    if arguments.what is not None and arguments.what not in sites:
+        print(f"[credit] no [outside.{arguments.what}] in the site file (known: {', '.join(sorted(sites)) or 'none'})", file=sys.stderr)
+        return 1
+    failed = 0
+    for name in [arguments.what] if arguments.what else sites:
+        try:
+            print("\n".join(report(name, sites[name], arguments.days)))
+        except (Refused, Unreadable) as error:
+            print(f"{name}: {error}", file=sys.stderr)
+            failed = 1
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

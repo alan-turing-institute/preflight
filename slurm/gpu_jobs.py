@@ -198,6 +198,13 @@ class QueuedJob:
     start: int = 0  # epoch seconds slurm started the running job (`start_time`); 0 when it has not started
     bound: bool = False  # slurm enforces the job's GPU binding (`--gres-flags=enforce-binding`): its cores must be the card's
     excluded: str = ""  # the raw `excluded_nodes` host list (`--exclude`); "" for none
+    licences: str = ""  # slurm licences it asks for (`--licenses`), e.g. "outside_colab:1"; "" for none
+
+    @property
+    def pausable(self) -> bool:
+        """A running CPU job the agent may suspend. One that holds a licence works on something outside this node, which goes
+        on (and may cost money) while nobody watches it."""
+        return self.partition in PAUSABLE_PARTITIONS and self.state == State.RUNNING and not self.uses_card and not self.licences
 
     @property
     def uses_card(self) -> bool:
@@ -323,7 +330,7 @@ def parse_squeue(text: str) -> list[QueuedJob]:
                 int(submitted.get("number", 0)) if submitted.get("set") else 0,
                 str(raw.get("nodes") or ""), _sluid(raw),
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
-                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""),
+                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), str(raw.get("licenses") or ""),
             )
         )
     return jobs
@@ -755,7 +762,7 @@ def _service_room(
     if short <= 0:
         return Room(fits=job.job_id)  # it fits: slurm starts it
     consent = allowed.get(job.job_id)
-    running = sorted((j for j in here if j.partition == Partition.CPU and j.state == State.RUNNING
+    running = sorted((j for j in here if j.partition == Partition.CPU and j.pausable
                       and j.job_id not in stopping and (consent is None or j.job_id in consent)),
                      key=lambda j: int(j.job_id), reverse=True)
     picked, freed = [], 0
@@ -811,7 +818,7 @@ def _level_room(
     by requeueing the fewest `resume`-class `cpu_fill` jobs, then the cores still short (and the `cpu` cap's, when the job
     may run in `cpu`), by pausing the fewest jobs, the most fast cores among them. The cause in words when it cannot."""
     node = rules.node
-    lower = [j for j in here if j.state == State.RUNNING and j.partition in PAUSABLE_PARTITIONS and not j.uses_card
+    lower = [j for j in here if j.pausable
              and j.job_id not in stopping and levels.above(level, levels.effective(j.level, j.user, rules.floors))]
     if not lower:
         return "no lower-level CPU job runs"

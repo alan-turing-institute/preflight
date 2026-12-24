@@ -1,0 +1,182 @@
+"""`submit.py --site NAME` for an outside machine: what is refused, what is frozen, and the local job it becomes."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import gpu_jobs
+import pytest
+import site_config
+import submit
+from outside import book, files, slurm_job, submission
+from outside.driver import Rival, Spell, Why
+from outside.provider import Credit, Refused, Unreadable
+
+T4 = site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0)
+COLAB = site_config.Outside(site_config.OutsideKind.COLAB, (T4, replace(T4, name="L4")), projects_refused=("secret",),
+                            repos_refused=("example.org/Private", "/customers/"))
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "lib.py").write_text("X = 1\n")
+    (repo / "run.py").write_text("import lib\n")
+    (repo / "results").mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "src", "run.py"], check=True)
+    return repo
+
+
+@pytest.fixture
+def send(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    site = SimpleNamespace(outside={"c": COLAB}, remotes={}, refuse_jobs=(), gpu_check_hint=None, require_check=site_config.Policy.OFF, lease=None,
+                           dgx_gate=True, nodes=(), cpu_job_cap=None, service=None, part_time_nodes=(), node_python="/usr/bin/python3",
+                           sharing_memory_fraction=None, cpus_from_history=site_config.Policy.OFF, memory_from_size=site_config.Policy.OFF,
+                           idle_alternative="", part_time_group="", admin_group="a", pause_lower_levels=False, priority_users={},
+                           fill_fast_cores=False)
+    monkeypatch.setattr(site_config, "load", lambda *_: site)
+    monkeypatch.setattr(gpu_jobs, "read_queue", list)
+    monkeypatch.setattr(gpu_jobs, "_sacct_jobs", lambda *_a, **_k: [])
+    credit = SimpleNamespace(credit=lambda: Credit(10.0, "units", 0))
+    monkeypatch.setattr(submission.prepare, "__kwdefaults__", {**submission.prepare.__kwdefaults__, "lender": lambda *_: credit})
+
+    def run(*extra: str, command: str = "python run.py", **swap: str | None) -> str:
+        given = {"--project": "p", "--what": "w", "--class": "restart", "--repo": str(repo), "--entry": "run.py", "--search": "src",
+                 "--workdir": str(repo), "--accel": "T4", "--spend": "5", "--fetch-back": "results", "--no-check": "x", **swap}
+        argv = [word for flag, value in given.items() if value is not None for word in (flag, value)]
+        return submit.submit(["--site", "c", *argv, *extra, "--", *command.split()])
+    return run
+
+
+def test_it_becomes_a_small_local_job_with_a_licence_and_a_frozen_copy(
+    send: Callable[..., str], repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = send("--dry-run")
+    for part in ("--partition=cpu\n", "--licenses=outside_c:1\n", "--cpus-per-task=1\n", "--mem=1G\n", "outside_run.py"):
+        assert part in script, part
+    assert "--gres" not in script and "--manifest" not in script  # it runs from the frozen copy, not from the live repository
+    assert not files.site_dir("c").exists()  # a dry run leaves nothing behind
+    for sub in ("logs", "scripts", "jobs"):
+        (tmp_path / "gj" / sub).mkdir(parents=True)
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path / "gj")
+    monkeypatch.setattr(submit.audit, "unregistered", list)
+    queued = []
+    real = subprocess.run
+    monkeypatch.setattr(submit.subprocess, "run", lambda argv, **kw: queued.append(argv) or SimpleNamespace(returncode=0, stdout="77\n", stderr="")
+                        if argv[0] == "sbatch" else real(argv, **kw))
+    recorded: dict = {}
+    monkeypatch.setattr(gpu_jobs, "record_queued_job", lambda job, tool, **fields: recorded.update(fields))
+    assert submit.submit(["--site", "c", "--project", "p", "--what", "w", "--class", "resume", "--resume-ok", "--repo", str(repo), "--entry",
+                          "run.py", "--search", "src", "--workdir", str(repo), "--accel", "L4,T4", "--spend", "5", "--fetch-back", "results",
+                          "--no-check", "x", "--name", "a/b c", "--", "python", "run.py", "a b"]) == "77"
+    folder = files.of_job(recorded)
+    (repo / "src" / "lib.py").write_text("X = 2\n")
+    work = files.load_work(folder / "work.json")
+    assert (work.code / "src" / "lib.py").read_text() == "X = 1\n" and set(work.files) == {"run.py", "src/lib.py"}
+    assert (work.command, work.accelerators, work.spend, work.resumes) == (("python", "run.py", "a b"), ("L4", "T4"), 5.0, True)
+    assert work.fetch == (("results", str(repo / "results")),) and folder.parent == files.site_dir("c")
+    assert folder.stat().st_mode & 0o077 == 0 and (folder / "work.json").stat().st_mode & 0o077 == 0
+    assert len(queued) == 1
+
+
+@pytest.mark.parametrize(("swap", "extra", "message"), [
+    ({"--accel": None}, [], "name one or more of T4, L4"),
+    ({"--accel": "A100"}, [], "name one or more of T4, L4"),
+    ({"--spend": None}, [], "--spend is required"),
+    ({"--spend": "nan"}, [], "a number above 0"),
+    ({"--spend": "11"}, [], "too little credit: 10.00 units left"),
+    ({"--fetch-back": None}, [], "--fetch-back is required"),
+    ({"--fetch-back": "src"}, [], "it holds source files"),
+    ({"--project": "secret"}, [], "project secret may not go to c"),
+    ({}, ["--gpu"], "--gpu does not go with c"),
+    ({}, ["--mem", "8G"], "--mem does not go with c"),
+    ({}, ["--fetch-then", "x"], "--fetch-then does not go with c"),
+    ({"--class": "resume"}, [], "needs --resume-ok"),
+])
+def test_what_cannot_run_there_is_refused_before_anything_is_written(
+    send: Callable[..., str], swap: dict, extra: list[str], message: str
+) -> None:
+    with pytest.raises(submit.Refused, match=message.replace(".", r"\.")):
+        send(*extra, **swap)
+    assert not files.site_dir("c").exists()
+
+
+def test_a_private_repository_is_refused_whatever_the_project_is_called(send: Callable[..., str], repo: Path, tmp_path: Path) -> None:
+    data = tmp_path / "customers" / "set"
+    data.mkdir(parents=True)
+    with pytest.raises(submit.Refused, match="--data .* holds '/customers/'"):
+        send("--data", str(data))
+    (repo / "in").symlink_to(data)  # the real path counts, not the one given
+    with pytest.raises(submit.Refused, match="/customers/"):
+        send("--data", "in")
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "x", "git@example.org/private/repo.git"], check=True)
+    with pytest.raises(submit.Refused, match="git remotes holds 'example.org/Private'"):
+        send()
+
+
+def test_the_new_options_belong_to_outside_machines_only(send: Callable[..., str]) -> None:
+    with pytest.raises(submit.Refused, match="this site has: c"):
+        submit.submit(["--project", "p", "--what", "w", "--class", "restart", "--spend", "3", "--no-check", "x", "--", "true"])
+
+
+def test_other_jobs_claims_are_read_from_their_own_files_and_a_missing_answer_is_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, send: Callable[..., str], repo: Path
+) -> None:
+    monkeypatch.setattr(gpu_jobs, "current_user", lambda: "me")
+    folders = {}
+    for job, spend in (("60", 4.0), ("61", 3.0)):
+        base = submission.Work(id=f"w{job}", project="p", site="c", command=("x",), accelerators=("T4",), code=tmp_path, files=(), roots=(),
+                               names=(), python=(), repo=repo, workdir=".", spend=spend)
+        folders[job] = files.save_work(base).parent
+    files.save_spells(folders["60"], "60", [Spell("gj-60-0", "T4", 0.0)])
+
+    def job(number: str, user: str = "me", licences: str = "outside_c:1") -> gpu_jobs.QueuedJob:
+        return gpu_jobs.QueuedJob(number, "cpu", "PENDING", "", "p:restart:x", user=user, licences=licences)
+
+    queue = [job("60"), job("61"), job("62", user="her"), job("63", licences="outside_cc:1"), job("50")]
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: queue)
+    monkeypatch.setattr(gpu_jobs, "read_sidecar", lambda number, user=None: {"outside": {"folder": str(folders[number])}} if number in folders else None)
+    me = slurm_job.SlurmJob("50", tmp_path, "c")
+    assert me.rivals() == [Rival("w60", 60, 4.0, True), Rival("w61", 61, 3.0, False)]
+    book.write(book.path_of("c"), book.Entry("gj-60-0", "w60", "60", "p", "T4", 0.0, 3600.0, rate=1.5))
+    assert submission.promised("c") == 2.5 + 3.0
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: None)
+    with pytest.raises(Unreadable):
+        me.rivals()
+    with pytest.raises(Refused, match="too little credit"):
+        submission.enough(Credit(10.0, "units", 0), 5.0, 5.5)
+
+
+@pytest.mark.parametrize(("answer", "why"), [
+    ({"job_state": ["CANCELLED", "COMPLETING"], "hold": False}, Why.CANCELLED),
+    ({"job_state": ["PENDING", "COMPLETING"], "hold": True}, Why.HELD),
+    ({"job_state": ["PENDING", "COMPLETING"], "hold": False}, Why.AGAIN),
+    (None, Why.AGAIN),  # slurm does not answer: never taken for a cancel
+])
+def test_why_slurm_stops_the_job(answer: dict | None, why: Why, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    said = json.dumps({"jobs": [answer]}) if answer else ""
+    monkeypatch.setattr(slurm_job.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=said))
+    assert slurm_job.SlurmJob("5", tmp_path, "c").why_stopped() is why
+
+
+def test_a_parked_job_has_its_end_on_record_before_it_is_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "requests").mkdir()
+    (tmp_path / "events").mkdir()
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
+    seen = []
+
+    def held(command: list[str]) -> int:
+        seen.append((command, [json.loads(p.read_text())["at"] for p in (tmp_path / "requests").glob("pause-5-*.json")]))
+        return 0
+
+    monkeypatch.setattr(gpu_jobs, "run_slurm", held)
+    assert slurm_job.SlurmJob("5", tmp_path, "c").park(5000.4, "no machine")
+    assert seen == [(["scontrol", "requeuehold", "5"], [5001])]

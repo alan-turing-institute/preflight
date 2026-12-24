@@ -154,6 +154,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # tool = "~/.local/bin/colab"
 # env_file = "~/.config/colab-pool/env"
 # projects_refused = ["private-project"]
+# repos_refused = ["github.com/my-employer", "/data/customers"]   # required ([] = none): matched against git remotes and real paths
 # [[outside.colab.accelerators]]
 # name = "T4"
 # runs = "cuda"                # cuda, xla, mps or cpu

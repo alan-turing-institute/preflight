@@ -1,0 +1,9 @@
+# Gives back outside machines that no job looks after any more ([outside.NAME] in the site file).
+# A user unit: each user enables it once (`gpujobs-credit enable`). Rendered from the site file by
+# slurm/install/components/outside.py; do not edit by hand.
+[Unit]
+Description=lifecycle=service give back unwatched outside machines ($install_dir/slurm/credit.py guard)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $install_dir/slurm/credit.py guard

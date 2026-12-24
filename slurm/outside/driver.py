@@ -8,7 +8,8 @@ Three rules hold it together:
 - A machine is written down before it is opened, and counts as lost only when the service's own list no longer has it. One
   that merely does not answer goes on being asked, and no second one is opened beside it.
 - Told to stop, it asks slurm why. Cancelled or paused: stop the command, bring the results home, give the machine back.
-  Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it.
+  Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it. A
+  service that gives results only at the end keeps a paused job's run as well: stopping it would lose all of it.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import signal
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Protocol
 
@@ -59,6 +60,14 @@ class Exit(IntEnum):
     LOST = 21  # its machine vanished, and it may not or no longer open another
     REFUSED = 22  # the service or the machine cannot run it
     NOT_PARKED = 23  # it had to wait, and slurm refused to hold it
+
+
+class Why(StrEnum):
+    """Why slurm stops a job."""
+
+    CANCELLED = "cancelled"  # it does not come back
+    HELD = "held"  # paused: it comes back when someone, or the agent, releases it
+    AGAIN = "again"  # requeued, or the box goes down, or slurm does not say: it is started again by itself
 
 
 class Stopped(BaseException):
@@ -105,8 +114,7 @@ class Job(Protocol):
     def park(self, until: float, why: str) -> bool:
         """Requeue this job held until then; False when slurm refuses."""
 
-    def ended_for_good(self) -> bool:
-        """Whether slurm is stopping the job because it was cancelled or held, not to start it again by itself."""
+    def why_stopped(self) -> Why: ...
 
 
 @dataclass
@@ -190,7 +198,9 @@ class Driver:
     def _wait(self, seconds: float, why: str, until: float | None = None) -> int:
         until = until if until is not None and until > self.clock() else self.clock() + seconds
         self.out(f"{PREFIX} waiting: {why}; it tries again at {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
-        if self.job.park(until, why):
+        with self._whole():  # holding the job makes slurm stop it, this very process included
+            held = self.job.park(until, why)
+        if held:
             return 0
         self.out(f"{PREFIX} slurm refused to hold the job, so it ends here")
         return Exit.NOT_PARKED
@@ -361,7 +371,8 @@ class Driver:
         spell = self._spell()
         if spell is None:
             return code
-        final = self.job.ended_for_good()
+        why = self.job.why_stopped()
+        final = why is Why.CANCELLED or (why is Why.HELD and self.provider.results_while_running)
         try:
             machine = self.provider.attach(spell.name, spell.accelerator)
             if machine and final:
@@ -371,7 +382,7 @@ class Driver:
         except (Unreachable, Unreadable, Refused) as error:
             self.out(f"{PREFIX} the last results did not come home: {error}")
         if final:
-            self._give_back(spell, "stopped")
+            self._give_back(spell, str(why))
         else:
-            self.out(f"{PREFIX} {spell.name} goes on by itself: this job is started again and finds it")
+            self.out(f"{PREFIX} {spell.name} goes on by itself: this job finds it when it starts again")
         return code

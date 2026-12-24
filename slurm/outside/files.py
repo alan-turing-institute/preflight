@@ -1,0 +1,78 @@
+"""What one submission keeps on this machine: `<user state>/gpujobs/outside/<site>/<work id>/`, private to its user.
+
+`work.json` is the frozen submission, `code/` its snapshot of the import closure, `machines.json` the machines its job
+opened. The job's own record (the sidecar) only names the folder: the machines are kept here because the driver writes them
+while `submit.py` and the job wrapper write that record.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+
+import fetch_record
+import gpu_jobs
+
+from outside import book
+from outside.driver import Spell
+from outside.provider import Work
+
+#: The sidecar field that names the folder.
+FIELD = "outside"
+
+
+def site_dir(site: str) -> Path:
+    return fetch_record.user_state_home() / book.STORE / site
+
+
+def folder_of(work: Work) -> Path:
+    return site_dir(work.site) / work.id
+
+
+def save_work(work: Work) -> Path:
+    folder = folder_of(work)
+    raw = dataclasses.asdict(work)
+    gpu_jobs.write_json(folder / "work.json", {key: str(value) if isinstance(value, Path) else value for key, value in raw.items()})
+    (folder / "work.json").chmod(fetch_record.PRIVATE_FILE)
+    return folder / "work.json"
+
+
+def _tuples(value: object) -> object:
+    return tuple(_tuples(item) for item in value) if isinstance(value, list) else value
+
+
+def load_work(path: Path) -> Work:
+    raw = {key: _tuples(value) for key, value in json.loads(path.read_text(encoding="utf-8")).items()}
+    return Work(**{**raw, "code": Path(raw["code"]), "repo": Path(raw["repo"])})
+
+
+def spells(folder: Path) -> tuple[str, list[Spell]]:
+    """The job that opened machines for this work ("" before the first) and those machines, oldest first."""
+    try:
+        raw = json.loads((folder / "machines.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "", []
+    return str(raw["job"]), [Spell(**spell) for spell in raw["machines"]]
+
+
+def save_spells(folder: Path, job: str, machines: list[Spell]) -> None:
+    gpu_jobs.write_json(folder / "machines.json", {"job": job, "machines": [dataclasses.asdict(m) for m in machines]})
+
+
+def works(site: str) -> Iterator[tuple[Path, Work]]:
+    """Every submission to this site still on this machine; one that cannot be read is skipped."""
+    base = site_dir(site)
+    for path in sorted(base.glob("*/work.json")) if base.is_dir() else []:
+        try:
+            yield path.parent, load_work(path)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+
+
+def of_job(record: Mapping[str, object] | None) -> Path | None:
+    """The folder a job's record names, None for a job that drives no outside machine."""
+    field = (record or {}).get(FIELD)
+    folder = field.get("folder") if isinstance(field, dict) else None
+    return Path(folder) if isinstance(folder, str) else None

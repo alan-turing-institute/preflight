@@ -331,10 +331,14 @@ class Outside:
     spend_required: bool = True  # a job must say the most it may use (`--spend`)
     poll_every_s: int = 30  # the driver looks at the command this often
     sync_every_s: int = 300  # results are brought home this often
+    unwatched_s: int = 900  # a machine whose job has had no running driver for this long is given back (`outside/guard.py`)
     max_lost: int = 3  # machines a job may lose before it fails instead of opening another
     retry_no_machine_s: int = 1800  # no machine free there: the job is held this long, then tries again
     retry_no_credit_s: int = 21600  # too little credit, and the service names no refresh time: the same
     projects_refused: tuple[str, ...] = ()  # projects whose code and data may not go there
+    # texts, upper and lower case alike: a repository whose git remote or real path, or a data folder whose real path, holds
+    # one may not go there either, whatever --project says. Required, so that leaving it empty is a decision.
+    repos_refused: tuple[str, ...] = ()
     tool: str = ""  # the service's own command line, each user's (`~` allowed)
     env_file: str = ""  # `NAME=value` lines set for it, each user's (`~` allowed); never a key or an account name in this file
 
@@ -722,7 +726,7 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
     found = {}
     for name, table in raw.items():
         where = f"outside.{name}"
-        t = _table(table, where, {"kind", "accelerators"}, defaults)
+        t = _table(table, where, {"kind", "accelerators", "repos_refused"}, {k: v for k, v in defaults.items() if k != "repos_refused"})
         if not _OUTSIDE_NAME.fullmatch(name):
             raise SiteError(f"site file: [{where}]: a name of small letters, digits and _ (it names a slurm licence)")
         if name in remotes:
@@ -732,15 +736,16 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         accelerators = tuple(_parse_accelerator(a, f"{where}.accelerators[{i}]") for i, a in enumerate(t["accelerators"]))
         if len({a.name for a in accelerators}) < len(accelerators):
             raise SiteError(f"site file: {where}.accelerators: two share a name")
-        refused = t["projects_refused"]
-        if not isinstance(refused, list | tuple) or not all(isinstance(p, str) and p.strip() for p in refused):
-            raise SiteError(f"site file: {where}.projects_refused = {refused!r}; expected a list of project names")
+        for key, what in (("projects_refused", "project names"), ("repos_refused", "texts")):
+            if not isinstance(t[key], list | tuple) or not all(isinstance(p, str) and p.strip() for p in t[key]):
+                raise SiteError(f"site file: {where}.{key} = {t[key]!r}; expected a list of {what}")
         if not isinstance(t["spend_required"], bool):
             raise SiteError(f"site file: {where}.spend_required = {t['spend_required']!r}; expected true or false")
         whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
-                 for key in ("max_open", "poll_every_s", "sync_every_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s")}
+                 for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s")}
         found[name] = Outside(
-            kind=_enum(OutsideKind, t["kind"], f"{where}.kind"), accelerators=accelerators, projects_refused=tuple(refused),
+            kind=_enum(OutsideKind, t["kind"], f"{where}.kind"), accelerators=accelerators, projects_refused=tuple(t["projects_refused"]),
+            repos_refused=tuple(t["repos_refused"]),
             session_max_h=float(_number(t["session_max_h"], f"{where}.session_max_h")), spend_required=t["spend_required"],
             tool=_text(t["tool"], f"{where}.tool"), env_file=_text(t["env_file"], f"{where}.env_file"), **whole,
         )
