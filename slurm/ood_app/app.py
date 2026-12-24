@@ -1932,7 +1932,7 @@ def _free_now(pool: pool_view.Pool) -> str:
     """The first thing a visitor wants to know: where a job could start now."""
     able = [m for m in pool.machines if m.state in {pool_view.State.FREE, pool_view.State.BUSY}]
     gpus = [m.label.replace("GPU free", f"a {m.gpu or 'GPU'}") + f" on {m.terms.title}" for m in able if m.gpus and m.state is pool_view.State.FREE]
-    lent = [f"{a.terms.title} opens a machine ({', '.join(o.name for o in sorted(a.offers, key=lambda o: o.rate))}) when a job asks for one, and uses credit"
+    lent = [f"{a.terms.title} opens a machine ({', '.join(o.name for o in sorted(a.offers, key=lambda o: o.rate))}) when a job asks for one, {'at no cost' if a.free else 'and uses credit'}"
             for a in pool.accounts if a.credit and not a.failure and not a.old and a.promised is not None and a.credit.left > a.promised and a.open_here < a.places]
     cores = [f"{m.cores_free} on {m.terms.title}" for m in sorted(able, key=lambda m: -m.cores_free) if m.cores_free]
     lines = [("GPUs", "; ".join([", ".join(gpus) or "none on the machines at no cost", *lent])),
@@ -1969,11 +1969,12 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
     free = max(credit.left - a.promised, 0.0) if credit and a.promised is not None and not stale else None
 
     def offer(o: pool_view.Offer) -> str:
-        cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'from our price list, not measured yet'})</span>" if o.rate else "free of charge"
-        lasts = _hours_left(free / o.rate) if free is not None and o.rate else "not known" if o.rate else "no limit"
+        cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'from our price list, not measured yet'})</span>" if o.rate and not a.free else "free of charge"
+        lasts = "no limit" if a.endless or not o.rate else "not known" if free is None else _hours_left(free / o.rate)
+        size = f"{f'{o.count} × ' if o.count > 1 else ''}{o.memory_gb:g} GB" if o.memory_gb else "—"
         return (
             f'<tr><td class="lead"><span class="title"><a href="{_spec_link(root, f"{a.name}-{o.name}")}">{esc(o.name)}</a></span>{_under(f"send a job: <code>gpujobs-submit --site {esc(a.name)} --accel {esc(o.name)}{' --spend N' if a.capped else ''}</code>", f'{_badge(Kind.RUNNING, f"{len(o.ours)} open")} {_held_by(o.ours, root)}' if o.ours else "")}</td>'
-            f'<td class="num inline" data-k="GPU memory">{f"{o.memory_gb:g} GB" if o.memory_gb else "—"}</td>'
+            f'<td class="num inline" data-k="GPU memory">{size}</td>'
             f'<td class="num inline" data-k="cores">{o.cores}</td><td class="num inline" data-k="memory">{o.ram_gb:g} GB</td>'
             f'{_speed_cell(o.spec.gpu, unit)}<td class="num inline" data-k="cost">{cost}</td><td class="num inline" data-k="credit lasts">{lasts}</td></tr>')
 
@@ -1985,8 +1986,8 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
     renews = f"{a.renews:%-d %b %Y}" if a.renews else "not known"
     left = (a.renews - now.date()).days if a.renews else None
     facts = [
-        ("Credit left", f"{credit.left:.1f} {unit_name}" if credit else "not known", promised),
-        ("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else "")),
+        ("Credit left", "no limit" if a.endless else f"{credit.left:.1f} {unit_name}" if credit else "not known", "" if a.endless else promised),
+        *([] if a.endless else [("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else ""))]),
         ("Machines open now", str(a.open_here), f"at most {a.places} at once"),
         (f"Used in the last {a.days:g} days", f"{sum(a.used.values()):.1f} {unit_name}", used),
     ]
@@ -1995,7 +1996,7 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
     asked = "; ".join(filter(None, (_asked(a.read_at, now, stale), "being asked now" if a.old or not (a.read_at or a.failure) else "")))
     heading = f"h-account-{esc(a.name)}"
     return (
-        f'<section class="card{" stale" if stale else ""}"{SOON if a.old or not (a.read_at or a.failure) else ""} aria-labelledby="{heading}"><div class="card-head"><h2 id="{heading}">Paid with credit: {esc(a.terms.title)}</h2>'
+        f'<section class="card{" stale" if stale else ""}"{SOON if a.old or not (a.read_at or a.failure) else ""} aria-labelledby="{heading}"><div class="card-head"><h2 id="{heading}">{'Lent for nothing' if a.free else 'Paid with credit'}: {esc(a.terms.title)}</h2>'
         f'<span class="meta">a machine opens when a job asks for one{" · " + asked if asked else ""}</span></div>'
         + (f'<p class="notice err">{_ticks(a.failure)}</p>' if a.failure else "")
         + f'<div class="card-body account"><div class="pt-facts">{shown}<div class="pt-fact"><span class="meta">Who may use it</span>'
@@ -2085,8 +2086,8 @@ def _spec_rows(pool: pool_view.Pool) -> list[SpecRow]:
     rows = [SpecRow(m.name, m.terms.title, "", m.spec, m.gpus, m.gpu, m.gpu_gb, m.unified, m.cores, m.memory_gb,
                     bool(m.gpus or m.cores or m.spec.facts), room_gb=m.gpu_gb or (m.memory_gb if m.unified else None)) for m in pool.machines]
     return rows + [
-        SpecRow(f"{a.name}-{o.name}", f"{a.terms.title} {o.name}", f"costs {o.rate:g} credit units an hour" if o.rate else "", o.spec, int(o.runs != site_config.Runs.CPU),
-                pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name, o.memory_gb or None, False, o.cores, o.ram_gb, room_gb=o.memory_gb or None, price=_price(a, o) if o.rate else "")
+        SpecRow(f"{a.name}-{o.name}", f"{a.terms.title} {o.name}", f"costs {o.rate:g} credit units an hour" if o.rate and not a.free else "", o.spec, o.count if o.runs != site_config.Runs.CPU else 0,
+                pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name, o.memory_gb or None, False, o.cores, o.ram_gb, room_gb=o.memory_gb or None, price=_price(a, o) if o.rate and not a.free else "")
         for a in pool.accounts for o in sorted(a.offers, key=lambda o: o.rate)]
 
 

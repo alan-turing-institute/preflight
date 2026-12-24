@@ -136,7 +136,7 @@ One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job nu
 You can act only on your own jobs. A `resume` job you see go back to `PENDING` was requeued to make room; it
 restarts by itself from its checkpoint. Urgent work (administrators only) may requeue `resume` jobs.
 
-### Using a machine a service lends (Google Colab)
+### Using a machine a service lends (Google Colab, Kaggle)
 
 Where the site offers one, `--site colab` sends a job to a machine of your own Colab account and brings its results home. You
 sign in once with your own account (README, section 7, "Running a job on an outside machine"); it serves your jobs only.
@@ -150,9 +150,12 @@ sign in once with your own account (README, section 7, "Running a job on an outs
 `--fetch-back` comes home, so write every result and checkpoint there. Your code and data leave the machine for the
 service: ask whoever owns them first.
 
+`--site kaggle --accel NvidiaTeslaT4` does the same with the free GPU hours Kaggle gives your account each week; there `--spend` is in
+hours, and the results come home only when the run has ended.
+
 ### Adding a machine of your own
 
-You can add another slurm machine you have an ssh login for, or your own Colab account, without asking an admin. It serves your
+You can add another slurm machine you have an ssh login for, or your own Colab or Kaggle account, without asking an admin. It serves your
 jobs only.
 
     gpujobs-pool add lab --kind slurm --host lab-login     # asks for what is missing, tries the machine, then asks before it saves
@@ -199,7 +202,7 @@ Paste this block into your project's agent instructions (`CLAUDE.md`, `AGENTS.md
 - Wait for a job with `gpujobs-wait <id>`, then read its log; do not poll `squeue` in a tight loop.
 - A waiting job: read `gpujobs-status` for the reason; never resubmit a duplicate to "get it going".
 - Act only on this user's own jobs. Never pause, kill or requeue anyone else's.
-- Send work to a service such as Colab (`--site colab`) only when the user asked for that job to go there: code and data leave
+- Send work to a service such as Colab or Kaggle (`--site colab`, `--site kaggle`) only when the user asked for that job to go there: code and data leave
   this machine, and it uses the user's own credit.
 - A refusal from `gpujobs-submit` names its remedy: apply it; do not look for a way round it.
 ```

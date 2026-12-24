@@ -208,7 +208,7 @@ def account(tmp_path: Path, answer: object, *accelerators: Accelerator) -> kaggl
 
 
 def test_each_kind_of_hour_is_an_account_of_its_own(tmp_path: Path) -> None:
-    assert account(tmp_path, {"left": 29.5, "open": 1, "refreshes_at": 5.0}).credit() == Credit(29.5, "hours", 1, refreshes_at=5.0)
+    assert account(tmp_path, {"left": 29.5, "open": 1, "refreshes_at": 5.0}).credit() == Credit(29.5, "hours", 1, refreshes_at=5.0, free=True)
     free = account(tmp_path, {"left": None, "open": 0, "refreshes_at": None}, NONE).credit()
     assert math.isinf(free.left) and free.said == "no limit"
     with pytest.raises(Unreadable):  # never read as no limit

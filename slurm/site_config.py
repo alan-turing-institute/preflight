@@ -329,6 +329,7 @@ class Accelerator:
     cores: int
     ram_gb: float
     memory_gb: float = 0.0  # the accelerator's own memory; 0 = none, or shared with `ram_gb`
+    count: int = 1  # accelerators in the machine, each with that memory
     rate: float = 0.0  # of the service's unit an hour, until the account book has measured it; 0 = costs nothing (only without `spend_required`)
     check: str = ""  # a shell line that must succeed there before the job's command: that it is the machine asked for
 
@@ -769,7 +770,7 @@ def _number(value: Any, where: str, *, whole: bool = False, zero: bool = False) 
 
 
 def _parse_accelerator(raw: Any, where: str) -> Accelerator:
-    a = _table(raw, where, {"name", "runs", "cores", "ram_gb"}, {"memory_gb": 0.0, "rate": 0.0, "check": ""})
+    a = _table(raw, where, {"name", "runs", "cores", "ram_gb"}, {"memory_gb": 0.0, "count": 1, "rate": 0.0, "check": ""})
     name = _text(a["name"], f"{where}.name")
     if not name or "," in name:  # `--accel A,B` splits at the comma
         raise SiteError(f"site file: {where}.name = {name!r}; expected a name without a comma")
@@ -777,6 +778,7 @@ def _parse_accelerator(raw: Any, where: str) -> Accelerator:
         name=name, runs=_enum(Runs, a["runs"], f"{where}.runs"), cores=int(_number(a["cores"], f"{where}.cores", whole=True)),
         ram_gb=float(_number(a["ram_gb"], f"{where}.ram_gb")),
         memory_gb=float(_number(a["memory_gb"], f"{where}.memory_gb", zero=True)),
+        count=int(_number(a["count"], f"{where}.count", whole=True)),
         rate=float(_number(a["rate"], f"{where}.rate", zero=True)), check=_text(a["check"], f"{where}.check"),
     )
 

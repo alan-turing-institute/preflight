@@ -601,6 +601,14 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "opens a machine (" not in page and "The &lt;far&gt; one, Lent &lt;it&gt;: what to do" in page and "being asked now" in new and "not known" in new
     free = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, machines=(app.replace(machines[0], state=view.State.FREE, label="GPU free"),))))
     assert "a GB10 on box; Lent &lt;it&gt; opens" in free
+    given = app.replace(account, name="gift", offers=(view.Offer("T4x2", "cuda", 16, 4, 33, 1.0, False, count=2),), credit=app.pool_view.Credit(29.0, "hours", 0, free=True))
+    endless = app.replace(given, name="open", credit=app.pool_view.Credit(float("inf"), "hours", 0, free=True))
+    page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(given, endless))))
+    gift, unlimited = page[page.index("h-account-gift"):page.index("h-account-open")], page[page.index("h-account-open"):]
+    assert "(T4x2) when a job asks for one, at no cost" in page and "Paid with credit" not in page and "an hour (" not in page
+    assert "Lent for nothing" in gift and "free of charge" in gift and "2 × 16 GB" in gift and "19 h" in gift and "Credit renews" in gift
+    assert unlimited.count("no limit") == 2 and "Credit renews" not in unlimited and "inf" not in unlimited
+    assert "for credit" not in app.specifications_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(given,))))
     unread = view.Machine("new", view.Terms("new", "everyone"), view.State.UNREAD, "Not read yet", host="n")
     page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,))))
     assert "no GPU" not in page and "Being asked now:</strong> new." in page and " data-soon" in page  # what it has is not known

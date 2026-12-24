@@ -218,7 +218,7 @@ class Kaggle(OwnTool):
         answer = self._ask("credit", self.hours)
         try:
             left, refreshes_at = answer["left"], answer["refreshes_at"]
-            return Credit(math.inf if left is None else float(left), UNIT, int(answer["open"]), refreshes_at=refreshes_at and float(refreshes_at))
+            return Credit(math.inf if left is None else float(left), UNIT, int(answer["open"]), refreshes_at=refreshes_at and float(refreshes_at), free=True)
         except (KeyError, TypeError, ValueError):
             raise Unreadable(f"what Kaggle says is left is not readable: {answer}") from None
 

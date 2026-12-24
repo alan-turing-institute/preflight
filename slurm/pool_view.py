@@ -8,6 +8,7 @@ what was measured there by `specs.py`.
 from __future__ import annotations
 
 import calendar
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -113,6 +114,7 @@ class Offer:
     measured: bool  # by the service itself when a job had one, else as listed
     spec: Spec = Spec()
     ours: tuple[Holder, ...] = ()
+    count: int = 1  # accelerators in the machine, each with `memory_gb`
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,15 @@ class Account:
     read_at: float | None = None
     failure: str = ""
     old: bool = False  # what it said is no news any more; it is being asked
+
+    @property
+    def free(self) -> bool:
+        """Whether the service gives its hours for nothing."""
+        return self.credit is not None and self.credit.free
+
+    @property
+    def endless(self) -> bool:
+        return self.credit is not None and math.isinf(self.credit.left)
 
 
 @dataclass(frozen=True)
@@ -341,7 +352,7 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
         rate = book.rate(entries, kind.name)
         return Offer(kind.name, kind.runs, kind.memory_gb, kind.cores, kind.ram_gb, kind.rate if rate is None else rate, rate is not None,
                      measured.spec(measuring.Target(name, there, kind.name)),
-                     tuple(Holder(entry.job, entry.project, True) for entry in entries if entry.accelerator == kind.name and entry.machine in opened))
+                     tuple(Holder(entry.job, entry.project, True) for entry in entries if entry.accelerator == kind.name and entry.machine in opened), kind.count)
 
     opened = guard.left_open(name, there.access.file)
     promised, why = _promised(name)

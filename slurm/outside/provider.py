@@ -46,6 +46,7 @@ class Credit:
     open_machines: int
     rate: float | None = None  # what all open machines of the account use an hour now, if the service says so
     refreshes_at: float | None = None  # when the service fills it up again, if it says so
+    free: bool = False  # the service gives it for nothing
 
     @property
     def said(self) -> str:

@@ -35,6 +35,7 @@ check = "nvidia-smi --query-gpu=name --format=csv,noheader | grep -q L4"
 [[kaggle]]
 name = "NvidiaTeslaT4"
 runs = "cuda"
+count = 2
 memory_gb = 16
 cores = 4
 ram_gb = 33
