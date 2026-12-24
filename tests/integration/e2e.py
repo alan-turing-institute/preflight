@@ -2633,7 +2633,7 @@ state = SimpleNamespace(client=Client(), store=Store())
 }
 #: polkit lets a user turn on lingering (`lend` does); the container refuses its sandbox, system call filter included.
 POLKIT_DROPIN = DROPIN + "SystemCallFilter=\n"
-SQUATTER = "import socket,time\ns=socket.socket(socket.AF_UNIX)\ns.bind({path!r})\ns.listen()\ntime.sleep(900)\n"
+SQUATTER = "import os,socket,time\ns=socket.socket(socket.AF_UNIX)\ns.bind({path!r})\nos.chmod({path!r},0o666)\ns.listen()\ntime.sleep(900)\n"
 JOB_SCRIPT = """import os, pathlib
 out = pathlib.Path("runs/out")
 out.mkdir(parents=True, exist_ok=True)
@@ -2662,8 +2662,8 @@ def let_in(source: Callable[..., Out], public_key: str, user: str, target: Calla
 
 def prepare_first_pool() -> None:
     """ssh, rsync and polkit on testnode, root's way into a login of the lender's, and nothing left of an earlier run."""
-    done = sh(f"{APT} openssh-server openssh-client rsync curl polkitd git", timeout=600)
-    check("pools: ssh, rsync, git and polkit are installed on testnode (apt, needs the network)", done.rc == 0, done.text[-200:])
+    done = sh(f"{APT} openssh-server openssh-client rsync curl polkitd", timeout=600)
+    check("pools: ssh, rsync and polkit are installed on testnode (apt, needs the network)", done.rc == 0, done.text[-200:])
     put("/etc/systemd/system/polkit.service.d/99-harness-container.conf", POLKIT_DROPIN)
     up = sh("systemctl daemon-reload && systemctl reload dbus && systemctl restart polkit && systemctl enable --now ssh")
     check("pools: polkit and sshd run", up.rc == 0, up.text[-200:])
@@ -2674,7 +2674,7 @@ def prepare_first_pool() -> None:
        f"rm -rf /home/{LENDER}/.config/gpujobs /home/{LENDER}/.local/state/gpujobs /home/{LENDER}/.standin-colab.json "
        f"/home/{BORROWER}/.config/gpujobs /home/{BORROWER}/.local/state/gpujobs /home/{BORROWER}/pools-proj "
        f"/home/{BORROWER}/gpujobs-sync /content; true")
-    in_login(LENDER, "systemctl --user stop gpujobs-lend.socket gpujobs-lend.service 2>/dev/null; true")
+    in_login(LENDER, "systemctl --user stop gpujobs-lend.socket 'gpujobs-lend@*.service' 2>/dev/null; true")
     sh(f"rm -f /run/gpujobs-lend/{LENDER}; scontrol update NodeName={PT} State=DOWN Reason=pools 2>/dev/null; true")
 
 
@@ -2755,7 +2755,7 @@ def readme_pool_commands() -> list[str]:
 
 def prepare_second_host() -> None:
     """What an operator has before the README's first line: a machine with ssh and rsync, and nothing of an earlier stage."""
-    ptsh("systemctl disable --now slurmctld slurmd 2>/dev/null; rm -rf /etc/systemd/system/slurmd.service.d/10-conf-server.conf /etc/gpujobs /opt/gpujobs "
+    ptsh("systemctl disable --now slurmctld slurmd 2>/dev/null; rm -rf /etc/systemd/system/slurmd.service.d/10-conf-server.conf /etc/slurm/slurm.conf /etc/gpujobs /opt/gpujobs "
          "/var/spool/slurmctld/* "  # the image ran a controller under another cluster name: a fresh machine has none
          f"/home/{BORROWER}/.config/gpujobs /home/{BORROWER}/.local/state/gpujobs /home/{BORROWER}/pools-proj /root/site.toml; systemctl daemon-reload")
     done = ptsh(f"{APT} openssh-client rsync", timeout=600)
@@ -2789,6 +2789,8 @@ def second_pool_from_readme() -> str:
         command = command.replace("ME@HOST", f"{BORROWER}@testnode").replace(" other", f" {FIRST_POOL}")
         done = pt_as(BORROWER, command)
         check(f"second pool: {what}", done.rc == 0, f"{command}: {done.text[-300:]}")
+    through = pt_as(BORROWER, "gpujobs-pool list --now")
+    check(f"the second pool lists the lent account as reached through {FIRST_POOL}", f"--site {FIRST_POOL}/{LENT}" in through.out, through.text[-400:])
     make_project(pt, BORROWER)
     command = send.replace("--site other ...", f"--site {FIRST_POOL}/{LENT} {job_options(BORROWER, 'pools-far')}")
     return job_of(pt_as(BORROWER, f"cd ~/pools-proj && {command}"), f"`gpujobs-submit --site {FIRST_POOL}/{LENT}` from the second pool")
