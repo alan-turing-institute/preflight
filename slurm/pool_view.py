@@ -34,6 +34,7 @@ class State(StrEnum):
     BUSY = "busy"
     CLOSED = "closed"  # it takes no new job
     SILENT = "silent"  # no answer to the last question; what is shown is older
+    OLD = "old"  # nobody looked for a while: it is being asked, and what is shown is no news
     UNREAD = "unread"  # never asked yet
 
 
@@ -122,6 +123,7 @@ class Account:
     promised_why: str = ""
     read_at: float | None = None
     failure: str = ""
+    old: bool = False  # what it said is no news any more; it is being asked
 
 
 @dataclass(frozen=True)
@@ -194,17 +196,22 @@ def _cards(cards: Sequence[gpu_jobs.Card], timed: Mapping[str, Speed]) -> dict[s
             "unified": alike and first.memory_gb is None, "speed": timed.get(first.name) if alike else None}
 
 
+def _types(node: site_config.Node) -> str:
+    """The node's kinds of GPU as the site file names them."""
+    return ", ".join(dict.fromkeys(gpu.type.upper() for gpu in node.gpus))
+
+
 def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Sequence[gpu_jobs.QueuedJob], mine: machines.Mine,
           timed: Mapping[str, Speed]) -> Machine:
     terms = _terms(mine, node, node.name)
     if row is None:
         return Machine(node.name, terms, State.SILENT, "No answer", note="slurm does not answer for this machine", gpus=len(node.gpus),
-                       cores=node.cores_lent, memory_gb=_gb(node.jobs_mb))
+                       gpu=_types(node))
     gpus, cores_free = int(row["gpus"]), int(row["cpus"]) - int(row["cpus_used"])
     here = gpu_jobs.cards() if row["here"] and gpus else ()
     kind = _cards(here, timed) if gpus and len(here) == gpus else {
-        "gpu": ", ".join(dict.fromkeys(gpu.type.upper() for gpu in node.gpus)), "unified": bool(gpus) and mine.site.unified_memory}
-    holders = [job for job in queue if (job.gpus or job.shards) and job.active
+        "gpu": _types(node), "unified": bool(gpus) and mine.site.unified_memory}
+    holders = [job for job in queue if job.uses_card and job.active
                and node.name in (gpu_jobs.hostnames(job.node) or [job.node])]
     free, note = gpu_jobs.whole_cards_free(row), ""
     if gpus and not holders:
@@ -224,17 +231,24 @@ def _silence(failure: sites_view.Failure | None) -> str:
     return f"No answer since {sites_view.clock(failure.since)}: {failure.why}" if failure else ""
 
 
-def _remote(name: str, there: site_config.Remote, mine: machines.Mine, timed: Mapping[str, Speed]) -> Machine:
+def _old(site: site_config.Site, there: machines.Machine, at: float, now: float) -> bool:
+    """Whether what was read then is no news any more: nobody looked since, or the asking died."""
+    return now - at > site.tuning.stale_after * sites_view.every_s(site.tuning, there)
+
+
+def _remote(name: str, there: site_config.Remote, mine: machines.Mine, timed: Mapping[str, Speed], now: float) -> Machine:
     view, terms = sites_view.saved(name, sites_view.identity(there)), _terms(mine, there, name)
     good, failure = view.good, view.failure
     silent = _silence(failure)
     if not good:
         return Machine(name, terms, State.SILENT if failure else State.UNREAD, "No answer" if failure else "Not read yet", host=there.host, note=silent,
                        read_at=failure.at if failure else None)
-    held = [job for job in good.jobs if job.gpus and job.state in gpu_jobs.ACTIVE_STATES]
+    held = [job for job in good.jobs if (job.gpus or job.shards) and job.state in gpu_jobs.ACTIVE_STATES]
     state, label = _busy(good.gpus, good.gpus_free, good.cpus_free)
-    if good.closed and not good.cpus_free:
+    if good.all_closed:
         state, label = State.CLOSED, "Closed"
+    if _old(mine.site, there, good.at, now):
+        state, label = State.OLD, "Being asked"
     if failure:
         state, label = State.SILENT, "No answer"
     return Machine(
@@ -271,7 +285,8 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
     return Account(
         name, there.kind, _terms(mine, there, name), tuple(map(offer, there.accelerators)), there.max_open, len(opened), there.spend_required,
         book.by_project(entries, now - days * guard.DAY_S), days, good.credit if good else None, promised, why,
-        good.at if good else None, _silence(failure))
+        good.at if good else None, _silence(failure),
+        bool(good) and _old(mine.site, there, good.at, now))
 
 
 # -- all of it ----------------------------------------------------------------------------------------------------------
@@ -297,5 +312,5 @@ def pool(mine: machines.Mine, user: str, queue: Sequence[gpu_jobs.QueuedJob], *,
             view = sites_view.saved(name, sites_view.identity(machine))
             accounts.append(account(mine, name, machine, view, days=mine.site.tuning.credit_use_days, now=now))
         elif machine.submit_command:
-            found.append(_remote(name, machine, mine, timed))
+            found.append(_remote(name, machine, mine, timed, now))
     return Pool(tuple(found), tuple(accounts), mine.problems, mine.site.tuning.ends_warn_days)

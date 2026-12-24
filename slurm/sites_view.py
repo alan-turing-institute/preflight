@@ -20,6 +20,7 @@ import dataclasses
 import fcntl
 import gzip
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -86,12 +87,13 @@ class Job:
     state: str
     reason: str = ""
     node: str = ""
-    gpus: int = 0
+    gpus: int = 0  # on all its nodes
     cpus: int = 0
     what: str = ""
     submitted: float = 0.0
     started: float = 0.0
     ended: float = 0.0
+    shards: int = 0
 
     @property
     def over(self) -> bool:
@@ -103,9 +105,10 @@ class Reading:
     at: float
     host: str
     login: str
-    gpus: int
-    gpus_free: int  # on nodes that take jobs
-    gpus_others: int  # held by jobs that are not ours
+    gpus: int  # this and the figures below: on nodes that take jobs, or on all when none does
+    gpus_free: int
+    gpus_ours: int  # held by our jobs, a card they have in shares too
+    gpus_others: int  # held by anybody else
     cpus: int
     cpus_free: int
     waiting_others: int
@@ -113,6 +116,7 @@ class Reading:
     mem_free_mb: int
     cards: tuple[gpu_jobs.Card, ...]  # empty where the login machine is not the one with the GPUs
     closed: tuple[str, ...]  # nodes that take no job now
+    all_closed: bool
     jobs: tuple[Job, ...]
 
 
@@ -244,7 +248,7 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
     recent = {number for number, entry in by_number.items() if entry.at > now - sent_days * DAY_S}
     over = {job.job: job for job in (before.jobs if before else ()) if job.over and job.state != GONE and job.job in recent}
     mark = uuid.uuid4().hex
-    known = before.cards if before and len(before.cards) == before.gpus else ()  # which GPUs a site has is asked until it is known
+    known = before.cards if before else ()  # which GPUs a site has is asked until it is known
     try:
         done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - over.keys()), mark, cards=not known)], capture_output=True, check=False,
                    stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
@@ -273,7 +277,8 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
         mine = job.user == login and (not there.shared_account or sent_by_us or jobs_view.project_of(job.name) in there.my_projects)
         if mine:
             what = entry.what if sent_by_us else ""
-            ours.append(Job(job.job_id, job.name, job.state, job.reason, job.node, job.gpus, job.cpus, what, job.submitted, job.start))
+            ours.append(Job(job.job_id, job.name, job.state, job.reason, job.node, max(job.gpus, job.gpus_total), job.cpus, what, job.submitted, job.start,
+                            shards=job.shards))
         else:
             others.append(job)
     if "ended" in parts and not parts["ended"][0]:  # a site may keep no accounting: then a job is just gone
@@ -283,12 +288,16 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
     ended = sorted((job for job in {**over, **gone}.values() if (job.job, job.name) not in queued), key=lambda job: -job.submitted)
     usable = [node for node in nodes if gpu_jobs.takes_jobs(node)]
     cards = known or (gpu_jobs.parse_cards(parts["cards"][1]) if "cards" in parts and not parts["cards"][0] else ())
-    gpus = sum(int(n["gpus"]) for n in nodes)
-    free = gpu_jobs.usable_capacity(nodes)
+    shown = usable or nodes
+    has, free_gpus = gpu_jobs.total_capacity(shown), sum(map(gpu_jobs.whole_cards_free, usable))
+    holding, per_card = [job for job in ours if job.state in gpu_jobs.ACTIVE_STATES], has["shards"] // has["gpus"] if has["gpus"] else 0
+    held = sum(job.gpus for job in holding) + (math.ceil(sum(job.shards for job in holding) / per_card) if per_card else 0)
+    in_use = has["gpus"] - sum(map(gpu_jobs.whole_cards_free, shown))
     return Reading(
-        at=now, host=there.host, login=login, gpus=gpus, gpus_free=sum(map(gpu_jobs.whole_cards_free, usable)),
-        gpus_others=sum(job.gpus for job in others if job.active), cpus=sum(int(n["cpus"]) for n in nodes), cpus_free=free["cpus"] - free["cpus_used"],
-        mem_mb=sum(int(n["mem_mb"]) for n in nodes), mem_free_mb=free["mem_mb"] - free["mem_used_mb"], cards=cards if len(cards) == gpus else (),
+        at=now, host=there.host, login=login, gpus=has["gpus"], gpus_free=free_gpus, gpus_ours=min(held, in_use), gpus_others=max(in_use - held, 0),
+        cpus=has["cpus"], cpus_free=has["cpus"] - has["cpus_used"] if usable else 0,
+        mem_mb=has["mem_mb"], mem_free_mb=has["mem_mb"] - has["mem_used_mb"] if usable else 0,
+        cards=cards if len(cards) == sum(int(node["gpus"]) for node in nodes) else (), all_closed=not usable,
         waiting_others=sum(job.state == gpu_jobs.State.PENDING for job in others), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
         jobs=(*ours, *ended))
 
@@ -307,9 +316,9 @@ def identity(there: machines.Machine) -> str:
 
 def _good(raw: Mapping[str, Any]) -> Reading | Balance:
     if "credit" in raw:
-        return Balance(raw["at"], Credit(**raw["credit"]))
-    return Reading(**{**raw, "closed": tuple(raw["closed"]), "cards": tuple(gpu_jobs.Card(**card) for card in raw["cards"]),
-                      "jobs": tuple(Job(**job) for job in raw["jobs"])})
+        return gpu_jobs.typed(Balance(raw["at"], gpu_jobs.typed(Credit(**raw["credit"]))))
+    return gpu_jobs.typed(Reading(**{**raw, "closed": tuple(map(str, raw["closed"])), "cards": tuple(gpu_jobs.typed(gpu_jobs.Card(**card)) for card in raw["cards"]),
+                                     "jobs": tuple(gpu_jobs.typed(Job(**job)) for job in raw["jobs"])}))
 
 
 def saved(name: str, host: str) -> View:
@@ -317,8 +326,8 @@ def saved(name: str, host: str) -> View:
     raw = gpu_jobs.read_json(_folder() / f"{name}.json") or {}
     try:
         good = _good(raw["good"]) if raw.get("good") else None
-        failure = Failure(**raw["failure"]) if raw.get("failure") else None
-    except (TypeError, KeyError):  # of another version of these tools
+        failure = gpu_jobs.typed(Failure(**raw["failure"])) if raw.get("failure") else None
+    except (TypeError, KeyError):  # of another version of these tools, or damaged: it is read afresh
         return View()
     return View(good, failure) if raw.get("host") == host else View()
 
@@ -335,7 +344,7 @@ def viewed(site: site_config.Site, *, accounts: bool = False) -> dict[str, machi
     return {name: there for name, there in found.items() if there.access.admits(user)}
 
 
-def _every_s(tuning: site_config.Tuning, there: machines.Machine) -> float:
+def every_s(tuning: site_config.Tuning, there: machines.Machine) -> float:
     """How old a reading may get; over a link with a limit a site is read less often."""
     if isinstance(there, site_config.Outside):
         return tuning.credit_every_s
@@ -345,7 +354,7 @@ def _every_s(tuning: site_config.Tuning, there: machines.Machine) -> float:
 def due(site: site_config.Site, now: float, *, accounts: bool = False) -> list[str]:
     """The sites, and with `accounts` the accounts, whose reading is old."""
     return [name for name, there in viewed(site, accounts=accounts).items()
-            if now - saved(name, identity(there)).at >= _every_s(site.tuning, there)]
+            if now - saved(name, identity(there)).at >= every_s(site.tuning, there)]
 
 
 def _balance(name: str, there: site_config.Outside, now: float) -> Balance:
@@ -380,8 +389,9 @@ def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool
         try:
             view = View(_balance(name, there, now) if isinstance(there, site_config.Outside)
                         else read(name, there, view.good, site.tuning.sent_days, now=now, run=run))
-        except (NoAnswer, OSError) as error:
-            view = View(view.good, Failure(view.failure.since if view.failure else now, clock(), str(error)))
+        except Exception as error:  # noqa: BLE001  nobody sees this process: what is not kept here is never known, and asked again at each look
+            why = str(error) if isinstance(error, NoAnswer | OSError) else f"{type(error).__name__}: {error}"
+            view = View(view.good, Failure(view.failure.since if view.failure else now, clock(), why))
         _save(name, identity(there), view)
         return view
 
@@ -419,8 +429,7 @@ def describe(view: View) -> str:
         running = sum(job.state == gpu_jobs.State.RUNNING for job in good.jobs)
         waiting = sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)
         if good.gpus:
-            held = sum(job.gpus for job in good.jobs if job.state in gpu_jobs.ACTIVE_STATES)
-            parts.append(f"{good.gpus_free} of {jobs_view.counted(good.gpus, 'GPU')} free ({held} in use by us, {good.gpus_others} by others)")
+            parts.append(f"{good.gpus_free} of {jobs_view.counted(good.gpus, 'GPU')} free ({good.gpus_ours} in use by us, {good.gpus_others} by others)")
         parts.append(f"{good.cpus_free} of {jobs_view.counted(good.cpus, 'core')} free")
         parts.append(f"our jobs: {running} running, {waiting} waiting; others waiting: {good.waiting_others}")
         parts += [f"closed: {', '.join(good.closed)}"] if good.closed else []

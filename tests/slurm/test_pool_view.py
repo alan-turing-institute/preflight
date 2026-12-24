@@ -13,6 +13,7 @@ import pytest
 import site_config
 import sites_view
 from gpu_jobs import Card, QueuedJob
+from conftest import a_reading
 from outside import book
 from outside.provider import Credit, Unreadable
 from pool_view import State
@@ -61,7 +62,7 @@ def test_a_machine_of_this_slurm_is_free_only_when_nothing_holds_its_gpu(seen) -
         assert [h.job for h in node.ours] == ["7"] * (ours.job_id in {j.job_id for j in queue}) and node.waiting == int(waits in queue)
     assert (node.gpu, node.unified, round(node.memory_gb)) == ("GB10", True, 105)
     silent = seen().machines[0]
-    assert (silent.state, silent.cores) == (State.SILENT, 20) and "slurm does not answer" in silent.note
+    assert (silent.state, silent.cores, silent.gpu) == (State.SILENT, 0, "GB10") and "slurm does not answer" in silent.note  # no reading, no figures
 
 
 def test_a_machine_is_shown_only_to_those_who_may_use_it(seen, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
@@ -85,13 +86,19 @@ def test_another_site_shows_its_last_answer_and_that_it_is_old(seen) -> None:  #
         return seen(remotes={"lab": there}).machines[-1]
 
     jobs = tuple(sites_view.Job(n, f"p:resume:{n}", state, gpus=gpus) for n, state, gpus in (("1", "RUNNING", 1), ("2", "PENDING", 1), ("3", "RUNNING", 0), ("4", "COMPLETED", 1)))
-    good = sites_view.Reading(NOW, "lab", "me", 4, 1, 2, 96, 72, 5, 244761, 97305, (Card("NVIDIA GB10", None),) * 4, (), jobs)
+    good = a_reading(at=NOW, host="lab", gpus=4, gpus_free=1, gpus_ours=1, gpus_others=2, cpus=96, cpus_free=72, waiting_others=5, mem_mb=244761,
+                     mem_free_mb=97305, cards=(Card("NVIDIA GB10", None),) * 4, jobs=jobs)
     lab = look(good)
     assert (lab.state, lab.label, lab.waiting, lab.others, [h.label for h in lab.ours]) == (State.FREE, "1 of 4 GPUs free", 6, 2, ["p: 1"])
     assert lab.speed == pool_view.speeds()["NVIDIA GB10"] and (lab.gpu, round(lab.memory_gb), round(lab.memory_free_gb)) == ("GB10", 257, 102)
     other = look(dataclasses.replace(good, cards=(Card("NVIDIA GB10", 86.0), Card("NVIDIA A100 80GB PCIe", 86.0))))
     assert (other.gpu, other.speed, other.gpu_gb) == ("GB10, A100 PCIe", None, None)  # two kinds: no one figure is right for both
-    assert look(dataclasses.replace(good, gpus_free=0, cpus_free=0, closed=("n1",))).state is State.CLOSED
+    assert look(dataclasses.replace(good, gpus_free=0, cpus_free=0, closed=("n1",), all_closed=True)).state is State.CLOSED
+    assert look(dataclasses.replace(good, gpus_free=0, cpus_free=0, closed=("n1",))).state is State.BUSY  # the others are full, not closed
+    shared = look(dataclasses.replace(good, jobs=(sites_view.Job("5", "p:resume:s", "RUNNING", shards=2),)))
+    assert [h.job for h in shared.ours] == ["5"]
+    pace = site_config.Tuning().sites_every_s * site_config.Tuning().stale_after
+    assert [look(dataclasses.replace(good, at=NOW - age)).state for age in (pace, pace + 1)] == [State.FREE, State.OLD]
     old = look(good, sites_view.Failure(NOW + 10, NOW + 20, "no route"))
     assert (old.state, old.cores_free, old.read_at) == (State.SILENT, 72, NOW) and "no route" in old.note
     assert look(None, old and sites_view.Failure(NOW, NOW, "x")).label == "No answer" and look(None).label == "Not read yet"
@@ -115,4 +122,7 @@ def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen,
         raise Unreadable("slurm is silent")
 
     monkeypatch.setattr(pool_view.submission, "promised", silent)
+    assert not account.old and not account.failure
+    sites_view._save("gpu", sites_view.identity(lent), sites_view.View(sites_view.Balance(NOW - 86400, Credit(7.0, "units", 1))))
+    assert seen(outside={"gpu": lent}).accounts[0].old
     assert (seen(outside={"gpu": lent}).accounts[0].promised, seen(outside={"gpu": lent}).accounts[0].promised_why) == (None, "slurm is silent")

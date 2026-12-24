@@ -22,6 +22,15 @@ _STATE = tempfile.TemporaryDirectory(prefix="gpujobs-tests-")
 os.environ["XDG_STATE_HOME"] = _STATE.name
 
 
+def a_reading(**fields: object) -> object:
+    """A `sites_view.Reading` of a small free site, with `fields` in place of its own."""
+    import sites_view
+
+    base = {"at": 0.0, "host": "box", "login": "me", "gpus": 1, "gpus_free": 1, "gpus_ours": 0, "gpus_others": 0, "cpus": 8, "cpus_free": 8,
+            "waiting_others": 0, "mem_mb": 1000, "mem_free_mb": 1000, "cards": (), "closed": (), "all_closed": False, "jobs": ()}
+    return sites_view.Reading(**{**base, **fields})
+
+
 @pytest.fixture
 def make_cgroup(tmp_path: Path) -> Callable[..., Path]:
     """A fake job cgroup under tmp_path: 4.35 GB current, 0.6 GB page cache of which 0.05 GB shmem (3.80 GB held),

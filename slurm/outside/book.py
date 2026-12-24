@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import fetch_record
+import gpu_jobs
 
 #: Below the user's state folder; one file per site.
 STORE = Path("gpujobs") / "outside"
@@ -75,12 +76,12 @@ def read(path: Path) -> dict[str, Entry]:
     crash) is named and skipped: the machine's line before it still counts."""
     found: dict[str, Entry] = {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
         return found
     for number, line in enumerate(lines, 1):
         try:
-            entry = Entry(**json.loads(line))
+            entry = gpu_jobs.typed(Entry(**json.loads(line)))
         except (ValueError, TypeError) as error:
             print(f"[outside] skipping line {number} of {path}: {error}", file=sys.stderr)
             continue

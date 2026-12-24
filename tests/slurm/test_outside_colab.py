@@ -86,6 +86,14 @@ def test_the_tool_and_its_settings_are_each_users_own(tmp_path: Path) -> None:
         colab.Colab.of(str(tool), "")
 
 
+@pytest.mark.parametrize(("content", "why"), [(b'A=1\nexport TOKEN="abc\n', "line 2"), (b"A=\xff\n", "no text file")])
+def test_settings_that_cannot_be_read_are_named_and_never_quoted(tmp_path: Path, content: bytes, why: str) -> None:
+    (tmp_path / "env").write_bytes(content)
+    with pytest.raises(Refused, match=why) as refused:
+        colab.read_env(str(tmp_path / "env"))
+    assert str(tmp_path / "env") in str(refused.value) and "abc" not in str(refused.value)
+
+
 def test_a_call_that_hangs_is_unreadable(tmp_path: Path) -> None:
     def hang(argv: list[str], **kwargs: object) -> None:
         raise subprocess.TimeoutExpired(argv, 1)

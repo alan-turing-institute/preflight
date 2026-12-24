@@ -1838,8 +1838,10 @@ def projects_page(backend: Backend, query: Mapping[str, list[str]], root: str = 
 #: a machine's state -> the badge it is drawn with
 STATE_BADGES = {
     pool_view.State.FREE: Kind.RUNNING, pool_view.State.BUSY: Kind.WAITING, pool_view.State.CLOSED: Kind.PAUSED,
-    pool_view.State.SILENT: Kind.FAILED, pool_view.State.UNREAD: Kind.OTHER,
+    pool_view.State.SILENT: Kind.FAILED, pool_view.State.OLD: Kind.OTHER, pool_view.State.UNREAD: Kind.OTHER,
 }
+SOON = " data-soon"  # app.js looks again in a moment, not only after its usual pause
+BEING_ASKED = {pool_view.State.OLD, pool_view.State.UNREAD}
 HOLDERS_SHOWN = 3
 
 
@@ -1899,10 +1901,10 @@ def _asked(at: float | None, now: datetime, old: bool) -> str:
 def _machine_row(m: pool_view.Machine, unit: pool_view.Speed | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     known = bool(m.cores)
     others = "" if not m.others else "held by others" if m.gpus == 1 else f"{jobs_view.counted(m.others, 'GPU')} held by others"
-    silent = m.state is pool_view.State.SILENT
-    old = ' class="stale"' if m.state in {pool_view.State.SILENT, pool_view.State.CLOSED} else ""
-    todo = (f"<code>gpujobs-pool test {esc(m.name)}</code> says what is wrong. Jobs already there go on, but none can be sent until it answers." if silent and m.host
-            else "It is being asked. Look again in a minute." if m.state is pool_view.State.UNREAD else "")
+    silent = m.state in {pool_view.State.SILENT, pool_view.State.OLD}
+    old = (' class="stale"' if silent or m.state is pool_view.State.CLOSED else "") + (SOON if m.state in BEING_ASKED else "")
+    todo = (f"<code>gpujobs-pool test {esc(m.name)}</code> says what is wrong. Jobs already there go on, but none can be sent until it answers." if m.state is pool_view.State.SILENT and m.host
+            else "Look again in a minute." if m.state in BEING_ASKED else "")
     asked = _asked(m.read_at, now, silent) if known else ""
     waiting = f"{jobs_view.counted(m.waiting, 'job')} waiting" if m.waiting else ""
     count = f"{m.gpus} × " if m.gpus > 1 else ""
@@ -1925,12 +1927,14 @@ def _free_now(pool: pool_view.Pool) -> str:
     able = [m for m in pool.machines if m.state in {pool_view.State.FREE, pool_view.State.BUSY}]
     gpus = [m.label.replace("GPU free", f"a {m.gpu or 'GPU'}") + f" on {m.name}" for m in able if m.gpus and m.state is pool_view.State.FREE]
     lent = [f"{a.name} opens a machine ({', '.join(o.name for o in sorted(a.offers, key=lambda o: o.rate))}) when a job asks for one, and uses credit"
-            for a in pool.accounts if a.credit and not a.failure and a.credit.left > (a.promised or 0.0) and a.open_here < a.places]
+            for a in pool.accounts if a.credit and not a.failure and not a.old and a.promised is not None and a.credit.left > a.promised and a.open_here < a.places]
     cores = [f"{m.cores_free} on {m.name}" for m in sorted(able, key=lambda m: -m.cores_free) if m.cores_free]
     lines = [("GPUs", "; ".join([", ".join(gpus) or "none on the machines at no cost", *lent])),
              ("Cores", (", ".join(cores) or "none") + (". Jobs already waiting there may go first" if any(m.waiting for m in able) else ""))]
     if silent := [m.name for m in pool.machines if m.state is pool_view.State.SILENT] + [a.name for a in pool.accounts if a.failure]:
         lines.append(("No answer", f"{', '.join(silent)}: what to do is said below"))
+    if asked := [m.name for m in pool.machines if m.state in BEING_ASKED] + [a.name for a in pool.accounts if a.old or not (a.read_at or a.failure)]:
+        lines.append(("Being asked now", ", ".join(asked)))
     return _notice_card("Free now", [f"<strong>{what}:</strong> {esc(where)}." for what, where in lines], icon="" if silent else "busy" if gpus else "plain")
 
 
@@ -1955,7 +1959,8 @@ def _machines_table(pool: pool_view.Pool, first: pool_view.Machine | None, viewe
 def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     """One account at a service: what is left, what is open and used, and each kind of machine with its price."""
     credit, unit_name, unit = a.credit, a.credit.unit if a.credit else "units", first.speed if first else None
-    free = max(credit.left - (a.promised or 0.0), 0.0) if credit and not a.failure else None  # nothing can be opened while it does not answer
+    stale = bool(a.failure) or a.old  # nothing can be opened while it does not answer
+    free = max(credit.left - a.promised, 0.0) if credit and a.promised is not None and not stale else None
 
     def offer(o: pool_view.Offer) -> str:
         cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'as listed'})</span>" if o.rate else "free of charge"
@@ -1979,10 +1984,10 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
     ]
     shown = "".join(f'<div class="pt-fact"><span class="meta">{esc(label)}</span><b class="num">{esc(value)}</b>'
                     f'{f"<span class=\"meta\">{esc(note)}</span>" if note else ""}</div>' for label, value, note in facts)
-    asked = _asked(a.read_at, now, bool(a.failure)) or ("" if a.failure else "being asked now")
+    asked = "; ".join(filter(None, (_asked(a.read_at, now, stale), "being asked now" if a.old or not (a.read_at or a.failure) else "")))
     heading = f"h-account-{esc(a.name)}"
     return (
-        f'<section class="card{" stale" if a.failure else ""}" aria-labelledby="{heading}"><div class="card-head"><h2 id="{heading}">Paid with credit: {esc(a.name)}</h2>'
+        f'<section class="card{" stale" if stale else ""}"{SOON if a.old or not (a.read_at or a.failure) else ""} aria-labelledby="{heading}"><div class="card-head"><h2 id="{heading}">Paid with credit: {esc(a.name)}</h2>'
         f'<span class="meta">a machine opens when a job asks for one{" · " + asked if asked else ""}</span></div>'
         + (f'<p class="notice err">{_ticks(a.failure)}</p>' if a.failure else "")
         + f'<div class="card-body account"><div class="pt-facts">{shown}<div class="pt-fact"><span class="meta">Who may use it</span>'
@@ -1994,7 +1999,7 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
 
 
 def _hours_left(hours: float) -> str:
-    return f"{hours:.0f} h" if hours >= 1 else "under 1 h"
+    return f"{hours:.0f} h" if hours >= 1 else "under 1 h" if hours else "none free"
 
 
 def _speeds_note(pool: pool_view.Pool, unit: pool_view.Machine | None) -> str:

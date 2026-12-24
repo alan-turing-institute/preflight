@@ -30,6 +30,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from types import UnionType
+from typing import get_args, get_origin, get_type_hints
 
 import levels
 import site_config
@@ -199,6 +201,7 @@ class QueuedJob:
     bound: bool = False  # slurm enforces the job's GPU binding (`--gres-flags=enforce-binding`): its cores must be the card's
     excluded: str = ""  # the raw `excluded_nodes` host list (`--exclude`); "" for none
     outside: str = ""  # the `[outside.NAME]` whose machine it drives (`site_config.outside_mark`); "" for any other job
+    gpus_total: int = 0  # GPUs on all its nodes together (`gpus`: on each); 0 as well where slurm's accounting counts none
 
     @property
     def pausable(self) -> bool:
@@ -267,6 +270,12 @@ def parse_shards(gres: str) -> int:
     return total
 
 
+def tres_count(tres: str, name: str) -> int:
+    """The count of `gres/NAME` in a list as slurm's accounting writes it (`cpu=4,mem=8G,gres/gpu=2,gres/gpu:a100=2`), its types left out."""
+    found = re.search(rf"(?:^|,)gres/{name}=(\d+)", tres)
+    return int(found[1]) if found else 0
+
+
 def mem_mb(text: str) -> int:
     """slurm memory notation (`24G`, `512M`, plain megabytes) in megabytes."""
     scale = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}
@@ -320,17 +329,22 @@ def parse_squeue(text: str) -> list[QueuedJob]:
         priority = raw.get("priority") or {}
         submitted = raw.get("submit_time") or {}
         cpus = int((raw.get("cpus") or {}).get("number") or 0)
+        # `--gres` stands in tres_per_node; for `--gpus`, `--gpus-per-task` and the like only the job's totals tell
+        per_node, total = raw.get("tres_per_node") or "", raw.get("tres_alloc_str") or raw.get("tres_req_str") or ""
+        gpus, shards = parse_gpus(per_node), parse_shards(per_node)
+        if not gpus and not shards:
+            gpus, shards = tres_count(total, "gpu"), tres_count(total, "shard")
         jobs.append(
             QueuedJob(
                 str(raw["job_id"]), raw.get("partition", ""), state, raw.get("state_reason", ""), raw.get("name", ""),
                 raw.get("dependency", ""), raw.get("user_name", ""),
-                int(priority.get("number", 0)) if priority.get("set") else 0, parse_gpus(raw.get("tres_per_node") or ""),
-                parse_shards(raw.get("tres_per_node") or ""),
+                int(priority.get("number", 0)) if priority.get("set") else 0, gpus, shards,
                 cpus, level_of(str(raw.get("qos") or "")), _memory_mb(raw, cpus), _cores(raw),
                 int(submitted.get("number", 0)) if submitted.get("set") else 0,
                 str(raw.get("nodes") or ""), _sluid(raw),
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
                 BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), _outside(raw),
+                tres_count(total, "gpu"),
             )
         )
     return jobs
@@ -451,6 +465,16 @@ def write_new(path: Path, text: str) -> Path:
 
 #: A record is a few kilobytes; a bigger file is not one.
 MAX_RECORD_BYTES = 1 << 20
+
+
+def typed[T](record: T) -> T:
+    """`record`, a dataclass filled from a file, when each field holds what its type says; raises TypeError otherwise. A field that
+    holds records is only looked at as a tuple: each of them is checked where it is made."""
+    for name, kind in get_type_hints(type(record)).items():
+        kinds = tuple(get_origin(one) or one for one in (get_args(kind) if isinstance(kind, UnionType) else (kind,)))
+        if not isinstance(getattr(record, name), (*kinds, int) if float in kinds else kinds):
+            raise TypeError(f"{type(record).__name__}.{name} is no {kind}")
+    return record
 
 
 def read_json(path: Path, user: str | None = None) -> dict[str, object] | None:
@@ -2062,8 +2086,8 @@ SLURM_QUERY_S = 30
 
 
 def drain_reason(line: str) -> str:
-    """Why a node takes no job, from its line of `scontrol show node -o`, without who said so and when; "" when none is given."""
-    found = re.search(r"\bReason=(.*?)(?: \[[^\]]*\])?(?: \S+=|$)", line)
+    """Why a node takes no job, from its line of `scontrol show node -o`, without who said so and when; "" when none is given. What may follow it is as slurm 26.11 prints it (`src/api/node_info.c`)."""
+    found = re.search(r"\bReason=(.*?)(?: \[[^\]\s]+@[^\]\s]+\]| (?:Comment|KV|Extra|InstanceId|InstanceType|ReservationName)=|$)", line)
     return found[1] if found else ""
 
 
@@ -2160,10 +2184,11 @@ def capacity(
         return {}
     if partition is not None:
         found = [node for node in found if starts_jobs_in(node, partition)]
-    return _sum_nodes(found)
+    return total_capacity(found)
 
 
-def _sum_nodes(found: list[dict[str, int | str]]) -> dict[str, int]:
+def total_capacity(found: list[dict[str, int | str]]) -> dict[str, int]:
+    """`node_capacity` rows added up, with how many there are."""
     total = dict.fromkeys(("cpus", "cpus_used", "mem_mb", "mem_used_mb", "gpus", "gpus_used", "shards", "shards_used", "here"), 0)
     for node in found:
         for key in total:
@@ -2176,7 +2201,7 @@ def usable_capacity(found: list[dict[str, int | str]], partitions: str | None = 
     partition field reads; None: in any partition). A down or draining node, or one only another partition reaches, has
     room no waiting job can use, so it is not counted."""
     wanted = [name for name in (partitions or "").split(",") if name]
-    return _sum_nodes([
+    return total_capacity([
         node for node in found
         if (any(starts_jobs_in(node, name) for name in wanted) if wanted
             else takes_jobs(node))

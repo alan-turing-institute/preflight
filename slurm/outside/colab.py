@@ -39,7 +39,14 @@ def read_env(path: str) -> dict[str, str]:
         lines = Path(path).expanduser().read_text(encoding="utf-8").splitlines()
     except OSError as error:
         raise Refused(f"{path} cannot be read ({error.strerror}): this site is set up for each user, with their own sign-in") from None
-    words = [word for line in lines for word in shlex.split(line, comments=True) if "=" in word]
+    except UnicodeDecodeError:
+        raise Refused(f"{path} is no text file: write it again, one NAME=value a line") from None
+    words = []
+    for number, line in enumerate(lines, 1):
+        try:
+            words += [word for word in shlex.split(line, comments=True) if "=" in word]
+        except ValueError:  # never the line itself: it may hold a key
+            raise Refused(f"{path}, line {number}: a quotation mark or a backslash has no partner") from None
     return dict(word.split("=", 1) for word in words)
 
 

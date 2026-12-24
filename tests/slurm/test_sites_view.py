@@ -13,6 +13,7 @@ import gpu_jobs
 import pytest
 import site_config
 import sites_view
+from conftest import a_reading
 from outside.provider import Credit, Unreadable
 from sites_view import Reading, Sent, View
 
@@ -76,7 +77,7 @@ def test_on_a_shared_account_only_what_we_sent_or_named_is_ours(there: There) ->
     assert {job.job for job in seen.jobs if not job.over} == {"1", "3"} and seen.jobs[0].what == "why p:resume:a"
     sent("3", "team:resume:earlier")  # its number is now that of another job of ours: both are told apart
     assert {(job.name, job.over) for job in read(there, SHARED).jobs if job.job == "3"} == {("team:resume:x", False), ("team:resume:earlier", True)}
-    assert (seen.gpus, seen.gpus_free, seen.gpus_others, seen.waiting_others, seen.closed) == (8, 1, 3, 1, ("n2",))
+    assert (seen.gpus, seen.gpus_free, seen.gpus_ours, seen.gpus_others, seen.waiting_others, seen.closed) == (4, 1, 1, 2, 1, ("n2",))
     assert "her-own" not in json.dumps(dataclasses.asdict(seen))  # counted, never named
     assert {job.job for job in read(there).jobs if not job.over} == {"1", "2", "3", "4"}  # an account of our own: all of its jobs
 
@@ -100,13 +101,31 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
 
 def test_what_a_site_has_and_has_free_and_its_gpus_asked_only_until_known(there: There) -> None:
     first = read(there)
-    assert (first.cpus, first.cpus_free, first.mem_mb, first.mem_free_mb) == (64, 24, 2000, 999)  # what a closed node has free is not free
+    assert (first.cpus, first.cpus_free, first.mem_mb, first.mem_free_mb, first.all_closed) == (32, 24, 1000, 999, False)  # a closed node counts for nothing
     assert [round(card.memory_gb, 1) for card in first.cards] == [85.9] * 8 and "nvidia-smi" in there.asked[-1]
     assert read(there, before=first).cards == first.cards and "nvidia-smi" not in there.asked[-1]
     there.tool("nvidia-smi", "echo 'NVIDIA Y, [N/A]'")  # the login machine's own, not those of the nodes
     assert read(there).cards == () and gpu_jobs.parse_cards("NVIDIA Y, [N/A]\n") == (gpu_jobs.Card("NVIDIA Y", None),)
     there.tool("scontrol", "echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=MIXED CfgTRES=gres/gpu=2,gres/shard=8 AllocTRES=gres/shard=1'")
     assert read(there).gpus_free == 1  # a card that is shared out is no free card
+    there.tool("scontrol", "echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=DOWN CfgTRES=gres/gpu=2 AllocTRES='")
+    down = read(there)
+    assert (down.gpus, down.gpus_free, down.gpus_others, down.cpus, down.cpus_free, down.mem_free_mb, down.all_closed) == (2, 0, 0, 8, 0, 0, True)
+
+
+@pytest.mark.parametrize(("request_", "mine", "nodes", "ours", "others"), [
+    ({"tres_per_node": "gres/shard:4"}, True, "CfgTRES=gres/gpu=1,gres/shard=12 AllocTRES=gres/shard=4", 1, 0),
+    ({"tres_per_node": "gres/shard:4"}, False, "CfgTRES=gres/gpu=1,gres/shard=12 AllocTRES=gres/shard=4", 0, 1),
+    ({"tres_per_node": "gres/gpu:4", "tres_alloc_str": "cpu=8,gres/gpu=8,gres/gpu:a100=8"}, True, "CfgTRES=gres/gpu=8 AllocTRES=gres/gpu=8", 8, 0),  # on two nodes
+    ({"tres_per_node": "", "tres_alloc_str": "cpu=8,gres/gpu=4"}, True, "CfgTRES=gres/gpu=4 AllocTRES=gres/gpu=4", 4, 0),  # `--gpus=4`
+    ({"tres_per_node": "", "tres_alloc_str": "cpu=8,gres/gpu=4"}, False, "CfgTRES=gres/gpu=4 AllocTRES=gres/gpu=4", 0, 4),
+])
+def test_whoever_holds_a_gpu_there_is_counted_however_it_was_asked_for(there: There, request_: dict, mine: bool, nodes: str, ours: int, others: int) -> None:
+    there.jobs = [{**queued(1, "p:resume:a", user="login" if mine else "her"), **request_}]
+    there.tool("scontrol", f"echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=MIXED {nodes}'")
+    seen = read(there)
+    assert (seen.gpus_free, seen.gpus_ours, seen.gpus_others) == (0, ours, others) and f"({ours} in use by us, {others} by others)" in sites_view.describe(View(seen))
+    assert [bool(job.gpus or job.shards) for job in seen.jobs] == [True] * mine
 
 
 def test_a_job_whose_number_was_never_told_is_found_by_name_and_time(there: There) -> None:
@@ -189,6 +208,19 @@ def test_what_is_left_on_an_account_is_kept_like_a_reading_and_asked_only_for_th
     answer[0] = Unreadable("the sign-in ran out")
     late = ask(accounts=True)["gpu"]
     assert late.good == kept.good and "the sign-in ran out" in late.failure.why
+    now[0] += site.tuning.credit_every_s
+    answer[0] = ValueError("not foreseen")  # nobody sees the process: it is kept like any other failure, and not asked again at once
+    assert "ValueError: not foreseen" in ask(accounts=True)["gpu"].failure.why and "gpu" not in ask(accounts=True)
+
+
+@pytest.mark.parametrize("damage", [{"at": "noon"}, {"cpus_free": None}, {"jobs": [{"job": 5, "name": "n", "state": "RUNNING"}]}, {"cards": [{"name": "x", "memory_gb": "y"}]}])
+def test_a_damaged_reading_is_read_afresh_and_stops_no_page(there: There, damage: dict) -> None:
+    sites_view._save("far", "box", View(a_reading(at=5.0)))
+    assert sites_view.saved("far", "box").good.at == 5.0  # type: ignore[union-attr]
+    path = sites_view._folder() / "far.json"
+    raw = json.loads(path.read_text())
+    path.write_text(json.dumps({**raw, "good": {**raw["good"], **damage}}))
+    assert sites_view.saved("far", "box") == View()
 
 
 def test_a_refresh_nobody_waits_for_starts_once(there: There, monkeypatch: pytest.MonkeyPatch) -> None:

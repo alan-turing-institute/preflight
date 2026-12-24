@@ -78,9 +78,9 @@ def main(argv: list[str] | None = None) -> int:
         return failed
     for problem in mine.problems:
         print(f"[credit] {problem}", file=sys.stderr)
-    sites = mine.site.outside
+    sites = {name: there for name, there in mine.site.outside.items() if pool_view.may_use(mine.site, there, gpu_jobs.current_user())}
     if arguments.what is not None and arguments.what not in sites:
-        print(f"[credit] no outside machine {arguments.what} in the site file or among your own (known: {', '.join(sorted(sites)) or 'none'})",
+        print(f"[credit] no outside machine {arguments.what} that is open to you (known: {', '.join(sorted(sites)) or 'none'})",
               file=sys.stderr)
         return 1
     failed, days = 0, mine.site.tuning.credit_use_days if arguments.days is None else arguments.days

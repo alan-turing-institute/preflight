@@ -20,11 +20,13 @@ def test_the_newest_reading_of_a_machine_counts_once_and_a_cut_line_costs_only_i
     path = book.path_of("c", {"XDG_STATE_HOME": str(tmp_path)})
     for at in (0.0, 1800.0, 3600.0):
         book.write(path, replace(T4, rate=1.25, at=at))
-    with path.open("a") as out:
-        out.write('{"machine": "gj-a-0", "rate": 9')
+    book.write(path, replace(T4, rate="much", at=9000.0))
+    with path.open("ab") as out:
+        out.write(b'{"machine": "gj-a-0", "rate": 9\xff')
     entries = book.read(path)
     assert entries == {"gj-a-0": replace(T4, rate=1.25)} and entries["gj-a-0"].used == 1.25
-    assert "skipping line 4" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert "skipping line 4" in said and "Entry.rate" in said and "skipping line 5" in said
     assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o077 == 0
     assert book.read(tmp_path / "none.jsonl") == {}
 

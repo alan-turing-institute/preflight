@@ -256,7 +256,8 @@ def test_machine_use_reads_this_host_and_capacity_says_whether_this_host_is_the_
     both_shared = gpu_jobs.capacity(lambda *_a, **_k: subprocess.CompletedProcess([], 0, shared))
     assert (both_shared["shards"], both_shared["shards_used"], both_shared["gpus_used"]) == (12, 8, 0)  # shard use is not GPU use
     for text, why in (("State=DOWN Reason=Not responding [slurm@2026-12-21T09:35:45] Comment=x", "Not responding"), ("Reason=on battery Comment=x", "on battery"),
-                      ("State=IDLE Comment=x", ""), ("Reason=broken fan", "broken fan")):
+                      ("State=IDLE Comment=x", ""), ("Reason=broken fan", "broken fan"),
+                      ("Reason=fan speed=0 on card 1 [root@2026-12-21T09:35:45] Extra=y", "fan speed=0 on card 1")):
         assert gpu_jobs.drain_reason(f"NodeName=n {text}") == why
     lent = "NodeName=lap CPUTot=16 CPUEfctv=8 RealMemory=31494 MemSpecLimit=19494 AllocMem=0 CPUAlloc=0\n"
     both = gpu_jobs.capacity(lambda *_a, **_k: subprocess.CompletedProcess([], 0, nodes + lent))
@@ -856,3 +857,15 @@ def test_size_memory_brackets_from_above_scales_within_twice_and_finds_kills_by_
                                                                      for j in (4, 5)])
     assert gpu_jobs.size_memory("p", "detectors", False, 40).kill.job_id == "4"  # the newest kill at a count <= 40
     assert gpu_jobs.size_memory("p", "detectors", False, 50).kill.job_id == "5"
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ({"tres_per_node": "gres/gpu:4", "tres_alloc_str": "cpu=8,gres/gpu=8,gres/gpu:a=5,gres/gpu:b=3"}, (4, 0, 8)),  # two nodes: `gpus` stays per node
+    ({"tres_alloc_str": "cpu=8,gres/gpu:a100=2,gres/gpu=2"}, (2, 0, 2)),  # `--gpus=2`: only the totals tell
+    ({"tres_req_str": "cpu=1,gres/gpu=3"}, (3, 0, 3)),  # the same, still waiting
+    ({"tres_per_node": "gres/shard:2", "tres_alloc_str": "cpu=2,gres/shard=2"}, (0, 2, 0)),
+    ({"tres_per_node": "gres/nic:1", "tres_alloc_str": "cpu=5,node=1"}, (0, 0, 0)),
+])
+def test_a_jobs_gpus_are_known_however_they_were_asked_for(raw: dict, expected: tuple[int, int, int]) -> None:
+    job, = gpu_jobs.parse_squeue(json.dumps({"jobs": [{"job_id": 1, "job_state": ["RUNNING"], **raw}]}))
+    assert (job.gpus, job.shards, job.gpus_total) == expected

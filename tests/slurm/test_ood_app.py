@@ -601,7 +601,13 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "a GB10 on box; lent opens" in free
     unread = view.Machine("new", terms, view.State.UNREAD, "Not read yet", host="n")
     page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,))))
-    assert "no GPU" not in page and "It is being asked" in page  # what it has is not known
+    assert "no GPU" not in page and "Being asked now:</strong> new." in page and " data-soon" in page  # what it has is not known
+    old = app.replace(machines[0], state=view.State.OLD, label="Being asked", host="n", read_at=at - 864000)
+    for credit, more, shown in ((account, {"old": True}, "not known"), (account, {"promised": None, "promised_why": "slurm is silent"}, "not known"), (account, {"promised": 110.0}, "none free")):
+        page = app.machines_page(app.replace(fake.backend, pool=lambda c=credit, m=more: view.Pool((old,), (app.replace(c, **m),))))
+        first = page[page.index("Free now"):page.index("h-machines")]
+        assert "opens a machine" not in first and "13 on box" not in first and "last known figures, 10 d 2 h old" in page  # old news, or credit that may be spoken for
+        assert f'data-k="credit lasts">{shown}<' in page
     assert "the site file cannot be read" in app.machines_page(app.replace(fake.backend, pool=lambda: None))
 
 

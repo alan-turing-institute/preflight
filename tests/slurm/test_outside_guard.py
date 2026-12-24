@@ -182,6 +182,10 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     monkeypatch.setattr(credit.guard, "prune", lambda name, *_a, keep_days, **_k: asked.append(keep_days))
     assert credit.main(["guard"]) == 0 and asked == ["c", 30, "sweep c"]  # nothing was ever opened at d
     assert credit.main(["nowhere"]) == 1
+    hers = dataclasses.replace(site, access=site_config.Access(owner="her", users=("her",)))
+    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": hers}))
+    monkeypatch.setattr(credit, "report", lambda *_: pytest.fail("asked for an account that is not open to this user"))
+    assert credit.main([]) == 0 and credit.main(["c"]) == 1
 
 
 def test_a_machine_whose_settings_cannot_be_read_is_named_and_the_others_are_looked_after(

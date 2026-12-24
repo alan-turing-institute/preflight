@@ -4,16 +4,21 @@
 
 const ROOT = document.body.dataset.root || "./";
 const REFRESH_MS = 10000;
+const SOON_MS = 3000;  // the first look again while a machine is being asked ([data-soon])
 
 // Puts fresh content into a live part, without taking away what the viewer is doing there: a part that did not change is left
-// alone, one with selected text waits for the next time, and the link that had the focus gets it back.
+// alone, one with selected text waits for the next time, and the link or table that had the focus, and how far a table was
+// scrolled sideways, are kept.
 function swap(part, next) {
   if (next.innerHTML === part.innerHTML) return;
   const chosen = window.getSelection();
   if (chosen && !chosen.isCollapsed && chosen.containsNode(part, true)) return;
-  const focused = part.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
+  const name = (e) => e.getAttribute("href") || e.getAttribute("aria-label");
+  const focused = part.contains(document.activeElement) ? name(document.activeElement) : null;
+  const scrolled = [...part.querySelectorAll(".table-wrap")].map((t) => t.scrollLeft);
   part.replaceChildren(...next.childNodes);
-  if (focused) [...part.querySelectorAll("a[href]")].find((a) => a.getAttribute("href") === focused)?.focus({ preventScroll: true });
+  part.querySelectorAll(".table-wrap").forEach((t, i) => { t.scrollLeft = scrolled[i] || 0; });
+  if (focused) [...part.querySelectorAll("a[href], [tabindex][aria-label]")].find((e) => name(e) === focused)?.focus({ preventScroll: true });
 }
 
 async function refreshLive() {
@@ -217,6 +222,7 @@ document.addEventListener("DOMContentLoaded", () => {
   partTimeControls();
   maintenanceControls();
   if (document.querySelector("[data-live]")) setInterval(refreshLive, REFRESH_MS);
+  if (document.querySelector("[data-soon]")) setTimeout(refreshLive, SOON_MS);
   if (document.querySelector("[data-tip]")) tooltips();
   const log = document.getElementById("log-viewer");
   if (log) {
