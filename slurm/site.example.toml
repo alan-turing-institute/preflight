@@ -265,6 +265,9 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # sites_every_s = 120             # another slurm's queue is read at most this often, and only while someone looks (D68)
 # sites_metered_every_s = 600     # ... over a link with link_max_mb
 # sent_days = 14                  # a job sent to another site is shown this many days
+# credit_every_s = 300            # what is left on an account is asked at most this often, and only while someone looks (D68)
+# credit_use_days = 30            # the use of an account is counted over this many days
+# ends_warn_days = 30             # a machine with an `ends` date is marked this many days before
 # pause_settle_s = 120            # a hand pause's work is done once none of it was queued this long (D62)
 # room_search_sets = 5000         # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 

@@ -5,6 +5,17 @@
 const ROOT = document.body.dataset.root || "./";
 const REFRESH_MS = 10000;
 
+// Puts fresh content into a live part, without taking away what the viewer is doing there: a part that did not change is left
+// alone, one with selected text waits for the next time, and the link that had the focus gets it back.
+function swap(part, next) {
+  if (next.innerHTML === part.innerHTML) return;
+  const chosen = window.getSelection();
+  if (chosen && !chosen.isCollapsed && chosen.containsNode(part, true)) return;
+  const focused = part.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
+  part.replaceChildren(...next.childNodes);
+  if (focused) [...part.querySelectorAll("a[href]")].find((a) => a.getAttribute("href") === focused)?.focus({ preventScroll: true });
+}
+
 async function refreshLive() {
   const note = document.getElementById("live-note");
   try {
@@ -21,7 +32,7 @@ async function refreshLive() {
     const open = new Set([...document.querySelectorAll("details[data-key][open]")].map((d) => d.dataset.key));
     for (const part of document.querySelectorAll("[data-live]")) {
       const next = fresh.querySelector('[data-live="' + part.dataset.live + '"]');
-      if (next) part.replaceChildren(...next.childNodes);
+      if (next) swap(part, next);
     }
     for (const d of document.querySelectorAll("details[data-key]")) if (open.has(d.dataset.key)) d.open = true;
     if (note) note.textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " · refreshes every 10 s";

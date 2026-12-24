@@ -7,6 +7,7 @@ from pathlib import Path
 
 import credit
 import gpu_jobs
+import machines
 import pytest
 import site_config
 from outside import book, files, guard, submission
@@ -167,12 +168,12 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     monkeypatch.setattr(submission, "promised", lambda _: 3.5)
     now = credit.time.time()
     book.write(book.path_of("c"), book.Entry("gj-7-0", "w", "7", "p", "T4", now - 3600, now, rate=1.5, measured=True))
-    text = "\n".join(credit.report("c", site, 30))
+    real = site_config.load()
+    text = "\n".join(credit.report(machines.Mine(dataclasses.replace(real, outside={"c": site})), "c", 30))
     assert "9.00 units left; 3.50 promised to jobs already queued; 2 machine(s) open on the account" in text
     assert "1 of them opened outside this pool: no name (a browser)" in text
     assert "T4: cuda" in text and "1.5 units an hour, measured" in text and "4 units an hour, listed" in text
     assert "used in 30 days by p: 1.50 units" in text
-    real = site_config.load()
     monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": site, "d": dataclasses.replace(site)}))
     asked: list[str | int] = []
     monkeypatch.setattr(credit.guard, "step", lambda name, *_a, **_k: asked.append(name))

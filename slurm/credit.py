@@ -20,30 +20,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gpu_jobs
 import leaving
 import machines
+import pool_view
 import site_config
-from outside import book, guard, lenders, submission
+import sites_view
+from outside import guard, lenders
 from outside.provider import Refused, Unreadable
 
 
-def report(name: str, site: site_config.Outside, days: float) -> list[str]:
+def report(mine: machines.Mine, name: str, days: float) -> list[str]:
+    site, now = mine.site.outside[name], time.time()
     provider = lenders.lender(name, site)
     credit = provider.credit()
-    entries = list(book.read(book.path_of(name)).values())
+    seen = pool_view.account(mine, name, site, sites_view.View(sites_view.Balance(now, credit)), days=days, now=now)
     refresh = f", filled up again {time.strftime('%d %b %H:%M %Z', time.localtime(credit.refreshes_at))}" if credit.refreshes_at else ""
-    try:
-        promised = f"{submission.promised(name):.2f} promised to jobs already queued"
-    except Unreadable as error:
-        promised = f"promised unknown ({error})"
+    promised = f"promised unknown ({seen.promised_why})" if seen.promised is None else f"{seen.promised:.2f} promised to jobs already queued"
     lines = [f"{name}: {credit.left:.2f} {credit.unit} left{refresh}; {promised}; {credit.open_machines} machine(s) open on the account"]
     if strangers := guard.strangers(name, provider):
         lines.append(f"  {len(strangers)} of them opened outside this pool: {', '.join(n or 'no name (a browser)' for n in strangers)}; "
                      "they use credit until they are closed there")
-    for a in site.accelerators:
-        rate = book.rate(entries, a.name)
-        cost = f"{rate:g} {credit.unit} an hour, measured" if rate is not None else f"{a.rate:g} {credit.unit} an hour, listed" if a.rate else "no cost listed"
+    for a in seen.offers:
+        cost = f"{a.rate:g} {credit.unit} an hour, {'measured' if a.measured else 'listed'}" if a.rate or a.measured else "no cost listed"
         lines.append(f"  {a.name}: {a.runs}, {a.memory_gb:g} GB, {a.cores} cores, {a.ram_gb:g} GB beside it; {cost}")
-    used = book.by_project(entries, time.time() - days * guard.DAY_S)
-    lines += [f"  used in {days:g} days by {project}: {amount:.2f} {credit.unit}" for project, amount in used.items()]
+    lines += [f"  used in {days:g} days by {project}: {amount:.2f} {credit.unit}" for project, amount in seen.used.items()]
     return lines
 
 
@@ -67,7 +65,7 @@ def run_guard(site: site_config.Site) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", nargs="?", default=None, metavar="NAME|guard|enable")
-    parser.add_argument("--days", type=float, default=30.0, help="count use since then (default 30)")
+    parser.add_argument("--days", type=float, default=None, help="count use over this many days (default: the site's credit_use_days)")
     arguments = parser.parse_args(argv)
     if arguments.what == "enable":
         why = guard.switch_on()
@@ -85,10 +83,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[credit] no outside machine {arguments.what} in the site file or among your own (known: {', '.join(sorted(sites)) or 'none'})",
               file=sys.stderr)
         return 1
-    failed = 0
+    failed, days = 0, mine.site.tuning.credit_use_days if arguments.days is None else arguments.days
     for name in [arguments.what] if arguments.what else sites:
         try:
-            print("\n".join(report(name, sites[name], arguments.days)))
+            print("\n".join(report(mine, name, days)))
         except (Refused, Unreadable) as error:
             print(f"{name}: {error}", file=sys.stderr)
             failed = 1

@@ -1,0 +1,26 @@
+# One benchmark on each kind of GPU, for the speeds on the jobs page: milliseconds a training step, lower is faster. PyTorch, one
+# timing each, 24 December 2026.
+#   small: 240 networks of 2 layers x 64 nodes trained together, 256 rows each
+#   large: 12 networks of 4 layers x 512 nodes trained together, 4,096 rows each
+# `on` is the name nvidia-smi gives the GPU, or KIND/NAME for a kind of machine a service lends (outside/catalogue.toml). A GPU
+# that was not timed stays out: its speed is shown as not timed, never guessed from a similar one.
+
+[[timed]]
+on = "NVIDIA GB10"
+small = 2.102
+large = 49.861
+
+[[timed]]
+on = "colab/T4"
+small = 2.700
+large = 64.614
+
+[[timed]]
+on = "colab/L4"
+small = 1.919
+large = 37.987
+
+[[timed]]
+on = "colab/A100"
+small = 1.720
+large = 17.511

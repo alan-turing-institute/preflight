@@ -1,0 +1,16 @@
+<div class="page-head">
+<div><h1>Machines</h1><p class="sub">Every machine your jobs can go to: whether it is free, what it is, what it costs and who may use it.</p></div>
+<p class="live-note" id="live-note" role="status" aria-live="polite">Updated $updated · refreshes every 10 s</p>
+</div>
+<div data-live="free">$free</div>
+<div data-live="problems">$problems</div>
+<section class="card" aria-labelledby="h-machines">
+<div class="card-head"><h2 id="h-machines">Machines at no cost</h2><span class="meta">"free" is what no job has reserved</span></div>
+<div data-live="machines">$machines</div>
+</section>
+<div class="accounts" data-live="accounts">$accounts</div>
+$speeds
+<section class="card" aria-labelledby="h-add">
+<div class="card-head"><h2 id="h-add">Add a machine of your own</h2></div>
+<div class="card-body"><p>Another slurm you reach over ssh, or your own account at a service: <code>gpujobs-pool add NAME</code> tries it, shows you the entry and asks before it saves. It serves only your jobs, and needs no admin. <code>gpujobs-pool remove NAME</code> takes it out again.</p></div>
+</section>

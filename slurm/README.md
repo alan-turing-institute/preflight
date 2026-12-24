@@ -48,6 +48,7 @@ What else the same command can do, each set out in section 7:
 | A small CPU stand-in for a background service | `--service` |
 | A job on another site's slurm | `--site NAME` (the site file's `[remote.NAME]`); `--fetch-back DIR` brings a folder of it home when it ends. A GPU job that would wait here is refused while the site's `idle_alternative` is idle (`--local-reason 'why'` keeps it here) |
 | A job on a machine a service lends, such as Google Colab | `--site NAME --accel KIND --spend N --fetch-back DIR` (the site file's `[outside.NAME]`); `gpujobs-credit` shows what is left |
+| Every machine you may use: free or not, what it is, what it costs | the jobs page, "Machines", or `gpujobs-pool list` (section 7, "The Machines page") |
 | Jobs on a machine or an account of your own | `gpujobs-pool add` once, then `--site NAME` as above (section 7, "Your own machines") |
 | Urgent work (administrators only) | use `gpujobs-urgent` instead |
 
@@ -218,7 +219,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `memory_from_size` | `recommend` | Memory for a job given `--size COUNT UNIT` and no `--mem` (section 7, "Memory from a declared size"). `off`: nothing. `recommend`: `submit` prints the memory the project's earlier runs of that unit justify and asks as before. `enforce`: it asks for the larger of that figure and the name's own measured one, except a figure as large as the whole box, which is printed and never applied. |
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
-| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`) and how many days a job sent to one is shown (`sent_days`), the pause rule's search bound `room_search_sets`, and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
+| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`) and how many days a job sent to one is shown (`sent_days`), how often what is left on an account is asked (`credit_every_s`) and over how many days its use is counted (`credit_use_days`), how many days before its `ends` date a machine is marked (`ends_warn_days`), the pause rule's search bound `room_search_sets`, and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
 | `pause_lower_levels` | `false` | The pause rule (below): a waiting CPU job of a higher level gets room from running CPU jobs of a lower level, which the agent pauses (or, for memory, requeues). Must be `true` or `false`; `true` only with one full (not `part_time`) node. |
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
@@ -1072,6 +1073,23 @@ at every five minutes, ran for 100 minutes undisturbed; nothing longer was teste
 The tunnel uses `~/.ssh/id_ed25519` (or `id_ecdsa`), which must open without a passphrase: a job has no ssh agent. The
 lines of `env_file` are taken as they stand (no `$NAME` in them) and can be seen in the list of processes, so no key goes in
 it. When the sign-in runs out, a waiting job goes on waiting and names the command that renews it.
+
+### The Machines page
+
+The jobs page lists every machine the signed-in person may use: those of this slurm, the other slurm sites and their accounts at a
+service. For each it shows whether it is free, who holds its GPUs (our jobs by name, others only counted), its GPU, cores and
+memory, its speed, who may use it, the day it goes away (`ends`) and the command that sends a job there; for an account also what
+is left, what each kind of machine costs an hour and how long the credit that is not promised to queued jobs would last. A
+machine that is not open to somebody is not shown to them: the `users` of its table count, and `part_time_group` for a part-time
+machine. `gpujobs-pool list` and `gpujobs-credit` print the same figures.
+
+- "Free" is what no job has reserved, as slurm counts it. A GPU whose shards are out, or that a program outside slurm uses, is not free.
+- The page never waits for another machine or a service. It shows the last answer with its time and starts a new asking in the
+  background: every `sites_every_s` for a site, `credit_every_s` for an account, and only while somebody looks. Without an
+  answer the last known figures stay, in grey, with their age and what to do.
+- Speeds come from `slurm/benchmark.toml`: one PyTorch benchmark, timed on each kind of GPU, the first machine of this slurm that was timed
+  counting as 1. A GPU that was not timed says so. To add one, time it with the same benchmark and put its name, as `nvidia-smi`
+  prints it, into that file.
 
 ### Your own machines (`gpujobs-pool`)
 

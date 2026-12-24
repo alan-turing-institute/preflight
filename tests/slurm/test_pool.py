@@ -43,7 +43,7 @@ def reading(monkeypatch: pytest.MonkeyPatch, *jobs: Job, fails: str = "") -> lis
         asked.append(name)
         if fails:
             raise sites_view.NoAnswer(fails)
-        return Reading(now, there.host, "me", 1, 1, 0, 8, 8, 0, (), jobs)
+        return Reading(now, there.host, "me", 1, 1, 0, 8, 8, 0, 1000, 1000, (), (), jobs)
 
     monkeypatch.setattr(sites_view, "read", read)
     return asked

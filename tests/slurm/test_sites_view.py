@@ -13,6 +13,7 @@ import gpu_jobs
 import pytest
 import site_config
 import sites_view
+from outside.provider import Credit, Unreadable
 from sites_view import Reading, Sent, View
 
 THERE = site_config.Remote("box", "sync")
@@ -34,6 +35,7 @@ class There:
         self.folder.mkdir()
         self.tool("scontrol", f"cat <<'X'\n{NODES}X")
         self.tool("id", "echo login")
+        self.tool("nvidia-smi", "for i in 1 2 3 4 5 6 7 8; do echo 'NVIDIA X, 81920'; done")
         self.tool("sacct", 'echo "$@" >>' + f"{folder}/sacct\ncat {folder}/ended")
         self.home = folder
 
@@ -84,15 +86,27 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     assert "sacct" not in there.asked[-1]  # nothing was sent: `sacct -j ''` is never run
     for number, name in (("7", "p:resume:a"), ("8", "p:resume:b"), ("9", "p:resume:c")):
         sent(number, name)
-    there.ended = "7|CANCELLED by 5|1500|p:resume:a\n8|COMPLETED|1600|somebody:else:s\n"
+    there.ended = "7|CANCELLED by 5|1400|1500|p:resume:a\n8|COMPLETED|1500|1600|somebody:else:s\n"
     first = read(there)
     assert {job.job: job.state for job in first.jobs} == {"7": "CANCELLED", "8": sites_view.GONE, "9": sites_view.GONE}
-    assert next(job for job in first.jobs if job.job == "7").ended == 1500.0
+    assert [(job.started, job.ended) for job in first.jobs if job.job == "7"] == [(1400.0, 1500.0)]
+    assert sites_view._ended("7|CANCELLED by 5|None|1500|p:resume:a", {"7": Sent("7", "box", "p:resume:a", "", 1, 1000.0)})["7"].started == 0  # never started
     second = read(there, before=first)
     assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -n -P -j 8,9 ") and second.jobs == first.jobs
     there.jobs = [queued(8, "p:resume:b")]
     late = read(there, SHARED, before=second, now=1000.0 + 15 * sites_view.DAY_S)
     assert [(job.job, job.over) for job in late.jobs] == [("8", False)]  # what has ended is not shown for ever, what still runs is ours at any age
+
+
+def test_what_a_site_has_and_has_free_and_its_gpus_asked_only_until_known(there: There) -> None:
+    first = read(there)
+    assert (first.cpus, first.cpus_free, first.mem_mb, first.mem_free_mb) == (64, 24, 2000, 999)  # what a closed node has free is not free
+    assert [round(card.memory_gb, 1) for card in first.cards] == [85.9] * 8 and "nvidia-smi" in there.asked[-1]
+    assert read(there, before=first).cards == first.cards and "nvidia-smi" not in there.asked[-1]
+    there.tool("nvidia-smi", "echo 'NVIDIA Y, [N/A]'")  # the login machine's own, not those of the nodes
+    assert read(there).cards == () and gpu_jobs.parse_cards("NVIDIA Y, [N/A]\n") == (gpu_jobs.Card("NVIDIA Y", None),)
+    there.tool("scontrol", "echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=MIXED CfgTRES=gres/gpu=2,gres/shard=8 AllocTRES=gres/shard=1'")
+    assert read(there).gpus_free == 1  # a card that is shared out is no free card
 
 
 def test_a_job_whose_number_was_never_told_is_found_by_name_and_time(there: There) -> None:
@@ -150,11 +164,39 @@ def test_a_failed_read_keeps_the_last_good_one_and_since_when(there: There, monk
     assert set(refresh("far")) == {"far"}
 
 
+def test_what_is_left_on_an_account_is_kept_like_a_reading_and_asked_only_for_those_who_look(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
+    lent = site_config.Outside(site_config.OutsideKind.COLAB, (), tool="t")
+    hers = dataclasses.replace(THERE, access=site_config.Access(owner="her", users=("her",)))
+    site = dataclasses.replace(site_config.load(), remotes={"far": THERE, "hers": hers}, outside={"gpu": lent})
+    answer: list[object] = [Credit(7.5, "units", 1)]
+
+    class Service:
+        def credit(self) -> object:
+            if isinstance(answer[0], Exception):
+                raise answer[0]
+            return answer[0]
+
+    monkeypatch.setattr(sites_view.lenders, "lender", lambda *_: Service())
+    now = [1000.0]
+    ask = lambda **kw: sites_view.refresh(site, clock=lambda: now[0], run=there, **kw)  # noqa: E731
+    assert set(ask()) == {"far"} and set(ask(accounts=True)) == {"gpu"}  # one not open to this user is never asked
+    kept = sites_view.saved("gpu", sites_view.identity(lent))
+    assert kept.good == sites_view.Balance(1000.0, answer[0]) and "7.50 units left" in sites_view.describe(kept)
+    assert sites_view.saved("gpu", sites_view.identity(dataclasses.replace(lent, env_file="another"))) == View()  # another account
+    now[0] += site.tuning.credit_every_s - 1
+    assert "gpu" not in ask(accounts=True)
+    now[0] += 1
+    answer[0] = Unreadable("the sign-in ran out")
+    late = ask(accounts=True)["gpu"]
+    assert late.good == kept.good and "the sign-in ran out" in late.failure.why
+
+
 def test_a_refresh_nobody_waits_for_starts_once(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
     site = dataclasses.replace(site_config.load(), remotes={"far": THERE})
     started = []
     monkeypatch.setattr(sites_view, "subprocess", SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=lambda argv, **kw: started.append((argv, kw))))
     assert sites_view.start_refresh(site, "py") and started[0][0][::2] == ["py", "refresh"] and started[0][1]["start_new_session"]
+    assert sites_view.start_refresh(site, "py", accounts=True) and started.pop()[0][-1] == sites_view.ACCOUNTS
     with sites_view._alone(wait=False):
         assert not sites_view.start_refresh(site)  # one runs
         assert sites_view.refresh(site) == {}

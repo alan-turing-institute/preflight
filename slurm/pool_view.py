@@ -1,0 +1,301 @@
+"""Every machine a user may use, as facts: what it is, whether it is free, what it costs and who may use it.
+
+The jobs page draws them (`/machines`); `pool.py list` and `credit.py` print from the same functions, so the three agree. Nothing
+here waits for another machine or a service: what they said last is kept by `sites_view.py`, with its time.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from enum import StrEnum
+from pathlib import Path
+
+import gpu_jobs
+import jobs_view
+import machines
+import node_check
+import site_config
+import sites_view
+from outside import book, guard, submission
+from outside.provider import Credit, Unreadable
+
+#: The size in a GPU's name ("A100 80GB PCIe") counts in units of 2^30; every size shown here is decimal, so it is left out.
+SIZE = re.compile(r"[ -]\d+GB\b")
+BENCHMARK = Path(__file__).resolve().parent / "benchmark.toml"
+
+
+class State(StrEnum):
+    FREE = "free"  # a job could start there now
+    BUSY = "busy"
+    CLOSED = "closed"  # it takes no new job
+    SILENT = "silent"  # no answer to the last question; what is shown is older
+    UNREAD = "unread"  # never asked yet
+
+
+@dataclass(frozen=True)
+class Terms:
+    """Who may send jobs there, and until when."""
+
+    people: str
+    projects: tuple[str, ...] = ()  # empty: every project
+    ends: date | None = None
+    leaving: bool = False  # its owner is removing it: no new jobs
+
+
+@dataclass(frozen=True)
+class Speed:
+    """Milliseconds a training step of the benchmark, for small and for large networks."""
+
+    small: float
+    large: float
+
+
+@dataclass(frozen=True)
+class Holder:
+    """A job of ours that holds a GPU, or a machine at a service."""
+
+    job: str
+    label: str  # its project and name
+    here: bool  # it is in this slurm, so it has a page
+
+
+@dataclass(frozen=True)
+class Machine:
+    """A machine of this slurm, or another slurm reached over ssh."""
+
+    name: str
+    terms: Terms
+    state: State
+    label: str
+    host: str = ""  # "": of this slurm
+    gpus: int = 0
+    gpu: str = ""
+    gpu_gb: float | None = None  # each GPU's own memory; None: not known, or it has none of its own
+    unified: bool = False  # the GPU works in the machine's memory
+    cores: int = 0  # what jobs may have
+    cores_free: int = 0
+    memory_gb: float = 0.0
+    memory_free_gb: float = 0.0
+    speed: Speed | None = None
+    ours: tuple[Holder, ...] = ()
+    others: int = 0  # GPUs that others hold there
+    waiting: int = 0  # jobs in its queue, everybody's
+    note: str = ""
+    read_at: float | None = None  # when it was asked; None: just now
+
+
+@dataclass(frozen=True)
+class Offer:
+    """One kind of machine a service lends."""
+
+    name: str
+    runs: str
+    memory_gb: float
+    cores: int
+    ram_gb: float
+    rate: float  # of the account's unit an hour; 0: no cost listed
+    measured: bool  # by the service itself when a job had one, else as listed
+    speed: Speed | None = None
+    ours: tuple[Holder, ...] = ()
+
+
+@dataclass(frozen=True)
+class Account:
+    """A user's own account at a service that lends machines."""
+
+    name: str
+    kind: str
+    terms: Terms
+    offers: tuple[Offer, ...]
+    places: int  # machines our jobs may have open at once
+    open_here: int  # of them, those that may be open
+    capped: bool = True  # a job must say the most it may use (`--spend`)
+    used: Mapping[str, float] = field(default_factory=dict)  # by project
+    days: float = 0.0  # over which `used` counts
+    credit: Credit | None = None
+    promised: float | None = None  # to jobs already queued; None: not known, `promised_why`
+    promised_why: str = ""
+    read_at: float | None = None
+    failure: str = ""
+
+
+@dataclass(frozen=True)
+class Pool:
+    machines: tuple[Machine, ...] = ()
+    accounts: tuple[Account, ...] = ()
+    problems: tuple[str, ...] = ()  # files of the user's own machines that could not be used
+    ends_warn_days: float = 0.0
+
+
+# -- who ----------------------------------------------------------------------------------------------------------------
+
+
+def _lent(machine: site_config.Node | machines.Machine) -> bool:
+    return isinstance(machine, site_config.Node) and machine.part_time
+
+
+def may_use(site: site_config.Site, machine: site_config.Node | machines.Machine, user: str) -> bool:
+    return machine.access.admits(user) and (not _lent(machine) or site_config.may_use_part_time(site, user))
+
+
+def people(site: site_config.Site, machine: site_config.Node | machines.Machine) -> str:
+    """Who may send jobs there, in words."""
+    access = machine.access
+    if access.users:
+        return ", ".join(dict.fromkeys(filter(None, (access.owner, *access.users))))
+    if _lent(machine) and site.part_time_group:
+        return f"the group {site.part_time_group} and the admins"
+    return "everyone, each with their own account" if isinstance(machine, site_config.Outside) else "everyone"
+
+
+def _terms(mine: machines.Mine, machine: site_config.Node | machines.Machine, name: str) -> Terms:
+    return Terms(people(mine.site, machine), machine.access.projects, machine.access.ends, name in mine.leaving)
+
+
+# -- machines with a slurm ----------------------------------------------------------------------------------------------
+
+
+def speeds() -> dict[str, Speed]:
+    return {entry["on"]: Speed(entry["small"], entry["large"]) for entry in tomllib.loads(BENCHMARK.read_text(encoding="utf-8"))["timed"]}
+
+
+def _gb(slurm_mb: int) -> float:
+    return slurm_mb / site_config.SLURM_MB_PER_GB
+
+
+def _label(name: str) -> str:
+    """A job's project and name, from the name slurm knows it by (project:class:name)."""
+    return ": ".join(dict.fromkeys((jobs_view.project_of(name), name.rsplit(":", 1)[-1])))
+
+
+def _gpus_label(free: int, gpus: int) -> str:
+    if gpus == 1:
+        return "GPU free" if free else "GPU in use"
+    return f"{free} of {gpus} GPUs free" if free else f"All {gpus} GPUs in use"
+
+
+def _busy(gpus: int, gpus_free: int, cores_free: int) -> tuple[State, str]:
+    if gpus:
+        return State.FREE if gpus_free else State.BUSY, _gpus_label(gpus_free, gpus)
+    return (State.FREE, "Free") if cores_free else (State.BUSY, "In use")
+
+
+def _cards(cards: Sequence[gpu_jobs.Card], timed: Mapping[str, Speed]) -> dict[str, object]:
+    """The fields of a `Machine` that its GPUs' names give."""
+    names = Counter(card.name for card in cards)
+    first = cards[0]
+    alike = len(names) == 1
+    return {"gpu": ", ".join(SIZE.sub("", name.removeprefix("NVIDIA ")) for name in names), "gpu_gb": first.memory_gb if alike else None,
+            "unified": alike and first.memory_gb is None, "speed": timed.get(first.name) if alike else None}
+
+
+def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Sequence[gpu_jobs.QueuedJob], mine: machines.Mine,
+          timed: Mapping[str, Speed]) -> Machine:
+    terms = _terms(mine, node, node.name)
+    if row is None:
+        return Machine(node.name, terms, State.SILENT, "No answer", note="slurm does not answer for this machine", gpus=len(node.gpus),
+                       cores=node.cores_lent, memory_gb=_gb(node.jobs_mb))
+    gpus, cores_free = int(row["gpus"]), int(row["cpus"]) - int(row["cpus_used"])
+    here = gpu_jobs.cards() if row["here"] and gpus else ()
+    kind = _cards(here, timed) if gpus and len(here) == gpus else {
+        "gpu": ", ".join(dict.fromkeys(gpu.type.upper() for gpu in node.gpus)), "unified": bool(gpus) and mine.site.unified_memory}
+    holders = [job for job in queue if (job.gpus or job.shards) and job.active
+               and node.name in (gpu_jobs.hostnames(job.node) or [job.node])]
+    free, note = gpu_jobs.whole_cards_free(row), ""
+    if gpus and not holders:
+        reading = gpu_jobs.CardReading.from_fields(node_check.read_comment(row["comment"])) or (gpu_jobs.card_reading() if row["here"] else None)
+        if gpu_jobs.card_state(reading, 0) is gpu_jobs.CardState.HELD:
+            free, note = 0 if gpus == 1 else free, "a program or a service outside slurm uses the GPU"
+    state, label = _busy(gpus, free, cores_free) if gpu_jobs.takes_jobs(row) else (State.CLOSED, "Closed")
+    partitions = set(str(row["partitions"]).split(","))
+    return Machine(
+        node.name, terms, state, label, gpus=gpus, cores=int(row["cpus"]), cores_free=cores_free, memory_gb=_gb(int(row["mem_mb"])),
+        memory_free_gb=_gb(int(row["mem_mb"]) - int(row["mem_used_mb"])), ours=tuple(Holder(job.job_id, _label(job.name), True) for job in holders),
+        waiting=sum(job.state == gpu_jobs.State.PENDING and bool(partitions & set(job.partition.split(","))) for job in queue),
+        note=note or (str(row["reason"]).removeprefix(node_check.REASON_PREFIX).strip() or "slurm gives no reason") if state is State.CLOSED else note, **kind)
+
+
+def _silence(failure: sites_view.Failure | None) -> str:
+    return f"No answer since {sites_view.clock(failure.since)}: {failure.why}" if failure else ""
+
+
+def _remote(name: str, there: site_config.Remote, mine: machines.Mine, timed: Mapping[str, Speed]) -> Machine:
+    view, terms = sites_view.saved(name, sites_view.identity(there)), _terms(mine, there, name)
+    good, failure = view.good, view.failure
+    silent = _silence(failure)
+    if not good:
+        return Machine(name, terms, State.SILENT if failure else State.UNREAD, "No answer" if failure else "Not read yet", host=there.host, note=silent,
+                       read_at=failure.at if failure else None)
+    held = [job for job in good.jobs if job.gpus and job.state in gpu_jobs.ACTIVE_STATES]
+    state, label = _busy(good.gpus, good.gpus_free, good.cpus_free)
+    if good.closed and not good.cpus_free:
+        state, label = State.CLOSED, "Closed"
+    if failure:
+        state, label = State.SILENT, "No answer"
+    return Machine(
+        name, terms, state, label, host=there.host, gpus=good.gpus, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
+        memory_free_gb=_gb(good.mem_free_mb), ours=tuple(Holder(job.job, _label(job.name), False) for job in held), others=good.gpus_others,
+        waiting=good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs),
+        note=silent or (f"closed there: {', '.join(good.closed)}" if good.closed else ""), read_at=good.at,
+        **(_cards(good.cards, timed) if good.cards else {}))
+
+
+# -- accounts at a service ----------------------------------------------------------------------------------------------
+
+
+def _promised(name: str) -> tuple[float | None, str]:
+    try:
+        return submission.promised(name), ""
+    except Unreadable as error:
+        return None, str(error)
+
+
+def account(mine: machines.Mine, name: str, there: site_config.Outside, view: sites_view.View, *, days: float, now: float) -> Account:
+    """The account as `view` (what the service last said) and this user's own book show it."""
+    entries, timed = list(book.read(book.path_of(name)).values()), speeds()
+
+    def offer(kind: site_config.Accelerator) -> Offer:
+        rate = book.rate(entries, kind.name)
+        return Offer(kind.name, kind.runs, kind.memory_gb, kind.cores, kind.ram_gb, kind.rate if rate is None else rate, rate is not None,
+                     timed.get(f"{there.kind}/{kind.name}"),
+                     tuple(Holder(entry.job, entry.project, True) for entry in entries if entry.accelerator == kind.name and entry.machine in opened))
+
+    opened = guard.left_open(name, there.access.file)
+    promised, why = _promised(name)
+    good, failure = view.good, view.failure
+    return Account(
+        name, there.kind, _terms(mine, there, name), tuple(map(offer, there.accelerators)), there.max_open, len(opened), there.spend_required,
+        book.by_project(entries, now - days * guard.DAY_S), days, good.credit if good else None, promised, why,
+        good.at if good else None, _silence(failure))
+
+
+# -- all of it ----------------------------------------------------------------------------------------------------------
+
+
+def visible(mine: machines.Mine, user: str) -> Iterator[tuple[str, site_config.Node | machines.Machine]]:
+    """Every machine this user may use: those of this slurm, the other slurms, the services."""
+    site = mine.site
+    named: Iterable[tuple[str, site_config.Node | machines.Machine]] = (
+        *((node.name, node) for node in site.nodes), *site.remotes.items(), *site.outside.items())
+    return ((name, machine) for name, machine in named if may_use(site, machine, user))
+
+
+def pool(mine: machines.Mine, user: str, queue: Sequence[gpu_jobs.QueuedJob], *, now: float) -> Pool:
+    """What the page shows. A site that only gives back results (no `submit_command`) takes no job, so it is left out."""
+    rows, timed = {str(row["name"]): row for row in gpu_jobs.node_capacity() or []}, speeds()
+    found: list[Machine] = []
+    accounts: list[Account] = []
+    for name, machine in visible(mine, user):
+        if isinstance(machine, site_config.Node):
+            found.append(_node(machine, rows.get(name), queue, mine, timed))
+        elif isinstance(machine, site_config.Outside):
+            view = sites_view.saved(name, sites_view.identity(machine))
+            accounts.append(account(mine, name, machine, view, days=mine.site.tuning.credit_use_days, now=now))
+        elif machine.submit_command:
+            found.append(_remote(name, machine, mine, timed))
+    return Pool(tuple(found), tuple(accounts), mine.problems, mine.site.tuning.ends_warn_days)

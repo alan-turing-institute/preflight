@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Our jobs at the other slurm sites (`[remote.NAME]`), and how busy those sites are.
+"""Our jobs at the other slurm sites (`[remote.NAME]`), how busy those sites are, and what is left on our accounts at a service
+(`[outside.NAME]`).
 
-    sites_view.py refresh [NAME...]    # read the sites that are due, or the named ones now
+    sites_view.py refresh [--accounts] [NAME...]    # read the sites that are due (and the accounts), or the named ones now
 
-Each reading is one ssh call and is kept in `<user state>/gpujobs/sites/NAME.json`: the last good one, and beside it since when
+Each reading is one call (ssh, or the service's own tool) and is kept in `<user state>/gpujobs/sites/NAME.json`: the last good one, and beside it since when
 there has been no answer. A page or a list shows what is kept and never waits: it starts a refresh of its own
 (`start_refresh`) for the next look, and nothing is read while nobody looks.
 
@@ -29,6 +30,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -39,11 +41,15 @@ import machines
 import remote
 import site_config
 import transfer
+from outside import lenders
+from outside.provider import Credit, Refused, Unreadable
 
 SENT, SITES = Path("gpujobs") / "sent", Path("gpujobs") / "sites"
 DAY_S = 86400
 #: How far the clock of another machine may be off when a job is known by its name and time only.
 CLOCK_SLACK_S = 120
+#: `refresh`'s option for reading the accounts as well.
+ACCOUNTS = "--accounts"
 #: How much of a failed read's error is kept.
 ERROR_TAIL_CHARS = 300
 #: The state of a job that has left the queue there, while the accounting does not say how it ended.
@@ -103,8 +109,19 @@ class Reading:
     cpus: int
     cpus_free: int
     waiting_others: int
+    mem_mb: int  # what jobs there may have, in slurm MB
+    mem_free_mb: int
+    cards: tuple[gpu_jobs.Card, ...]  # empty where the login machine is not the one with the GPUs
     closed: tuple[str, ...]  # nodes that take no job now
     jobs: tuple[Job, ...]
+
+
+@dataclass(frozen=True)
+class Balance:
+    """What a service said is left on this user's account."""
+
+    at: float
+    credit: Credit
 
 
 @dataclass(frozen=True)
@@ -118,7 +135,7 @@ class Failure:
 class View:
     """What is kept about one site."""
 
-    good: Reading | None = None
+    good: Reading | Balance | None = None
     failure: Failure | None = None
 
     @property
@@ -161,11 +178,13 @@ def sent(name: str, host: str) -> list[Sent]:
 # -- one reading --------------------------------------------------------------------------------------------------------
 
 
-def script(there: site_config.Remote, asked: Sequence[str], mark: str) -> str:
+def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, cards: bool = False) -> str:
     """The shell line of one reading, compressed there: a queue is hundreds of kilobytes of JSON, and the link may be metered."""
     parts = ["part who id -un", "part queue squeue --json", "part nodes scontrol show nodes -o"]
     if asked:  # never with an empty list: `sacct -j ''` is not "nothing"
-        parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,End,JobName")
+        parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,Start,End,JobName")
+    if cards:
+        parts.append(f"part cards timeout {gpu_jobs.CARDS_WAIT_S} nvidia-smi {shlex.join(gpu_jobs.CARDS_QUERY)}")
     line = "; ".join([PART.replace("{mark}", mark), *parts, "part whole true"])
     return remote.there_line(there.setup, f"{{ {line}; }} | gzip -c")
 
@@ -186,14 +205,20 @@ def split(blob: bytes, mark: str) -> dict[str, tuple[int, str]]:
     return found
 
 
+def _epoch(text: str) -> float:
+    """A time of `sacct`'s; 0 for "None" or "Unknown", as for a job that never started."""
+    return float(text) if text.isdigit() else 0.0
+
+
 def _ended(text: str, noted: Mapping[str, Sent]) -> dict[str, Job]:
     """The jobs that have ended, by `sacct`; one whose name is not the one we sent under is somebody else's."""
     found = {}
     for line in text.splitlines():
-        number, state, end, name = (line.split("|", 3) + ["", "", ""])[:4]  # the name is last and may itself hold a '|'
+        number, state, start, end, name = (line.split("|", 4) + [""] * 4)[:5]  # the name is last and may itself hold a '|'
         entry, over = noted.get(number), transfer.end_state(state)
         if entry and over and entry.name == name:
-            found[number] = Job(number, name, over, gpus=entry.gpus, what=entry.what, submitted=entry.at, ended=float(end) if end.isdigit() else 0.0)
+            found[number] = Job(number, name, over, gpus=entry.gpus, what=entry.what, submitted=entry.at,
+                                started=_epoch(start), ended=_epoch(end))
     return found
 
 
@@ -219,8 +244,9 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
     recent = {number for number, entry in by_number.items() if entry.at > now - sent_days * DAY_S}
     over = {job.job: job for job in (before.jobs if before else ()) if job.over and job.state != GONE and job.job in recent}
     mark = uuid.uuid4().hex
+    known = before.cards if before and len(before.cards) == before.gpus else ()  # which GPUs a site has is asked until it is known
     try:
-        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - over.keys()), mark)], capture_output=True, check=False,
+        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - over.keys()), mark, cards=not known)], capture_output=True, check=False,
                    stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
     except subprocess.TimeoutExpired:
         raise NoAnswer(f"no answer within {there.status_timeout_s:g} s") from None
@@ -255,11 +281,14 @@ def read(name: str, there: site_config.Remote, before: Reading | None, sent_days
     queued = {(job.job, job.name) for job in ours}
     gone = {n: Job(n, e.name, GONE, gpus=e.gpus, what=e.what, submitted=e.at) for n, e in by_number.items() if n in recent and n not in over}
     ended = sorted((job for job in {**over, **gone}.values() if (job.job, job.name) not in queued), key=lambda job: -job.submitted)
-    usable = [node for node in nodes if not set(str(node["state"]).split("+")) & set(gpu_jobs.NodeFlag)]
-    free = {kind: sum(int(node[kind]) - int(node[f"{kind}_used"]) for node in usable) for kind in ("gpus", "cpus")}
+    usable = [node for node in nodes if gpu_jobs.takes_jobs(node)]
+    cards = known or (gpu_jobs.parse_cards(parts["cards"][1]) if "cards" in parts and not parts["cards"][0] else ())
+    gpus = sum(int(n["gpus"]) for n in nodes)
+    free = gpu_jobs.usable_capacity(nodes)
     return Reading(
-        at=now, host=there.host, login=login, gpus=sum(int(n["gpus"]) for n in nodes), gpus_free=free["gpus"],
-        gpus_others=sum(job.gpus for job in others if job.active), cpus=sum(int(n["cpus"]) for n in nodes), cpus_free=free["cpus"],
+        at=now, host=there.host, login=login, gpus=gpus, gpus_free=sum(map(gpu_jobs.whole_cards_free, usable)),
+        gpus_others=sum(job.gpus for job in others if job.active), cpus=sum(int(n["cpus"]) for n in nodes), cpus_free=free["cpus"] - free["cpus_used"],
+        mem_mb=sum(int(n["mem_mb"]) for n in nodes), mem_free_mb=free["mem_mb"] - free["mem_used_mb"], cards=cards if len(cards) == gpus else (),
         waiting_others=sum(job.state == gpu_jobs.State.PENDING for job in others), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
         jobs=(*ours, *ended))
 
@@ -271,15 +300,27 @@ def _folder() -> Path:
     return fetch_record.user_state_home() / SITES
 
 
+def identity(there: machines.Machine) -> str:
+    """What a reading is kept under beside the name, which may be given to another machine or account later."""
+    return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file))
+
+
+def _good(raw: Mapping[str, Any]) -> Reading | Balance:
+    if "credit" in raw:
+        return Balance(raw["at"], Credit(**raw["credit"]))
+    return Reading(**{**raw, "closed": tuple(raw["closed"]), "cards": tuple(gpu_jobs.Card(**card) for card in raw["cards"]),
+                      "jobs": tuple(Job(**job) for job in raw["jobs"])})
+
+
 def saved(name: str, host: str) -> View:
-    """What is kept about the site; nothing when that was another host's."""
+    """What is kept about the site or account; nothing when that was another's (`identity`)."""
     raw = gpu_jobs.read_json(_folder() / f"{name}.json") or {}
     try:
-        good = raw.get("good") and Reading(**{**raw["good"], "closed": tuple(raw["good"]["closed"]), "jobs": tuple(Job(**job) for job in raw["good"]["jobs"])})
-        failure = raw.get("failure") and Failure(**raw["failure"])
+        good = _good(raw["good"]) if raw.get("good") else None
+        failure = Failure(**raw["failure"]) if raw.get("failure") else None
     except (TypeError, KeyError):  # of another version of these tools
         return View()
-    return View(good or None, failure or None) if raw.get("host") == host else View()
+    return View(good, failure) if raw.get("host") == host else View()
 
 
 def _save(name: str, host: str, view: View) -> None:
@@ -287,16 +328,31 @@ def _save(name: str, host: str, view: View) -> None:
     gpu_jobs.write_json(_folder() / f"{name}.json", {"host": host, **dataclasses.asdict(view)})
 
 
-def viewed(site: site_config.Site) -> dict[str, site_config.Remote]:
-    """The sites whose queue is looked at: those that take jobs from here."""
-    return {name: there for name, there in site.remotes.items() if there.submit_command}
+def viewed(site: site_config.Site, *, accounts: bool = False) -> dict[str, machines.Machine]:
+    """The sites this user may use whose queue is looked at: those that take jobs from here. With `accounts`, their accounts too."""
+    user = gpu_jobs.current_user()
+    found = {name: there for name, there in site.remotes.items() if there.submit_command} | (site.outside if accounts else {})
+    return {name: there for name, there in found.items() if there.access.admits(user)}
 
 
-def due(site: site_config.Site, now: float) -> list[str]:
-    """The sites whose reading is old; over a link with a limit they are read less often."""
-    tuning = site.tuning
-    return [name for name, there in viewed(site).items()
-            if now - saved(name, there.host).at >= (tuning.sites_metered_every_s if there.link_max_mb else tuning.sites_every_s)]
+def _every_s(tuning: site_config.Tuning, there: machines.Machine) -> float:
+    """How old a reading may get; over a link with a limit a site is read less often."""
+    if isinstance(there, site_config.Outside):
+        return tuning.credit_every_s
+    return tuning.sites_metered_every_s if there.link_max_mb else tuning.sites_every_s
+
+
+def due(site: site_config.Site, now: float, *, accounts: bool = False) -> list[str]:
+    """The sites, and with `accounts` the accounts, whose reading is old."""
+    return [name for name, there in viewed(site, accounts=accounts).items()
+            if now - saved(name, identity(there)).at >= _every_s(site.tuning, there)]
+
+
+def _balance(name: str, there: site_config.Outside, now: float) -> Balance:
+    try:
+        return Balance(now, lenders.lender(name, there).credit())
+    except (Refused, Unreadable) as error:
+        raise NoAnswer(str(error)) from None
 
 
 @contextlib.contextmanager
@@ -312,49 +368,54 @@ def _alone(*, wait: bool) -> Iterator[bool]:
             yield True
 
 
-def refresh(site: site_config.Site, names: Iterable[str] = (), *, clock: Callable[[], float] = time.time, run: Runner = subprocess.run) -> dict[str, View]:
-    """Read the named sites now, or without a name those that are due unless a refresh runs already; each site on its own, so one
-    that hangs keeps no other waiting. What is kept about each afterwards."""
-    names = tuple(names)
+def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool = False, clock: Callable[[], float] = time.time,
+            run: Runner = subprocess.run) -> dict[str, View]:
+    """Read the named sites or accounts now, or without a name those that are `due` unless a refresh runs already; each on its own,
+    so one that hangs keeps no other waiting. What is kept about each afterwards."""
+    names, known = tuple(names), viewed(site, accounts=True)
 
     def one(name: str) -> View:
-        there, now = site.remotes[name], clock()
-        view = saved(name, there.host)
+        there, now = known[name], clock()
+        view = saved(name, identity(there))
         try:
-            view = View(read(name, there, view.good, site.tuning.sent_days, now=now, run=run))
+            view = View(_balance(name, there, now) if isinstance(there, site_config.Outside)
+                        else read(name, there, view.good, site.tuning.sent_days, now=now, run=run))
         except (NoAnswer, OSError) as error:
             view = View(view.good, Failure(view.failure.since if view.failure else now, clock(), str(error)))
-        _save(name, there.host, view)
+        _save(name, identity(there), view)
         return view
 
     with _alone(wait=bool(names)) as alone:
-        wanted = [name for name in names or due(site, clock()) if name in viewed(site)] if alone else []
+        wanted = [name for name in names or due(site, clock(), accounts=accounts) if name in known] if alone else []
         if not wanted:
             return {}
         with ThreadPoolExecutor(len(wanted)) as pool:
             return dict(zip(wanted, pool.map(one, wanted), strict=True))
 
 
-def start_refresh(site: site_config.Site, python: str = sys.executable) -> bool:
-    """Start a refresh that nobody waits for, when a site is due and none runs; whether one was started."""
-    if not due(site, time.time()):
+def start_refresh(site: site_config.Site, python: str = sys.executable, *, accounts: bool = False) -> bool:
+    """Start a refresh that nobody waits for, when something is due and none runs; whether one was started."""
+    if not due(site, time.time(), accounts=accounts):
         return False
     with _alone(wait=False) as alone:
         if not alone:
             return False
-    subprocess.Popen([python, str(Path(__file__).resolve()), "refresh"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    subprocess.Popen([python, str(Path(__file__).resolve()), "refresh", *([ACCOUNTS] if accounts else [])], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     return True
 
 
-def _clock(at: float) -> str:
+def clock(at: float) -> str:
+    """A time of today as the hour, an older one with its day."""
     return time.strftime("%H:%M" if time.time() - at < DAY_S / 2 else "%d %b %H:%M", time.localtime(at))
 
 
 def describe(view: View) -> str:
-    """How busy the site is and when that was read, in one line."""
+    """How busy the site is, or what is left on the account, and when that was read, in one line."""
     parts, good = [], view.good
-    if good:
+    if isinstance(good, Balance):
+        parts += [f"{good.credit.left:.2f} {good.credit.unit} left", f"read {clock(good.at)}"]
+    elif good:
         running = sum(job.state == gpu_jobs.State.RUNNING for job in good.jobs)
         waiting = sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)
         if good.gpus:
@@ -363,9 +424,9 @@ def describe(view: View) -> str:
         parts.append(f"{good.cpus_free} of {jobs_view.counted(good.cpus, 'core')} free")
         parts.append(f"our jobs: {running} running, {waiting} waiting; others waiting: {good.waiting_others}")
         parts += [f"closed: {', '.join(good.closed)}"] if good.closed else []
-        parts.append(f"read {_clock(good.at)}")
+        parts.append(f"read {clock(good.at)}")
     if view.failure:
-        parts.append(f"no answer since {_clock(view.failure.since)}: {view.failure.why}")
+        parts.append(f"no answer since {clock(view.failure.since)}: {view.failure.why}")
     if not parts:
         parts.append("not read yet")
     return gpu_jobs.printable("; ".join(parts))
@@ -375,7 +436,7 @@ def main(argv: list[str]) -> int:
     if argv[:1] != ["refresh"]:
         print(__doc__, file=sys.stderr)
         return 2
-    refresh(machines.mine(gpu_jobs.load_site()).site, argv[1:])
+    refresh(machines.mine(gpu_jobs.load_site()).site, [word for word in argv[1:] if word != ACCOUNTS], accounts=ACCOUNTS in argv)
     return 0
 
 

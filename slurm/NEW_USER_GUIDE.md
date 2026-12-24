@@ -174,8 +174,9 @@ network (for example over Tailscale), with a sign-in page:
   anyone else.
 
 One sign-in lasts for many days on the same browser, through restarts. The page shows every unfinished job, and
-pause, resume and kill buttons on your own jobs only. Views: Jobs, History, Use per project, and a page per job with
-its command, log (with an errors-only filter), usage and events.
+pause, resume and kill buttons on your own jobs only. Views: Queue, History, Use per project, Machines (every machine you may
+use: whether it is free, what it is, what it costs and how to send a job there), and a page per job with its command, log
+(with an errors-only filter), usage and events.
 
 Some sites offer the page over ssh instead, with no sign-in page: add to your **own computer's** `~/.ssh/config`, in
 the machine's `Host` block, `LocalForward 18080 /run/gpujobs-portal.sock`, and, while an `ssh` session to the machine

@@ -387,6 +387,9 @@ class Tuning:
     sites_every_s: float = 120.0  # another slurm's queue is read at most this often, and only while someone looks (D68)
     sites_metered_every_s: float = 600.0  # ... over a link with `link_max_mb`: a page left open would read all month
     sent_days: int = 14  # a job sent to another site stays on the page this many days
+    credit_every_s: float = 300.0  # what is left on an account is asked at most this often, and only while someone looks (D68)
+    credit_use_days: float = 30.0  # the use of an account is counted over this many days
+    ends_warn_days: float = 30.0  # a machine that goes on a known day is marked this many days before
     pause_settle_s: float = 120.0  # a hand pause's work is done once none of it was queued this long: a failed run is sent again (D62)
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 

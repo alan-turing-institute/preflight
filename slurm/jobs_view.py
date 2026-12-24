@@ -10,7 +10,6 @@ Stdlib only: the OOD app and the system `python3` tools import it.
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import stat
@@ -187,9 +186,8 @@ def room(need: Need, queue: Mapping[str, QueuedJob], rows: list[dict[str, int | 
     draining, excluded or other-partition node is none), never summed: a job needs one node with room.
 
     Free memory and cores are slurm's own (`node_capacity` rows: AllocMem, CPUAlloc, MemSpecLimit already taken off), so
-    a suspended job's memory counts as held and its cores do not (D20). One card is a GPU or shards, never both (slurm's
-    gres guide, Sharding): with k shards per card, a card any shard of which is out is not free for a whole-card job,
-    and a whole-card job's card has no shards to give. Holders are the active jobs on the node holding the first
+    a suspended job's memory counts as held and its cores do not (D20). A card in shards is not free for a whole-card job
+    (`gpu_jobs.whole_cards_free`), and a whole-card job's card has no shards to give. Holders are the active jobs on the node holding the first
     resource the need lacks, largest first; a whole-box job (`--mem 0`) holds the node's jobs memory."""
     wanted = [p for p in need.partitions.split(",") if p]
     capped = _caps(site).get(wanted[0]) if len(wanted) == 1 else None
@@ -207,7 +205,7 @@ def room(need: Need, queue: Mapping[str, QueuedJob], rows: list[dict[str, int | 
         per_card = shards // gpus if gpus else 0
         free_mb = max(0, jobs_mb - int(row["mem_used_mb"]))
         free_cpus = int(row["cpus"]) - int(row["cpus_used"])
-        free_gpus = gpus - int(row["gpus_used"]) - (math.ceil(int(row["shards_used"]) / per_card) if per_card else 0)
+        free_gpus = gpu_jobs.whole_cards_free(row)
         free_shards = shards - int(row["shards_used"]) - int(row["gpus_used"]) * per_card
         node = nodes.get(name)
         free_fast = free_fast_cores(on_cores, node) if need.fast and node is not None and node.fast_cpus else None

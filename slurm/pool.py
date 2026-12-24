@@ -31,6 +31,7 @@ import fetch_record
 import gpu_jobs
 import leaving
 import machines
+import pool_view
 import remote
 import site_config
 import sites_view
@@ -39,7 +40,7 @@ from jobs_view import counted
 from outside import guard, lenders
 from outside.provider import Refused as ServiceRefused
 from outside.provider import Unreadable
-from site_config import OutsideKind, Remote, SiteError
+from site_config import Node, OutsideKind, Remote, SiteError
 
 #: A machine's name is a file name, a word of `--site` and part of the notes about it.
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*", re.ASCII)
@@ -67,38 +68,37 @@ class Finding:
 # -- list ---------------------------------------------------------------------------------------------------------------
 
 
-def _who(access: Access) -> str:
-    parts = [f"open to {', '.join(dict.fromkeys(filter(None, (access.owner, *access.users))))}" if access.users else "open to everyone"]
-    parts += [f"only projects {', '.join(access.projects)}"] if access.projects else []
+def _who(site: site_config.Site, machine: Node | machines.Machine) -> str:
+    access = machine.access
+    parts = [f"open to {pool_view.people(site, machine)}", *([f"only projects {', '.join(access.projects)}"] if access.projects else [])]
     return "; ".join([*parts, *filter(None, [access.end])])
 
 
-def _nodes(site: site_config.Site, user: str) -> Iterator[str]:
-    rooms = {str(row["name"]): row for row in gpu_jobs.node_capacity() or []}
-    for node in site.nodes:
-        if not node.access.admits(user):
-            continue
-        row = rooms.get(node.name)
-        busy = "slurm does not answer" if row is None else "; ".join(
-            [f"{int(row[key]) - int(row[f'{key}_used'])} of {counted(int(row[key]), noun)} free" for key, noun in (("gpus", "GPU"), ("cpus", "core"))
-             if row[key]] + [str(row["state"]).lower()])
-        yield f"{node.name}: a node of this slurm ({Owns.SITE}); {_who(node.access)}\n    {busy}"
+def _busy(row: Mapping[str, int | str] | None) -> str:
+    if row is None:
+        return "slurm does not answer"
+    free = (("GPU", int(row["gpus"]), gpu_jobs.whole_cards_free(row)), ("core", int(row["cpus"]), int(row["cpus"]) - int(row["cpus_used"])))
+    return "; ".join([f"{left} of {counted(every, noun)} free" for noun, every, left in free if every] + [str(row["state"]).lower()])
 
 
 def listing(mine: machines.Mine, user: str, *, now: bool) -> Iterator[str]:
     """Every machine this user may use, two lines each."""
-    site = mine.site
-    yield from _nodes(site, user)
+    site, rooms = mine.site, {str(row["name"]): row for row in gpu_jobs.node_capacity() or []}
     if now:
-        sites_view.refresh(site, sites_view.viewed(site))
-    for name, there in site.remotes.items():
-        if there.access.admits(user):
-            takes = sites_view.describe(sites_view.saved(name, there.host)) if there.submit_command else "takes no jobs from here: results are fetched"
-            yield f"{name}: another slurm, over ssh to {there.host} ({_owns(there.access)}); {_who(there.access)}{_leaves(mine, name)}\n    {takes}"
-    for name, there in site.outside.items():
-        if there.access.admits(user):
-            yield (f"{name}: a service, {there.kind} ({_owns(there.access)}); {_who(there.access)}{_leaves(mine, name)}\n"
-                   f"    {'; '.join(_service(name, there, ask=now))}")
+        sites_view.refresh(site, sites_view.viewed(site, accounts=True))
+    for name, machine in pool_view.visible(mine, user):
+        if isinstance(machine, Node):
+            what, use = "a node of this slurm", _busy(rooms.get(name))
+        else:
+            use = sites_view.describe(sites_view.saved(name, sites_view.identity(machine)))
+            if isinstance(machine, Remote):
+                what = f"another slurm, over ssh to {machine.host}"
+                use = use if machine.submit_command else "takes no jobs from here: results are fetched"
+            else:
+                what = f"a service, {machine.kind}"
+                use = (f"{len(guard.left_open(name, machine.access.file))} of {counted(machine.max_open, 'machine')} open for your jobs; "
+                       f"kinds: {', '.join(a.name for a in machine.accelerators)}; {use}")
+        yield f"{name}: {what} ({_owns(machine.access)}); {_who(site, machine)}{_leaves(mine, name)}\n    {use}"
     yield from mine.problems
 
 
@@ -108,18 +108,6 @@ def _owns(access: Access) -> Owns:
 
 def _leaves(mine: machines.Mine, name: str) -> str:
     return "; being removed, takes no new job" if name in mine.leaving else ""
-
-
-def _service(name: str, there: site_config.Outside, *, ask: bool) -> list[str]:
-    lines = [f"{len(guard.left_open(name, there.access.file))} of {counted(there.max_open, 'machine')} open for your jobs",
-             f"kinds: {', '.join(a.name for a in there.accelerators)}"]
-    if ask:
-        try:
-            credit = lenders.lender(name, there).credit()
-            lines.append(f"{credit.left:.2f} {credit.unit} left")
-        except (ServiceRefused, Unreadable) as error:
-            lines.append(str(error))
-    return lines
 
 
 # -- test ---------------------------------------------------------------------------------------------------------------

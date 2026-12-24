@@ -814,9 +814,9 @@ class Agent:
         )
         if match is None:
             return None
-        reason = re.search(r"\bReason=(.*?)(?: \S+=|$)", done.stdout)
-        if "DRAIN" in match[1] and reason and reason[1].startswith(KILL_TASK_FAILED):
-            print(f"[agent] boot: releasing {node}, drained for '{reason[1]}' before the reboot ended that process", flush=True)
+        reason = gpu_jobs.drain_reason(done.stdout)
+        if "DRAIN" in match[1] and reason.startswith(KILL_TASK_FAILED):
+            print(f"[agent] boot: releasing {node}, drained for '{reason}' before the reboot ended that process", flush=True)
             return False
         return "DRAIN" in match[1]
 

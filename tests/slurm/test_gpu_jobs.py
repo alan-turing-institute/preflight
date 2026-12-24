@@ -255,6 +255,9 @@ def test_machine_use_reads_this_host_and_capacity_says_whether_this_host_is_the_
     shared = nodes.replace("CfgTRES=gres/gpu=1 AllocTRES=gres/gpu=1", "CfgTRES=gres/gpu=1,gres/shard=12 AllocTRES=gres/shard=8")
     both_shared = gpu_jobs.capacity(lambda *_a, **_k: subprocess.CompletedProcess([], 0, shared))
     assert (both_shared["shards"], both_shared["shards_used"], both_shared["gpus_used"]) == (12, 8, 0)  # shard use is not GPU use
+    for text, why in (("State=DOWN Reason=Not responding [slurm@2026-12-21T09:35:45] Comment=x", "Not responding"), ("Reason=on battery Comment=x", "on battery"),
+                      ("State=IDLE Comment=x", ""), ("Reason=broken fan", "broken fan")):
+        assert gpu_jobs.drain_reason(f"NodeName=n {text}") == why
     lent = "NodeName=lap CPUTot=16 CPUEfctv=8 RealMemory=31494 MemSpecLimit=19494 AllocMem=0 CPUAlloc=0\n"
     both = gpu_jobs.capacity(lambda *_a, **_k: subprocess.CompletedProcess([], 0, nodes + lent))
     assert (both["cpus"], both["mem_mb"]) == (20 + 8, 100000 + 12000)  # a part-time machine counts only what it lends

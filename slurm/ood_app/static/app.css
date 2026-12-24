@@ -11,7 +11,7 @@
   --border-strong: rgba(15, 23, 42, 0.16);
   --ink: #0f172a;
   --ink-2: #475569;
-  --muted: #6b7280;
+  --muted: #636a77;
   --accent: #2a78d6;
   --accent-ink: #1c5cab;
   --bar: #0f172a;
@@ -60,7 +60,7 @@
 body { margin: 0; background: var(--page); color: var(--ink); }
 a { color: var(--accent-ink); text-decoration: none; }
 a:hover { text-decoration: underline; }
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+a:focus-visible, .table-wrap:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
   outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 4px;
 }
 h1, h2, h3 { margin: 0; line-height: 1.2; }
@@ -96,6 +96,7 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 /* Page */
 .page { max-width: 1480px; margin: 0 auto; padding: 24px 16px 64px; }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.page-head p { margin-bottom: 0; }
 .page-head h1 { font-size: 22px; font-weight: 680; letter-spacing: -0.015em; }
 .page-head .sub { color: var(--muted); margin-top: 4px; }
 .back { display: inline-block; margin-bottom: 10px; color: var(--muted); font-weight: 550; }
@@ -109,6 +110,7 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 .card-head .meta { color: var(--muted); font-size: 12.5px; }
 .card-body { padding: 16px 18px; }
 .card-body > p:first-child { margin-top: 0; }
+.card-body > p:last-child { margin-bottom: 0; }
 .sites { padding: 12px 18px; border-bottom: 1px solid var(--border); color: var(--ink-2); }
 .sites p { margin: 0; }
 .sites p + p { margin-top: 6px; }
@@ -123,7 +125,8 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 .now-icon.blocked { background: var(--warn-bg); color: var(--warn); }
 .now-label { font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
 .now-title { font-size: 17px; font-weight: 650; margin-top: 2px; }
-.now-desc { color: var(--ink-2); margin-top: 2px; }
+.now > * { min-width: 0; }
+.now-desc { color: var(--ink-2); margin-top: 2px; overflow-wrap: anywhere; }  /* a job's text may hold a long path */
 .now-figures { display: flex; gap: 28px; text-align: right; }
 .figure .v { font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
 .figure .k { color: var(--muted); font-size: 12px; }
@@ -182,6 +185,7 @@ details.waits > summary { cursor: pointer; color: var(--accent-ink); }
 .badge.failed::before, .badge.timeout::before, .badge.oom::before, .badge.node-fail::before { border-radius: 1px; transform: rotate(45deg); }
 .pill { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 12px; font-weight: 550; color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--border); white-space: nowrap; }
 .pill.level-high { color: var(--accent-ink); border-color: var(--accent); }
+.pill.soon { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 .pill.level-low { color: var(--idle); background: var(--idle-bg); }
 .project { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; color: var(--ink); }
 .dot { width: 9px; height: 9px; border-radius: 3px; flex: none; background: var(--c, var(--muted)); }
@@ -279,7 +283,7 @@ dialog fieldset label { display: flex; flex-wrap: wrap; align-items: center; gap
 dialog fieldset input[type="text"] { flex: 1 1 12rem; min-width: 0; }
 dialog fieldset input[type="number"] { width: 6rem; }
 dialog .actions { justify-content: flex-end; margin-top: 16px; }
-.notice { margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: var(--surface-2); color: var(--ink-2); }
+.notice { overflow-wrap: anywhere; margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: var(--surface-2); color: var(--ink-2); }
 .notice:empty { display: none; }
 .notice.ok { background: var(--good-bg); color: var(--good); }
 .notice.err { background: var(--bad-bg); color: var(--bad); }
@@ -287,7 +291,8 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 @media (max-width: 640px) {
   .page { padding-top: 16px; }
   .topbar-inner { gap: 4px 16px; padding-block: 6px; }
-  .tabs a { padding: 8px 10px 8px 0; margin-right: 6px; }
+  .tabs { overflow-x: auto; }
+  .tabs a { padding: 8px 6px 8px 0; margin-right: 8px; white-space: nowrap; font-size: 13.5px; }
   .who .name, .who .role { display: none; }
   .tabs { order: 1; flex-basis: 100%; }  /* the name and "Sign out" share the first row */
   .hide-sm { display: none; }
@@ -308,6 +313,20 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   .chart svg { min-width: 640px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Machines page */
+.accounts > * + * { margin-top: 20px; }
+.account { border-bottom: 1px solid var(--border); }
+.account .meta { color: var(--muted); }
+.account > p { margin: 14px 0 0; }
+.accounts .notice { margin: 12px 18px 0; }
+.who-may { font-size: 14px; }
+td .pill { margin-top: 2px; }
+@media (min-width: 1280px) { td code { white-space: nowrap; } }
+@media (max-width: 1279px) { .table-wrap[tabindex] th { white-space: normal; } }
+.pt-fact { max-width: 34rem; }
+/* figures of a machine or an account that does not answer, or takes no job: all in the quiet colour */
+tr.stale > td:not(.state, .lead), tr.stale > td.state .why + .why + .why, .card.stale table, .card.stale .pt-facts { --ink: var(--muted); --ink-2: var(--muted); color: var(--muted); }
 
 /* Part-time machines card */
 .part-time { display: flex; flex-direction: column; gap: 14px; }

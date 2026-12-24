@@ -1900,6 +1900,34 @@ def gpu_usage(timeout: float = 30.0) -> dict[int, float] | None:
     return usage
 
 
+@dataclass(frozen=True)
+class Card:
+    """One GPU as `nvidia-smi` names it."""
+
+    name: str
+    memory_gb: float | None  # its own memory; None: it has none of its own, as on a GB10
+
+
+#: How long asking for the GPUs' names may take: a driver that hangs must cost neither a page nor a reading.
+CARDS_WAIT_S = 5
+CARDS_QUERY = ("--query-gpu=name,memory.total", "--format=csv,noheader,nounits")
+
+
+def parse_cards(text: str) -> tuple[Card, ...]:
+    """What `nvidia-smi` printed for `CARDS_QUERY` (MiB)."""
+    found = []
+    for line in text.splitlines():
+        name, comma, memory = line.rpartition(",")
+        if comma:
+            found.append(Card(name.strip(), float(memory) / site_config.SLURM_MB_PER_GB if memory.strip().isdigit() else None))
+    return tuple(found)
+
+
+def cards() -> tuple[Card, ...]:
+    """This machine's GPUs; empty when `nvidia-smi` does not answer."""
+    return parse_cards(nvidia_smi(*CARDS_QUERY, timeout=CARDS_WAIT_S) or "")
+
+
 def gpu_numbers(field_name: str, timeout: float = 10.0) -> list[float] | None:
     """One `nvidia-smi --query-gpu` number per GPU; None when it does not answer, or when any GPU gives no number
     (`[N/A]`): a figure over only the GPUs that did answer would misstate the box."""
@@ -2018,21 +2046,32 @@ class NodeFlag(StrEnum):
     INVALID_REG = "INVALID_REG"
 
 
+def takes_jobs(node: Mapping[str, int | str]) -> bool:
+    """Whether a `node_capacity` row is of a node that can start a new job."""
+    return not set(str(node["state"]).split("+")) & set(NodeFlag)
+
+
 def starts_jobs_in(node: Mapping[str, int | str], partition: str) -> bool:
     """Whether a `node_capacity` row is in `partition` and can start a new job: a down or draining node, or one only
     another partition reaches, has no room to give it however many cores it lists."""
-    return partition in str(node["partitions"]).split(",") and not set(str(node["state"]).split("+")) & set(NodeFlag)
+    return partition in str(node["partitions"]).split(",") and takes_jobs(node)
 
 
 #: How long a read-only `scontrol` query may take before slurm counts as not answering.
 SLURM_QUERY_S = 30
 
 
+def drain_reason(line: str) -> str:
+    """Why a node takes no job, from its line of `scontrol show node -o`, without who said so and when; "" when none is given."""
+    found = re.search(r"\bReason=(.*?)(?: \[[^\]]*\])?(?: \S+=|$)", line)
+    return found[1] if found else ""
+
+
 def node_capacity(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> list[dict[str, int | str]] | None:
     """Each node's cores, memory (MB) and GPUs slurm has to give, and how much of each it has given to jobs
-    (`scontrol show nodes -o`), with `here` = 1 for this host, its `state` and its `partitions` (comma-separated).
+    (`scontrol show nodes -o`), with `here` = 1 for this host, its `state`, its `partitions` (comma-separated) and the `reason` it is closed for.
     What a node keeps for its owner (`CPUSpecList`, `MemSpecLimit`: a part-time machine) is not counted as theirs to
     give. None when slurm does not answer."""
     try:
@@ -2049,7 +2088,7 @@ def node_capacity(
         shards = [re.search(r"gres/shard=(\d+)", fields.get(key, "")) for key in ("CfgTRES", "AllocTRES")]
         node: dict[str, int | str] = {"name": fields.get("NodeName", ""), "here": int(host in {fields.get("NodeName"), fields.get("NodeHostName")}),
                                         "comment": fields.get("Comment", ""), "state": fields.get("State", ""),
-                                        "partitions": fields.get("Partitions", "")}
+                                        "partitions": fields.get("Partitions", ""), "reason": drain_reason(line)}
         for key, value in (("cpus", fields.get("CPUEfctv") or fields.get("CPUTot")), ("cpus_used", fields.get("CPUAlloc")),
                            ("mem_mb", fields.get("RealMemory")), ("mem_used_mb", fields.get("AllocMem")),
                            ("gpus", gpus[0] and gpus[0][1]), ("gpus_used", gpus[1] and gpus[1][1]),
@@ -2059,6 +2098,14 @@ def node_capacity(
         node["mem_mb"] = int(node["mem_mb"]) - (int(held) if held.isdigit() else 0)
         found.append(node)
     return found
+
+
+def whole_cards_free(row: Mapping[str, int | str]) -> int:
+    """How many GPUs of a `node_capacity` row a whole-card job could have. One card is a GPU or shards, never both (slurm's gres
+    guide, Sharding), and `AllocTRES` counts a card in shards as no GPU: one any shard of which is out is not free."""
+    gpus, shards_used = int(row["gpus"]), int(row.get("shards_used", 0))
+    per_card = int(row.get("shards", 0)) // gpus if gpus else 0
+    return gpus - int(row["gpus_used"]) - (math.ceil(shards_used / per_card) if per_card else 0)
 
 
 def hostnames(hostlist: str, run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> list[str] | None:
@@ -2132,7 +2179,7 @@ def usable_capacity(found: list[dict[str, int | str]], partitions: str | None = 
     return _sum_nodes([
         node for node in found
         if (any(starts_jobs_in(node, name) for name in wanted) if wanted
-            else not set(str(node["state"]).split("+")) & set(NodeFlag))
+            else takes_jobs(node))
     ])
 
 

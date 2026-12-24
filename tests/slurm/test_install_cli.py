@@ -840,7 +840,9 @@ def test_a_site_with_outside_machines_gets_the_guards_timer_and_the_package():
     assert "OnUnitActiveSec=200s" in units["/etc/systemd/user/gpujobs-outside.timer"].content
     assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/credit.py guard" in units["/etc/systemd/user/gpujobs-outside.service"].content
     tools = components.load(SimpleNamespace(outside={}), ["tools"])[0]
-    shipped = {p.name for p in tools._tree(SimpleNamespace(hostguard=False, dgx_gate=False)) if p.parent.name == "outside"}
+    tree = tools._tree(SimpleNamespace(hostguard=False, dgx_gate=False))
+    shipped = {p.name for p in tree if p.parent.name == "outside"}
+    assert "benchmark.toml" in {p.name for p in tree}  # the machines page reads it
     assert {"driver.py", "colab_tool.py", "__init__.py", "catalogue.toml"} <= shipped  # submit.py imports the package: without it no tool starts
     assert "pool" in tools.TOOLS
     assert "OnUnitActiveSec=300s" in outside.files(SimpleNamespace(outside={}, install_dir=Path("/x")))["/etc/systemd/user/gpujobs-outside.timer"].content
