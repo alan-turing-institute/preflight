@@ -835,7 +835,7 @@ def _elsewhere_card(backend: Backend) -> str:
     for site, seen in backend.elsewhere().items():
         names = ", ".join(name or "one without a name (opened in a browser?)" for name in seen.since)
         lines += [f"{site}: {names}, seen since {datetime.fromtimestamp(min(seen.since.values())):%d %b %H:%M}, "
-                  f"last looked at {datetime.fromtimestamp(seen.at):%H:%M}. Close what you do not use: it costs credit."] if seen.since else []
+                  f"last looked at {datetime.fromtimestamp(seen.at):%d %b %H:%M}. Close what you do not use: it costs credit."] if seen.since else []
     return _alert_card("Open on your account, outside this pool", lines)
 
 

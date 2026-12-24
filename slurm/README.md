@@ -1003,11 +1003,13 @@ It also deletes the frozen code of jobs that ended over `keep_work_days` (30) da
 run without a login: `loginctl enable-linger USER`.
 
 **With this machine off or cut off**, nobody here can give a machine back, so it does that itself: a quarter of an hour after its
-job's time is over, or once nothing runs there and nobody has collected the results for `uncollected_s` (1 hour). A machine that
-could not do so gets no work.
+job's time is over, or once nothing runs there and nobody has collected the results for `uncollected_s` (1 hour). Results not
+collected by then are lost with it. A copy that is still moving holds it for up to an hour more. A machine that could not end
+itself gets no work.
 
 **An unused GPU.** A job that has not used its GPU for `idle_stop_s` (15 minutes) is stopped, its results come home, its machine is
-given back, and it ends with exit code 25. Prepare data here, not there.
+given back, and it ends with exit code 25. So a job that works on the processor alone for longer than that is stopped too, and no
+option of the job changes it: prepare data here, not there.
 
 **What is not covered.** Results are plain files only: links are not brought home.
 

@@ -14,7 +14,8 @@ import pytest
 import remote
 from outside import ssh_machine
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
-from outside.ssh_machine import RUN_DIR, SelfEnd, SshMachine
+from outside.ssh_machine import RUN_DIR, SELF_END_AFTER_S, SelfEnd, SshMachine
+from outside.warden import Warden
 
 PLAIN = {"check": "", "until": time.time() + 600}
 
@@ -173,13 +174,23 @@ def test_a_paid_machine_is_ready_to_end_itself_before_any_work_and_stops_an_unus
     monkeypatch.setattr(ssh_machine, "WARDEN", quick)
     paid = replace(machine, self_end=SelfEnd("true", f"touch {gone}", 5, use="echo 0", idle_s=1))
     paid.start(replace(work, command=("sleep", "60")), **PLAIN)
+    first = int((there := Path(paid.root, RUN_DIR) / "warden.pid").read_text())
+    os.kill(first, 9)  # as a `pkill python` of the command would
     assert paid.poll() == Status(Phase.RUNNING)
+    assert int(there.read_text()) != first  # each look sees to it that one runs
+    (long_ago := tmp_path / "long ago").mkdir()
+    (long_ago / "started").touch()
+    os.utime(long_ago / "started", (1000, 1000))
+    told = Warden.of(Path(shutil.copy(there.parent / "warden.json", long_ago)))  # whenever it starts, the end counts from `started`
+    assert told.ends_at - 1000 == pytest.approx(600 + SELF_END_AFTER_S, abs=60) and (told.copy_s, told.start_s, told.unseen_s) == (20, 80, 5)
     assert wait(paid) == Status(Phase.ENDED, 143, idle=True) and not gone.exists()
     until = time.monotonic() + 15
     while not gone.exists() and time.monotonic() < until:  # nobody looks in any more
         time.sleep(0.1)
-    os.kill(int(Path(paid.root, RUN_DIR, "warden.pid").read_text()), 9)
+    os.kill(int(there.read_text()), 9)
     assert gone.exists()
+    (there.parent / "exit").write_text("")  # its disk was full when the code was to be written
+    assert paid.poll() == Status(Phase.ENDED, None, idle=True)
 
 
 def test_a_machine_that_hangs_is_unreachable_within_the_limit(machine: SshMachine) -> None:

@@ -3,7 +3,8 @@ there, so a dropped connection costs nothing.
 
 What the machine keeps about the run is in `RUN_DIR` beside the project: `sent` (touched when all was sent), `pid` (of the `timeout` that limits the command and
 leads its process group), `log`, and `exit`, written when the command has ended. `warden.py` runs beside it: it touches nothing of the project, stops a command that
-leaves the accelerator unused (`idle`), and gives a paid machine back when nobody here does; `seen` is its sign of life from here.
+leaves the accelerator unused (`idle`), and gives a paid machine back when nobody here does; `seen` is its sign of life from here. Each look starts
+it again if something there ended it.
 """
 
 from __future__ import annotations
@@ -126,13 +127,19 @@ class SshMachine:
     def _start_warden(self, end: SelfEnd, until: float) -> None:
         state = shlex.quote(self._state)
         self._call(end.ready)
-        given = json.dumps({"dir": self._state, "ends_in_s": max(until - time.time(), 0) + SELF_END_AFTER_S, "unseen_s": end.unseen_s,
+        given = json.dumps({"ends_in_s": max(until - time.time(), 0) + SELF_END_AFTER_S, "copy_s": self.copy_timeout_s, "unseen_s": end.unseen_s,
+                            "start_s": max(end.unseen_s, self.copy_timeout_s + 3 * self.call_timeout_s),  # the set-up, then two checks
                             "idle_s": end.idle_s if end.use else 0, "use": end.use, "give_back": end.go})
         self._call(f"mkdir -p {state} && cat > {state}/warden.py", stdin=WARDEN.read_bytes())
         # one at a time: a start that is tried again brings its own
         self._call(f"[ ! -s {state}/warden.pid ] || kill $(cat {state}/warden.pid) 2>/dev/null; rm -f {state}/idle {state}/exit {state}/pid; "
-                   f"touch {state}/started; setsid nohup python3 {state}/warden.py {shlex.quote(given)} > {state}/warden.log 2>&1 < /dev/null & "
-                   f"echo $! > {state}/warden.pid; sleep 1; kill -0 $(cat {state}/warden.pid)")
+                   f"printf %s {shlex.quote(given)} > {state}/warden.json; touch {state}/started; {self._warden_line}; "
+                   f"sleep 1; kill -0 $(cat {state}/warden.pid)")
+
+    @property
+    def _warden_line(self) -> str:
+        state = shlex.quote(self._state)
+        return f"setsid nohup python3 {state}/warden.py {state}/warden.json >> {state}/warden.log 2>&1 < /dev/null & echo $! > {state}/warden.pid"
 
     def _send_results(self, work: Work) -> None:
         for inside, here in work.fetch:
@@ -143,14 +150,16 @@ class SshMachine:
 
     def poll(self) -> Status:
         state = shlex.quote(self._state)
-        said = self._call(f"[ ! -d {state} ] || touch {state}/seen; [ ! -f {state}/idle ] || echo idle; "
+        said = self._call(f"[ ! -d {state} ] || touch {state}/seen; "
+                          f"[ ! -s {state}/warden.pid ] || kill -0 $(cat {state}/warden.pid) 2>/dev/null || {{ {self._warden_line}; }}; "
+                          f"[ ! -f {state}/idle ] || echo idle; "
                           f"if [ -f {state}/exit ]; then cat {state}/exit; elif [ ! -s {state}/pid ]; then echo {Phase.UNSTARTED}; "
                           f"elif kill -0 $(cat {state}/pid) 2>/dev/null; then echo {Phase.RUNNING}; "
                           f"else sleep 1; cat {state}/exit 2>/dev/null || echo {Phase.ENDED}; fi").decode().strip()
-        *idle, now = said.split()
+        idle, now = said.startswith("idle"), said.removeprefix("idle").strip()  # `now` is empty when a full disk there kept the code out of `exit`
         if now in (Phase.UNSTARTED, Phase.RUNNING):
             return Status(Phase(now))
-        return Status(Phase.ENDED, int(now) if now.isdigit() else None, idle=bool(idle))  # None: killed with the shell that writes the code
+        return Status(Phase.ENDED, int(now) if now.isdigit() else None, idle=idle)  # None: killed with the shell that writes the code
 
     def log(self, offset: int) -> bytes:
         return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null | head -c {LOG_BYTES}")

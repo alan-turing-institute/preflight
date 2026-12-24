@@ -28,7 +28,7 @@ from site_config import Outside
 
 from outside import book, files
 from outside.driver import End, Spell, end_of, reading, rest_of_log, told_to_stop
-from outside.provider import Machine, NotCopied, Phase, Provider, Refused, Unreachable, Unreadable, Work
+from outside.provider import Machine, Phase, Provider, Refused, Unreachable, Unreadable, Work
 from outside.slurm_job import submissions
 
 SEEN, ELSEWHERE = "guard.json", "elsewhere.json"
@@ -55,8 +55,8 @@ def _save_last(machine: Machine, target: Work, spell: Spell, now: float, keep: C
         with (files.folder_of(target) / f"{spell.name}.log").open("wb") as log:
             log.writelines(rest_of_log(machine, spell.log_offset))
         out(f"[guard] {spell.name}: its last results are in {', '.join(here for _, here in target.fetch)}")
-    except (Unreachable, NotCopied, Refused, OSError) as error:
-        out(f"[guard] {spell.name}: its last results did not come home ({error})")
+    except Exception as error:  # noqa: BLE001  whatever goes wrong here, this machine is still given back, and the ones after it looked at
+        out(f"[guard] {spell.name}: its last results did not come home ({type(error).__name__}: {error})")
         return spell, False
     return spell, True
 

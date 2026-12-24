@@ -542,4 +542,4 @@ def test_a_machine_left_open_elsewhere_is_shown_until_it_is_closed() -> None:
     closed = app.guard.Elsewhere(at=seen.at, since={})
     page = app.index_page(app.replace(fake.backend, elsewhere=lambda: {"colab": seen, "other": closed}))
     assert "Open on your account, outside this pool" in page and "one without a name (opened in a browser?)" in page
-    assert "seen since 18 Oct 09:05, last looked at 11:58" in page and "a&lt;b&gt;" in page and "other:" not in page
+    assert "seen since 18 Oct 09:05, last looked at 19 Oct 11:58" in page and "a&lt;b&gt;" in page and "other:" not in page

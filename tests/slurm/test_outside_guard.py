@@ -12,7 +12,7 @@ import pytest
 import site_config
 from outside import book, files, guard, submission
 from outside.driver import End, Spell
-from outside.provider import Credit, NotCopied, Phase, Status, Unreachable, Unreadable, Work
+from outside.provider import Credit, NotCopied, Phase, Status, Unreadable, Work
 
 
 SITE = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0),), unwatched_s=900)
@@ -110,7 +110,7 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
     batch = Service("gj-7-0", live=False)
     assert guard.step("c", SITE, batch, [], clock=lambda: 2000.0, out=said.append) == 0 and batch.open_now
     service.dead = False
-    service.stop = lambda _: (_ for _ in ()).throw(Unreachable("x"))
+    service.stop = lambda _: (_ for _ in ()).throw(ValueError("x"))  # a fault of ours, say
     assert guard.step("c", SITE, service, [], clock=lambda: 3000.0, out=said.append) == 1  # given back all the same
     assert not service.open_now and files.spells(folder)[1][0].ended is End.GUARD  # it was at work: the job goes on from its last copy
 
