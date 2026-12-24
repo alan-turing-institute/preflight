@@ -6,7 +6,8 @@
 
 Runs on the host and drives the container through `run.sh shell`. Every check prints PASS or FAIL with its
 evidence as it happens; the exit status is 1 when any check failed. Stages: install, jobs, urgent, failure,
-recovery, portal, github, proxy, ssh, lease, host, part_time, sharing, sched_switch, shards_reconfigure, memory_guard, placement, upgrade (in this order; `--only` takes a subset, later stages need `install` to have run once).
+recovery, portal, github, proxy, ssh, lease, host, part_time, sharing, sched_switch, shards_reconfigure, memory_guard, placement, upgrade, pools (in this order; `--only` takes a subset, later stages need `install` to have run once;
+`pools` comes last because it makes the part-time container a pool of its own).
 """
 
 from __future__ import annotations
@@ -2447,6 +2448,394 @@ def stage_upgrade() -> None:
           f"jobs {new} and {waiting} (held through the upgrade: {held})")
 
 
+# -- stage: pools ----------------------------------------------------------------------------------------------
+# Two pools: testnode (the harness's) lends; pt1 is made a pool of its own from the README's words alone. The account lent is
+# a stand-in Colab account: a `colab` command and Google's library of our own, whose machine is a second sshd on testnode.
+
+LENDER, BORROWER, OUTSIDER = "carol", "alice", "bob"
+ACCOUNT = "standin"
+LENT = f"{ACCOUNT}@{LENDER}"
+FIRST_POOL = "first"  # what the second pool calls the first
+LOAN_CREDIT = 5
+STANDIN_TOOL = "/opt/standin/bin/colab"
+STANDIN_KEYS = "/var/lib/standin/keys"  # who may log in on the stand-in machine: what the tool's ssh was given
+STANDIN_PORT = 2222
+STANDIN_SSHD = "/etc/ssh/standin_sshd_config"
+STANDIN_SSHD_CONFIG = f"""Port {STANDIN_PORT}
+ListenAddress 127.0.0.1
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile /run/standin-sshd.pid
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+UsePAM yes
+AuthorizedKeysFile {STANDIN_KEYS}
+StrictModes no
+SetEnv PATH=/opt/standin/machine:/usr/local/bin:/usr/bin:/bin TBE_RUNTIME_ADDR=127.0.0.1:1
+Subsystem sftp internal-sftp
+"""
+STANDIN_GPU = '#!/bin/sh\ncase "$*" in *name*) echo "Tesla T4" ;; *) echo 0 ;; esac\n'
+STANDIN_COMMAND = f"""#!/usr/bin/python3
+import os, select, socket, sys
+from colab_cli.common import state
+args = sys.argv[1:]
+if args[0] != "ssh" or "--proxy-mode" not in args:
+    sys.exit("the stand-in knows only `ssh --proxy-mode`")
+if not state.store.get(args[args.index("-s") + 1]):
+    sys.exit("no such session")
+# the machine lets in the key it is given, else the caller's own
+given = args[args.index("--identity") + 1] if "--identity" in args else os.path.expanduser("~/.ssh/id_ed25519.pub")
+with open(given) as key, open("{STANDIN_KEYS}", "a") as keys:
+    keys.write(key.read().strip() + "\\n")
+machine = socket.create_connection(("127.0.0.1", {STANDIN_PORT}))
+open_ends = [0, machine]
+while True:
+    for end in select.select(open_ends, [], [])[0]:
+        piece = os.read(0, 65536) if end == 0 else machine.recv(65536)
+        if not piece:
+            if end != 0:
+                sys.exit(0)
+            machine.shutdown(socket.SHUT_WR)
+            open_ends.remove(0)
+        elif end == 0:
+            machine.sendall(piece)
+        else:
+            while piece:
+                piece = piece[os.write(1, piece):]
+"""
+#: The calls `slurm/outside/colab_tool.py` makes into Google's library; what is open is kept in the calling user's home.
+STANDIN_LIBRARY = {
+    "__init__.py": "",
+    "utils.py": "def get_status_code(error):\n    return getattr(error, 'status', 0)\n",
+    "state.py": """
+from dataclasses import asdict, dataclass
+
+
+@dataclass
+class SessionState:
+    name: str
+    token: str
+    url: str
+    endpoint: str
+    token_expires_at: str
+    variant: str
+    accelerator: str
+    machine_shape: str
+""",
+    "client.py": """
+from enum import Enum
+
+
+class Variant(Enum):
+    DEFAULT = "DEFAULT"
+    GPU = "GPU"
+    TPU = "TPU"
+
+
+class Accelerator(Enum):
+    NONE = "NONE"
+    T4 = "T4"
+
+
+class Shape(Enum):
+    STANDARD = "SHAPE_STANDARD"
+
+
+def resolve_assign_shape(accelerator):
+    return Shape.STANDARD
+
+
+class ColabRequestError(Exception):
+    status = 0
+
+
+class TooManyAssignmentsError(Exception):
+    pass
+
+
+class RuntimeProxyInfo:
+    def __init__(self, endpoint):
+        self.token, self.url = "token-" + endpoint, "http://127.0.0.1:1"
+
+    def expires_at(self):
+        return "2999-01-01T00:00:00+00:00"
+
+
+class Assignment:
+    def __init__(self, endpoint):
+        self.endpoint, self.runtime_proxy_info = endpoint, RuntimeProxyInfo(endpoint)
+""",
+    "common.py": """
+import json
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+
+from colab_cli.client import Assignment
+from colab_cli.state import SessionState
+
+KEPT = Path.home() / ".standin-colab.json"
+
+
+def _read():
+    return json.loads(KEPT.read_text()) if KEPT.exists() else {"open": [], "sessions": {}}
+
+
+def _write(kept):
+    KEPT.write_text(json.dumps(kept))
+
+
+class Client:
+    def get_consumption_user_info(self):
+        open_now = len(_read()["open"])
+        return SimpleNamespace(paid_compute_units_balance=100.0, consumption_rate_hourly=1.3 * open_now, assignments_count=open_now)
+
+    def assign(self, ident, **kind):
+        kept, endpoint = _read(), "standin-" + ident.hex[:12]
+        if endpoint not in kept["open"]:
+            kept["open"].append(endpoint)
+            _write(kept)
+        return Assignment(endpoint)
+
+    def _get_assignment(self, ident, *kind):
+        endpoint = "standin-" + ident.hex[:12]
+        return Assignment(endpoint) if endpoint in _read()["open"] else None
+
+    def list_assignments(self):
+        return [Assignment(endpoint) for endpoint in _read()["open"]]
+
+    def unassign(self, endpoint):
+        kept = _read()
+        kept["open"] = [e for e in kept["open"] if e != endpoint]
+        _write(kept)
+
+
+class Store:
+    def add(self, session):
+        kept = _read()
+        kept["sessions"][session.name] = asdict(session)
+        _write(kept)
+
+    def get(self, name):
+        found = _read()["sessions"].get(name)
+        return SessionState(**found) if found else None
+
+    def remove(self, name):
+        kept = _read()
+        kept["sessions"].pop(name, None)
+        _write(kept)
+
+    def list(self):
+        return {name: SessionState(**found) for name, found in _read()["sessions"].items()}
+
+
+state = SimpleNamespace(client=Client(), store=Store())
+""",
+}
+#: polkit lets a user turn on lingering (`lend` does); the container refuses its sandbox, system call filter included.
+POLKIT_DROPIN = DROPIN + "SystemCallFilter=\n"
+SQUATTER = "import socket,time\ns=socket.socket(socket.AF_UNIX)\ns.bind({path!r})\ns.listen()\ntime.sleep(900)\n"
+JOB_SCRIPT = """import os, pathlib
+out = pathlib.Path("runs/out")
+out.mkdir(parents=True, exist_ok=True)
+(out / "done.txt").write_text(f"{os.getcwd()} {os.environ.get('TBE_RUNTIME_ADDR', '')}\\n")
+"""
+APT = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends"
+
+
+def in_login(user: str, command: str, timeout: int = 300) -> Out:
+    """`command` in a real login of `user` on testnode: `systemctl --user` and lingering need one (runuser gives none)."""
+    return sh(f"ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new {user}@localhost {shlex.quote(command)}", timeout=timeout)
+
+
+def pt_as(user: str, command: str, timeout: int = 300) -> Out:
+    """`command` on pt1 in a login shell of `user`."""
+    return pt("runuser", "-l", user, "-c", command, timeout=timeout)
+
+
+def let_in(source: Callable[..., Out], public_key: str, user: str, target: Callable[..., Out] = cl) -> None:
+    """Add the public key at `public_key` in the container `source` talks to, to `user`'s authorized keys in the target."""
+    key = source("cat", public_key).out
+    home = f"/home/{user}/.ssh"
+    target("bash", "-c", f"install -d -m 0700 -o {user} -g {user} {home} && cat >> {home}/authorized_keys && "
+                         f"chown {user}:{user} {home}/authorized_keys && chmod 0600 {home}/authorized_keys", stdin=key)
+
+
+def prepare_first_pool() -> None:
+    """ssh, rsync and polkit on testnode, root's way into a login of the lender's, and nothing left of an earlier run."""
+    done = sh(f"{APT} openssh-server openssh-client rsync curl polkitd git", timeout=600)
+    check("pools: ssh, rsync, git and polkit are installed on testnode (apt, needs the network)", done.rc == 0, done.text[-200:])
+    put("/etc/systemd/system/polkit.service.d/99-harness-container.conf", POLKIT_DROPIN)
+    up = sh("systemctl daemon-reload && systemctl reload dbus && systemctl restart polkit && systemctl enable --now ssh")
+    check("pools: polkit and sshd run", up.rc == 0, up.text[-200:])
+    sh("install -d -m 0700 /root/.ssh && { test -f /root/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519; }")
+    let_in(cl, "/root/.ssh/id_ed25519.pub", LENDER)
+    in_login(LENDER, "test -f ~/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519")
+    sh(f"systemctl stop standin-sshd squatter 2>/dev/null; systemctl reset-failed standin-sshd squatter 2>/dev/null; "
+       f"rm -rf /home/{LENDER}/.config/gpujobs /home/{LENDER}/.local/state/gpujobs /home/{LENDER}/.standin-colab.json "
+       f"/home/{BORROWER}/.config/gpujobs /home/{BORROWER}/.local/state/gpujobs /home/{BORROWER}/pools-proj "
+       f"/home/{BORROWER}/gpujobs-sync /content; true")
+    in_login(LENDER, "systemctl --user stop gpujobs-lend.socket gpujobs-lend.service 2>/dev/null; true")
+    sh(f"rm -f /run/gpujobs-lend/{LENDER}; scontrol update NodeName={PT} State=DOWN Reason=pools 2>/dev/null; true")
+
+
+def put_standin_account() -> None:
+    """The `colab` command and the library behind it, for the system's Python."""
+    site = cl("python3", "-c", "import site; print(site.getsitepackages()[0])").out.strip()
+    for name, text in STANDIN_LIBRARY.items():
+        put(f"{site}/colab_cli/{name}", text)
+    put(STANDIN_TOOL, STANDIN_COMMAND, "0755")
+
+
+def start_standin_machine() -> None:
+    """The machine the stand-in account lends: an sshd of its own with /content and a card that says it is a T4."""
+    put("/opt/standin/machine/nvidia-smi", STANDIN_GPU, "0755")
+    put(STANDIN_SSHD, STANDIN_SSHD_CONFIG)
+    up = sh(f"install -d /content && install -d -m 0755 $(dirname {STANDIN_KEYS}) && : > {STANDIN_KEYS} && chmod 0666 {STANDIN_KEYS} && "
+            f"systemd-run --unit=standin-sshd /usr/sbin/sshd -D -f {STANDIN_SSHD} && sleep 1 && systemctl is-active standin-sshd")
+    check("pools: the stand-in machine's sshd runs", up.rc == 0, up.text[-200:])
+
+
+def squatted_socket_is_refused() -> None:
+    """Somebody else listening where the lender's socket belongs, before the lender has one."""
+    path = f"/run/gpujobs-lend/{LENDER}"
+    sh(f"systemd-run --unit=squatter --uid={OUTSIDER} /usr/bin/python3 -c {shlex.quote(SQUATTER.format(path=path))}")
+    wait_for(lambda: sh(f"test -S {path}").rc == 0, 10)
+    seen = cl("gpujobs-pool", "list", user=BORROWER)
+    check(f"a socket {OUTSIDER} put at {path} is refused by {BORROWER}'s tools, which say so",
+          "somebody else listens there" in seen.text, seen.text[-300:])
+    sh(f"systemctl stop squatter; rm -f {path}")
+
+
+def lend_the_account() -> None:
+    added = in_login(LENDER, f"gpujobs-pool add {ACCOUNT} --kind colab --tool {STANDIN_TOOL} --refuse-none --renews-day 0 --yes")
+    check(f"{LENDER} adds the stand-in Colab account", added.rc == 0, added.text[-300:])
+    lent = in_login(LENDER, f"gpujobs-pool lend {ACCOUNT} --to {BORROWER} --credit {LOAN_CREDIT}")
+    check(f"`gpujobs-pool lend {ACCOUNT} --to {BORROWER} --credit {LOAN_CREDIT}`",
+          lent.rc == 0 and f"--site {LENT}" in lent.out, lent.text[-300:])
+    offered = cl("gpujobs-pool", "list", user=BORROWER)
+    check(f"`gpujobs-pool list` shows {BORROWER} the account {LENT}", LENT in offered.out, offered.text[-300:])
+    hidden = cl("gpujobs-pool", "list", user=OUTSIDER)
+    check(f"{OUTSIDER}, who was lent nothing, does not see it", hidden.rc == 0 and ACCOUNT not in hidden.text, hidden.text[-300:])
+
+
+def job_options(user: str, name: str) -> str:
+    """What follows `gpujobs-submit --site X` for the job both pools send."""
+    repo = f"/home/{user}/pools-proj"
+    return (f"--project e2e --what 'pools: {name}' --class resume --resume-ok --name {name} --accel T4 --spend 1 "
+            f"--repo {repo} --entry train.py --fetch-back runs/out --no-check 'a harness job' -- python3 train.py")
+
+
+def make_project(run: Callable[..., Out], user: str) -> None:
+    repo = f"/home/{user}/pools-proj"
+    put(f"{repo}/train.py", JOB_SCRIPT, run=run)
+    run("chown", "-R", f"{user}:{user}", repo)
+
+
+def job_of(done: Out, who: str) -> str:
+    found = re.search(r"\[submit\] job (\d+)", done.out)
+    check(f"{who} is taken", done.rc == 0 and bool(found), done.text[-400:])
+    return found.group(1) if found else ""
+
+
+def ran_on_the_lent_machine(job: str, repo: str, who: str) -> None:
+    """The job ended well and its results say it ran under /content in a session of the stand-in machine."""
+    ended = bool(job) and wait_state(job, "COMPLETED", 400)
+    result = sh(f"cat {repo}/runs/out/done.txt").out
+    log = sh(f"tail -c 600 $(scontrol show job -o {job} | grep -oP 'StdOut=\\K\\S+') 2>/dev/null").out if job else ""
+    check(f"{who} runs on the lent machine and its results are fetched back",
+          ended and result.startswith("/content/") and "127.0.0.1:1" in result, f"{job} {state(job) if job else ''} {result!r} {log}")
+
+
+def readme_pool_commands() -> list[str]:
+    """The command lines of the README's "Set up your own pool", in order, their trailing comments cut."""
+    text = (REPO / "slurm" / "README.md").read_text()
+    section_text = text.split("### Set up your own pool", 1)[1].split("\n## ", 1)[0]
+    return [line.strip().split("  #", 1)[0].strip() for line in section_text.splitlines() if line.startswith("       ")]
+
+
+def prepare_second_host() -> None:
+    """What an operator has before the README's first line: a machine with ssh and rsync, and nothing of an earlier stage."""
+    ptsh("systemctl disable --now slurmctld slurmd 2>/dev/null; rm -rf /etc/systemd/system/slurmd.service.d/10-conf-server.conf /etc/gpujobs /opt/gpujobs "
+         "/var/spool/slurmctld/* "  # the image ran a controller under another cluster name: a fresh machine has none
+         f"/home/{BORROWER}/.config/gpujobs /home/{BORROWER}/.local/state/gpujobs /home/{BORROWER}/pools-proj /root/site.toml; systemctl daemon-reload")
+    done = ptsh(f"{APT} openssh-client rsync", timeout=600)
+    check("pools: ssh and rsync are installed on pt1", done.rc == 0, done.text[-200:])
+
+
+def second_pool_from_readme() -> str:
+    """Make pt1 a pool by the README's lines alone; returns the job its last line sends. The harness's own substitutes: no sudo (root
+    already), `--replace-existing-slurm` (the image set slurm up, not the installer), the [slurm] table of a pinned run, and the ssh
+    key the README asks for."""
+    commands = readme_pool_commands()
+    if not check("the README's own-pool section has its seven command lines", len(commands) == 7, str(commands)):
+        return ""
+    detect, apply, add_user, reach, add_pool, look, send = [c.replace("sudo ", "").replace("slurm/install/", "/src/slurm/install/")
+                                                            for c in commands]
+    drafted = ptsh(f"cd /root && {detect} && grep -c -E '^(name|cpus|real_memory_mb) = ' site.toml")
+    check("`install.py detect` drafts a site file with the four keys the README names",
+          drafted.rc == 0 and int(drafted.out.split()[-1]) >= 4, drafted.text[-300:])
+    ptsh("sed -i '0,/^name = /s/^name = .*/name = \"second\"/' /root/site.toml")
+    if all(SLURM_PIN):
+        ptsh(f"printf \"\\n[slurm]\\nversion = '{SLURM_PIN[0]}'\\nsha256 = '{SLURM_PIN[1]}'\\n\" >> /root/site.toml")
+    applied = ptsh(f"cd /root && {apply} --replace-existing-slurm", timeout=1500)
+    check("`install.py --site site.toml apply` installs the second pool", applied.rc == 0, applied.text[-400:])
+    added = ptsh(f"cd /root && {add_user.replace('USER', BORROWER)}")
+    check(f"`user add {BORROWER}` on the second pool", added.rc == 0, added.text[-300:])
+
+    pt_as(BORROWER, "test -f ~/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519")
+    let_in(pt, f"/home/{BORROWER}/.ssh/id_ed25519.pub", BORROWER)
+    pt_as(BORROWER, "ssh-keyscan -T 10 testnode >> ~/.ssh/known_hosts")
+    for command, what in ((reach, "the ssh login without a question"), (add_pool, "`gpujobs-pool add --kind slurm`"), (look, "`gpujobs-pool list`")):
+        command = command.replace("ME@HOST", f"{BORROWER}@testnode").replace(" other", f" {FIRST_POOL}")
+        done = pt_as(BORROWER, command)
+        check(f"second pool: {what}", done.rc == 0, f"{command}: {done.text[-300:]}")
+    make_project(pt, BORROWER)
+    command = send.replace("--site other ...", f"--site {FIRST_POOL}/{LENT} {job_options(BORROWER, 'pools-far')}")
+    return job_of(pt_as(BORROWER, f"cd ~/pools-proj && {command}"), f"`gpujobs-submit --site {FIRST_POOL}/{LENT}` from the second pool")
+
+
+def lenders_files_are_closed() -> None:
+    files = sh(f"find /home/{LENDER}/.config/gpujobs /home/{LENDER}/.local/state/gpujobs -type f").out.split()
+    opened = [f"{user}: {path}" for user in (BORROWER, OUTSIDER) for path in files if cl("cat", path, user=user).rc == 0]
+    settings = any("/.config/" in f and ACCOUNT in f for f in files)
+    books = any("/.local/state/" in f and ACCOUNT in f for f in files)
+    check(f"{LENDER}'s settings and account book are readable by neither {BORROWER} nor {OUTSIDER}",
+          settings and books and not opened, f"files {files}; read by {opened}")
+
+
+def taken_back_refuses_both() -> None:
+    back = in_login(LENDER, f"gpujobs-pool take-back {ACCOUNT} --from {BORROWER}")
+    check(f"`gpujobs-pool take-back {ACCOUNT} --from {BORROWER}`", back.rc == 0, back.text[-300:])
+    sh(f"rm -rf /home/{BORROWER}/.local/state/gpujobs/borrowed")  # the borrower's answer of up to a minute ago
+    queued = sh("squeue -h -o %i").out.split()
+    near = sh(f"cd /home/{BORROWER}/pools-proj && gpujobs-submit --site {LENT} {job_options(BORROWER, 'pools-late')}", user=BORROWER)
+    check(f"taken back: `--site {LENT}` is refused on the first pool", near.rc != 0 and ACCOUNT in near.text, near.text[-300:])
+    far = pt_as(BORROWER, f"cd ~/pools-proj && gpujobs-submit --site {FIRST_POOL}/{LENT} {job_options(BORROWER, 'pools-late-far')}")
+    check(f"taken back: `--site {FIRST_POOL}/{LENT}` is refused from the second pool", far.rc != 0 and ACCOUNT in far.text, far.text[-300:])
+    check("neither refused job was queued", sh("squeue -h -o %i").out.split() == queued, sh("squeue -h -o '%i %j'").out)
+
+
+def stage_pools() -> None:
+    section("pools: an account lent to one user, used from this pool and from a second one set up by the README")
+    clear_queue()
+    prepare_first_pool()
+    put_standin_account()
+    start_standin_machine()
+    squatted_socket_is_refused()
+    lend_the_account()
+    make_project(cl, BORROWER)
+    near = job_of(sh(f"cd /home/{BORROWER}/pools-proj && gpujobs-submit --site {LENT} {job_options(BORROWER, 'pools-near')}", user=BORROWER),
+                  f"{BORROWER}'s `gpujobs-submit --site {LENT}`")
+    refused = sh(f"cd /tmp && gpujobs-submit --site {LENT} {job_options(BORROWER, 'pools-bob')}", user=OUTSIDER)
+    check(f"`--site {LENT}` is refused for {OUTSIDER}", refused.rc != 0 and ACCOUNT in refused.text, refused.text[-300:])
+    prepare_second_host()
+    far = second_pool_from_readme()  # set up while the first job runs
+    ran_on_the_lent_machine(near, f"/home/{BORROWER}/pools-proj", f"{BORROWER}'s job from the first pool")
+    ran_on_the_lent_machine(far, f"/home/{BORROWER}/gpujobs-sync/e2e", f"{BORROWER}'s job from the second pool")
+    lenders_files_are_closed()
+    taken_back_refuses_both()
+
+
 STAGES: dict[str, Callable[[], None]] = {
     "install": stage_install,
     "jobs": stage_jobs,
@@ -2468,6 +2857,7 @@ STAGES: dict[str, Callable[[], None]] = {
     "memory_guard": stage_memory_guard,
     "placement": stage_placement,
     "upgrade": stage_upgrade,
+    "pools": stage_pools,
 }
 
 
