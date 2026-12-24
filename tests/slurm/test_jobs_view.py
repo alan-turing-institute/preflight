@@ -65,6 +65,20 @@ def sacct_json(*jobs: tuple[int, str, str, int, int, int]) -> str:
     )
 
 
+def test_a_leg_that_lost_its_node_and_gpu_counts_what_it_asked_for() -> None:
+    """A restart of slurm's daemons can leave a running job's allocated TRES without its node and GPU."""
+    asked = [{"type": "cpu", "name": "", "count": 4}, {"type": "node", "name": "", "count": 1}, {"type": "gres", "name": "gpu", "count": 1}]
+    job = json.loads(sacct_json((1, "p:resume:x", "u", 1_792_400_000, 3600, 0)))["jobs"][0]
+    job["tres"] = {"requested": asked, "allocated": [{"type": "cpu", "name": "", "count": 2}]}
+    assert jobs_view.held(job) == {("cpu", ""): 2, ("node", ""): 1, ("gres", "gpu"): 1}
+    (row,) = jobs_view.history("2026-10-01", runner=lambda _argv: json.dumps({"jobs": [job]}))
+    assert (row.gpus, row.cpus) == (1, 2)
+    job["tres"]["allocated"].append({"type": "node", "name": "", "count": 1})  # it names a node: a job that only drove a machine elsewhere
+    assert jobs_view.held(job) == {("cpu", ""): 2, ("node", ""): 1}
+    job["tres"]["allocated"] = []  # never ran
+    assert jobs_view.held(job) == {}
+
+
 def queued(reason: str, **fields: object) -> QueuedJob:
     values = {"job_id": "300", "partition": "steady", "state": "PENDING", "reason": reason, "name": "p:restart:x"}
     return QueuedJob(**{**values, **fields})  # type: ignore[arg-type]

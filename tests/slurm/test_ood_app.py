@@ -70,6 +70,7 @@ class Fake:
             elsewhere=dict,  # never the machine's own
             other_sites=list,
             pool=app.pool_view.Pool,
+            pool_site=lambda: None,  # never the viewer's own machines, nor their accounting and account books
             live_memory=lambda _j: {"gpu": 3 * 1024**3},
             finished=lambda _j: None,
             now=lambda: datetime(2026, 10, 19, 12, 0),  # noqa: DTZ001 - local, like the times sacct prints
@@ -240,6 +241,20 @@ def test_every_get_route_answers(path: str) -> None:
         page = app.projects_page(dataclasses.replace(fake.backend, history=lambda *_a: [ran], site=lambda: None),
                                  {"since": ["2026-10-19"], "until": ["2026-10-20"]})
         assert "Core-hours by project" in page and "4.0 h" in page and "25% used" in page and "GPU held" in page
+
+
+def test_the_use_page_shows_hours_by_person_and_by_machine_under_its_title() -> None:
+    fake = Fake()
+    lap = site_config.Outside(site_config.OutsideKind.PULL, (), access=site_config.Access(title="Lap & top"))
+    site = dataclasses.replace(gpu_jobs.load_site(), outside={"lap": lap})
+    asked: list[tuple] = []
+    used = [app.usage.Use("bea", "p", "lap", "A9", 3.0, 12.0), app.usage.Use("cy", "p", "gone", "A9", 1.0, 2.0)]
+    page = app.projects_page(dataclasses.replace(fake.backend, pool_site=lambda: site, used=lambda *a: asked.append(a) or used),
+                             {"since": ["2026-10-19"], "until": ["2026-10-20"]})
+    assert "<h1>Use</h1>" in page and asked[0][:2] == (site, "alice")
+    people, machines = page.split('id="h-people"')[1].split('id="h-machines"')
+    assert "bea" in people and "3.0 h" in people and "12.0 h of cores" in people
+    assert "Lap &amp; top" in machines and "gone" in machines  # a machine by its title, one that is gone by its name
 
 
 def test_unknown_things_are_not_found_or_bad() -> None:

@@ -42,6 +42,7 @@ class Entry:
     rate: float = 0.0  # units an hour
     measured: bool = False  # the rate is the service's own figure, not the site file's
     ended: str = ""  # how it ended, for a reader (`driver.End`); "" while it is open
+    user: str = ""  # whose job it was, when the account was lent to them; "": the account's own user
 
     @property
     def used(self) -> float:

@@ -1,0 +1,112 @@
+"""usage.py: hours by person, machine and project, from this slurm, the user's account books and what is kept of other slurms."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+
+import gpu_jobs
+import jobs_view
+import pytest
+import site_config
+import sites_view
+import usage
+from conftest import a_reading
+from outside import book
+from outside.provider import Credit
+from sites_view import Balance, Job, View
+
+SINCE, UNTIL = datetime(2026, 3, 1), datetime(2026, 3, 8)  # noqa: DTZ001 - local, like the times sacct prints
+T0 = int(SINCE.timestamp())
+HOUR = 3600
+NOW = T0 + 30 * 24 * HOUR
+NODE = "gpu-node-1"  # of the fixture's site file: one GPU cut into 12 shards
+
+
+@pytest.fixture(autouse=True)
+def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    return tmp_path
+
+
+def tres(cpus: int, gpus: int = 0, shards: int = 0, node: bool = True) -> list[dict]:
+    found = [("cpu", "", cpus), ("node", "", int(node)), ("gres", "gpu", gpus), ("gres", "shard", shards)]
+    return [{"type": kind, "name": name, "count": count} for kind, name, count in found if count]
+
+
+def leg(start: float, hours: float, allocated: list[dict], *, user: str = "ann", project: str = "p", nodes: str = NODE, running: float | None = None,
+        requested: list[dict] | None = None) -> dict:
+    """One record of `sacct --json -X -D`; `running` is its elapsed time in hours when slurm had suspended it for the rest."""
+    return {"job_id": 1, "name": f"{project}:resume:x", "user": user, "nodes": nodes,
+            "time": {"start": int(start), "end": int(start + hours * HOUR), "elapsed": int((hours if running is None else running) * HOUR)},
+            "tres": {"allocated": allocated, "requested": requested or allocated}}
+
+
+def read(*legs: dict) -> list[usage.Use]:
+    return usage.here(gpu_jobs.load_site(), SINCE, UNTIL, NOW, lambda _argv: json.dumps({"jobs": list(legs)}))
+
+
+def hours(uses: list[usage.Use], by: usage.By = usage.By.PERSON) -> dict[str, tuple[float, float]]:
+    return {total.key[0]: (total.gpu_hours, total.core_hours) for total in usage.totals(uses, [by])}
+
+
+def test_every_leg_counts_what_it_held_of_the_window() -> None:
+    lost = tres(4, node=False)  # a restart of slurm's daemons dropped the node and the GPU
+    assert hours(read(leg(T0, 2, tres(4, 1)), leg(T0 + 9 * HOUR, 3, lost, requested=tres(4, 1)))) == {"ann": (5.0, 20.0)}  # a requeued job's two
+    assert hours(read(leg(T0, 8, tres(2, 1), running=2))) == {"ann": (2.0, 4.0)}  # suspended for six of its eight hours
+    assert hours(read(leg(T0 - 3 * HOUR, 4, tres(2, 1)))) == {"ann": (1.0, 2.0)}  # began before the window
+    assert hours(read(leg(UNTIL.timestamp() - HOUR, 4, tres(2, 1), running=2))) == {"ann": (0.5, 1.0)}  # goes on past it
+    assert read(leg(T0, 0, tres(2, 1)), leg(T0, 1, tres(2, 1), nodes=jobs_view.NO_NODE)) == []  # never started
+    two = read(leg(T0, 1, tres(8, 2), nodes=f"{NODE},far-node"))
+    assert hours(two, usage.By.MACHINE) == {NODE: (1.0, 4.0), "far-node": (1.0, 4.0)}
+    (shared,) = read(leg(T0, 6, tres(3, shards=3)))
+    assert (shared.gpu_hours, shared.kind, shared.project) == (1.5, "gb10", "p")  # 3 of the card's 12 shards
+
+
+def test_an_account_book_counts_the_borrower_and_outlives_its_site() -> None:
+    kind = site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0, count=2)
+    lent = site_config.Outside(site_config.OutsideKind.COLAB, (kind, site_config.Accelerator("HighMem", site_config.Runs.CPU, 8, 50.0)), tool="t")
+    site = dataclasses.replace(gpu_jobs.load_site(), outside={"acct": lent})
+
+    def note(where: str, machine: str, accelerator: str, user: str = "") -> None:
+        book.write(book.path_of(where), book.Entry(machine, "w", "1", "p", accelerator, T0 - HOUR, T0 + 2 * HOUR, rate=3.0, user=user))
+
+    note("acct", "a", "T4", user="bea")
+    note("acct", "b", "HighMem")
+    note("gone", "c", "A9")
+    note("gone", "d", usage.CPU_KIND)
+    found = {(use.machine, use.kind): use for use in usage.accounts(site, "me", SINCE, UNTIL)}
+    assert {key: (use.person, use.gpu_hours, use.core_hours, use.credit, use.unit) for key, use in found.items()} == {
+        ("acct", "T4"): ("bea", 4.0, 4.0, 6.0, "units"), ("acct", ""): ("me", 0.0, 16.0, 6.0, "units"),
+        ("gone", "A9"): ("me", 2.0, 0.0, 6.0, "units"), ("gone", ""): ("me", 0.0, 0.0, 6.0, "units")}
+    sites_view._save("acct", sites_view.identity(lent), View(Balance(T0, Credit(1.0, "hours", 0, free=True))))
+    assert [use.credit for use in usage.accounts(site, "me", SINCE, UNTIL) if use.machine == "acct"] == [0.0, 0.0]  # nobody pays for it
+
+
+def test_another_slurm_counts_what_was_kept_and_what_still_runs(state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    ended = Job("1", "q:resume:old", "COMPLETED", gpus=2, cpus=4, started=T0, ended=T0 + 5 * HOUR, elapsed_s=HOUR)
+    running = Job("2", "q:resume:new", "RUNNING", gpus=1, cpus=2, started=T0 + HOUR)
+    placed = Job("3", "q:resume:acct-run.cluster-user", "RUNNING", gpus=1, cpus=2, started=T0)
+    book.write(book.path_of("far"), book.Entry("acct-run", "w", "3", "q", "A9", T0, T0, user=""))
+    reading = a_reading(at=T0 + 4 * HOUR, host="box", cards=(gpu_jobs.Card("A100", 80.0),), jobs=(ended, running, placed))
+    sites_view._keep_used("far", reading)
+    sites_view._save("far", "box", View(reading))
+    site = dataclasses.replace(gpu_jobs.load_site(), remotes={"far": site_config.Remote("box", "sync")})
+    found = usage.elsewhere(site, "me", SINCE, UNTIL, NOW)
+    assert [(use.project, use.kind, use.gpu_hours, use.core_hours) for use in found] == [("q", "A100", 2.0, 4.0), ("q", "A100", 3.0, 6.0)]
+    gone = usage.elsewhere(dataclasses.replace(site, remotes={}), "me", SINCE, UNTIL, NOW)
+    assert [(use.machine, use.gpu_hours) for use in gone] == [("far", 2.0)]  # the machine is gone, its ended jobs are not
+
+    (state / "bin").mkdir()
+    (state / "bin" / "sacct").write_text(f"#!/bin/sh\necho '{json.dumps({'jobs': [leg(T0, 12, tres(4, 1))]})}'\n")
+    (state / "bin" / "sacct").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{state / 'bin'}:{os.environ['PATH']}")
+    assert usage.main(["--since", "2026-03-01", "--until", "2026-03-08", "--by", "person"]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[0] == "Used from 2026-03-01 up to, not including, 2026-03-08." and printed[-1] == usage.NOT_IN_IT
+    assert printed[3].split() == ["ann", "12", "48"]
+    assert usage.main(["--since", "2026-03-01", "--until", "2026-03-08", "--by", "machine", "--csv"]) == 0
+    assert capsys.readouterr().out.splitlines()[:2] == ["machine,gpu_hours,core_hours,credit,unit", f"{NODE},12.0,48.0,0.0,"]

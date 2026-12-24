@@ -45,6 +45,7 @@ import pool_view
 import site_config
 import sites_view
 import specs
+import usage
 from outside import guard
 from gpu_jobs import QueuedJob
 
@@ -155,7 +156,7 @@ class Tab(StrEnum):
 
     @property
     def label(self) -> str:
-        return {"./": "Queue", "history": "History", "projects": "Use per project", "machines": "Machines", "specifications": "Specifications"}[self.value]
+        return {"./": "Queue", "history": "History", "projects": "Use", "machines": "Machines", "specifications": "Specifications"}[self.value]
 
 
 PREVIEW = "pause-preview"
@@ -307,6 +308,7 @@ class Backend:
     finished: Callable[[str], jobs_view.HistoryRow | None] = jobs_view.finished_job
     now: Callable[[], datetime] = datetime.now
     project_slots: Callable[[], Mapping[str, int]] = lambda: _project_slots()
+    used: Callable[..., list[usage.Use]] = usage.of  # (site, user, since, until, now): by person and machine
     capacity: Callable[[], Mapping[str, int]] = gpu_jobs.capacity
     node_capacity: Callable[[], list[dict[str, int | str]] | None] = gpu_jobs.node_capacity
     partition_tiers: Callable[[], Mapping[str, gpu_jobs.PartitionTier] | None] = gpu_jobs.partition_tiers
@@ -1763,14 +1765,15 @@ def _chart(rows: list[jobs_view.UsageRow], periods: list[date], projects: list[s
     return f'<div class="chart">{"".join(parts)}</div><div class="legend">{legend}</div>'
 
 
-def _hbars(totals: Mapping[str, float], note: Callable[[str], str] = lambda _p: "", empty: str = "") -> str:
-    """One bar per project, longest first, its total in hours (and an optional note) at the end."""
+def _hbars(totals: Mapping[str, float], note: Callable[[str], str] = lambda _p: "", empty: str = "",
+           label: Callable[[str], str] = _project) -> str:
+    """One bar per project (or whatever `label` names), longest first, its total in hours (and an optional note) at the end."""
     projects = sorted((p for p in totals if totals[p] > 0), key=lambda p: -totals[p])
     if not projects:
         return f'<div class="empty">{esc(empty)}</div>'
     peak = totals[projects[0]]
     return '<div class="hbars">' + "".join(
-        f"<div>{_project(p)}</div>"
+        f"<div>{label(p)}</div>"
         f'<svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="10"/>'
         f'<rect class="series {_colour(p)}" width="{max(1.0, 100 * totals[p] / peak):.1f}" height="10"/></svg>'
         f'<div class="num">{_hours(totals[p])}{f" <span class=\"muted small\">{esc(note(p))}</span>" if note(p) else ""}</div>'
@@ -1789,6 +1792,13 @@ def _full_time_nodes(backend: Backend) -> dict[str, tuple[int, int]]:
     are no fixed capacity. {} when the site file cannot be read."""
     site = backend.site()
     return {n.name: (n.cpus, len(n.gpus)) for n in site.nodes if not n.part_time} if site else {}
+
+
+def _used_bars(uses: list[usage.Use], by: usage.By, label: Callable[[str], str]) -> str:
+    """GPU-hours by person or machine, each with its core-hours."""
+    totals = {total.key[0]: total for total in usage.totals(uses, [by])}
+    return _hbars({key: total.gpu_hours for key, total in totals.items()}, lambda key: f"{_hours(totals[key].core_hours)} of cores",
+                  "No GPU time in this period.", label)
 
 
 def projects_page(backend: Backend, query: Mapping[str, list[str]], root: str = "") -> str:
@@ -1814,6 +1824,12 @@ def projects_page(backend: Backend, query: Mapping[str, list[str]], root: str = 
     nodes = _full_time_nodes(backend)
     machine = jobs_view.machine_share(jobs, nodes, max(0.0, (end - start).total_seconds() / 3600))
     names = ", ".join(nodes) or "the machines"
+    site = backend.pool_site()
+    uses = backend.used(site, backend.viewer(), start, end, backend.now().timestamp()) if site else []
+    titles = {name: there.access.title for name, there in site.remotes.items() if there.access.title} if site else {}
+    if site:
+        titles |= {machine.name: machine.access.title for machine in site.nodes if machine.access.title}
+        titles |= {name: there.access.title for name, there in site.outside.items() if there.access.title}
     tiles = _tiles([
         ("GPU-hours", f"{sum(gpu.values()):.1f}", f"since {start:%-d %b}"),
         ("Core-hours", f"{sum(core.values()):.0f}", f"{_percent(sum(used.values()), sum(ended.values()))} of them used (ended jobs)"),
@@ -1844,12 +1860,14 @@ def projects_page(backend: Backend, query: Mapping[str, list[str]], root: str = 
         totals=_hbars(gpu, empty="No GPU time in this period."),
         core_totals=_hbars(core, lambda p: f"{_percent(used.get(p, 0.0), ended.get(p, 0.0))} used" if ended.get(p) else "",
                            empty="No core time in this period."),
+        people=_used_bars(uses, usage.By.PERSON, esc),
+        machines=_used_bars(uses, usage.By.MACHINE, lambda name: esc(titles.get(name, name))),
         bucket=esc(bucket.value),
         chart=_chart(rows, periods, gpu_projects, bucket),
         core_chart=_chart(rows, periods, core_projects, bucket, lambda r: r.core_hours, "core-hours"),
         table=table,
     )
-    return _page(backend, "Use per project", body, root=root, tab=Tab.PROJECTS)
+    return _page(backend, "Use", body, root=root, tab=Tab.PROJECTS)
 
 
 # --- machines page ---------------------------------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 <div class="page-head">
-<div><h1>Use per project</h1><p class="sub">GPU-hours: GPUs held × hours. Core-hours: cores held × hours (4 cores for an hour are 4). "Used" is the CPU time jobs really spent, as a share of the cores they held; slurm fills it in when a job ends, so it counts ended jobs only. Everything is counted on the day each job started.</p></div>
+<div><h1>Use</h1><p class="sub">GPU-hours: GPUs held × hours. Core-hours: cores held × hours (4 cores for an hour are 4). "Used" is the CPU time jobs really spent, as a share of the cores they held; slurm fills it in when a job ends, so it counts ended jobs only. By project, everything is counted on the day each job started; by person and by machine, the hours that fall inside the period, on other machines and accounts too.</p></div>
 <div class="actions"><span class="segmented" aria-label="Period">$presets</span><span class="segmented" aria-label="Group by">$buckets</span></div>
 </div>
 $tiles
@@ -11,6 +11,14 @@ $tiles
 <section class="card" aria-labelledby="h-core-totals">
 <div class="card-head"><h2 id="h-core-totals">Core-hours by project</h2><span class="meta">$window</span></div>
 <div class="card-body">$core_totals</div>
+</section>
+<section class="card" aria-labelledby="h-people">
+<div class="card-head"><h2 id="h-people">By person</h2><span class="meta">GPU-hours, $window</span></div>
+<div class="card-body">$people</div>
+</section>
+<section class="card" aria-labelledby="h-machines">
+<div class="card-head"><h2 id="h-machines">By machine</h2><span class="meta">GPU-hours, $window</span></div>
+<div class="card-body">$machines</div>
 </section>
 </div>
 <section class="card" aria-labelledby="h-chart">

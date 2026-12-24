@@ -11,6 +11,9 @@ there has been no answer. A page or a list shows what is kept and never waits: i
 Which jobs are ours: all of the login's own account; on an account that several people share (`shared_account`), those that
 `submit.py --site` noted (`<user state>/gpujobs/sent/NAME.jsonl`) when number, name and host agree, since numbers come round
 again, and those of the site's `my_projects`. Other jobs are counted, never named.
+
+Each of ours that has ended is also written once to `<user state>/gpujobs/used/NAME.jsonl`, which outlives the reading and the
+site's entry: `usage.py` counts hours from it.
 """
 
 from __future__ import annotations
@@ -47,7 +50,7 @@ import transfer
 from outside import lenders
 from outside.provider import Credit, Refused, Unreadable
 
-SENT, SITES = Path("gpujobs") / "sent", Path("gpujobs") / "sites"
+SENT, SITES, USED = Path("gpujobs") / "sent", Path("gpujobs") / "sites", Path("gpujobs") / "used"
 DAY_S = 86400
 #: How far the clock of another machine may be off when a job is known by its name and time only.
 CLOCK_SLACK_S = 120
@@ -96,10 +99,25 @@ class Job:
     started: float = 0.0
     ended: float = 0.0
     shards: int = 0
+    elapsed_s: float = 0.0  # what it ran, over all its legs, without the time it was suspended; known once it has ended
 
     @property
     def over(self) -> bool:
         return self.state == GONE or transfer.end_state(self.state) is not None
+
+
+@dataclass(frozen=True)
+class Used:
+    """One of ours that has ended there, as kept for the usage report."""
+
+    host: str
+    job: str
+    name: str
+    gpus: int
+    cpus: int
+    started: float
+    ended: float
+    elapsed_s: float
 
 
 @dataclass(frozen=True)
@@ -159,29 +177,55 @@ def _sent_path(name: str) -> Path:
     return fetch_record.user_state_home() / SENT / f"{name}.jsonl"
 
 
-def note(name: str, entry: Sent) -> None:
+def _append(path: Path, record: Sent | Used) -> None:
     """Append one line, in one write, private to this user."""
-    path = _sent_path(name)
     path.parent.mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
     handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, fetch_record.PRIVATE_FILE)
     try:
-        os.write(handle, (json.dumps(dataclasses.asdict(entry)) + "\n").encode())
+        os.write(handle, (json.dumps(dataclasses.asdict(record)) + "\n").encode())
     finally:
         os.close(handle)
 
 
-def sent(name: str, host: str) -> list[Sent]:
-    """What was sent to the site while its name meant this host, oldest first; a line that cannot be read is skipped."""
-    found = []
+def _records[Record: (Sent, Used)](path: Path, kind: type[Record]) -> list[Record]:
+    """The records of a file, oldest first; a line that cannot be read is skipped."""
+    found: list[Record] = []
     try:
-        lines = _sent_path(name).read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return found
     for line in lines:
         with contextlib.suppress(ValueError, TypeError):
-            entry = Sent(**json.loads(line))
-            found += [entry] if entry.host == host else []
+            found.append(gpu_jobs.typed(kind(**json.loads(line))))
     return found
+
+
+def note(name: str, entry: Sent) -> None:
+    _append(_sent_path(name), entry)
+
+
+def sent(name: str, host: str) -> list[Sent]:
+    """What was sent to the site while its name meant this host, oldest first."""
+    return [entry for entry in _records(_sent_path(name), Sent) if entry.host == host]
+
+
+def used(name: str) -> list[Used]:
+    """What has ended there of ours, on whatever hosts its name has meant."""
+    return _records(fetch_record.user_state_home() / USED / f"{name}.jsonl", Used)
+
+
+def used_names() -> list[str]:
+    """The sites something is kept about, those that are gone from the site file too."""
+    return sorted(path.stem for path in (fetch_record.user_state_home() / USED).glob("*.jsonl"))
+
+
+def _keep_used(name: str, reading: Reading) -> None:
+    """Write each job of the reading that has ended, once. One the accounting never told of (`GONE`) has no times to count."""
+    kept = {(entry.host, entry.job, entry.name) for entry in used(name)}
+    for job in reading.jobs:
+        if job.over and job.state != GONE and (reading.host, job.job, job.name) not in kept:
+            _append(fetch_record.user_state_home() / USED / f"{name}.jsonl",
+                    Used(reading.host, job.job, job.name, job.gpus, job.cpus, job.started, job.ended, job.elapsed_s or max(job.ended - job.started, 0.0)))
 
 
 # -- one reading --------------------------------------------------------------------------------------------------------
@@ -197,7 +241,7 @@ def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, facts:
     """The shell line of one reading, compressed there: a queue is hundreds of kilobytes of JSON, and the link may be metered."""
     parts = ["part who id -un", "part queue squeue --json", "part nodes scontrol show nodes -o"]
     if asked:  # never with an empty list: `sacct -j ''` is not "nothing"
-        parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,Start,End,JobName")
+        parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -D -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,Start,End,AllocCPUS,ElapsedRaw,JobName")
     if facts:
         asks = {**{name: shlex.join(argv) for name, argv in measure.FACTS.items()},
                 "torch": python_line(there.access.torch_python or "python3", measure.TORCH_PACKAGE)}
@@ -240,14 +284,21 @@ def _epoch(text: str) -> float:
 
 
 def _ended(text: str, noted: Mapping[str, Sent]) -> dict[str, Job]:
-    """The jobs that have ended, by `sacct`; one whose name is not the one we sent under is somebody else's."""
-    found = {}
+    """The jobs that have ended, by `sacct`; one whose name is not the one we sent under is somebody else's. A requeued job has a
+    line for each leg: it ended as the leg that started last did, and ran what they ran together."""
+    legs: dict[str, list[tuple[str, float, float, int, float]]] = {}
     for line in text.splitlines():
-        number, state, start, end, name = (line.split("|", 4) + [""] * 4)[:5]  # the name is last and may itself hold a '|'
-        entry, over = noted.get(number), transfer.end_state(state)
-        if entry and over and entry.name == name:
-            found[number] = Job(number, name, over, gpus=entry.gpus, what=entry.what, submitted=entry.at,
-                                started=_epoch(start), ended=_epoch(end))
+        number, state, start, end, cpus, elapsed, name = (line.split("|", 6) + [""] * 6)[:7]  # the name is last and may itself hold a '|'
+        entry = noted.get(number)
+        if entry and entry.name == name:
+            legs.setdefault(number, []).append((state, _epoch(start), _epoch(end), int(_epoch(cpus)), _epoch(elapsed)))
+    found = {}
+    for number, its in legs.items():
+        state, started, ended, cpus, _ = max(reversed(its), key=lambda leg: leg[1])
+        entry, over = noted[number], transfer.end_state(state)
+        if over:
+            found[number] = Job(number, entry.name, over, gpus=entry.gpus, cpus=cpus, what=entry.what, submitted=entry.at,
+                                started=started, ended=ended, elapsed_s=sum(leg[4] for leg in its))
     return found
 
 
@@ -273,10 +324,12 @@ def read(name: str, there: site_config.Remote, before: Reading | None, tuning: s
     by_number = {entry.job: entry for entry in noted if entry.job}
     recent = {number for number, entry in by_number.items() if entry.at > now - tuning.sent_days * DAY_S}
     over = {job.job: job for job in (before.jobs if before else ()) if job.over and job.state != GONE and job.job in recent}
+    # one that was read before its run time was kept is asked about once more
+    complete = {number for number, job in over.items() if job.elapsed_s or job.ended <= job.started}
     mark = uuid.uuid4().hex
     asks = not before or now - before.facts_at >= tuning.facts_every_s
     try:
-        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - over.keys()), mark, facts=asks)], capture_output=True, check=False,
+        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - complete), mark, facts=asks)], capture_output=True, check=False,
                    stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
     except subprocess.TimeoutExpired:
         raise NoAnswer(f"no answer within {there.status_timeout_s:g} s") from None
@@ -428,6 +481,8 @@ def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool
             why = str(error) if isinstance(error, NoAnswer | OSError) else f"{type(error).__name__}: {error}"
             view = View(view.good, Failure(view.failure.since if view.failure else now, clock(), why))
         _save(name, identity(there), view)
+        if isinstance(view.good, Reading) and not view.failure:
+            _keep_used(name, view.good)
         return view
 
     with _alone(wait=bool(names)) as alone:
