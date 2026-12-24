@@ -9,7 +9,7 @@ import os
 import re
 import signal
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from wsgiref.util import setup_testing_defaults
@@ -26,7 +26,6 @@ import app
 
 HOST = "ood.example:8080"
 MOUNT = "/pun/sys/gpujobs"  # where OOD serves the app (Passenger's SCRIPT_NAME)
-SILENT_NOTES = 2  # a silent machine is said so on its own strip and on the cluster's
 
 
 def queued(job_id: str, user: str, name: str = "proj:normal:train", partition: str = "normal") -> gpu_jobs.QueuedJob:
@@ -193,68 +192,47 @@ def test_every_get_route_answers(path: str) -> None:
         fake.application = app.make_application(backend)
         assert re.search(r'>Running for</a></th><th scope="col"><a class="sort" [^>]*>Queued at</a></th>', body)  # side by side
         # nvidia-smi and /proc read the portal's own host: no in-use bar unless that host is slurm's one node
-        elsewhere = app._resource_tiles({"cpus": 1, "cpus_used": 0, "mem_mb": 1024, "mem_used_mb": 0, "gpus": 1, "gpus_used": 1,
-                                         "nodes": 1, "here": 0}, [], gpu_jobs.CardReading(0, 0, 1.0), {"mem_total": 1, "mem_used": 1, "cores": 1, "cores_busy": 1})
+        elsewhere = app._this_machine({"cpus": 1, "cpus_used": 0, "mem_mb": 1024, "mem_used_mb": 0, "gpus": 1, "gpus_used": 1,
+                                       "nodes": 1, "here": 0}, [], gpu_jobs.CardReading(0, 0, 1.0), {"mem_total": 1, "mem_used": 1, "cores": 1, "cores_busy": 1}, [])
         assert "Reserved by jobs" in elsewhere and "Card now" not in elsewhere and "In use" not in elsewhere
-        # two machines: a strip for the cluster, then one each; only the page's own machine reads /proc, the other's reading
-        # is the one its health check left in its comment
-        total = {"cpus": 28, "cpus_used": 4, "mem_mb": 112000, "mem_used_mb": 0, "gpus": 1, "gpus_used": 0, "nodes": 2, "here": 1}
-        dgx = {"name": "dgx", "here": 1, "cpus": 20, "cpus_used": 4, "mem_mb": 100000, "mem_used_mb": 0, "gpus": 1, "gpus_used": 0, "comment": ""}
-        lap = {"name": "lap", "here": 0, "cpus": 8, "cpus_used": 0, "mem_mb": 12000, "mem_used_mb": 0, "gpus": 0, "gpus_used": 0,
-               "comment": "available_mb=9000;total_mb=30000;cores=22;cores_busy=1.5"}
-        running = [{"kind": app.Kind.RUNNING, "node": "lap", "cpus": 8, "gpus": 0}]
-        idle = gpu_jobs.CardReading(0, 0, 17.0)  # GPU-Util would read ~96% here; nothing holds the card
-        both = app._resource_tiles(total, running, idle, {"mem_total": 2 * 10**9, "mem_used": 10**9, "cores": 20, "cores_busy": 3.0}, [dgx, lap])
-        strips = both.split('<section')[1:]
-        assert [x.split("</h2>")[0].rsplit(">", 1)[1] for x in strips] == ["Whole cluster", "dgx", "lap"]
-        assert "3.0 of 20" in strips[1] and "1.5 of 22" in strips[2] and "21.0 of 30.0 GB" in strips[2]
-        assert "4.5 of 42" in strips[0] and "22.0 of 32.0 GB" in strips[0] and "Cards now</span><span class=\"num\">0 of 1 held" in strips[0]  # summed
-        assert "Card now</span><span class=\"num\">free · 17 W" in strips[1]
-        sharing = [*running, {"kind": app.Kind.RUNNING, "node": "dgx", "cpus": 2, "gpus": 0, "shards": 2}]  # a shard job holds it
-        held = app._resource_tiles(total, sharing, idle, {"mem_total": 2 * 10**9, "mem_used": 10**9, "cores": 20, "cores_busy": 3.0}, [dgx, lap])
-        assert "Cards now</span><span class=\"num\">1 of 1 held" in held and "held · 17 W" in held
-        assert held.split("Cards now")[1].split("</svg>")[0].endswith('class="fill used" width="100.0" height="8"/>')  # held: full
-        unread = app._resource_tiles(total, running, None, {"mem_total": 2 * 10**9, "mem_used": 10**9, "cores": 20, "cores_busy": 3.0}, [dgx, lap])
-        reported = {**dgx, "comment": "available_mb=90000;total_mb=120000;cores=20;cores_busy=2.0;gpu_procs=1;gpu_leases=0;gpu_watts=70"}
-        assert "held · 70 W" in app._resource_tiles(total, running, idle, None, [reported, lap])  # its health check's reading wins
-        assert "0 of 1 held, 1 unknown" in unread
-        unread_busy = app._resource_tiles(total, sharing, None, {"mem_total": 2 * 10**9, "mem_used": 10**9, "cores": 20, "cores_busy": 3.0}, [dgx, lap])
-        assert "1 of 1 held" in unread_busy  # its jobs prove it held without a reading
-        suspended = [*running, {"kind": app.Kind.PAUSED, "state": "SUSPENDED", "node": "dgx", "cpus": 2, "gpus": 1}]
-        assert "held · 17 W" in app._resource_tiles(total, suspended, idle, {"mem_total": 2 * 10**9, "mem_used": 10**9, "cores": 20, "cores_busy": 3.0}, [dgx, lap])  # suspended: keeps its card
-        old_check = {**dgx, "comment": "available_mb=90000;total_mb=120000;cores=20;cores_busy=2.0;gpu_busy=0.96"}
-        assert "Card now</span><span class=\"num\">unknown" in app._resource_tiles(total, running, None, None, [old_check, lap])
-        # one machine: its root health check's reading wins over the page's own (another user cannot read the leases)
-        one = {**total, "nodes": 1, "here": 1}
-        leased = {**dgx, "comment": "available_mb=90000;total_mb=120000;cores=20;cores_busy=2.0;gpu_procs=0;gpu_leases=1"}
-        assert "Card now</span><span class=\"num\">held" in app._resource_tiles(one, [], idle, None, [leased]) and "Card now</span><span class=\"num\">unknown" in unread  # never free
-        assert ">GPU<" in strips[1] and ">GPU<" not in strips[2] and "not reported" not in both  # the laptop has none
-        lap_silent = {**lap, "comment": ""}  # a machine that has not reported: said so on its strip and the cluster's, left out of the sum
-        silent = app._resource_tiles(total, running, idle, {"mem_total": 2 * 10**9, "mem_used": 10**9, "cores": 20, "cores_busy": 3.0}, [dgx, lap_silent])
-        assert silent.count("in use not reported by lap") == SILENT_NOTES and "3.0 of 20" in silent.split("<section")[1]
-
+        # its root health check's reading wins over the page's own (another user cannot read the leases); one that gives no card state says so
+        total = {"cpus": 20, "cpus_used": 4, "mem_mb": 112000, "mem_used_mb": 0, "gpus": 1, "gpus_used": 0, "nodes": 1, "here": 1}
+        check = "available_mb=90000;total_mb=120000;cores=20;cores_busy=2.0"
+        for comment, card, shown in ((f"{check};gpu_procs=0;gpu_leases=1", gpu_jobs.CardReading(0, 0, 17.0), "held"), (f"{check};gpu_busy=0.96", None, "unknown"),
+                                     (f"{check};gpu_busy=0.96", gpu_jobs.CardReading(0, 0, 17.0), "free · 17 W")):
+            strip = app._this_machine(total, [], card, {}, [{"name": "box", "here": 1, "comment": comment}])
+            assert f'Card now</span><span class="num">{shown}<' in strip and "2.0 of 20" in strip and ("Whole cluster" in strip) is False
 
     if path.startswith("/projects"):  # 4 cores for an hour are 4 core-hours; the machine tiles say what share was held
-        ran = jobs_view.HistoryRow("9", "proj:resume:x", "proj", "u", "cpu", "COMPLETED", "0:0", None,
-                                   datetime(2026, 10, 19, 1), datetime(2026, 10, 19, 2), 3600, 0, None, node="n",
-                                   cpus=4, cpu_s=3600.0)
-        page = app.projects_page(dataclasses.replace(fake.backend, history=lambda *_a: [ran], site=lambda: None),
-                                 {"since": ["2026-10-19"], "until": ["2026-10-20"]})
-        assert "Core-hours by project" in page and "4.0 h" in page and "25% used" in page and "GPU held" in page
+        assert "Core-hours by project" in body and "No GPU time in this period" in body
 
 
-def test_the_use_page_shows_hours_by_person_and_by_machine_under_its_title() -> None:
+def test_every_figure_of_the_use_page_comes_from_the_same_hours() -> None:
     fake = Fake()
     lap = site_config.Outside(site_config.OutsideKind.PULL, (), access=site_config.Access(title="Lap & top"))
     site = dataclasses.replace(gpu_jobs.load_site(), outside={"lap": lap})
     asked: list[tuple] = []
-    used = [app.usage.Use("bea", "p", "lap", "A9", 3.0, 12.0), app.usage.Use("cy", "p", "gone", "A9", 1.0, 2.0)]
-    page = app.projects_page(dataclasses.replace(fake.backend, pool_site=lambda: site, used=lambda *a: asked.append(a) or used),
-                             {"since": ["2026-10-19"], "until": ["2026-10-20"]})
+    noon = datetime(2026, 10, 18, 12).timestamp()  # noqa: DTZ001 - local, like the fake's now
+    span = {"start": noon, "end": noon + 3600}
+    used = [app.usage.Use("bea", "p", "lap", "A9", 3.0, 12.0, **span), app.usage.Use("cy", "q", "gone", "A9", 1.0, 2.0, **span),
+            app.usage.Use("cy", "q", "gpu-node-1", "gb10", 6.0, 48.0, ended_core_hours=40.0, spent_core_hours=10.0, **span)]
+    backend = dataclasses.replace(fake.backend, pool_site=lambda: site, site=lambda: site, used=lambda *a: asked.append(a) or (used if str(a[2]) != "2026-10-17 00:00:00" else used[:1]))
+    page = app.projects_page(backend, {"since": ["2026-10-18"], "until": ["2026-10-18"]})
     assert "<h1>Use</h1>" in page and asked[0][:2] == (site, "alice")
+    assert [str(when) for when in asked[0][2:4]] == ["2026-10-18 00:00:00", "2026-10-19 00:00:00"]  # the last day named counts whole
     people, machines = page.split('id="h-people"')[1].split('id="h-machines"')
-    assert "bea" in people and "3.0 h" in people and "12.0 h of cores" in people
+    assert "bea" in people and "3.0 GPU-h" in people and "and 12.0 core-h" in people
     assert "Lap &amp; top" in machines and "gone" in machines  # a machine by its title, one that is gone by its name
+    tiles = page[:page.index('id="h-totals"')]
+    assert [str(when) for when in asked[1][2:4]] == ["2026-10-17 00:00:00", "2026-10-18 00:00:00"] and "3.0 in the same time before" in tiles and "12 in the same time before" in tiles
+    assert ">10.0<" in tiles and ">62<" in tiles and "6 of the 24 GPU-hours there were on gpu-node-1" in tiles and "48 of the 480 core-hours there were on gpu-node-1" in tiles
+    assert ">25%<" in tiles and "10 of 40 core-hours" in tiles
+    by_project = page[page.index('id="h-totals"'):page.index('id="h-people"')]
+    assert "7.0 GPU-h" in by_project and "50.0 core-h" in by_project and "25% used" in by_project
+    many = app._hbars({f"p{n}": 20.0 - n for n in range(12)})
+    assert many.index(">p9<") < many.index("2 more, 19.0 GPU-h together") < many.index(">p10<")
+    app.projects_page(backend, {})
+    assert [str(when) for when in asked[2][2:4]] == [f"{date.today() - timedelta(days=6)} 00:00:00", "2026-10-19 12:00:00"]  # seven days, today the last
 
 
 def test_unknown_things_are_not_found_or_bad() -> None:
@@ -506,9 +484,11 @@ def test_a_colour_follows_its_project_and_the_rest_share_one_grey() -> None:
     assert {p: later[p] for p in first if p != "p2"} == {p: s for p, s in first.items() if p != "p2"}  # nobody repainted
     assert later["new"] == first["p2"] and "p2" not in later  # the newcomer takes the colour the one it pushed out held
     app._SLOTS.set({"old": 0})
-    rows = [jobs_view.UsageRow(day(1), p, 1.0, 1.0, 0.0, 0.0) for p in ("old", "p1", "p2")]
-    chart = app._chart(rows, [day(1)], ["old", "p1", "p2"], jobs_view.Bucket.DAY)
+    rows = [app.usage.Period(day(1), p, 1.0) for p in ("old", "p1", "p2")]
+    chart = app._chart(rows, [day(1)], ["old", "p1", "p2"], app.usage.Bucket.DAY)
     assert chart.count("other projects|") == 1 and "2.00 GPU-hours" in chart and "p1" not in chart  # one grey block
+    thin = app._chart([app.usage.Period(day(1), "old", 100.0), app.usage.Period(day(1), "p1", 0.1)], [day(1)], ["old", "p1"], app.usage.Bucket.DAY)
+    assert thin.count("<rect") == 1 and "other projects</span>" not in thin and "old</span>" in thin  # a sliver whose colour nobody could tell is not drawn, nor named
 
 
 def test_a_site_that_pauses_lower_levels_says_so_to_everyone_and_marks_the_jobs_that_give_way() -> None:
@@ -597,7 +577,9 @@ def test_the_job_page_says_where_a_placed_job_runs_and_why(tmp_path: Path) -> No
     assert ">Runs on<" in away and "The &lt;lab&gt;" in away and "no <code>free</code> GPU &lt;here&gt;" in away
     assert "until the owner says so: much of the credit" in away and "waits for its result: the &lt;paper&gt;" in away
     assert "this machine" in page() and "no machine yet" in page(state="PENDING", node="")
-    assert ">Runs on<" not in page({gpu_jobs.PLACED: {"folder": str(tmp_path / "unreadable")}}) and ">Runs on<" not in page({})
+    assert "<dt>Runs on</dt><dd>gpu-node-1<" in page({gpu_jobs.PLACED: {"folder": str(tmp_path / "unreadable")}}) and "<dt>Runs on</dt><dd>gpu-node-1<" in page({})
+    driven = {gpu_jobs.OUTSIDE: {"site": "lab", "accelerators": ["M2"]}}
+    assert "<dt>Runs on</dt><dd>The &lt;lab&gt;, M2<" in page(driven, outside="lab")
 
 
 def test_only_an_admin_sees_which_machines_others_have_added() -> None:
@@ -626,7 +608,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs waiting" in box and "<code>gpujobs-submit</code>" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
     assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
-    assert '<tr class="stale"><td class="lead"><span class="title"><a href="/r/specifications#far">The &lt;far&gt; one</a></span><div class="why">far, another cluster (lab)' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
+    assert '<tr class="stale" id="far"><td class="lead"><span class="title"><a href="/r/specifications#far">The &lt;far&gt; one</a></span><div class="why">far, another cluster (lab)' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
     assert "Only you" in silent and "only projects ~/dev/&lt;x&gt;" in silent and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
     assert "110.0 units" in lent and "as of today 09:06" in lent and "p&lt;b&gt; 1.2" in lent and lent.index("--accel T4 --spend N") < lent.index("--accel A100")
     assert "10.0 of it promised to queued jobs, 100.0 free" in lent and "30 Oct 2026" in lent and "in 11 days" in lent and "Paid with credit: Lent &lt;it&gt;" in lent and "from our price list" in lent and "Speed, box = 1" in lent
@@ -635,6 +617,10 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "50 h" in lent and "10 h" in lent and "2.5×" in lent  # what is promised to queued jobs is not left
     assert "/x/old.toml is not used: &lt;why&gt;" in page
     assert "At the rate of" not in page and "Jobs that use it" not in page
+    assert "at most 2 at once" in page and "you lend the account to" not in page and "large networks: " in page.lower()
+    shared = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(app.replace(account, open_here=1, open_lent=1, offers=(offers[0], app.replace(offers[1], lent=("<sam>",)))),))))
+    assert "1 open</span> for &lt;sam&gt;" in shared
+    assert '<b class="num">2</b><span class="meta">at most 2 at once; 1 of them for people you lend the account to' in shared and "opens a machine" not in shared  # both places are taken
     spent = app.replace(account, lasts_days=12.4, rate_days=7.0, spenders=(view.Spender(view.Holder("7", "p: <b>", True), 2.25, "it is <faster>", "the paper"),))
     spending = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(spent,))), "/r/")
     assert "At the rate of the last 7 days it lasts 12 days." in spending and 'href="/r/job/7"' in spending and "p: &lt;b&gt;" in spending
@@ -663,7 +649,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "no GPU" not in page and "Being asked now:</strong> new." in page and " data-soon" in page  # what it has is not known
     for lent, shown in ((True, "none for jobs"), (False, ">none<")):  # a lent computer's own GPU is not ours to deny
         page = app.machines_page(app.replace(fake.backend, pool=lambda b=lent: view.Pool((view.Machine("pc", terms, view.State.FREE, "Free", lent=b, cores=8),))))
-        assert shown in page and ("no GPU" in page) is not lent
+        assert shown in page and ("no GPU for jobs" in page) is lent
     page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((), (app.replace(account, renews=None),))))
     assert "nobody has told us; the balance last went up yesterday 09:06" in page
     old = app.replace(machines[0], state=view.State.OLD, label="Being asked", host="n", read_at=at - 864000)
@@ -673,6 +659,54 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
         assert "opens a machine" not in first and "13 on box" not in first and "last known figures, 10 d 2 h old" in page  # old news, or credit that may be spoken for
         assert f'data-k="credit lasts">{shown}<' in page
     assert "the site file cannot be read" in app.machines_page(app.replace(fake.backend, pool=lambda: None))
+
+
+def test_the_queue_page_has_every_machine_and_says_where_each_job_runs() -> None:
+    """Seen by the owner: the page still had this slurm's machines alone, and a job on a machine that calls here read "on" the node it waits at."""
+    fake, view = Fake("alice"), app.pool_view
+    mac = site_config.Outside(site_config.OutsideKind.PULL, (), access=site_config.Access(title="Mac <b>"))
+    site = app.replace(gpu_jobs.load_site(), outside={"mac": mac})
+    jobs = [queued("7", "alice"), app.replace(queued("8", "bob"), name="p:resume:lid", gpus=0, outside="mac"), app.replace(queued("9", "bob"), name="p:resume:cores", gpus=0)]
+    machines = (
+        view.Machine("gpu-node-1", view.Terms("Our DGX", "everyone"), view.State.BUSY, "GPU in use", gpus=1, gpu="GB10", cores=20, cores_free=7, memory_gb=87.0, memory_free_gb=38.7),
+        view.Machine("far", view.Terms("Far", "alice"), view.State.SILENT, "No answer", host="f", gpus=4, gpu="A100", others=3, ours=(view.Holder("5", "p: <there>", False),), note="No answer: `x`"),
+        view.Machine("mac", view.Terms("Mac <b>", "alice"), view.State.BUSY, "GPU in use", accel="M2", gpus=1, gpu="M2", cores=10))
+    offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True, count=2), view.Offer("CPU", site_config.Runs.CPU, 0, 2, 13, 0.1, True))
+    account = view.Account("lent", "colab", view.Terms("Colab", "everyone"), offers, 2, 0, credit=view.Credit(110.0, "units", 0), promised=10.0, renews=date(2026, 10, 30), open_lent=1)
+    node = {"name": "gpu-node-1", "here": 1, "comment": "available_mb=90000;total_mb=120000;cores=20;cores_busy=9.8;gpu_procs=1;gpu_leases=0;gpu_watts=77"}
+    backend = app.replace(fake.backend, pool=lambda: view.Pool(machines, (account,)), pool_site=lambda: site, queue=lambda: jobs, node_capacity=lambda: [node],
+                          record=lambda job_id, **_: {gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}} if job_id == "8" else {})
+    page = app.index_page(backend, "/r/")
+    assert "Whole cluster" not in page and "This machine" not in page
+    table = page[page.index('id="h-pool"'):page.index('id="h-queue"')]
+    ours, far, there, colab = table.split('<td class="lead">')[1:]
+    assert "Our DGX" in ours and ">7 of 20<" in ours and "39 of 87 GB" in ours and "9.8 cores, 30.0 GB, 77 W" in ours
+    assert ours.index('href="/r/job/7"') < ours.index('href="/r/job/9"') and "/job/8" not in ours  # the GPU's first; not the one that only drives the Mac
+    assert "p: &lt;there&gt;" in far and "3 GPUs held by others" in far and "<code>x</code>" in far and "4 × A100" in far and "0 of 0" not in far
+    assert "Mac &lt;b&gt;" in there and 'href="/r/job/8"' in there and 'href="/r/machines#mac"' in there
+    assert "Opens for a job" in colab and "1 machine open<" in colab and "credit left: 100 units, renews 30 Oct<" in colab and "2 × T4 or A100<" in colab and "1 for people you lend the account to" in colab
+    now = page[page.index("On the GPU now"):page.index('class="tiles"')]
+    assert "1 CPU-only job beside it" in now and "1 on Mac &lt;b&gt;" in now and "1 on the GPU, 1 on other machines" in page
+    queue = page[page.index('id="h-queue"'):]
+    assert queue.count("on gpu-node-1") == 2
+    assert queue.count("on Mac &lt;b&gt;") == 1 and '<td class="num hide-sm">M2</td>' in queue
+    ended = jobs_view.HistoryRow("8", "p:resume:lid", "p", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 3600, 0, None, node="gpu-node-1")  # noqa: DTZ001
+    done = app.replace(backend, queue=list, history=lambda *_: [ended], finished=lambda _: ended, record=lambda *_a, **_k: {"legs": [{"outside": "mac"}], gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}})
+    asked: list[object] = []
+    app.history_page(app.replace(done, history=lambda *a: asked.append(a[:2]) or []), {"since": ["2026-10-18"], "until": ["2026-10-19"]})
+    assert asked == [("2026-10-18", "2026-10-20")]  # the last day named counts whole
+    assert "on Mac &lt;b&gt;" in app.history_page(done, {}) and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
+    alone = app.index_page(app.replace(backend, queue=lambda: jobs[1:2]))
+    assert "Running on Mac &lt;b&gt;" in alone and "beside it" not in alone and "none on the GPU, 1 on other machines" in alone
+
+
+@pytest.mark.parametrize(("change", "state"), [
+    ({}, "Opens for a job"), ({"open_here": 1, "open_lent": 1}, "In use"), ({"promised": 110.0}, "Credit used up"), ({"old": True}, "Being asked"),
+    ({"credit": None}, "Not read yet"), ({"failure": "x"}, "No answer"), ({"promised": None}, "Opens for a job")])
+def test_whether_an_account_opens_a_machine_now(change: dict[str, object], state: str) -> None:
+    view = app.pool_view
+    account = view.Account("a", "colab", view.Terms("A", "everyone"), (), 2, 0, credit=view.Credit(110.0, "units", 0), promised=0.0)
+    assert app.replace(account, **change).now[1] == state
 
 
 def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

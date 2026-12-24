@@ -191,7 +191,7 @@ def test_a_loan_that_cannot_be_read_is_no_loan_without_limits(world: SimpleNames
 
 def test_a_borrower_opens_uses_and_gives_back_a_machine_on_the_lenders_account(world: SimpleNamespace) -> None:
     lab = world.at()
-    assert lab.credit().left == 5.0 and lab.credit().note == f"lent by {ME}; at most 5 of credit"
+    assert lab.credit().left == 5.0 and lab.credit().note == f"lent by {ME}; at most 5 units"
     assert lab.attach("gj-7-0", "T4") is None and lab.offered() is None
     lab.open("gj-7-0", "T4")
     assert world.service.open == {"gj-7-0": "T4"} and lab.names() == ["gj-7-0"] and lab.attach("gj-7-0", "T4")
@@ -433,7 +433,10 @@ def test_two_accounts_of_one_name_are_not_used_and_no_text_reaches_the_terminal_
     monkeypatch.setattr(lending, "lent_to", lambda *of: real(*of) | {"machines": real(*of)["machines"] * 2})
     assert "one name" in borrowed.lent_by(ME).problem
     monkeypatch.setattr(lending, "lent_to", real)
-    monkeypatch.setattr(loans.Loan, "limits", property(lambda _: ["\x1b[2J\nfake: a line"]))
+    monkeypatch.setattr(lending.sites_view, "unit", lambda *_: "points")
+    lent = borrowed.lent_by(ME).machines[0][0]
+    assert (lent.limits, lend.said(lent)) == (("at most 5 points",), "at most 5 points; 5.00 points left")  # in the account's own unit
+    monkeypatch.setattr(loans.Loan, "limits", lambda *_: ["\x1b[2J\nfake: a line"])
     assert borrowed.lent_by(ME).machines[0][0].limits == ("?[2J?fake: a line",)
 
 
@@ -760,7 +763,7 @@ def test_a_node_is_lent_by_its_group_and_nothing_is_kept_when_that_fails(world: 
         lend.lend(commands("lend", "lap", "--to", "root", "--hours", "5/week"), mine, ME, no)
     assert loans.load("lap", "root") is None
     lend.lend(commands("lend", "lap", "--to", "root", "--hours", "5/week"), mine, ME, ok)
-    assert loans.load("lap", "root").limits == ["at most 5 hours a week"]
+    assert loans.load("lap", "root").limits("") == ["at most 5 hours a week"]
     members.add("root")
     lend.take_back(commands("take-back", "lap", "--from", "root"), mine, ME, lambda argv, **_: ran.append(argv) or ok(argv))
     assert ["gpasswd", "-d", "root", "g"] in ran and loans.load("lap", "root") is None
@@ -768,8 +771,10 @@ def test_a_node_is_lent_by_its_group_and_nothing_is_kept_when_that_fails(world: 
 
 def test_the_page_says_to_whom_a_machine_is_lent_and_what_is_left(world: SimpleNamespace) -> None:
     world.at().open("gj-7-0", "T4")
-    (line,) = pool_view.pool(machines.own(world.site), ME, [], now=time.time()).accounts[0].terms.loans
-    assert line.startswith("lent to bob; at most 5 of credit; ") and line.endswith("1 open now")
+    account = pool_view.pool(machines.own(world.site), ME, [], now=time.time()).accounts[0]
+    (line,) = account.terms.loans
+    assert (account.open_here, account.open_lent, [o.lent for o in account.offers if o.name == "T4"]) == (0, 1, [("bob",)])  # a borrower's machine takes a place too
+    assert line.startswith("lent to bob; at most 5 units; 5.00 units left; ") and line.endswith("1 open now")
 
 
 def test_an_admin_is_told_the_name_and_kind_of_others_machines_and_no_forged_ones(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:

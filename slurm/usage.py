@@ -16,7 +16,7 @@ import csv
 import sys
 import time
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -33,8 +33,6 @@ from outside import book
 
 DEFAULT_DAYS = 30
 SLURM_TIME = "%Y-%m-%dT%H:%M:%S"
-#: The unit of an account that was never asked for its balance.
-UNIT = "units"
 #: A kind of machine with this name has no GPU, when the site file no longer says so.
 CPU_KIND = "CPU"
 NOT_IN_IT = "Other people's own accounts at a service are private to them and not in this."
@@ -45,6 +43,13 @@ class By(StrEnum):
     MACHINE = "machine"
     PROJECT = "project"
     KIND = "kind"
+
+
+class Bucket(StrEnum):
+    """How `by_period` groups time."""
+
+    DAY = "day"
+    WEEK = "week"
 
 
 #: The tables shown when none is asked for.
@@ -61,6 +66,26 @@ class Use:
     core_hours: float
     credit: float = 0.0
     unit: str = ""
+    ended_core_hours: float = 0.0  # of `core_hours`, those of runs that have ended here: what `spent_core_hours` is a share of
+    spent_core_hours: float = 0.0  # the processor time those runs really used; slurm fills it in when a run ends
+    start: float = 0.0  # the part of it that lies in the window
+    end: float = 0.0
+
+
+@dataclass(frozen=True)
+class Period:
+    """What a project held in a day or a week."""
+
+    first: date  # the day, or the Monday of the week
+    project: str
+    gpu_hours: float = 0.0
+    core_hours: float = 0.0
+    ended_core_hours: float = 0.0
+    spent_core_hours: float = 0.0
+
+
+#: The figures `Use` and `Period` share.
+FIGURES = tuple(name for name in Period.__dataclass_fields__ if name.endswith("_hours"))
 
 
 @dataclass(frozen=True)
@@ -71,10 +96,10 @@ class Total:
     credit: dict[str, float]  # by unit
 
 
-def _share(start: float, end: float, since: datetime, until: datetime) -> float:
-    """The part of [start, end] that lies in the window."""
-    inside = min(end, until.timestamp()) - max(start, since.timestamp())
-    return max(inside, 0.0) / (end - start) if end > start else 0.0
+def _inside(start: float, end: float, since: datetime, until: datetime) -> tuple[float, float, float]:
+    """The part of [start, end] that lies in the window: its share, its start and its end."""
+    first, last = max(start, since.timestamp()), min(end, until.timestamp())
+    return ((last - first) / (end - start), first, last) if last > first else (0.0, 0.0, 0.0)
 
 
 def _card(node: site_config.Node | None) -> tuple[str, int]:
@@ -87,22 +112,25 @@ def here(site: site_config.Site, since: datetime, until: datetime, now: float, r
     """This slurm: every leg of every job (`-D`: a requeued job has one for each time it ran), cut to the window."""
     nodes = {node.name: node for node in site.nodes}
     found = []
-    for job in jobs_view.sacct(runner, "-X", "-D", "-S", since.strftime(SLURM_TIME), "-E", until.strftime(SLURM_TIME)):
+    for job in jobs_view.sacct(runner, "-D", "-S", since.strftime(SLURM_TIME), "-E", until.strftime(SLURM_TIME)):
         times = job.get("time")
         times = times if isinstance(times, dict) else {}
         start, end, elapsed = times.get("start"), times.get("end") or now, times.get("elapsed")
         where = str(job.get("nodes") or "")
         if not (start and elapsed) or where == jobs_view.NO_NODE:
             continue
-        hours = elapsed * _share(start, end, since, until) / jobs_view.SECONDS_PER_HOUR  # elapsed leaves out the time it was suspended
+        share, first, last = _inside(start, end, since, until)
+        hours = elapsed * share / jobs_view.SECONDS_PER_HOUR  # elapsed leaves out the time it was suspended
         if not hours:
             continue
-        had, names = jobs_view.held(job), gpu_jobs.hostnames(where) or [where]
+        had, names, spent = jobs_view.held(job), gpu_jobs.hostnames(where) or [where], jobs_view.spent_s(job)
         for name in names:
             kind, per_card = _card(nodes.get(name))
             gpus = had.get(("gres", "gpu"), 0) / len(names) + (had.get(("gres", "shard"), 0) / len(names) / per_card if per_card else 0.0)
-            found.append(Use(str(job.get("user", "")), jobs_view.project_of(str(job.get("name", ""))), name, kind if gpus else "",
-                             gpus * hours, had.get(("cpu", ""), 0) / len(names) * hours))
+            cores = had.get(("cpu", ""), 0) / len(names) * hours
+            found.append(Use(str(job.get("user", "")), jobs_view.project_of(str(job.get("name", ""))), name, kind if gpus else "", gpus * hours, cores,
+                             ended_core_hours=0.0 if spent is None else cores, spent_core_hours=(spent or 0.0) / len(names) * share / jobs_view.SECONDS_PER_HOUR,
+                             start=first, end=last))
     return found
 
 
@@ -119,8 +147,9 @@ def accounts(site: site_config.Site, user: str, since: datetime, until: datetime
         view = sites_view.saved(name, sites_view.identity(there)) if there else sites_view.View()
         balance = view.good.credit if isinstance(view.good, sites_view.Balance) else None
         for entry in book.read(path).values():
-            hours = (entry.at - entry.opened_at) * _share(entry.opened_at, entry.at, since, until) / book.HOUR_S
-            if hours <= 0:
+            share, first, last = _inside(entry.opened_at, entry.at, since, until)
+            hours = (last - first) / book.HOUR_S
+            if not share:
                 continue
             kind = next((a for a in there.accelerators if a.name == entry.accelerator), None) if there else None
             if kind:
@@ -129,7 +158,7 @@ def accounts(site: site_config.Site, user: str, since: datetime, until: datetime
                 gpus, cores = int(entry.accelerator != CPU_KIND), 0
             credit = 0.0 if balance and balance.free else hours * entry.rate
             found.append(Use(entry.user or user, entry.project, name, entry.accelerator if gpus else "", gpus * hours, cores * hours,
-                             credit, (balance.unit if balance else UNIT) if credit else ""))
+                             credit, (balance.unit if balance else sites_view.UNIT) if credit else "", start=first, end=last))
     return found
 
 
@@ -152,9 +181,10 @@ def elsewhere(site: site_config.Site, user: str, since: datetime, until: datetim
         for job_name, gpus, cpus, start, end, elapsed in legs:
             if not start or job_name.rpartition(":")[2].partition(".")[0] in booked:
                 continue
-            hours = elapsed * _share(start, end, since, until) / jobs_view.SECONDS_PER_HOUR
+            share, first, last = _inside(start, end, since, until)
+            hours = elapsed * share / jobs_view.SECONDS_PER_HOUR
             if hours > 0:
-                found.append(Use(user, jobs_view.project_of(job_name), name, kind if gpus else "", gpus * hours, cpus * hours))
+                found.append(Use(user, jobs_view.project_of(job_name), name, kind if gpus else "", gpus * hours, cpus * hours, start=first, end=last))
     return found
 
 
@@ -174,6 +204,20 @@ def totals(uses: Iterable[Use], by: Sequence[By]) -> list[Total]:
             credit[use.unit] = credit.get(use.unit, 0.0) + use.credit
     out = [Total(key, hours[0], hours[1], credit) for key, (hours, credit) in found.items()]
     return sorted(out, key=lambda total: (-total.gpu_hours, -total.core_hours, total.key))
+
+
+def by_period(uses: Iterable[Use], bucket: Bucket) -> list[Period]:
+    """What each project held in each day or week, by date. A use over several counts in each for the time it spent there."""
+    found: dict[tuple[date, str], Period] = {}
+    for use in uses:
+        day = datetime.fromtimestamp(use.start).replace(hour=0, minute=0, second=0, microsecond=0)  # noqa: DTZ006 - days as the user and slurm count them
+        while day.timestamp() < use.end:
+            share, _, _ = _inside(use.start, use.end, day, day + timedelta(days=1))
+            first = day.date() - timedelta(days=day.weekday() if bucket is Bucket.WEEK else 0)
+            so_far = found.get((first, use.project), Period(first, use.project))
+            found[first, use.project] = replace(so_far, **{name: getattr(so_far, name) + share * getattr(use, name) for name in FIGURES})
+            day += timedelta(days=1)
+    return [found[key] for key in sorted(found)]
 
 
 def _number(value: float) -> str:

@@ -156,6 +156,7 @@ class Terms:
     projects: tuple[str, ...] = ()
     closed: str = ""  # why nothing new may start under it
     places: int = 0  # of an account: machines this user could have open now, those they have included
+    unit: str = ""  # what its credit is counted in
 
     @property
     def name(self) -> str:

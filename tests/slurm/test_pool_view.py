@@ -13,6 +13,7 @@ import pool_view
 import pytest
 import site_config
 import sites_view
+import specs
 from gpu_jobs import Card, QueuedJob
 from conftest import a_reading, a_record
 from outside import balances, book
@@ -113,6 +114,26 @@ def test_another_site_shows_its_last_answer_and_that_it_is_old(seen, monkeypatch
     old = look(good, sites_view.Failure(NOW + 10, NOW + 20, "no route"))
     assert (old.state, old.cores_free, old.read_at) == (State.SILENT, 72, NOW) and "no route" in old.note
     assert look(None, old and sites_view.Failure(NOW, NOW, "x")).label == "No answer" and look(None).label == "Not read yet"
+
+
+def test_a_machine_that_calls_here_is_a_machine_like_the_others(seen, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    kind = site_config.Accelerator("M2", site_config.Runs.MPS, 10, 34.4)
+    there = site_config.Outside(site_config.OutsideKind.PULL, (kind,), access=site_config.Access(title="Mac"))
+    monkeypatch.setattr(pool_view.specs, "load", lambda: (a_record("pull@M2", card=None, gpu=specs.OnGpu("Apple M2", 2.0, 50.0, 200.0)),))
+    never = seen(outside={"mac": there})
+    assert not never.accounts and [m.name for m in never.machines][-1] == "mac" and never.machines[-1].state is State.CLOSED
+    assert "never called" in never.machines[-1].note and "waits for it" in never.machines[-1].note
+    monkeypatch.setattr(pool_view.lenders, "away", lambda *_: "")
+    free = seen(outside={"mac": there}).machines[-1]
+    assert (free.state, free.label, free.accel, free.gpu, free.unified, free.cores_free, free.memory_free_gb, free.note) == (State.FREE, "GPU free", "M2", "Apple M2", True, 10, 34.4, "")
+    book.write(book.path_of("mac"), book.Entry("gj-7-0", "w", "7", "p", "M2", NOW - 60, NOW, rate=1.0))
+    monkeypatch.setattr(pool_view.guard, "left_open", lambda *_: ["gj-7-0"])
+    busy = seen(outside={"mac": there}).machines[-1]
+    assert (busy.state, busy.cores_free, busy.memory_free_gb, [h.job for h in busy.ours]) == (State.BUSY, 0, 0.0, ["7"])  # a job has all of it
+    plain = site_config.Outside(site_config.OutsideKind.PULL, (site_config.Accelerator("CPU", site_config.Runs.CPU, 4, 8.0),))
+    monkeypatch.setattr(pool_view.guard, "left_open", lambda *_: [])
+    cores = seen(outside={"pc": plain}).machines[-1]
+    assert (cores.gpus, cores.label, cores.cores_free) == (0, "Free", 4)
 
 
 def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001

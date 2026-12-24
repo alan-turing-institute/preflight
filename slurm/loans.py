@@ -69,10 +69,9 @@ class Loan:
             return f"it was lent until {self.until}"
         return ""
 
-    @property
-    def limits(self) -> list[str]:
-        """Its limits, for a reader."""
-        found = [f"at most {limit.most:g} {unit}{limit.said}" for limit, unit in ((self.credit, "of credit"), (self.hours, "hours")) if limit]
+    def limits(self, unit: str) -> list[str]:
+        """Its limits, for a reader; `unit`: what the account counts its credit in."""
+        found = [f"at most {limit.most:g} {of}{limit.said}" for limit, of in ((self.credit, unit), (self.hours, "hours")) if limit]
         return [*found, *([f"{self.at_once} at once"] if self.at_once else []), *([f"until {self.until}"] if self.until else []),
                 *([f"only projects {', '.join(self.projects)}"] if self.projects else [])]
 
@@ -83,6 +82,10 @@ class Left:
 
     credit: float | None = None
     hours: float | None = None
+
+    def said(self, unit: str) -> list[str]:
+        """For a reader, as `Loan.limits`."""
+        return [f"{amount:.2f} {of} left" for amount, of in ((self.credit, unit), (self.hours, "hours")) if amount is not None]
 
 
 def spent(entries: Iterable[Entry], start: float) -> tuple[float, float]:

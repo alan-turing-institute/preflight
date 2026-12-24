@@ -21,7 +21,7 @@ def answering(tmp_path: Path, *, code: int = 0, out: str = "{}", seen: list | No
             seen.append((argv, kwargs))
         return SimpleNamespace(returncode=code, stdout=out, stderr="why")
 
-    return colab.Colab(tmp_path / "colab", tmp_path / "python", {"KEY": "a b"}, run=run)
+    return colab.Colab(tmp_path / "colab", tmp_path / "python", {"KEY": "a b"}, str(tmp_path / "own env"), run=run)
 
 
 def test_each_answer_of_the_service_is_its_own_case(tmp_path: Path) -> None:
@@ -56,7 +56,15 @@ def test_a_machine_is_reached_by_a_route_that_never_opens_one(tmp_path: Path, mo
     found = answering(tmp_path, out=json.dumps({"endpoint": "e"})).attach("gj-1", "T4")
     proxy = next(word for word in found.there.ssh if word.startswith("ProxyCommand=")).removeprefix("ProxyCommand=")
     words = shlex.split(proxy)
-    assert words[:2] == ["env", "KEY=a b"] and words[-2:] == ["-s", "gj-1"]
+    assert "a b" not in proxy and words[-2:] == ["-s", "gj-1"]  # every user can list a command line
+    (tmp_path / "own env").write_text("export KEY='a b'\n")
+    (tmp_path / "colab").write_text('#!/bin/sh\necho "$KEY|$1"\n')
+    (tmp_path / "colab").chmod(0o755)
+    assert subprocess.run(proxy, shell=True, capture_output=True, text=True, check=True).stdout == "a b|ssh\n"  # noqa: S602 - as ssh runs it
+    (tmp_path / "own env").unlink()
+    gone = subprocess.run(proxy, shell=True, capture_output=True, text=True, check=False)  # noqa: S602
+    assert gone.returncode == 1 and "cannot be read" in gone.stderr
+    assert colab.Colab(tmp_path / "colab", tmp_path / "python").bridge("gj-1")[0] == str(tmp_path / "colab")
     assert words[words.index("--colab-internal-mode") + 1] == "cmd"  # without it the tool opens a machine for an unknown name
     assert answering(tmp_path).attach("gj-1", "T4") is None
     assert found.self_end.use and not answering(tmp_path, out='{"endpoint": "e"}').attach("gj-1", "NONE").self_end.use  # no GPU to be idle

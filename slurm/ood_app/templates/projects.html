@@ -1,5 +1,5 @@
 <div class="page-head">
-<div><h1>Use</h1><p class="sub">GPU-hours: GPUs held × hours. Core-hours: cores held × hours (4 cores for an hour are 4). "Used" is the CPU time jobs really spent, as a share of the cores they held; slurm fills it in when a job ends, so it counts ended jobs only. By project, everything is counted on the day each job started; by person and by machine, the hours that fall inside the period, on other machines and accounts too.</p></div>
+<div><h1>Use</h1><p class="sub">What jobs held in this period, on this cluster, on other clusters and at your own accounts: one GPU for an hour is a GPU-hour, four cores for an hour are 4 core-hours. In each card the longest bar is the most of any; the projects that use the cluster most have a colour, the others are grey. Other people's own accounts are private to them and not in this.</p></div>
 <div class="actions"><span class="segmented" aria-label="Period">$presets</span><span class="segmented" aria-label="Group by">$buckets</span></div>
 </div>
 $tiles
@@ -9,7 +9,7 @@ $tiles
 <div class="card-body">$totals</div>
 </section>
 <section class="card" aria-labelledby="h-core-totals">
-<div class="card-head"><h2 id="h-core-totals">Core-hours by project</h2><span class="meta">$window</span></div>
+<div class="card-head"><h2 id="h-core-totals">Core-hours by project</h2><span class="meta">$window; used: what ended jobs of this cluster really used of them</span></div>
 <div class="card-body">$core_totals</div>
 </section>
 </div>
@@ -24,11 +24,11 @@ $tiles
 </section>
 </div>
 <section class="card" aria-labelledby="h-chart">
-<div class="card-head"><h2 id="h-chart">GPU-hours per $bucket</h2><span class="meta">hover a bar for its numbers</span></div>
+<div class="card-head"><h2 id="h-chart">GPU-hours per $bucket</h2><span class="meta">by project; hover a bar for its numbers</span></div>
 $chart
 </section>
 <section class="card" aria-labelledby="h-core-chart">
-<div class="card-head"><h2 id="h-core-chart">Core-hours per $bucket</h2><span class="meta">hover a bar for its numbers</span></div>
+<div class="card-head"><h2 id="h-core-chart">Core-hours per $bucket</h2><span class="meta">by project; hover a bar for its numbers</span></div>
 $core_chart
 </section>
 <section class="card">

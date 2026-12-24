@@ -12,7 +12,7 @@ import signal
 import time
 from collections.abc import Iterator
 import dataclasses
-from datetime import date, datetime
+
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +21,6 @@ import jobs_view
 import pytest
 import site_config
 from gpu_jobs import Event, EventAction, QueuedJob
-from jobs_view import Bucket
 
 FIXTURES = Path(__file__).parent / "fixtures" / "jobs_view"
 SACCT = (FIXTURES / "sacct.json").read_text()
@@ -196,44 +195,19 @@ def test_chain_walks_both_ways_and_stays_finite() -> None:
     assert count(jobs_view.chain("1", deep, {})) == jobs_view.MAX_CHAIN_DEPTH + 1  # not a RecursionError
 
 
-def test_project_usage_gpu_hours_per_day_and_week() -> None:
-    def usage(bucket: Bucket, text: str | None = None) -> dict[tuple[date, str], float]:
-        rows = jobs_view.project_usage("2026-10-15", None, bucket, (lambda _: text) if text else fake_sacct)
-        return {(r.period, r.project): r.gpu_hours for r in rows if r.gpu_hours}
-
-    day = usage(Bucket.DAY)
-    assert day[date(2026, 10, 16), "stagec"] == pytest.approx((122 + 6 + 59 + 3 + 43) / 3600)  # job 33 "stagec:urgent" has no class field: (other)
-    assert day[date(2026, 10, 17), "service-c"] == pytest.approx((1483 + 475) / 3600)
-    assert day[date(2026, 10, 18), "service-c"] == pytest.approx(12512 / 3600)
-    assert (date(2026, 10, 17), "project-a") in day  # job 57 started the 17th, ran 103 s
-    week = usage(Bucket.WEEK)
-    assert week[date(2026, 10, 12), "service-c"] == pytest.approx(14470 / 3600)  # Saturday and Sunday: one Monday
-    assert week[date(2026, 10, 19), "project-a"] == pytest.approx(11047 / 3600)  # job 202
-    started = 1_792_105_200  # 2026-10-16 01:00 BST
+def test_a_name_made_to_look_like_other_rows_is_one_row_of_its_owner() -> None:
     forged = "p:restart:x|user1|steady|FAILED\n999|p:restart:y|user1|steady|FAILED|1:0"
-    hand_made_ids = (1, 2, 3, 4)
-    hand_made = sacct_json(
-        (1, "p:restart:x", "u", started, 3600, 2),
-        (2, "plain", "u", 0, 3600, 1),
-        (3, "cpu:restart:y", "u", started, 3600, 0),
-        (4, forged, "mallory", started, 1800, 1),
-    )
-    # two GPUs for an hour is 2 GPU-hours; the never-started job and the CPU-only job add nothing; a job name with
-    # '|' and a newline is one row of its owner's, billed once, and shifts no column nor adds a row
-    assert usage(Bucket.DAY, hand_made) == {(date(2026, 10, 16), "p"): 2.5}
-    # core-hours: 4 cores held for an hour are 4; "used" counts ended jobs' CPU time against what those held
-    ran = jobs_view.HistoryRow("9", "p:resume:x", "p", "u", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 16, 1),
-                               datetime(2026, 10, 16, 2), 3600, 0, None, node="box", cpus=4, cpu_s=3600.0)
-    running = dataclasses.replace(ran, job_id="10", state="RUNNING", end=None, cpu_s=0.0)
-    elsewhere = dataclasses.replace(ran, job_id="11", node="laptop")
-    [row] = jobs_view.usage_rows([ran, running])
-    assert (row.core_hours, row.core_hours_ended, row.core_hours_used) == (8.0, 4.0, 1.0)
-    # the machine's share counts only its own jobs, against its own cores and GPUs over the window
-    share = jobs_view.machine_share([ran, running, elsewhere], {"box": (8, 1)}, 10.0)
-    assert (share.core_hours, share.core_hours_possible, share.core_hours_ended, share.gpu_hours_possible) == (8.0, 80.0, 4.0, 10.0)
-    rows = jobs_view.history("2026-10-15", runner=lambda _: hand_made)
-    assert [(r.job_id, r.user, r.state, r.name) for r in rows][-1] == ("4", "mallory", "COMPLETED", forged)
-    assert len(rows) == len(hand_made_ids)  # the forged name adds no row
+    text = sacct_json((1, "p:restart:x", "u", 1_792_105_200, 3600, 2), (4, forged, "mallory", 1_792_105_200, 1800, 1))
+    rows = jobs_view.history("2026-10-15", runner=lambda _: text)
+    assert [(r.job_id, r.user, r.state, r.name) for r in rows] == [("1", "u", "COMPLETED", "p:restart:x"), ("4", "mallory", "COMPLETED", forged)]
+
+
+def test_where_a_job_ran_is_its_last_runs_and_what_it_used_is_known_once_it_ended() -> None:
+    asked = {gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}}
+    assert [jobs_view.ran_outside(r) for r in ({}, asked, {"legs": [{"outside": "mac"}, {}]}, {"legs": [{}, {"outside": "mac"}]})] == ["", "", "", "mac"]
+    assert (jobs_view.accelerators(asked), jobs_view.accelerators({gpu_jobs.OUTSIDE: None}), jobs_view.accelerators({})) == (["M2"], [], [])
+    leg = {"time": {"total": {"seconds": 7, "microseconds": 500_000}}}
+    assert [jobs_view.spent_s({**leg, "state": {"current": [state]}}) for state in ("COMPLETED", "RUNNING")] == [7.5, None]
 
 
 def test_history_filters_and_efficiency_on_recorded_json() -> None:

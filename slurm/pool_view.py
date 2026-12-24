@@ -26,7 +26,7 @@ import node_check
 import site_config
 import sites_view
 import specs
-from outside import balances, book, guard, slurm_job, submission
+from outside import balances, book, guard, lenders, lent_runs, slurm_job, submission
 from outside.provider import Credit, Unreadable
 from placement import record as placed
 
@@ -101,13 +101,14 @@ class Placement:
 
 @dataclass(frozen=True)
 class Machine:
-    """A machine of this slurm, or another slurm reached over ssh."""
+    """A machine of this slurm, another slurm reached over ssh, or one that calls here for its jobs."""
 
     name: str
     terms: Terms
     state: State
     label: str
-    host: str = ""  # "": of this slurm
+    host: str = ""  # of another slurm: how ssh reaches it
+    accel: str = ""  # of a machine that calls here for its jobs: what `--accel` calls it
     lent: bool = False  # somebody's own computer, which lends jobs a part of itself
     gpus: int = 0
     gpu: str = ""
@@ -139,6 +140,7 @@ class Offer:
     spec: Spec = Spec()
     ours: tuple[Holder, ...] = ()
     count: int = 1  # accelerators in the machine, each with `memory_gb`
+    lent: tuple[str, ...] = ()  # for whom one is open that the account is lent to
 
 
 @dataclass(frozen=True)
@@ -165,6 +167,7 @@ class Account:
     spenders: tuple[Spender, ...] = ()
     lasts_days: float | None = None  # what is left, at the rate of the last `rate_days`; None: not paid with, or nothing was used
     rate_days: float = 0.0
+    open_lent: int = 0  # machines open for people the account is lent to; each takes a place too
 
     @property
     def free(self) -> bool:
@@ -174,6 +177,27 @@ class Account:
     @property
     def endless(self) -> bool:
         return self.credit is not None and math.isinf(self.credit.left)
+
+    @property
+    def left(self) -> float | None:
+        """The credit no queued job is promised; None: not known now."""
+        known = self.credit is not None and self.promised is not None and not self.failure and not self.old
+        return max(self.credit.left - self.promised, 0.0) if known else None
+
+    @property
+    def now(self) -> tuple[State, str]:
+        """Whether a job could open a machine there now, in words too."""
+        if self.failure:
+            return State.SILENT, "No answer"
+        if self.old:
+            return State.OLD, "Being asked"
+        if self.credit is None:
+            return State.UNREAD, "Not read yet"
+        if self.open_here + self.open_lent >= self.places:
+            return State.BUSY, "In use"
+        if self.left == 0:
+            return State.CLOSED, "Credit used up"
+        return State.FREE, "Opens for a job"
 
 
 @dataclass(frozen=True)
@@ -185,6 +209,10 @@ class Pool:
 
 
 # -- who ----------------------------------------------------------------------------------------------------------------
+
+
+def _calls_here(machine: site_config.Node | machines.Machine) -> bool:
+    return isinstance(machine, site_config.Outside) and machine.kind is site_config.OutsideKind.PULL
 
 
 def _lent(machine: site_config.Node | machines.Machine) -> bool:
@@ -229,7 +257,7 @@ class Measured:
         for name, machine in visible(mine, user):
             title = machine.access.title or name
             kinds = machine.accelerators if isinstance(machine, site_config.Outside) else ()
-            titles |= {specs.key(name, machine, kind.name): f"{title} {kind.name}" for kind in kinds} or {name: title}
+            titles |= {specs.key(name, machine, kind.name): title if _calls_here(machine) else f"{title} {kind.name}" for kind in kinds} or {name: title}
         return cls(specs.load(), measuring.under_way(), queue, titles, lambda target: measuring.may_time(mine.site, target.machine, user))
 
     def spec(self, target: measuring.Target, known: specs.Facts | None = None, *, gpus: bool = True) -> Spec:
@@ -361,6 +389,26 @@ def _remote(name: str, there: site_config.Remote, mine: machines.Mine, measured:
         **(_cards(good.cards) if good.cards else {}))
 
 
+# -- a machine that calls here --------------------------------------------------------------------------------------------
+
+
+def _ours(entries: Iterable[book.Entry], opened: Iterable[str], kind: str) -> tuple[Holder, ...]:
+    return tuple(Holder(entry.job, entry.project, True) for entry in entries if entry.accelerator == kind and entry.machine in opened)
+
+
+def _caller(name: str, there: site_config.Outside, mine: machines.Mine, measured: Measured, now: float) -> Machine:
+    """A machine whose worker fetches its jobs: what it last said lies here. A job has all of it."""
+    kind, away = there.accelerators[0], lenders.away(name, there, now)
+    opened, terms = guard.left_open(name, there.access.file), _terms(mine, there, name)
+    spec, gpus = measured.spec(measuring.Target(name, there, kind.name)), 0 if kind.runs is site_config.Runs.CPU else kind.count
+    state, label = (State.CLOSED, "Away") if away else _busy(gpus, 0 if opened else gpus, 0 if opened else kind.cores)
+    return Machine(
+        name, terms, state, label, accel=kind.name, spec=spec, gpus=gpus, gpu=gpu_name(spec.gpu.name) if spec.gpu and not spec.gpu_on else kind.name,
+        gpu_gb=kind.memory_gb or None, unified=kind.runs is site_config.Runs.MPS, cores=kind.cores, cores_free=0 if opened else kind.cores,
+        memory_gb=kind.ram_gb, memory_free_gb=0.0 if opened else kind.ram_gb,
+        ours=_ours(book.read(book.path_of(name)).values(), opened, kind.name), note=f"{away}; a job sent there waits for it" if away else "")
+
+
 # -- accounts at a service ----------------------------------------------------------------------------------------------
 
 
@@ -403,6 +451,14 @@ def _lasts_days(credit: Credit | None, entries: Sequence[book.Entry], rate_days:
     return credit.left / (used / rate_days)
 
 
+def _open_for_others(name: str) -> list[lent_runs.LentRun]:
+    """What is open on the account for people it is lent to. A record that cannot be read is the leak guard's to tell."""
+    try:
+        return lent_runs.still_open(name)
+    except lent_runs.DAMAGED:
+        return []
+
+
 def account(mine: machines.Mine, name: str, there: site_config.Outside, view: sites_view.View, *, days: float, now: float,
             measured: Measured | None = None) -> Account:
     """The account as `view` (what the service last said) and this user's own book show it."""
@@ -412,9 +468,9 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
         rate = book.rate(entries, kind.name)
         return Offer(kind.name, kind.runs, kind.memory_gb, kind.cores, kind.ram_gb, kind.rate if rate is None else rate, rate is not None,
                      measured.spec(measuring.Target(name, there, kind.name)),
-                     tuple(Holder(entry.job, entry.project, True) for entry in entries if entry.accelerator == kind.name and entry.machine in opened), kind.count)
+                     _ours(entries, opened, kind.name), kind.count, tuple(run.user for run in others if run.spell.accelerator == kind.name))
 
-    opened = guard.left_open(name, there.access.file)
+    opened, others = guard.left_open(name, there.access.file), _open_for_others(name)
     promised, why = _promised(name)
     good, failure = view.good, view.failure
     rate_days = mine.site.tuning.credit_rate_days
@@ -424,7 +480,7 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
         balances.last_rise(balances.read(name, there.access.file)), promised, why,
         good.at if good else None, _silence(failure),
         bool(good) and _old(mine.site, there, good.at, now),
-        _spenders(name, measured.queue, entries), _lasts_days(good.credit if good else None, entries, rate_days, now), rate_days)
+        _spenders(name, measured.queue, entries), _lasts_days(good.credit if good else None, entries, rate_days, now), rate_days, len(others))
 
 
 # -- all of it ----------------------------------------------------------------------------------------------------------
@@ -446,6 +502,8 @@ def pool(mine: machines.Mine, user: str, queue: Sequence[gpu_jobs.QueuedJob], *,
     for name, machine in visible(mine, user):
         if isinstance(machine, site_config.Node):
             found.append(_node(machine, rows.get(name), queue, mine, measured))
+        elif _calls_here(machine):
+            found.append(_caller(name, machine, mine, measured, now))
         elif isinstance(machine, site_config.Outside):
             view = sites_view.saved(name, sites_view.identity(machine))
             accounts.append(account(mine, name, machine, view, days=mine.site.tuning.credit_use_days, now=now, measured=measured))

@@ -143,6 +143,10 @@ class World:
         return self.guard
 
     def step(self) -> dict[str, object]:
+        """What was left before a step is older than it by the clock files are dated by, which moves a few hundred times a second."""
+        written = max((path.stat().st_mtime_ns for path in (self.dir / "requests").glob("*")), default=0)
+        while time.clock_gettime_ns(agent_module.FILE_CLOCK) <= written < time.time_ns():
+            time.sleep(0.0005)
         return self.agent.step()
 
     def part_time(self, name: str, **request: object) -> Path:
@@ -1267,6 +1271,25 @@ def test_a_pause_ends_at_its_time_and_never_waits_for_work_that_is_itself_held(w
     world.t += 10**7
     world.step()
     assert releases(world) == []
+
+
+def test_a_request_written_after_the_queue_was_read_is_never_dated_before_it(world: World) -> None:
+    """One dated a tick too early was judged by a queue that could not have its job yet."""
+    path = world.dir / "requests" / "restore_order-9.json"
+    path.parent.mkdir(exist_ok=True)
+    seen: list[tuple[int, int]] = []
+    judged = world.agent._restore_order
+
+    def read() -> list[gpu_jobs.QueuedJob]:
+        path.unlink(missing_ok=True)
+        path.touch()  # dated by the kernel's own clock; what is written into it later may be dated finer
+        return []
+
+    world.agent.read_queue = read
+    world.agent._restore_order = lambda queue, read_at_ns, errors: (seen.append((path.stat().st_mtime_ns, read_at_ns)), judged(queue, read_at_ns, errors))
+    for _ in range(50):
+        world.agent.step()
+    assert all(written >= read_at for written, read_at in seen)
 
 
 def test_a_pause_record_counts_only_from_the_owner_or_an_admin_and_goes_with_its_pause(

@@ -1,5 +1,8 @@
 """A service's own command line, which each user has with their own sign-in: its settings, the Python it runs with, and our helper
-run with that Python (`colab.py` and `kaggle.py` go through one)."""
+run with that Python (`colab.py` and `kaggle.py` go through one).
+
+    own_tool.py ENV_FILE COMMAND [WORD...]        # becomes the command, with the settings of that file in its environment
+"""
 
 from __future__ import annotations
 
@@ -7,10 +10,14 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Self
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from outside.colab_tool import Exit
 from outside.provider import NoMachine, NoPlace, Refused, SignedOut, Unreadable
@@ -86,5 +93,19 @@ class OwnTool:
         return answer
 
     def _tool(self, *words: str) -> list[str]:
-        """The service's own command with this user's settings."""
-        return ["env", *(f"{key}={value}" for key, value in self.env.items()), str(self.tool), *words]
+        """The service's own command with this user's settings. It reads them from their file: every user can list what stands in a command line."""
+        settings = [sys.executable, str(Path(__file__).resolve()), self.env_file] if self.env_file else []
+        return [*settings, str(self.tool), *words]
+
+
+def main(argv: list[str]) -> None:
+    env_file, *command = argv
+    try:
+        os.environ.update(read_env(env_file))
+    except Refused as error:
+        sys.exit(str(error))
+    os.execvp(command[0], command)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -37,7 +37,7 @@ import gpu_jobs
 import jobs_view
 import loans
 import machines
-import site_config
+import sites_view
 from outside import book, borrowed, guard, lenders, lent_runs, slurm_job, submission
 from outside.borrowed import Failed, Terms
 from outside.colab import Colab
@@ -178,7 +178,7 @@ class Desk:
         others = submission.promised(self.name) - sum(run.promised(now)[0] for run in self._theirs())
         left = loans.left(loan, self._entries(), now)
         free = max(min(found.left - others, *([] if left.credit is None else [left.credit])), 0.0)
-        said = "; ".join(filter(None, (f"lent by {self.me}", *loan.limits, found.note)))
+        said = "; ".join(filter(None, (f"lent by {self.me}", *loan.limits(found.unit), found.note)))
         return dataclasses.replace(found, left=free, note=said)
 
     def find(self, name: str) -> bool:
@@ -350,8 +350,8 @@ def _places(name: str, there: Outside, loan: loans.Loan) -> int:
     return min(theirs + free, loan.at_once or there.max_open)
 
 
-def _terms(loan: loans.Loan, left: loans.Left, now: float, places: int = 0) -> dict[str, object]:
-    terms = Terms(loan.machine, "", tuple(loan.limits), left.credit, left.hours, loan.at_once, loan.projects, loan.over(now), places)
+def _terms(loan: loans.Loan, left: loans.Left, now: float, places: int = 0, unit: str = sites_view.UNIT) -> dict[str, object]:
+    terms = Terms(loan.machine, "", tuple(loan.limits(unit)), left.credit, left.hours, loan.at_once, loan.projects, loan.over(now), places, unit)
     return {key: value for key, value in dataclasses.asdict(terms).items() if key != "owner"}
 
 
@@ -381,7 +381,7 @@ def lent_to(borrower: str, own: machines.Mine, now: float) -> dict[str, object]:
         entries = list(book.read(book.path_of(loan.machine)).values())
         left = loans.left(loan, entries, now)
         theirs = [run for run in lent_runs.still_open(loan.machine) if run.user == borrower]
-        accounts.append({"terms": _terms(loan, left, now, _places(loan.machine, there, loan)), "table": table_of(there, entries, _longest_h(there, left, theirs))})
+        accounts.append({"terms": _terms(loan, left, now, _places(loan.machine, there, loan), sites_view.unit(loan.machine, there)), "table": table_of(there, entries, _longest_h(there, left, theirs))})
     return {"machines": accounts, "nodes": nodes}
 
 

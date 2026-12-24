@@ -104,6 +104,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "install"))  # the inst
 import render  # noqa: E402 - path set just above
 
 BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+#: The clock the kernel dates a file by: CLOCK_REALTIME_COARSE of linux/time.h, which Python does not name. It is up to a tick behind
+#: `time.time_ns()`, so by that one a file written after a moment can look older than it.
+FILE_CLOCK = 5
 #: slurmctld must have been up this long before the nodes are re-registered (it needs time to read its state).
 KILL_TASK_FAILED = "Kill task failed"  # slurm's own drain reason (slurmctld log, 2026-11-07: "Kill task failed (JobId=2187 StepId=batch)")
 CTLD_SETTLE_S = 30.0
@@ -731,7 +734,7 @@ class Agent:
         errors: list[str] = []
         self.note = ""
         self._reconcile_boot(now, errors)
-        read_at_ns = time.time_ns()  # wall clock, like a request file's mtime
+        read_at_ns = time.clock_gettime_ns(FILE_CLOCK)  # like a request file's mtime
         queue = self.read_queue()
         if queue is None:
             errors.append("squeue did not answer; keeping the last state")

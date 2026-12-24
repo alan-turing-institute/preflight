@@ -710,9 +710,10 @@ written. In both modes our page is linked at `/var/www/ood/apps/sys/gpujobs`.
 **The web page.** Open OnDemand logs the person in and runs our page as that person, so the page shows every
 unfinished GPU job to everybody, and shows the pause, resume and kill buttons only on jobs the viewer owns, or
 on any job for an admin ("Signed in as NAME (admin)"). The buttons call the same tools as the command line, so
-slurm still decides. The page has four views: Jobs (job, user, project, class, name, description, state, level, plain-language
-waiting reason, elapsed, GPUs, memory), History (filter by date, user, project and state), Use
-(GPU-hours per project and period, and by person and machine), and a job page (record, link to Jobstats when metrics are on, actions,
+slurm still decides. The page has these views: Queue (every machine you may use with what runs on it, then the unfinished jobs: job, user,
+project, class, name, description, state and machine, level, plain-language waiting reason, elapsed, GPUs, memory), History (filter by date, user,
+project and state; the last day named counts whole), Use (GPU-hours and core-hours by project, person and machine and per day, on this
+cluster, other clusters and your own accounts: always the hours inside the period), Machines, Specifications, and a job page (record, link to Jobstats when metrics are on, actions,
 command and batch script, dependency chain, efficiency, events, and a log viewer with a text filter and an errors-only filter).
 Page-changing requests must carry an `Origin` header that matches `Host`.
 

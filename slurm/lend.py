@@ -21,6 +21,7 @@ import gpu_jobs
 import loans
 import machines
 import site_config
+import sites_view
 from outside import book, borrowed, guard, lenders, lent_runs
 from outside.driver import End
 from outside.provider import Refused, Unreadable
@@ -163,7 +164,7 @@ def lend(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: Run
             raise
     how = (f"`gpujobs-submit --site {name}{borrowed.AT}{user} ...`" if isinstance(there, Outside) else
            f"an ordinary submission, within 10 minutes, when slurm looks at the group again; they need an account on {name} too, with the same user id as here")
-    print(gpu_jobs.printable(f"[pool] {name} is lent to {to}: {', '.join(loan.limits) or 'without limits'}. They use it with {how}"))
+    print(gpu_jobs.printable(f"[pool] {name} is lent to {to}: {', '.join(loan.limits(_unit(mine.site, name))) or 'without limits'}. They use it with {how}"))
     return 0
 
 
@@ -219,11 +220,15 @@ def settle(mine: machines.Mine, run: Run = subprocess.run, out: Callable[[str], 
             out(f"[pool] {loan.machine}, lent to {loan.to}: {error}")
 
 
+def _unit(site: site_config.Site, name: str) -> str:
+    """What a loan's credit is counted in; one of a node, or of an account that is gone, has none."""
+    return sites_view.unit(name, site.outside[name]) if name in site.outside else sites_view.UNIT
+
+
 def _left(loan: loans.Loan, site: site_config.Site, now: float) -> str:
     entries = book.read(book.path_of(loan.machine)).values() if loan.machine in site.outside else loans.on_node(loan, site, now)
-    left = loans.left(loan, entries, now)
-    parts = [f"{amount:.2f} {unit} left" for amount, unit in ((left.credit, "credit"), (left.hours, "hours")) if amount is not None]
-    return "; ".join([loan.over(now) or ", ".join(loan.limits) or "no limits", *parts])
+    unit = _unit(site, loan.machine)
+    return "; ".join([loan.over(now) or ", ".join(loan.limits(unit)) or "no limits", *loans.left(loan, entries, now).said(unit)])
 
 
 def of(mine: machines.Mine, name: str, now: float) -> Iterator[str]:
@@ -256,8 +261,7 @@ def offer(terms: borrowed.Terms) -> str:
 
 def said(terms: borrowed.Terms) -> str:
     """What a borrower is told of a loan's limits."""
-    left = [f"{amount:.2f} {unit} left" for amount, unit in ((terms.credit, "credit"), (terms.hours, "hours")) if amount is not None]
-    return "; ".join([terms.closed or ", ".join(terms.limits) or "no limits", *left])
+    return "; ".join([terms.closed or ", ".join(terms.limits) or "no limits", *loans.Left(terms.credit, terms.hours).said(terms.unit)])
 
 
 def node_refusal(terms: borrowed.Terms, user: str, project: str, queue: list[gpu_jobs.QueuedJob] | None) -> str:

@@ -38,10 +38,11 @@ def tres(cpus: int, gpus: int = 0, shards: int = 0, node: bool = True) -> list[d
 
 
 def leg(start: float, hours: float, allocated: list[dict], *, user: str = "ann", project: str = "p", nodes: str = NODE, running: float | None = None,
-        requested: list[dict] | None = None) -> dict:
-    """One record of `sacct --json -X -D`; `running` is its elapsed time in hours when slurm had suspended it for the rest."""
-    return {"job_id": 1, "name": f"{project}:resume:x", "user": user, "nodes": nodes,
-            "time": {"start": int(start), "end": int(start + hours * HOUR), "elapsed": int((hours if running is None else running) * HOUR)},
+        requested: list[dict] | None = None, state: str = "COMPLETED", spent_h: float = 0.0) -> dict:
+    """One record of `sacct --json -D`; `running` is its elapsed time in hours when slurm had suspended it for the rest."""
+    return {"job_id": 1, "name": f"{project}:resume:x", "user": user, "nodes": nodes, "state": {"current": [state]},
+            "time": {"start": int(start), "end": int(start + hours * HOUR), "elapsed": int((hours if running is None else running) * HOUR),
+                     "total": {"seconds": int(spent_h * HOUR), "microseconds": 0}},
             "tres": {"allocated": allocated, "requested": requested or allocated}}
 
 
@@ -66,6 +67,19 @@ def test_every_leg_counts_what_it_held_of_the_window() -> None:
     assert (shared.gpu_hours, shared.kind, shared.project) == (1.5, "gb10", "p")  # 3 of the card's 12 shards
 
 
+def test_a_use_counts_in_each_day_for_the_hours_it_had_there() -> None:
+    evening = T0 + 22 * HOUR  # Sunday 1 March, 22:00: two hours of it, two of Monday
+    uses = read(leg(evening, 4, tres(4, 1), spent_h=8), leg(evening, 4, tres(2), project="q", state="RUNNING", spent_h=3))
+    rows = usage.by_period(uses, usage.Bucket.DAY)
+    assert [(str(r.first), r.project, r.gpu_hours, r.core_hours, r.ended_core_hours, r.spent_core_hours) for r in rows] == [
+        ("2026-03-01", "p", 2.0, 8.0, 8.0, 4.0), ("2026-03-01", "q", 0.0, 4.0, 0.0, 0.0),  # what a running job used is not known yet
+        ("2026-03-02", "p", 2.0, 8.0, 8.0, 4.0), ("2026-03-02", "q", 0.0, 4.0, 0.0, 0.0)]
+    weeks = usage.by_period(uses, usage.Bucket.WEEK)
+    assert [(str(r.first), r.project, r.gpu_hours) for r in weeks] == [("2026-02-23", "p", 2.0), ("2026-02-23", "q", 0.0), ("2026-03-02", "p", 2.0), ("2026-03-02", "q", 0.0)]
+    before = usage.by_period(read(leg(T0 - 3 * HOUR, 4, tres(2, 1), spent_h=4)), usage.Bucket.DAY)  # an hour of it lies in the window
+    assert [(str(r.first), r.gpu_hours, r.spent_core_hours) for r in before] == [("2026-03-01", 1.0, 1.0)]
+
+
 def test_an_account_book_counts_the_borrower_and_outlives_its_site() -> None:
     kind = site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0, count=2)
     lent = site_config.Outside(site_config.OutsideKind.COLAB, (kind, site_config.Accelerator("HighMem", site_config.Runs.CPU, 8, 50.0)), tool="t")
@@ -83,7 +97,9 @@ def test_an_account_book_counts_the_borrower_and_outlives_its_site() -> None:
         ("acct", "T4"): ("bea", 4.0, 4.0, 6.0, "units"), ("acct", ""): ("me", 0.0, 16.0, 6.0, "units"),
         ("gone", "A9"): ("me", 2.0, 0.0, 6.0, "units"), ("gone", ""): ("me", 0.0, 0.0, 6.0, "units")}
     sites_view._save("acct", sites_view.identity(lent), View(Balance(T0, Credit(1.0, "hours", 0, free=True))))
-    assert [use.credit for use in usage.accounts(site, "me", SINCE, UNTIL) if use.machine == "acct"] == [0.0, 0.0]  # nobody pays for it
+    free = [use for use in usage.accounts(site, "me", SINCE, UNTIL) if use.machine == "acct"]
+    assert [use.credit for use in free] == [0.0, 0.0]  # nobody pays for it
+    assert {r.gpu_hours for r in usage.by_period(free, usage.Bucket.DAY)} == {4.0}
 
 
 def test_another_slurm_counts_what_was_kept_and_what_still_runs(state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -97,6 +113,7 @@ def test_another_slurm_counts_what_was_kept_and_what_still_runs(state: Path, mon
     site = dataclasses.replace(gpu_jobs.load_site(), remotes={"far": site_config.Remote("box", "sync")})
     found = usage.elsewhere(site, "me", SINCE, UNTIL, NOW)
     assert [(use.project, use.kind, use.gpu_hours, use.core_hours) for use in found] == [("q", "A100", 2.0, 4.0), ("q", "A100", 3.0, 6.0)]
+    assert [r.gpu_hours for r in usage.by_period(found, usage.Bucket.DAY)] == [pytest.approx(5.0)]
     gone = usage.elsewhere(dataclasses.replace(site, remotes={}), "me", SINCE, UNTIL, NOW)
     assert [(use.machine, use.gpu_hours) for use in gone] == [("far", 2.0)]  # the machine is gone, its ended jobs are not
 

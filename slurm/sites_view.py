@@ -397,6 +397,16 @@ def identity(there: machines.Machine) -> str:
     return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file, *filter(None, [borrowed.owner_of(there.access.file)])))
 
 
+#: The unit of an account that was never asked for its balance.
+UNIT = "units"
+
+
+def unit(name: str, there: machines.Machine) -> str:
+    """What an account counts its credit in."""
+    good = saved(name, identity(there)).good
+    return good.credit.unit if isinstance(good, Balance) else UNIT
+
+
 def _cards(raw: Iterable[Mapping[str, Any]]) -> tuple[gpu_jobs.Card, ...]:
     return tuple(gpu_jobs.typed(gpu_jobs.Card(**card)) for card in raw)
 
