@@ -384,6 +384,9 @@ class Tuning:
     memory_guard_min_excess_gb: float = 1.0  # a job counts as over its ask only beyond this, above sampling noise (D44)
     fetch_every_s: int = 300  # the per-user fetch-back timer runs this often (D52)
     fetch_then_timeout_s: int = 3600  # a fetch-back's --fetch-then command is stopped after this long (D52)
+    sites_every_s: float = 120.0  # another slurm's queue is read at most this often, and only while someone looks (D68)
+    sites_metered_every_s: float = 600.0  # ... over a link with `link_max_mb`: a page left open would read all month
+    sent_days: int = 14  # a job sent to another site stays on the page this many days
     pause_settle_s: float = 120.0  # a hand pause's work is done once none of it was queued this long: a failed run is sent again (D62)
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
@@ -813,10 +816,10 @@ def outside_mark(name: str) -> str:
     return f"{OUTSIDE_MARK}{name}"
 
 
-def machine_tables(raw: dict[str, Any], remotes: dict[str, Remote]) -> tuple[dict[str, Remote], dict[str, Outside]]:
+def machine_tables(raw: dict[str, Any]) -> tuple[dict[str, Remote], dict[str, Outside]]:
     """The machines of `[remote.*]` and `[outside.*]` tables that stand in a file of their own (`machines.py`)."""
     found = _parse_remotes(raw.get("remote", {}))
-    return found, _parse_outside(raw.get("outside", {}), {**remotes, **found})
+    return found, _parse_outside(raw.get("outside", {}), found)
 
 
 def _idle_alternative(value: Any, remotes: dict[str, Remote]) -> str:

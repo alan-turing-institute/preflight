@@ -92,6 +92,14 @@ def enough(credit: Credit, spend: float | None, promised: float) -> str:
     return said
 
 
+def refuse_not_offered(provider: Provider, name: str, wanted: Iterable[str]) -> None:
+    """Refuse a kind the service does not give this account, now rather than when the job's turn comes."""
+    offered = provider.offered()
+    if offered is not None and (missing := [kind for kind in wanted if kind not in offered]):
+        raise Refused(f"{name} does not offer {', '.join(missing)} to this account now (it offers {', '.join(sorted(offered)) or 'nothing'}): "
+                      "leave it out of --accel")
+
+
 def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: bool,
             lender: Callable[[str, site_config.Outside], Provider] = lenders.lender,
             rivals: Callable[[], float] | None = None) -> Prepared:
@@ -134,11 +142,13 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
         files=tuple(shipped.files), roots=tuple(shipped.roots), names=tuple(shipped.names), python=tuple(python), repo=shipped.repo,
         workdir=str(workdir.relative_to(shipped.repo)), data=tuple(shipped.data),
         data_outside=tuple((str(parent), d) for parent, d in shipped.outside), data_env=arguments.data_env or "",
-        fetch=tuple(folders), setup=arguments.setup, spend=arguments.spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME)
+        fetch=tuple(folders), setup=arguments.setup, spend=arguments.spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME,
+        machine_file=there.access.file)
     try:
+        refuse_not_offered(provider, name, wanted)
         said = enough(provider.credit(), work.spend, rivals() if rivals else promised(name))
     except Unreadable as error:
-        raise Refused(f"what is left at {name} could not be read, so nothing is queued: {error}") from None
+        raise Refused(f"what {name} has for this account could not be read, so nothing is queued: {error}") from None
     if not dry_run:
         freeze(work)
     lines = ((f"{len(work.files)} code file(s) frozen now; they and {len(work.data) + len(work.data_outside)} data folder(s) are sent "

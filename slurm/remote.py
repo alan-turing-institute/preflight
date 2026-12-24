@@ -7,8 +7,10 @@ files and the named `--data` folders are copied with rsync by checksum, so what 
 folder, must load every first-party name of the closure from the synced folder (`remote_import_check.py`); (5) that
 site's own `submit.py` is run over ssh, so its job wrapper, log and jobs page handle the job, and with `--check` it runs
 the check there (D47), on the files and data the job will see. A symlink in a `--data` folder that would dangle there
-is refused in (1). This site does not mirror the job (D2: the other site's own tools show it; `status.py --site NAME`
-runs its status command).
+is refused in (1). The queue there is that site's: `status.py --site NAME` runs its status command, and `sites_view.py` keeps
+a list of what was sent.
+
+A command there runs after the site's `setup` line (`there_line`), for tools that are not on every shell's path.
 """
 
 from __future__ import annotations
@@ -19,11 +21,13 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import command_words
 import site_config
+import transfer
 
 PARITY = Path(__file__).resolve().parent.parent / "dgx" / "assert_code_parity.py"
 IMPORT_CHECK = Path(__file__).resolve().parent / "remote_import_check.py"
@@ -32,6 +36,7 @@ INTERPRETER_PREFIX = "python"
 #: How many symlinks one refusal lists.
 LISTED_LINKS = 3
 SSH = ["ssh", "-o", "BatchMode=yes"]
+MB = 10**6  # decimal, as every size shown to people
 #: A shared connection stays this long after its last call, so submissions sent one after another use one too.
 CONTROL_PERSIST_S = 60
 #: `submit.py` options that mean something only on the site that owns the queue, so they are refused with --site.
@@ -44,6 +49,10 @@ class RemoteRefused(Exception):
 
 class RemoteUnreachable(RemoteRefused):
     """The other machine could not be reached, or the connection to it broke: nothing is wrong with what was asked."""
+
+
+class AnswerLost(RemoteUnreachable):
+    """The connection broke while the job was being queued: it may be in the queue there, under a number nobody here knows."""
 
 
 #: Exit codes that speak of the connection, not of the work: ssh's own (ssh(1)), and rsync's for a broken stream, a socket
@@ -74,10 +83,27 @@ class There:
     host: str  # ssh destination
     ssh: tuple[str, ...]  # the ssh command and its options, the host left out
     data_root: str = ""  # absolute folder there for data from outside the repo
+    setup: str = ""  # a shell line run there first (`there_line`)
+    link_max_mb: float = 0.0  # the most one `sync` may send; 0 = no limit
 
 
 def there_of(remote: site_config.Remote) -> There:
-    return There(remote.host, tuple(shared_ssh()), remote.data_root)
+    return There(remote.host, tuple(shared_ssh()), remote.data_root, remote.setup, remote.link_max_mb)
+
+
+def there_line(setup: str, command: str, folder: str = "") -> str:
+    """The shell line that runs `command` there: in `folder`, which must exist, after the site's `setup`. What `setup` prints is
+    kept out of the command's own output, and how it ends counts for nothing: a file that is sourced may well end on a
+    test that is false (`gpujobs-pool test` shows it)."""
+    into = f"cd {shlex.quote(folder)} || exit\n" if folder else ""
+    return f"{into}{{ {setup}\n}} >&2\n{command}" if setup else f"{into}{command}"
+
+
+def over_link(need: int, link_max_mb: float) -> str:
+    """Why `need` bytes may not go over a link with that limit (`link_max_mb`), "" when they may; the caller adds what to do."""
+    if not link_max_mb or need <= link_max_mb * MB:
+        return ""
+    return f"{need / MB:.1f} MB to copy, and at most {link_max_mb:g} MB at once may go over that link (link_max_mb)"
 
 
 def _parity():
@@ -87,9 +113,9 @@ def _parity():
     return module
 
 
-def _run(argv: list[str], what: str, stdin: str | None = None, timeout: float | None = None) -> str:
+def _run(argv: list[str], what: str, stdin: str | None = None, timeout: float | None = None, env: Mapping[str, str] | None = None) -> str:
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, check=False, input=stdin, timeout=timeout)
+        done = subprocess.run(argv, capture_output=True, text=True, check=False, input=stdin, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         raise RemoteUnreachable(f"{what} did not answer within {timeout:g} s") from None
     if done.returncode != 0:
@@ -203,29 +229,26 @@ def _changed_items(itemized: str) -> int:
 def sync(
     there: There, root: str, repo: Path, files: list[str], data: list[str], outside: list[tuple[Path, str]] = ()
 ) -> int:
-    """Copy the files and data folders under `root` there by checksum; returns how many items rsync changed."""
-    _run([*there.ssh, there.host, f"mkdir -p {shlex.quote(root)}"], f"creating {root} on {there.host}")
+    """Copy the files and data folders under `root` there by checksum; returns how many items rsync changed. Over a link with a
+    limit the whole is measured first, and too much is refused before anything is copied."""
+    folders = [root, *(str(Path(there.data_root) / Path(name).parent) for _, name in outside)]
+    _run([*there.ssh, there.host, f"mkdir -p {shlex.join(folders)}"], f"creating {', '.join(folders)} on {there.host}")
     sources = [f"{repo}/./{name}" for name in files] + [f"{repo}/./{name}/" for name in data]
-    changed = 0
-    if sources:  # rsync given only a destination would list it
-        out = _run(
-            ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(there.ssh), *sources, f"{there.host}:{root}/"],
-            "rsync",
-        )
-        changed = _changed_items(out)
-    if outside:
-        _run([*there.ssh, there.host, f"mkdir -p {shlex.quote(there.data_root)}"], f"creating {there.data_root} on {there.host}")
-        for parent, name in outside:  # a folder already there, byte for byte, costs a read on each side and no transfer
-            above = shlex.quote(str(Path(there.data_root) / Path(name).parent))
-            _run([*there.ssh, there.host, f"mkdir -p {above}"], f"creating {above} on {there.host}")
-            out = _run(  # --no-implied-dirs: the shared folders above the dataset keep their owner, group and mode there
-                ["rsync", "-a", "--checksum", "--relative", "--no-implied-dirs", "--itemize-changes", "-e", shlex.join(there.ssh),
-                 f"{parent}/./{name}/",
-                 f"{there.host}:{there.data_root}/"],
-                "rsync of data",
-            )
-            changed += _changed_items(out)
-    return changed
+    rsync = ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(there.ssh)]
+    # rsync given only a destination would list it
+    copies = [("rsync", [*rsync, *sources, f"{there.host}:{root}/"])] if sources else []
+    # A folder already there, byte for byte, costs a read on each side and no transfer. --no-implied-dirs: the shared
+    # folders above the dataset keep their owner, group and mode there.
+    copies += [("rsync of data", [*rsync, "--no-implied-dirs", f"{parent}/./{name}/", f"{there.host}:{there.data_root}/"]) for parent, name in outside]
+    if there.link_max_mb:
+        plain = {**os.environ, "LC_ALL": "C"}  # for the figures it prints; never for a call whose job would inherit it
+        planned = [transfer.planned_bytes(_run([argv[0], "-n", "--stats", *argv[1:]], f"{what}, dry run", env=plain)) for what, argv in copies]
+        if None in planned:
+            raise RemoteRefused("rsync's dry run reported no size, so whether the copy fits the link (link_max_mb) is not known")
+        if over := over_link(sum(planned), there.link_max_mb):
+            raise RemoteRefused(f"{over}. Leave the large folders out of --data and bring them there another way: what is there already, "
+                                "byte for byte, is not sent again")
+    return sum(_changed_items(_run(argv, what)) for what, argv in copies)
 
 
 def verify(there: There, root: str, repo: Path, files: list[str]) -> None:
@@ -265,14 +288,15 @@ def check_imports(there: There, inside: str, plan_: Plan, python: list[str], to_
     (`remote_import_check.py`, piped so that site cannot hold a stale copy). `to_root` is the project folder as seen
     from `inside`."""
     spec = json.dumps({"project": to_root, "roots": plan_.roots, "names": plan_.names})
-    _run([*there.ssh, there.host, f"cd {shlex.quote(inside)} && {shlex.join([*python, '-', spec])}"],
+    _run([*there.ssh, there.host, there_line(there.setup, shlex.join([*python, "-", spec]), inside)],
          f"the import check on {there.host}", IMPORT_CHECK.read_text(encoding="utf-8"))
 
 
 def require_remote_checks(remote: site_config.Remote) -> None:
     """Refuse when the other site's `submit.py` has no `--check`: it would reject the flag, or (an older script) never
     run the check, and a check that does not run must not look as if it passed."""
-    out = _run([*shared_ssh(), remote.host, f"{remote.submit_command} --help"], f"{remote.submit_command} --help on {remote.host}")
+    out = _run([*shared_ssh(), remote.host, there_line(remote.setup, f"{remote.submit_command} --help")],
+               f"{remote.submit_command} --help on {remote.host}")
     if "--check" not in out:
         raise RemoteRefused(
             f"--check / --no-check: {remote.submit_command} on {remote.host} predates submit-time checks (D47) and would "
@@ -348,8 +372,8 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
     inside = f"{root}/{workdir.relative_to(repo)}"
     python = interpreter(arguments)
     env = ["env", f"{arguments.data_env}={remote.data_root}"] if arguments.data_env else []
-    line = " ".join(shlex.quote(part) for part in [remote.submit_command, *forwarded(arguments, env), "--", *env, *arguments.command])
-    command = f"cd {shlex.quote(inside)} && {line}"
+    line = f"{remote.submit_command} {shlex.join([*forwarded(arguments, env), '--', *env, *arguments.command])}"
+    command = there_line(remote.setup, line, inside)
     print(f"[remote] {len(files)} code file(s) and {len(data)} data folder(s) -> {remote.host}:{root}"
           + (f"; {len(outside)} outside it -> {remote.data_root}" if outside else ""))
     if arguments.dry_run:
@@ -362,11 +386,15 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
     print(f"[remote] copied {changed} changed item(s); code on {remote.host} matches this clone")
     check_imports(there, inside, shipped, python, os.path.relpath(repo, workdir))
     print(f"[remote] Python on {remote.host} loads the code's {len(shipped.names)} top-level name(s) from {root}")
-    return _run([*shared_ssh(), remote.host, command], f"{remote.submit_command} on {remote.host}").strip()
+    try:
+        return _run([*shared_ssh(), remote.host, command], f"{remote.submit_command} on {remote.host}").strip()
+    except RemoteUnreachable as error:
+        raise AnswerLost(f"{error}. Whether the job was queued there is not known: look with `gpujobs-status --site {arguments.site}` "
+                         "before you send it again") from None
 
 
 def status(site: site_config.Site, name: str, timeout: float | None = None) -> str:
     """That site's own status output; `timeout` (seconds) turns a read that hangs into a `RemoteRefused`."""
     remote = pick(site, name)
-    return _run([*shared_ssh(), remote.host, remote.status_command], f"{remote.status_command} on {remote.host}",
+    return _run([*shared_ssh(), remote.host, there_line(remote.setup, remote.status_command)], f"{remote.status_command} on {remote.host}",
                 timeout=timeout).rstrip()

@@ -6,6 +6,9 @@ the file goes once the jobs there have ended (`pool.py`).
 
 Only the tools a user runs for themselves read these: never the agent, the node check or the installer, which run as
 another user. A file that cannot be used is a line in `Mine.problems`; it stops nothing but the machine it names.
+
+A job sent to such a machine, and a record of results to bring home, keep the path of the file: a timer or a web server may not
+have the `XDG_CONFIG_HOME` of the user's shell, and the site file may get a machine of the same name later (`table_for`).
 """
 
 from __future__ import annotations
@@ -27,6 +30,9 @@ FOLDER = Path("gpujobs") / "machines"
 OTHERS_WRITE = 0o022
 KINDS = ("remote", "outside")
 LEAVING = "leaving"
+Machine = site_config.Remote | site_config.Outside
+#: What reading and using such a file may raise.
+UNUSABLE = (site_config.SiteError, TypeError, ValueError)
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,10 @@ class Mine:
     own: frozenset[str] = frozenset()  # the names that came from the user's files
     leaving: frozenset[str] = frozenset()  # of those, the ones that take no new job
     problems: tuple[str, ...] = ()  # files that could not be used, and why
+
+    def problem(self, name: str) -> str:
+        """Why the user's file for the machine `name` is not used, "" when it is or there is none."""
+        return next((line for line in self.problems if line.startswith(f"{path_of(name)} ")), "")
 
 
 def folder(env: Mapping[str, str] = os.environ) -> Path:
@@ -57,15 +67,20 @@ def table(raw: Mapping[str, object], name: str) -> dict[str, object]:
     return {kind: raw[kind] for kind in KINDS if kind in raw}
 
 
-def add(site: site_config.Site, raw: Mapping[str, object], name: str, user: str) -> site_config.Site:
-    """`site` with the machine of one file; raises `SiteError` when it cannot be used."""
+def machine(raw: Mapping[str, object], path: Path, user: str) -> Machine:
+    """The one machine of a file's content; raises `SiteError` when it cannot be used."""
+    remotes, outside = site_config.machine_tables(table(raw, path.stem))
+    found = {**remotes, **outside}[path.stem]
+    return dataclasses.replace(found, access=dataclasses.replace(found.access, owner=user, users=found.access.users or (user,), file=str(path)))
+
+
+def add(site: site_config.Site, name: str, found: Machine) -> site_config.Site:
+    """`site` with one more machine; raises `SiteError` when it has one of that name."""
     if name in site.remotes or name in site.outside:
         raise site_config.SiteError(f"the site file already has a machine called {name}: rename yours")
-    remotes, outside = site_config.machine_tables(table(raw, name), site.remotes)
-    owned = {n: dataclasses.replace(m, access=dataclasses.replace(m.access, owner=user, users=m.access.users or (user,)))
-             for n, m in (*remotes.items(), *outside.items())}
-    return dataclasses.replace(site, remotes={**site.remotes, **{n: owned[n] for n in remotes}},
-                               outside={**site.outside, **{n: owned[n] for n in outside}})
+    if isinstance(found, site_config.Remote):
+        return dataclasses.replace(site, remotes={**site.remotes, name: found})
+    return dataclasses.replace(site, outside={**site.outside, name: found})
 
 
 def _read(path: Path) -> dict[str, object]:
@@ -86,14 +101,29 @@ def mine(site: site_config.Site) -> Mine:
     for path in sorted(folder().glob("*.toml")):
         try:
             raw = _read(path)
-            site = add(site, raw, path.stem, gpu_jobs.current_user())
-        except (site_config.SiteError, TypeError, ValueError) as error:
+            site = add(site, path.stem, machine(raw, path, gpu_jobs.current_user()))
+        except UNUSABLE as error:
             problems.append(f"{path} is not used: {str(error).removeprefix('site file: ')}")
             continue
         own.add(path.stem)
         if raw.get(LEAVING):
             leaving.add(path.stem)
     return Mine(site, frozenset(own), frozenset(leaving), tuple(problems))
+
+
+def table_for[M: (site_config.Remote, site_config.Outside)](site: site_config.Site, kind: type[M], name: str, file: str) -> M:
+    """The machine a job or a record was made for: of its user's own `file` when it names one, whatever the site file calls by
+    that name now. Raises `SiteError`, which names the file, when it cannot be read any more."""
+    if not file:
+        found = {**site.remotes, **site.outside}.get(name)
+    else:
+        try:
+            found = machine(_read(Path(file)), Path(file), gpu_jobs.current_user())
+        except UNUSABLE as error:
+            raise site_config.SiteError(f"{file} cannot be used: {str(error).removeprefix('site file: ')}") from None
+    if not isinstance(found, kind):
+        raise site_config.SiteError(f"{file or 'the site file'} no longer has the machine {name}")
+    return found
 
 
 def _toml(value: object) -> str:

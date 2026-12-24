@@ -6,31 +6,38 @@ from __future__ import annotations
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs
+import machines
 from outside import book, files, lenders
 from outside.driver import PREFIX, Driver, Exit
 from outside.provider import Refused
 from outside.slurm_job import SlurmJob
+from site_config import Outside, SiteError
+
+
+def wait_for_settings(job: SlurmJob, why: str) -> int:
+    """The machine's settings were good when the job was sent and are not now (a typing mistake in the user's own file): the job
+    waits for them, sooner when a machine may be open, before the leak guard would give that back."""
+    pause = Outside.unwatched_s // 3 if any(not spell.ended for spell in job.spells()) else Outside.retry_no_machine_s
+    print(f"{PREFIX} waiting: {why}; it tries again in {pause // 60} minutes", file=sys.stderr, flush=True)
+    return 0 if job.park(time.time() + pause, why) else Exit.NOT_PARKED
 
 
 def main(argv: list[str]) -> int:
     work_file = Path(argv[1])
     work = files.load_work(work_file)
-    site = gpu_jobs.load_site().outside.get(work.site)
-    if site is None:
-        print(f"{PREFIX} REFUSED: the site file no longer has [outside.{work.site}]", file=sys.stderr, flush=True)
-        return Exit.REFUSED
-    try:
-        provider = lenders.lender(work.site, site)
-    except Refused as error:
-        print(f"{PREFIX} REFUSED: {error}", file=sys.stderr, flush=True)
-        return Exit.REFUSED
     job = SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site)
     job.begin()
+    try:
+        site = machines.table_for(gpu_jobs.load_site(), Outside, work.site, work.machine_file)
+        provider = lenders.lender(work.site, site)
+    except (SiteError, Refused) as error:
+        return wait_for_settings(job, str(error))
     driver = Driver(work, site, provider, job, book.path_of(work.site))
     signal.signal(signal.SIGTERM, driver.on_signal)
     return driver.run()

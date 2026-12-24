@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -14,6 +15,11 @@ if str(SLURM) not in sys.path:
     sys.path.insert(0, str(SLURM))
 # Every tool reads a site file on import: the tests read the fixture below, never the machine's.
 os.environ["GPUJOBS_SITE"] = str(SLURM.parent / "tests" / "slurm" / "fixtures" / "site.toml")
+# Nor the machines of the person who runs them (`machines.py`).
+os.environ["XDG_CONFIG_HOME"] = str(SLURM.parent / "tests" / "slurm" / "fixtures" / "no-config")
+# Nor may one write into that person's own records (`submit.py --site` notes what it sent).
+_STATE = tempfile.TemporaryDirectory(prefix="gpujobs-tests-")
+os.environ["XDG_STATE_HOME"] = _STATE.name
 
 
 @pytest.fixture

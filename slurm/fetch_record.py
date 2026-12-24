@@ -99,6 +99,7 @@ class Record:
     login: str = ""  # the account our ssh logs in as there: the jobs must be its own (design 8)
     workdir_root: str = ""  # absolute folder there the jobs must have run in ("" = anywhere: a remote without preflight)
     note: str = ""  # why the record is blocked or failed, in one sentence
+    machine_file: str = ""  # the user's own file `site` stands in (`machines.py`); "": the site file
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,12 @@ def user_state_home(env: Mapping[str, str] = os.environ) -> Path:
 def store_dir(site: str, env: Mapping[str, str] = os.environ) -> Path:
     """`${XDG_STATE_HOME:-~/.local/state}/gpujobs/fetch/<site>`."""
     return user_state_home(env) / STORE / site
+
+
+def sites(env: Mapping[str, str] = os.environ) -> list[str]:
+    """The sites with records on this machine."""
+    base = user_state_home(env) / STORE
+    return sorted(path.name for path in base.iterdir() if path.is_dir()) if base.is_dir() else []
 
 
 def _to_json(record: Record) -> dict:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
@@ -68,7 +67,7 @@ def test_a_users_file_adds_a_machine_for_that_user_only(folder: Path, site: site
     mine = machines.mine(site)
     me = machines.gpu_jobs.current_user()
     assert mine.own == {"lent"} and set(mine.site.remotes) == {"there", "lent"} and not mine.problems
-    assert mine.site.remotes["lent"].access == Access(owner=me, users=(me,))
+    assert mine.site.remotes["lent"].access == Access(owner=me, users=(me,), file=str(path))
     machines.mark_leaving("lent")
     machines.mark_leaving("lent")  # said twice, written once
     assert machines.mine(site).leaving == {"lent"} and machines.mine(site).site.remotes["lent"].host == "box"
@@ -88,11 +87,22 @@ def test_a_file_that_cannot_be_used_is_named_and_the_others_count(folder: Path, 
         machines.save(name, content)
     machines.save("open", REMOTE.replace("lent", "open")).chmod(0o666)  # anyone could put a command there
     mine = machines.mine(site)
+    assert "unknown key(s)" in mine.problem("typo") and not mine.problem("lent") and not mine.problem("typ")
     assert mine.own == {"lent"} and set(mine.site.remotes) == {"there", "lent"}
     assert len(mine.problems) == len(bad) + 1
     text = "\n".join(mine.problems)
     for said in ("already has a machine called there", "unknown key(s) in [remote.typo]: hots", "writable by nobody else", "expected one [remote.other]"):
         assert said in text
+
+
+def test_a_job_keeps_the_machine_it_was_sent_to(folder: Path, site: site_config.Site, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    file = str(machines.save("there", REMOTE.replace("lent", "there")))  # a name the site file took later
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "of-a-timer"))
+    assert machines.table_for(site, site_config.Remote, "there", file).host == "box"
+    assert machines.table_for(site, site_config.Remote, "there", "").host == "h"
+    for kind, name, source in ((site_config.Outside, "there", file), (site_config.Remote, "gone", ""), (site_config.Remote, "there", file + "x")):
+        with pytest.raises(site_config.SiteError, match=source or "the site file no longer has the machine gone"):
+            machines.table_for(site, kind, name, source)
 
 
 def test_what_is_written_is_what_is_read(folder: Path, site: site_config.Site) -> None:

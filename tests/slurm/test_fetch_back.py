@@ -22,6 +22,7 @@ import fetch_back as fb
 import fetch_record as fr
 import gpu_jobs
 import site_config
+import transfer
 from fetch_record import Existing, FetchPath
 
 HOST = "site-b"
@@ -68,8 +69,8 @@ def test_rsync_exit_is_read_with_its_message(code: int, stderr: str, expected: f
 
 def test_the_size_check_reads_a_dry_run_and_leaves_the_kept_space_free(tmp_path: Path) -> None:
     stats = "Number of files: 3\nTotal file size: 166,701,561 bytes\nTotal transferred file size: 88,716,298 bytes\n"
-    assert fb.planned_bytes(stats) == PLANNED_BYTES
-    assert fb.planned_bytes("nothing") is None
+    assert transfer.planned_bytes(stats) == PLANNED_BYTES
+    assert transfer.planned_bytes("nothing") is None
     target = tmp_path / "not" / "yet" / "there"
     free = shutil.disk_usage(tmp_path).free
     assert fb.short_of_space(target, 1, keep_free_gb=0) is None
@@ -416,3 +417,24 @@ def test_a_record_that_cannot_be_saved_after_the_submit_still_leaves_the_job_id_
     monkeypatch.setattr(fr, "save", full_disk)
     said = fb.record_after_submit(given, site, "41\n", [("gpujobs-sync/proj/out", str(repo / "out"))], context(there, tmp_path))
     assert said.startswith("[fetch] NOT RECORDED: state dir not writable") and f"--repo {repo}" in said
+
+
+def test_folders_of_a_users_own_machine_come_home_without_the_users_shell(there: Remote, tmp_path: Path, monkeypatch, capsys) -> None:
+    """The timer has no XDG_CONFIG_HOME of the shell the job was sent from, and the user's file may be broken meanwhile."""
+    site = dataclasses.replace(site_config.load(), remotes={})
+    monkeypatch.setattr(gpu_jobs, "load_site", lambda: site)
+    own = tmp_path / "shell" / "site-b.toml"
+    own.parent.mkdir()
+    own.touch(0o600)
+    added(there, tmp_path)
+    ctx = context(there, tmp_path)
+    folder = fr.store_dir("site-b", ctx.env)
+    fr.save(dataclasses.replace(fr.find(folder, "41"), machine_file=str(own)), folder)
+    there.states["41"] = "COMPLETED"
+    own.write_text("[remote.site-b]\nhost = 'site-b'\n")  # root is missing
+    assert fb.main(["run"], ctx) == 1 and f"{own} cannot be used" in capsys.readouterr().err
+    assert fr.find(folder, "41").state == fr.RecordState.WAITING
+    own.write_text("[remote.site-b]\nhost = 'site-b'\nroot = 'gpujobs-sync'\nlink_max_mb = 0.000001\n")
+    assert fb.main(["run"], ctx) == 0
+    record = fr.find(folder, "41")
+    assert record.state == fr.RecordState.FAILED and "at most 1e-06 MB at once may go over that link" in record.note

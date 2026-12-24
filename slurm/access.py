@@ -40,6 +40,7 @@ class Access:
     users: tuple[str, ...] = ()  # who may use it beside its owner; empty: everyone
     projects: tuple[str, ...] = ()  # project names, or folders ("~/dev/x"): what lies inside counts; empty: every project
     ends: date | None = None  # the day it goes; shown with it, and blocks nothing
+    file: str = ""  # the file of its user's own it stands in (`machines.py`), "" for the site file; no key of the table
 
     def refusal(self, machine: str, user: str, project: str, place: Path) -> str:
         """Why this user's job may not go there, "" when it may. `place` is where the project's code is."""

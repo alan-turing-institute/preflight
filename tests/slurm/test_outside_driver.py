@@ -80,6 +80,9 @@ class Service:
         rates = {"L4": 4.5, "T4": 1.5}
         return Credit(self.left, "units", len(self.open_now), refreshes_at=self.refreshes_at, rate=sum(rates[a] for a in self.open_now.values()))
 
+    def offered(self) -> None:
+        return None
+
     def names(self, ours: object = ()) -> list[str]:
         if self.unreadable:
             raise Unreadable("no answer")

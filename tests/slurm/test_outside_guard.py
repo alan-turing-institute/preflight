@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
-from types import SimpleNamespace
 
 import credit
 import gpu_jobs
@@ -13,7 +12,6 @@ import site_config
 from outside import book, files, guard, submission
 from outside.driver import End, Spell
 from outside.provider import Credit, NotCopied, Phase, Status, Unreadable, Work
-
 
 SITE = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0),), unwatched_s=900)
 
@@ -27,6 +25,9 @@ class Service:
         if self.dead:
             raise Unreadable("no answer")
         return self if name in self.open_now else None
+
+    def offered(self) -> None:
+        return None
 
     def names(self, ours: object = ()) -> list[str]:
         return self.open_now
@@ -161,7 +162,8 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     assert "1 of them opened outside this pool: no name (a browser)" in text
     assert "T4: cuda" in text and "1.5 units an hour, measured" in text and "4 units an hour, listed" in text
     assert "used in 30 days by p: 1.50 units" in text
-    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: SimpleNamespace(outside={"c": site, "d": dataclasses.replace(site)}))
+    real = site_config.load()
+    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": site, "d": dataclasses.replace(site)}))
     asked: list[str | int] = []
     monkeypatch.setattr(credit.guard, "step", lambda name, *_a, **_k: asked.append(name))
     monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
@@ -169,3 +171,33 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     monkeypatch.setattr(credit.guard, "prune", lambda name, *_a, keep_days, **_k: asked.append(keep_days))
     assert credit.main(["guard"]) == 0 and asked == ["c", 30, "sweep c"]  # nothing was ever opened at d
     assert credit.main(["nowhere"]) == 1
+
+
+def test_a_machine_whose_settings_cannot_be_read_is_named_and_the_others_are_looked_after(
+    folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The user's file was good when the job was sent; a pass runs without the user's shell, so only the submission names it."""
+    own = tmp_path / "elsewhere" / "c.toml"
+    own.parent.mkdir()
+    own.touch(0o600)
+    table = "[outside.c]\nkind = 'colab'\nrepos_refused = []\nunwatched_s = 900\n"
+    own.write_text(table)
+    mine = dataclasses.replace(files.load_work(folder / "work.json"), id="mine", machine_file=str(own))
+    files.save_spells(files.save_work(mine).parent, "8", [Spell("gj-8-0", "T4", 0.0, rate=1.5, until=9e9)])
+    real = site_config.load()
+    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": SITE}))  # the name was taken since
+    monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
+    accounts = {"": Service("gj-7-0"), str(own): Service("gj-8-0")}
+    monkeypatch.setattr(credit.lenders, "lender", lambda _, there: accounts[there.access.file])
+    at = [0.0]
+    monkeypatch.setattr(guard.step, "__kwdefaults__", {**guard.step.__kwdefaults__, "clock": lambda: at[0]})
+    assert credit.main(["guard"]) == 0
+    own.write_text(table + "tol = 'x'\n")
+    at[0] = 1000.0
+    assert credit.main(["guard"]) == 1
+    assert not accounts[""].open_now and accounts[str(own)].open_now  # each account's machine is judged by its own
+    said = capsys.readouterr().err
+    assert f"{own} cannot be used" in said and "nobody looks after gj-8-0" in said
+    own.write_text(table)
+    at[0] = 1100.0
+    assert credit.main(["guard"]) == 0 and not accounts[str(own)].open_now  # the time it stood alone was not forgotten

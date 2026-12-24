@@ -83,6 +83,7 @@ class Work:
     setup: str = ""  # a shell line run once on a fresh machine, in the project folder
     spend: float | None = None  # the most it may use, in the service's unit; None: no cap
     resumes: bool = False  # running the command again goes on from the results brought home
+    machine_file: str = ""  # the user's own file `site` stands in (`machines.py`); "": the site file
 
 
 class Machine(Protocol):
@@ -110,6 +111,9 @@ class Provider(Protocol):
     results_while_running: bool  # False: `fetch` brings nothing before the command has ended
 
     def credit(self) -> Credit: ...
+
+    def offered(self) -> frozenset[str] | None:
+        """The kinds of machine this account may open, None when the service does not say."""
 
     def names(self, ours: Iterable[str] = ()) -> list[str]:
         """Every open machine of the account by its name, "" for one opened elsewhere. `ours`: names given out before, by which

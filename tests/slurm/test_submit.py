@@ -14,8 +14,8 @@ import checks
 import cores
 import gpu_jobs
 import portability
-import remote
 import pytest
+import remote
 import site_config
 import submit
 import turing_first
@@ -278,6 +278,7 @@ def test_a_job_for_another_site_makes_no_local_part_time_decision(monkeypatch: p
     with pytest.raises(submit.Refused, match="no such remote"):
         submit.submit([*RESUME, "--site", "nosuch", "--check", "false", "--", "x"])
     monkeypatch.setattr(submit.remote, "submit", lambda *_a, **_k: "remote")
+    monkeypatch.setattr(submit.remote, "pick", lambda *_a: site_config.Remote("box", "sync"))
     # D47: with --site the check runs on that site, after the sync; a failing one run here would refuse
     assert submit.submit([*RESUME, "--site", "turing", "--check", "false", "--", "x"]) == "remote"
     assert submit.submit([*RESUME, "--site", "turing", "--no-anywhere", "--", "x"]) == "remote" and calls == []
@@ -292,7 +293,7 @@ def test_fetch_back_goes_with_a_site_and_its_record_is_printed_before_the_remote
         submit.submit([*RESUME, "--site", "turing", "--fetch-exclude", "*.ckpt", "--", "x"])
     with pytest.raises(submit.Refused, match="go with --fetch-back"):  # an option with a default, given alone
         submit.submit([*RESUME, "--site", "turing", "--fetch-on", "finished", "--", "x"])
-    monkeypatch.setattr(submit.remote, "pick", lambda *_a: None)
+    monkeypatch.setattr(submit.remote, "pick", lambda *_a: site_config.Remote("box", "sync"))
     monkeypatch.setattr(submit.remote, "fetch_pairs", lambda arguments, _r: [("sync/p/out", "/home/u/p/out")])
     monkeypatch.setattr(submit.remote, "submit", lambda *_a, **_k: "[submit] job 7\n7")
     seen = []
@@ -302,6 +303,28 @@ def test_fetch_back_goes_with_a_site_and_its_record_is_printed_before_the_remote
     assert seen == [("[submit] job 7\n7", [("sync/p/out", "/home/u/p/out")], [("-", "*.ckpt")])]
     # the turing-first line first, then the record, before the output, whose last line is the job id
     assert capsys.readouterr().out == "[submit] turing-first: not applicable (--site given)\n[fetch] recorded\n"
+
+
+def test_what_is_sent_to_another_site_is_noted_and_so_is_one_whose_answer_was_lost(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    fake_site(monkeypatch, lease=None, dgx_gate=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(submit.remote, "pick", lambda *_a: site_config.Remote("box", "sync"))
+    job = [*RESUME, "--site", "turing", "--name", "n", "--", "x"]
+    monkeypatch.setattr(submit.remote, "submit", lambda *_a, **_k: "[submit] job 7\n7")
+    submit.submit(["--dry-run", *job])
+    assert not submit.sites_view.sent("turing", "box")
+    submit.submit(job)
+
+    def lost(*_a: object, **_k: object) -> None:
+        raise remote.AnswerLost("ssh: broken pipe")
+
+    monkeypatch.setattr(submit.remote, "submit", lost)
+    with pytest.raises(submit.Refused, match="broken pipe"):
+        submit.submit(job)
+    told, unknown = submit.sites_view.sent("turing", "box")
+    assert (told.job, told.until) == ("7", 0.0) and told.name.endswith(":resume:n") and told.name == unknown.name
+    assert unknown.job == "" and unknown.at <= unknown.until  # between these two moments it may have been queued
 
 
 def test_an_unknown_class_is_refused_by_the_parser() -> None:
@@ -986,9 +1009,9 @@ def local_card(monkeypatch: pytest.MonkeyPatch, *, held: bool | None) -> None:
     monkeypatch.setattr(gpu_jobs, "partition_tiers", lambda *_a, **_k: None)
 
 
-def first_site(monkeypatch: pytest.MonkeyPatch, alternative: str = "turing") -> None:
+def first_site(monkeypatch: pytest.MonkeyPatch, alternative: str = "turing", *, projects: tuple[str, ...] = ()) -> None:
     fake_site(monkeypatch, lease=None, dgx_gate=False, idle_alternative=alternative,
-              remotes={"turing": SimpleNamespace(status_timeout_s=7.0)})
+              remotes={"turing": SimpleNamespace(status_timeout_s=7.0, access=Access(projects=projects))})
 
 
 @pytest.mark.parametrize(
@@ -1027,6 +1050,14 @@ def test_turing_first_decides_and_prints_every_case(monkeypatch: pytest.MonkeyPa
     assert f"[submit] turing-first: {said}" in out
     assert out.count("[submit] turing-first:") == 1  # one line per decision
     assert len(box.reads) == reads and all(t == 7.0 for t in box.reads)  # read within the remote's own timeout
+
+
+def test_turing_first_never_sends_a_job_to_a_site_that_refuses_it(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    first_site(monkeypatch, projects=("other",))
+    local_card(monkeypatch, held=True)
+    box = Box(monkeypatch, IDLE_STATUS)
+    assert DIRECTIVE in dry(*JOB_3331, *PYTEST)
+    assert "turing-first: not applicable (turing takes only jobs of other" in capsys.readouterr().out and not box.reads
 
 
 def test_the_refusal_names_the_users_own_command_with_site_and_what_to_add(monkeypatch: pytest.MonkeyPatch) -> None:

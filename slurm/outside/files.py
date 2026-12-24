@@ -58,6 +58,12 @@ def save_spells(folder: Path, job: str, machines: list[Spell]) -> None:
     gpu_jobs.write_json(folder / "machines.json", {"job": job, "machines": [dataclasses.asdict(m) for m in machines]})
 
 
+def sites() -> list[str]:
+    """The sites with submissions still on this machine."""
+    base = fetch_record.user_state_home() / book.STORE
+    return sorted(path.name for path in base.iterdir() if path.is_dir()) if base.is_dir() else []
+
+
 def works(site: str) -> Iterator[tuple[Path, Work]]:
     """Every submission to this site still on this machine; one that cannot be read is skipped."""
     base = site_dir(site)

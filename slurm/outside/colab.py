@@ -107,6 +107,10 @@ class Colab:
         except (KeyError, TypeError, ValueError):
             raise Unreadable(f"Colab's balance is not readable: {answer}") from None
 
+    def offered(self) -> frozenset[str] | None:
+        kinds = self._ask("offered").get("offered")
+        return None if kinds is None else frozenset(map(str, kinds))
+
     def names(self, ours: Iterable[str] = ()) -> list[str]:
         return [str(name) for name in self._ask("names", *ours).values()]
 
@@ -128,5 +132,4 @@ class Colab:
         return self._machine(name, accelerator)
 
     def close(self, name: str, accelerator: str) -> None:
-        self._ask("find", name, accelerator)  # writes the tool's record of it, by which it is closed, and which an opening cut short never did
-        self._ask("close", name)
+        self._ask("close", name, accelerator)

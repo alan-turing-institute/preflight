@@ -111,16 +111,17 @@ import machines
 import portability
 import remote
 import site_config
+import sites_view
 import turing_first
 import wait
-from outside import guard, submission
-from outside import provider as outside_provider
 from gpu_jobs import (  # shared with the job wrapper's advice (D37)
     AUTO_MARGIN,
     CORES_MARGIN,
     MB_PER_G,
     OOM_BUMP_RATIO,
 )
+from outside import guard, submission
+from outside import provider as outside_provider
 
 HERE = Path(__file__).resolve().parent
 GATE = HERE.parent / "dgx" / "dgx_submit.sh"
@@ -331,8 +332,10 @@ def print_room(need: jobs_view.Need, rooms: list[jobs_view.NodeRoom] | None) -> 
 def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: site_config.Site,
                         rooms: list[jobs_view.NodeRoom] | None) -> turing_first.Decision:
     """The module docstring's TURING FIRST: print the decision line (a dry run too), `Refused` when it is a refusal."""
+    there = site.remotes.get(site.idle_alternative)
+    closed = there.access.refusal(site.idle_alternative, gpu_jobs.current_user(), arguments.project, _place(arguments)) if there else ""
     decision = turing_first.decide(
-        alternative=site.idle_alternative, gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
+        alternative=site.idle_alternative, closed=closed, gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
         local=turing_first.local_verdict(rooms), reason=arguments.local_reason or "",
         read_remote=lambda: turing_first.read(site, site.idle_alternative))
     print(gpu_jobs.printable(decision.line(site.idle_alternative)))  # the reason is what its submitter typed
@@ -528,8 +531,8 @@ def own_machine(site: site_config.Site, name: str) -> site_config.Site:
     mine = machines.mine(site)
     if name in mine.leaving:
         raise Refused(f"--site {name}: it is being removed and takes no new job (`gpujobs-pool list`)")
-    if name not in mine.own and (why := [line for line in mine.problems if line.startswith(str(machines.path_of(name)))]):
-        raise Refused(f"--site {name}: {why[0]}")
+    if why := mine.problem(name):
+        raise Refused(f"--site {name}: {why}")
     return mine.site
 
 
@@ -891,11 +894,16 @@ def submit(argv: list[str]) -> str:
     if arguments.site:
         print(turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "--site given").line(arguments.site))
         arguments.name = arguments.name or Path(arguments.command[0]).name
+        began = time.time()
         try:  # the check runs on that site, after the sync and before the job is queued there (D47)
             pairs = remote.fetch_pairs(arguments, remote.pick(site, arguments.site)) if arguments.fetch_back else []
             out = remote.submit(arguments, site)
         except remote.RemoteRefused as error:
+            if isinstance(error, remote.AnswerLost):
+                note_sent(arguments, site, "", began)
             raise Refused(str(error)) from None
+        if not arguments.dry_run:
+            note_sent(arguments, site, out, began)
         if pairs and arguments.dry_run:
             print(f"[fetch] dry run: would bring home {', '.join(f'{there} -> {here}' for there, here in pairs)}")
         elif pairs:  # printed before the remote's output, whose last line stays the job id
@@ -1063,6 +1071,19 @@ def submit(argv: list[str]) -> str:
     )
     print(f"[submit] job {job_id} ({partition}: {pauses}); log {log}")
     return job_id
+
+
+def note_sent(arguments: argparse.Namespace, site: site_config.Site, output: str, began: float) -> None:
+    """Keep what was sent to another slurm, for our view of it (`sites_view.py`). The number is the last line that site's
+    `submit.py` printed; without one the next reading looks for the job by its name and time. The job is queued either way."""
+    number = output.strip().splitlines()[-1].strip() if output.strip() else ""
+    told = bool(gpu_jobs.JOB_ID.fullmatch(number))
+    entry = sites_view.Sent(number if told else "", remote.pick(site, arguments.site).host, f"{arguments.project}:{arguments.job_class}:{arguments.name}",
+                            arguments.what, arguments.gpus, began, 0.0 if told else time.time())
+    try:
+        sites_view.note(arguments.site, entry)
+    except OSError as error:
+        warn(f"this job will not show among ours at {arguments.site}: {error}")
 
 
 def drive_outside(arguments: argparse.Namespace, site: site_config.Site) -> submission.Prepared:

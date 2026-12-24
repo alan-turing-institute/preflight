@@ -81,7 +81,7 @@ def test_sync_then_submit_in_the_same_place_with_the_same_arguments(
     order = [c[0] if c[0] == "rsync" else c[-1].split()[0] for c in box.calls]
     assert order.index("rsync") < order.index("cd") and "md5sum" in " ".join(c[-1] for c in box.calls)  # verified before submitting
     submitted = box.calls[-1][-1]
-    assert submitted.startswith("cd sync/p/. && gpujobs-submit --project p --what w --class restart --name n")
+    assert submitted.startswith("cd sync/p/. || exit\ngpujobs-submit --project p --what w --class restart --name n")
     assert "--gpus 1" in submitted and "--mem 8G" in submitted and submitted.endswith("-- python run.py 'a b'")
     assert "--max-jobs" not in submitted  # none asked: the other site decides, never the text "None"
 
@@ -185,7 +185,7 @@ def test_the_synced_names_must_load_from_the_synced_folder_before_anything_is_qu
     with pytest.raises(remote.RemoteRefused, match="/elsewhere/src/lib.py"):
         remote.submit(arguments(repo, command=[".venv/bin/python", "run.py"]), site)
     ran = next(c[-1] for c in box.calls if " - '" in c[-1])
-    assert ran.startswith("cd sync/p/. && .venv/bin/python - '") and '"names": ["lib", "run"]' in ran
+    assert ran.startswith("cd sync/p/. || exit\n.venv/bin/python - '") and '"names": ["lib", "run"]' in ran
     assert '"roots": ["src", "."]' in ran and '"project": "."' in ran  # the roots the closure was walked with
     assert "find_spec" in box.sent[0]
     assert not any("gpujobs-submit --project" in c[-1] for c in box.calls)  # nothing was queued
@@ -197,10 +197,10 @@ def test_the_synced_names_must_load_from_the_synced_folder_before_anything_is_qu
         remote.submit(arguments(repo, command=["env", "-S", "python run.py"]), site)
     assert clean.calls == []  # refused before any copy
     remote.submit(arguments(repo, command=["uv", "run", "python", "run.py"], remote_python=".venv/bin/python"), site)
-    assert any(c[-1].startswith("cd sync/p/. && .venv/bin/python - ") for c in clean.calls)
+    assert any(c[-1].startswith("cd sync/p/. || exit\n.venv/bin/python - ") for c in clean.calls)
     clean.calls.clear()  # a command led by `env NAME=value`: the check runs under the same variables (PYTHONPATH)
     remote.submit(arguments(repo, command=["env", "PYTHONPATH=/g", "py/bin/python3", "-m", "run"]), site)
-    assert any(c[-1].startswith("cd sync/p/. && env PYTHONPATH=/g py/bin/python3 - ") for c in clean.calls)
+    assert any(c[-1].startswith("cd sync/p/. || exit\nenv PYTHONPATH=/g py/bin/python3 - ") for c in clean.calls)
 
 
 def test_python_that_would_load_a_package_from_elsewhere_is_caught_by_the_real_check(tmp_path: Path) -> None:
@@ -276,3 +276,58 @@ def test_a_status_read_that_hangs_is_refused_within_its_timeout(monkeypatch: pyt
     with pytest.raises(remote.RemoteRefused, match=r"gpujobs-status on box did not answer within 5 s"):
         remote.status(SimpleNamespace(remotes={"t": REMOTE}), "t", timeout=5)
     assert seen == [5]
+
+
+LINKED = site_config.Remote("box", "sync", data_root="/data/ds", submit_command="~/bin/py ~/tools/submit.py", setup="source ~/x; echo hello", link_max_mb=2.0)
+
+
+def test_a_sites_own_commands_run_after_its_setup_and_keep_their_output_clean(tmp_path: Path) -> None:
+    """Really run by a shell: `setup` may print, end on a false test, or end in a comment, and a missing folder ends the call."""
+    def run(setup: str, folder: Path) -> tuple[int, str]:
+        done = subprocess.run(["sh", "-c", remote.there_line(setup, "echo $V; pwd", str(folder))], capture_output=True, text=True, check=False)
+        return done.returncode, done.stdout
+
+    for setup in ("V=1; echo noise; false", "V=1  # why", "V=1;"):
+        assert run(setup, tmp_path) == (0, f"1\n{tmp_path}\n")
+    assert run("V=1", tmp_path / "gone")[1] == ""
+    assert remote.there_line("", "x", "a b") == "cd 'a b' || exit\nx"
+
+
+def test_every_command_of_a_site_with_a_setup_gets_it_and_the_shell_reads_its_words(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = Box(repo)
+    monkeypatch.setattr(remote.subprocess, "run", lambda argv, **kw: SimpleNamespace(returncode=0, stdout="[--check CMD]", stderr="")
+                        if argv[-1].endswith("--help") and not box.calls.append(argv)
+                        else SimpleNamespace(returncode=0, stdout="Total transferred file size: 1,999,999 bytes\n", stderr="")
+                        if "--stats" in argv and not box.calls.append(argv) else box(argv, **kw))
+    site = SimpleNamespace(remotes={"turing": LINKED})
+    remote.submit(arguments(repo, check="true"), site)
+    remote.status(site, "turing")
+    ours = [call[-1] for call in box.calls if "submit.py" in call[-1] or "status" in call[-1] or " - '{" in call[-1]]
+    assert len(ours) == len(("--help", "import check", "submit", "status")) and all("{ source ~/x; echo hello\n} >&2\n" in line for line in ours)
+    assert "\n~/bin/py ~/tools/submit.py --project p" in ours[2]  # not one quoted word: the shell expands ~
+
+
+def test_too_much_for_the_link_is_refused_before_anything_is_copied(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kw: object) -> SimpleNamespace:
+        calls.append(argv)
+        if argv[0] == "rsync":
+            assert "-n" in argv and kw["env"]["LC_ALL"] == "C"
+        return SimpleNamespace(returncode=0, stdout=answer, stderr="")
+
+    monkeypatch.setattr(remote.subprocess, "run", run)
+    answer = "Total transferred file size: 1,500,000 bytes\n"
+    with pytest.raises(remote.RemoteRefused, match=r"3\.0 MB to copy, and at most 2 MB at once .* --data"):  # code and data count together
+        remote.sync(remote.there_of(LINKED), "sync/p", repo, ["run.py"], [], [(repo / "data", "set")])
+    answer = "nothing"
+    with pytest.raises(remote.RemoteRefused, match="no size"):
+        remote.sync(remote.there_of(LINKED), "sync/p", repo, ["run.py"], [])
+
+
+def test_a_connection_lost_while_queuing_says_the_job_may_be_there(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = Box(repo)
+    monkeypatch.setattr(remote.subprocess, "run", lambda argv, **kw: SimpleNamespace(returncode=255, stdout="", stderr="Broken pipe")
+                        if "gpujobs-submit" in argv[-1] else box(argv, **kw))
+    with pytest.raises(remote.AnswerLost, match="gpujobs-status --site turing"):
+        remote.submit(arguments(repo), SimpleNamespace(remotes={"turing": REMOTE}))

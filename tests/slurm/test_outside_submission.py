@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import replace
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import gpu_jobs
+import outside_run
 import pauses
 import pytest
 import site_config
@@ -19,7 +21,7 @@ from outside.driver import End, Rival, Spell, Why
 from outside.provider import Credit, Refused, Unreadable
 
 T4 = site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0)
-COLAB = site_config.Outside(site_config.OutsideKind.COLAB, (T4, replace(T4, name="L4")), projects_refused=("secret",),
+COLAB = site_config.Outside(site_config.OutsideKind.COLAB, (T4, replace(T4, name="L4"), replace(T4, name="G4")), projects_refused=("secret",),
                             repos_refused=("example.org/Private", "/customers/"))
 
 
@@ -49,7 +51,7 @@ def send(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callabl
     monkeypatch.setattr(gpu_jobs, "read_queue", list)
     monkeypatch.setattr(gpu_jobs, "_sacct_jobs", lambda *_a, **_k: [])
     monkeypatch.setattr(submit.guard, "switch_on", lambda: (tmp_path / "guard").touch() or "no user systemd")  # never the real one
-    credit = SimpleNamespace(credit=lambda: Credit(10.0, "units", 0))
+    credit = SimpleNamespace(credit=lambda: Credit(10.0, "units", 0), offered=lambda: frozenset({"T4", "L4"}))
     monkeypatch.setattr(submission.prepare, "__kwdefaults__", {**submission.prepare.__kwdefaults__, "lender": lambda *_: credit})
 
     def run(*extra: str, command: str = "python run.py", **swap: str | None) -> str:
@@ -93,8 +95,9 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
 
 
 @pytest.mark.parametrize(("swap", "extra", "message"), [
-    ({"--accel": None}, [], "name one or more of T4, L4"),
-    ({"--accel": "A100"}, [], "name one or more of T4, L4"),
+    ({"--accel": None}, [], "name one or more of T4, L4, G4"),
+    ({"--accel": "A100"}, [], "name one or more of T4, L4, G4"),
+    ({"--accel": "T4,G4"}, [], "c does not offer G4 to this account now (it offers L4, T4): leave it out of --accel"),
     ({"--spend": None}, [], "--spend is required"),
     ({"--spend": "nan"}, [], "a number above 0"),
     ({"--spend": "11"}, [], "too little credit: 10.00 units left"),
@@ -110,7 +113,7 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
 def test_what_cannot_run_there_is_refused_before_anything_is_written(
     send: Callable[..., str], swap: dict, extra: list[str], message: str
 ) -> None:
-    with pytest.raises(submit.Refused, match=message.replace(".", r"\.")):
+    with pytest.raises(submit.Refused, match=re.escape(message)):
         send(*extra, **swap)
     assert not files.site_dir("c").exists()
 
@@ -247,3 +250,22 @@ def test_one_place_goes_to_the_highest_level_first_and_a_hand_pause_stays(tmp_pa
     queue["64"] = replace(queue["59"], job_id="64", reason="Priority", priority=0)  # held, though its reason does not say so yet
     folders["64"] = folders["59"]
     assert firsts(low) == [62]
+
+
+def test_a_driver_waits_while_its_machines_settings_cannot_be_read(tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("SLURM_JOB_ID", "5")
+    parked = []
+    monkeypatch.setattr(slurm_job.SlurmJob, "park", lambda _self, until, why: parked.append((until - outside_run.time.time(), why)) or True)
+    work = submission.Work(id="w", project="p", site="c", command=("x",), accelerators=("T4",), code=tmp_path, files=(), roots=(), names=(),
+                           python=(), repo=repo, workdir=".", machine_file=str(tmp_path / "c.toml"))
+    (tmp_path / "c.toml").touch(0o600)
+    (tmp_path / "c.toml").write_text("[outside.c]\nkind = 'colab'\nrepos_refused = [\n")
+    record = files.save_work(work)
+    assert outside_run.main(["", str(record)]) == 0
+    files.save_spells(record.parent, "5", [Spell("gj-5-0", "T4", 0.0)])
+    (tmp_path / "c.toml").write_text("[outside.c]\nkind = 'colab'\nrepos_refused = []\ntool = '/no/such/tool'\n")
+    assert outside_run.main(["", str(record)]) == 0
+    (long, why), (short, other) = parked
+    assert short < COLAB.unwatched_s < long  # back before the leak guard gives an open machine back
+    assert str(tmp_path / "c.toml") in why and "/no/such/tool" in other

@@ -11,7 +11,6 @@ import dataclasses
 import fcntl
 import getpass
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -28,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent
 import fetch_record as fr
 import gpu_jobs
+import machines
 import remote
 import site_config
 import transfer
@@ -38,8 +38,6 @@ from fetch_record import Existing, FetchPath
 PARTIAL_DIR = ".gpujobs-partial"
 #: ssh gives up on an unreachable host after this many seconds (ssh_config(5) ConnectTimeout).
 CONNECT_TIMEOUT_S = 10
-#: rsync -n --stats: "Total transferred file size: 88,716,298 bytes" (rsync 3.2.7).
-PLANNED = re.compile(r"^Total transferred file size: ([\d,]+) bytes", re.MULTILINE)
 #: What each overwrite rule adds to rsync (design 7).
 EXISTING_FLAGS = {Existing.UPDATE: ["-u"], Existing.KEEP: ["--ignore-existing"], Existing.REPLACE: []}
 FILTER_FLAGS = {"+": "--include", "-": "--exclude"}
@@ -73,12 +71,6 @@ def rsync_argv(host: str, path: FetchPath, existing: Existing, ssh: list[str], *
         *(["-n", "--stats"] if dry_run else []),
         "-e", shlex.join(ssh), f"{host}:{path.remote.rstrip('/')}/", f"{path.local.rstrip('/')}/",
     ]  # fmt: skip
-
-
-def planned_bytes(stdout: str) -> int | None:
-    """What a dry run says it would transfer; None when the line is not there."""
-    found = PLANNED.search(stdout)
-    return int(found.group(1).replace(",", "")) if found else None
 
 
 def _existing_parent(path: Path) -> Path:
@@ -161,13 +153,17 @@ class Settings:
     renew_hint: str
     every_s: int
     then_timeout_s: int
+    setup: str = ""
+    link_max_mb: float = 0.0
+    machine_file: str = ""
 
     @classmethod
-    def from_site(cls, site: site_config.Site, name: str) -> Settings:
-        r = remote.pick(site, name)
+    def from_site(cls, site: site_config.Site, name: str, machine_file: str = "") -> Settings:
+        """`machine_file`: the file of the user's own that a record names, for one made while the machine stood there."""
+        r = machines.table_for(site, site_config.Remote, name, machine_file) if machine_file else remote.pick(site, name)
         return cls(r.host, r.root, r.fetch_exclude, r.fetch_keep_free_gb, r.fetch_wait_days, r.fetch_retry_s,
                    r.fetch_lost_after_s, r.auth_expired_text, r.renew_hint, site.tuning.fetch_every_s,
-                   site.tuning.fetch_then_timeout_s)
+                   site.tuning.fetch_then_timeout_s, r.setup, r.link_max_mb, r.access.file)
 
     @property
     def policy(self) -> fr.Policy:
@@ -208,7 +204,7 @@ def _tail(text: str) -> str:
 def read_jobs(settings: Settings, ssh: list[str], jobs: list[str], ctx: Context) -> tuple[fr.Answer, str]:
     """One `sacct` call for every job (design 3): no answer when ssh fails, rows only for the ids it knows."""
     command = shlex.join(["sacct", "-j", ",".join(jobs), "-X", "-n", "-P", "-o", ",".join(SACCT_FIELDS)])
-    done = agent.call(ctx.runner, [*ssh, settings.host, command], timeout=CALL_TIMEOUT_S)
+    done = agent.call(ctx.runner, [*ssh, settings.host, remote.there_line(settings.setup, command)], timeout=CALL_TIMEOUT_S)
     if done.returncode != 0:
         return fr.Answer(False), done.stderr
     rows = {}
@@ -250,9 +246,12 @@ def _pull_one(record: fr.Record, path: FetchPath, settings: Settings, ssh: list[
     dry = _rsync(ctx, rsync_argv(settings.host, path, record.existing, ssh, dry_run=True))
     outcome = classify(dry.returncode, dry.stderr)
     if outcome == Outcome.DONE:
-        need = planned_bytes(dry.stdout)
+        need = transfer.planned_bytes(dry.stdout)
         if need is None:  # fail closed: without the size, the free-space check cannot be made
             return dataclasses.replace(tried, state=fr.PathState.PENDING, last_error="rsync's dry run reported no size")
+        if over := remote.over_link(need, settings.link_max_mb):
+            return dataclasses.replace(tried, state=fr.PathState.FAILED, last_error=f"{over}: leave files out with --fetch-exclude or "
+                                       "--fetch-max-size, or fetch the folder another way")
         short = short_of_space(local, need, record.keep_free_gb)
         if short:
             return dataclasses.replace(tried, state=fr.PathState.BLOCKED, last_error=short)
@@ -376,7 +375,7 @@ def run_site(name: str, settings: Settings, ctx: Context, *, force: frozenset[st
         now = ctx.clock()
         reopen = {fr.RecordState.SKIPPED, *([fr.RecordState.DONE] if then_again else [])}  # --then-again: rerun its command
         records = [dataclasses.replace(r, force=True, next_try=0.0) if force & set(r.jobs) and r.state in reopen
-                   else r for r in fr.load_all(folder)]
+                   else r for r in fr.load_all(folder) if r.machine_file == settings.machine_file]
         due = [r for r in records if (not fr.is_final(r) or r.force) and r.next_try <= now]
         if not due:
             return []
@@ -441,7 +440,7 @@ def add_record(name: str, settings: Settings, jobs: list[str], pairs: list[tuple
         fetch_on=options.fetch_on, existing=options.existing,
         keep_free_gb=options.keep_free_gb if options.keep_free_gb is not None else settings.keep_free_gb,
         repo=str(base), paths=tuple(FetchPath(there, str(Path(here)), filters, options.max_size) for there, here in pairs),
-        then=options.then, project=options.project, login=login, workdir_root=root,
+        then=options.then, project=options.project, login=login, workdir_root=root, machine_file=settings.machine_file,
     )  # fmt: skip
     answer, error = read_jobs(settings, ssh, list(jobs), ctx)
     if not answer.reached:
@@ -588,11 +587,20 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def _names(site: site_config.Site, given: str | None) -> list[str]:
+def _names(site: site_config.Site, given: str | None, env: Mapping[str, str]) -> list[str]:
+    """The sites asked for: the one named, else all, a removed one with records left among them."""
+    kept = fr.sites(env)
     if given:
-        remote.pick(site, given)
+        if given not in kept:
+            remote.pick(site, given)
         return [given]
-    return sorted(site.remotes)
+    return sorted({*site.remotes, *kept})
+
+
+def _sources(site: site_config.Site, name: str, env: Mapping[str, str]) -> list[str]:
+    """The files the unfinished records of `name` were made under ("": the site file), and the one it stands in now."""
+    now = [site.remotes[name].access.file] if name in site.remotes else []
+    return sorted({*now, *(r.machine_file for r in fr.load_all(fr.store_dir(name, env)) if not fr.is_final(r))})
 
 
 def main(argv: list[str] | None = None, ctx: Context | None = None, sleep: Callable[[float], None] = time.sleep) -> int:
@@ -603,10 +611,13 @@ def main(argv: list[str] | None = None, ctx: Context | None = None, sleep: Calla
         print(f"[fetch] {TIMER} enabled" if done.returncode == 0 else
               f"[fetch] could not enable it ({_tail(done.stderr)}); run `{shlex.join(command)}`, or `fetch_back.py run` from cron")
         return done.returncode
-    site = gpu_jobs.load_site()
+    mine = machines.mine(gpu_jobs.load_site())
+    site = mine.site
+    for problem in mine.problems:
+        print(f"[fetch] {problem}", file=sys.stderr)
     ctx = ctx or Context(notify_command=site.notify_command)
     try:
-        names = _names(site, arguments.site)
+        names = _names(site, arguments.site, ctx.env)
         if arguments.action == "add":
             if len(arguments.sources) != len(arguments.targets):
                 raise FetchRefused("give one --to for each --from")
@@ -623,11 +634,17 @@ def main(argv: list[str] | None = None, ctx: Context | None = None, sleep: Calla
                 print("\n".join(status_lines(name, ctx.env)) or f"[fetch] {name}: no records")
             return 0
         if arguments.action == "run":
-            for name in names:
-                lines = run_site(name, Settings.from_site(site, name), ctx, force=frozenset(arguments.force),
-                                 then_again=arguments.then_again)
+            blind = 0
+            for name, file in ((n, source) for n in names for source in _sources(site, n, ctx.env)):
+                try:
+                    settings = Settings.from_site(site, name, file)
+                except (site_config.SiteError, remote.RemoteRefused) as error:  # its records wait: the others go on
+                    print(f"[fetch] {name}: its jobs' folders cannot be fetched now: {error}", file=sys.stderr)
+                    blind = 1
+                    continue
+                lines = run_site(name, settings, ctx, force=frozenset(arguments.force), then_again=arguments.then_again)
                 print("\n".join(lines)) if lines else None
-            return 0
+            return blind
         owner = next((n for n in names if fr.find(fr.store_dir(n, ctx.env), arguments.job)), None)
         if owner is None:
             raise FetchRefused(f"no fetch record lists job {arguments.job} (fetch_back.py status)")
@@ -636,14 +653,14 @@ def main(argv: list[str] | None = None, ctx: Context | None = None, sleep: Calla
             if found is None:
                 raise FetchRefused(f"the record of job {arguments.job} was removed while waiting")
             if not fr.is_final(found):
-                for line in run_site(owner, Settings.from_site(site, owner), ctx):
+                for line in run_site(owner, Settings.from_site(site, owner, found.machine_file), ctx):
                     print(line)
                 found = fr.find(fr.store_dir(owner, ctx.env), arguments.job)
             if found is not None and fr.is_final(found):
                 print("\n".join(status_lines(owner, ctx.env)))
                 return 0 if found.state == fr.RecordState.DONE else 1
             sleep(site.tuning.fetch_every_s)
-    except (FetchRefused, remote.RemoteRefused) as error:
+    except (FetchRefused, remote.RemoteRefused, site_config.SiteError) as error:
         print(f"[fetch] REFUSED: {error}", file=sys.stderr)
         return 1
 

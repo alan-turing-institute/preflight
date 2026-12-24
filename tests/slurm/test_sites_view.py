@@ -1,0 +1,160 @@
+"""sites_view.py: whose jobs those at another slurm are, what a reading without a whole answer leaves, and that nobody waits for one."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import subprocess
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
+import gpu_jobs
+import pytest
+import site_config
+import sites_view
+from access import Access
+from sites_view import Reading, Sent, View
+
+THERE = site_config.Remote("box", "sync")
+SHARED = dataclasses.replace(THERE, shared_account=True, my_projects=("team",))
+NODES = ("NodeName=n1 CPUEfctv=32 CPUAlloc=8 RealMemory=1000 AllocMem=1 State=MIXED Partitions=p CfgTRES=gres/gpu=4 AllocTRES=gres/gpu=3\n"
+         "NodeName=n2 CPUEfctv=32 CPUAlloc=0 RealMemory=1000 AllocMem=0 State=IDLE+DRAIN Partitions=p CfgTRES=gres/gpu=4 AllocTRES=\n")
+
+
+def queued(number: int, name: str, state: str = "RUNNING", user: str = "login", gpus: int = 1, submitted: int = 1000) -> dict:
+    return {"job_id": number, "name": name, "job_state": [state], "user_name": user, "partition": "p", "tres_per_node": f"gres/gpu:{gpus}",
+            "submit_time": {"set": True, "number": submitted}}
+
+
+class There:
+    """Runs the reading's own shell line here, with stand-ins for slurm's commands."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder, self.jobs, self.ended, self.asked = folder / "bin", [], "", []
+        self.folder.mkdir()
+        self.tool("scontrol", f"cat <<'X'\n{NODES}X")
+        self.tool("id", "echo login")
+        self.tool("sacct", 'echo "$@" >>' + f"{folder}/sacct\ncat {folder}/ended")
+        self.home = folder
+
+    def tool(self, name: str, body: str) -> None:
+        (self.folder / name).write_text(f"#!/bin/sh\n{body}\n")
+        (self.folder / name).chmod(0o755)
+
+    def __call__(self, argv: list[str], **kw: object) -> subprocess.CompletedProcess:
+        (self.home / "queue.json").write_text(json.dumps({"jobs": self.jobs}))
+        (self.home / "ended").write_text(self.ended)
+        if not (self.folder / "squeue").exists():
+            self.tool("squeue", f"cat {self.home}/queue.json")
+        self.asked.append(argv[-1])
+        return subprocess.run(["sh", "-c", argv[-1]], capture_output=True, check=False, env={**os.environ, "PATH": f"{self.folder}:{os.environ['PATH']}"})
+
+
+@pytest.fixture
+def there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> There:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    return There(tmp_path)
+
+
+def sent(job: str, name: str, at: float = 1000.0, host: str = "box", until: float = 0.0) -> None:
+    sites_view.note("far", Sent(job, host, name, f"why {name}", 1, at, until))
+
+
+def read(there: There, remote: site_config.Remote = THERE, before: Reading | None = None, now: float = 2000.0) -> Reading:
+    return sites_view.read("far", remote, before, 14, now=now, run=there)
+
+
+def test_on_a_shared_account_only_what_we_sent_or_named_is_ours(there: There) -> None:
+    there.jobs = [queued(1, "p:resume:a"), queued(2, "p:resume:her-own"), queued(3, "team:resume:x", "PENDING"), queued(4, "p:resume:c", "PENDING"),
+                  queued(5, "team:resume:y", user="other", gpus=2)]
+    sent("1", "p:resume:a")
+    sent("2", "p:resume:b")  # the number came round again: that job is somebody else's
+    sent("4", "p:resume:c", host="another-box")  # the name meant another machine then
+    seen = read(there, SHARED)
+    assert {job.job for job in seen.jobs if not job.over} == {"1", "3"} and seen.jobs[0].what == "why p:resume:a"
+    assert (seen.gpus, seen.gpus_free, seen.gpus_others, seen.waiting_others, seen.closed) == (8, 1, 3, 1, ("n2",))
+    assert "her-own" not in json.dumps(dataclasses.asdict(seen))  # counted, never named
+    assert {job.job for job in read(there).jobs if not job.over} == {"1", "2", "3", "4"}  # an account of our own: all of its jobs
+
+
+def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_path: Path) -> None:
+    read(there)
+    assert "sacct" not in there.asked[-1]  # nothing was sent: `sacct -j ''` is never run
+    for number, name in (("7", "p:resume:a"), ("8", "p:resume:b"), ("9", "p:resume:c")):
+        sent(number, name)
+    there.ended = "7|CANCELLED by 5|1500|p:resume:a\n8|COMPLETED|1600|somebody:else:s\n"
+    first = read(there)
+    assert {job.job: job.state for job in first.jobs} == {"7": "CANCELLED", "8": sites_view.GONE, "9": sites_view.GONE}
+    assert next(job for job in first.jobs if job.job == "7").ended == 1500.0
+    second = read(there, before=first)
+    assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -n -P -j 8,9 ") and second.jobs == first.jobs
+    assert read(there, before=second, now=1000.0 + 15 * sites_view.DAY_S).jobs == ()  # and none for ever
+
+
+def test_a_job_whose_number_was_never_told_is_found_by_name_and_time(there: There) -> None:
+    sent("", "p:resume:a", at=1000.0, until=1030.0)
+    there.jobs = [queued(1, "p:resume:a", submitted=100), queued(2, "p:resume:a", submitted=1010)]
+    assert [job.job for job in read(there, SHARED).jobs] == ["2"]
+    assert [job.job for job in read(there, SHARED).jobs] == ["2"] and [e.job for e in sites_view.sent("far", "box")] == ["", "2"]  # noted once
+
+
+@pytest.mark.parametrize(("tool", "body", "why"), [
+    ("squeue", "echo slurm is down >&2; exit 1", "its queue could not be read (exit 1): slurm is down"),
+    ("squeue", "echo '{}'", "its queue is not readable"),
+    ("scontrol", "exit 3", "its nodes could not be read (exit 3)"),
+    ("gzip", "head -c 40 | /bin/gzip -c", "not whole"),
+])
+def test_a_part_that_failed_is_a_failed_read_and_never_an_empty_queue(there: There, tool: str, body: str, why: str) -> None:
+    there.tool(tool, body)
+    with pytest.raises(sites_view.NoAnswer) as failed:
+        read(there)
+    assert why in str(failed.value)
+
+
+def test_a_failed_read_keeps_the_last_good_one_and_since_when(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
+    hung = dataclasses.replace(THERE, host="hung", access=Access(ends=date(2027, 1, 11)))
+    fetch_only, metered = dataclasses.replace(THERE, submit_command=""), dataclasses.replace(THERE, link_max_mb=5.0)
+    site = dataclasses.replace(site_config.load(), remotes={"far": THERE, "hung": hung, "fetch": fetch_only, "metered": metered})
+    now = [1000.0]
+
+    def run(argv: list[str], **kw: object) -> object:
+        if "hung" in argv:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return there(argv, **kw)
+
+    def refresh(*names: str) -> dict[str, View]:
+        return sites_view.refresh(site, names, clock=lambda: now[0], run=run)
+
+    there.jobs = [queued(1, "p:resume:a")]
+    first = refresh()
+    assert set(first) == {"far", "hung", "metered"} and first["far"].good.jobs and not first["hung"].good
+    now[0] += site.tuning.sites_every_s
+    assert set(refresh()) == {"far", "hung"}  # the metered one less often
+    there.tool("squeue", "exit 1")
+    now[0] += site.tuning.sites_every_s
+    far = refresh()["far"]
+    now[0] += site.tuning.sites_every_s
+    again = refresh()["far"]
+    assert far.good == again.good and far.good.jobs and again.failure.since == far.failure.since < again.failure.at
+    assert "no answer since" in sites_view.describe(THERE, again) and "our jobs: 1 running" in sites_view.describe(THERE, again)
+    assert "within 30 s" in sites_view.describe(hung, sites_view.saved("hung", "hung")) and "ends 11 Jan 2027" in sites_view.describe(hung, View())
+    assert sites_view.saved("far", "a-new-host") == View()  # the name was given to another machine
+    assert refresh() == {}  # nothing is due
+    assert set(refresh("far")) == {"far"}
+
+
+def test_a_refresh_nobody_waits_for_starts_once(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = dataclasses.replace(site_config.load(), remotes={"far": THERE})
+    started = []
+    monkeypatch.setattr(sites_view, "subprocess", SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=lambda argv, **kw: started.append((argv, kw))))
+    assert sites_view.start_refresh(site, "py") and started[0][0][::2] == ["py", "refresh"] and started[0][1]["start_new_session"]
+    with sites_view._alone(wait=False):
+        assert not sites_view.start_refresh(site)  # one runs
+        assert sites_view.refresh(site) == {}
+    monkeypatch.setattr(sites_view, "subprocess", subprocess)
+    sites_view.refresh(site, run=there)
+    monkeypatch.setattr(sites_view.time, "time", lambda: sites_view.saved("far", "box").at + 1)
+    assert not sites_view.start_refresh(site) and len(started) == 1
+    assert gpu_jobs.read_json(sites_view._folder() / "far.json")["host"] == "box"

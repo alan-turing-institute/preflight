@@ -34,6 +34,7 @@ def test_each_answer_of_the_service_is_its_own_case(tmp_path: Path) -> None:
     for code, kind in ((Exit.NO_PLACE, NoPlace), (Exit.NO_MACHINE, NoMachine), (Exit.REFUSED, Refused), (1, Unreadable)):
         with pytest.raises(kind, match="why"):
             answering(tmp_path, code=code).open("gj-1", "T4")
+    assert [answering(tmp_path, out=out).offered() for out in ('{"offered": null}', '{"offered": ["T4"]}')] == [None, frozenset({"T4"})]
     for out in ("", "not json", '{"left": null, "open": 0}', "{}"):  # never read as a balance of 0, nor as plenty
         with pytest.raises(Unreadable):
             answering(tmp_path, out=out).credit()

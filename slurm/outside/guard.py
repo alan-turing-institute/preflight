@@ -18,17 +18,24 @@ import json
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
-
 from site_config import Outside
 
 from outside import book, files
 from outside.driver import End, Spell, end_of, reading, rest_of_log, told_to_stop
-from outside.provider import Machine, Phase, Provider, Refused, Unreachable, Unreadable, Work
+from outside.provider import (
+    Machine,
+    Phase,
+    Provider,
+    Refused,
+    Unreachable,
+    Unreadable,
+    Work,
+)
 from outside.slurm_job import let_next, submissions
 
 SEEN, ELSEWHERE = "guard.json", "elsewhere.json"
@@ -61,6 +68,19 @@ def _save_last(machine: Machine, target: Work, spell: Spell, now: float, keep: C
     return spell, True
 
 
+def accounts(sites: Mapping[str, Outside]) -> list[tuple[str, str]]:
+    """What a pass has to look at: each site whose account book shows that this user opened a machine there, and each submission's
+    own, which may no longer be among `sites`; with the user's file it stands in ("": the site file)."""
+    known = {(name, site.access.file) for name, site in sites.items() if book.path_of(name).exists()}
+    return sorted(known | {(name, work.machine_file) for name in files.sites() for _, work in files.works(name)})
+
+
+def left_open(name: str, machine_file: str) -> list[str]:
+    """The machines that may be open for submissions sent under that file."""
+    last = (files.spells(folder)[1][-1:] for folder, work in files.works(name) if work.machine_file == machine_file)
+    return [spell.name for spells in last for spell in spells if not spell.ended]
+
+
 def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
          out: Callable[[str], None] = print) -> int:
     """One pass over this user's submissions to the site called `name`; how many machines it gave back."""
@@ -76,6 +96,9 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
         if not spells or spells[-1].ended or job in driven:
             continue
         spell = spells[-1]
+        if work.machine_file != site.access.file:  # of another account that has, or had, the same name here: its own pass judges it
+            alone |= {spell.name: before[spell.name]} if spell.name in before else {}
+            continue
         alone[spell.name] = before.get(spell.name, now)
         if now - alone[spell.name] < site.unwatched_s:
             continue

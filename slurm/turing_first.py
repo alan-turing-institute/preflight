@@ -111,8 +111,9 @@ def read(site: site_config.Site, name: str) -> Reading:
 
 
 def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str], local: Local, reason: str,
-           read_remote: Callable[[], Reading]) -> Decision:
+           read_remote: Callable[[], Reading], closed: str = "") -> Decision:
     """The rule. `read_remote` is called only when the answer depends on it (the job would wait here, no reason given).
+    `closed`: why the alternative does not take this job (`access.py`), "" when it does.
 
     A job queued `--after` a job of this box's slurm is not the rule's: a slurm dependency does not cross boxes, and
     such a job usually reads its upstream's output here. It is also the case the room figures misread, since the card
@@ -126,6 +127,8 @@ def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str],
         return Decision(Verdict.NOT_APPLICABLE, f"queued after job {', '.join(after)} on this box")
     if not alternative:
         return Decision(Verdict.NOT_APPLICABLE, "no idle_alternative in the site file")
+    if closed:
+        return Decision(Verdict.NOT_APPLICABLE, closed)
     if local is Local.STARTS_NOW:
         return Decision(Verdict.STARTS_HERE)
     if local is Local.UNKNOWN:

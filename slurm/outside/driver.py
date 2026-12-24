@@ -38,6 +38,7 @@ from outside.provider import (
     Phase,
     Provider,
     Refused,
+    Status,
     Unreachable,
     Unreadable,
     Work,

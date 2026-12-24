@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What is left at the outside machines (`[outside.NAME]` in the site file), and who used it.
+"""What is left at the outside machines (`[outside.NAME]` in the site file, and your own), and who used it.
 
     slurm/credit.py [NAME] [--days 30]   # left, promised, open machines, rates, use by project
     slurm/credit.py guard                # give back machines no job looks after (the user timer runs this)
@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs
+import machines
 import site_config
 from outside import book, guard, lenders, submission
 from outside.provider import Refused, Unreadable
@@ -45,18 +46,19 @@ def report(name: str, site: site_config.Outside, days: float) -> list[str]:
     return lines
 
 
-def run_guard(sites: dict[str, site_config.Outside]) -> int:
+def run_guard(site: site_config.Site) -> int:
+    """`site`: with this user's own machines. A machine whose settings cannot be read is named: nobody can judge it then."""
     queue, failed = gpu_jobs.read_queue(), 0
-    for name, site in sites.items():
-        if not book.path_of(name).exists():
-            continue  # this user never opened a machine there
+    for name, file in guard.accounts(site.outside):
         try:
-            provider = lenders.lender(name, site)
-            guard.step(name, site, provider, queue)
-            guard.prune(name, queue, keep_days=site.keep_work_days, now=time.time())
+            there = machines.table_for(site, site_config.Outside, name, file)
+            provider = lenders.lender(name, there)
+            guard.step(name, there, provider, queue)
+            guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time())
             guard.sweep(name, provider, time.time())
-        except (Refused, Unreadable) as error:
-            print(f"[guard] {name}: {error}", file=sys.stderr)
+        except (site_config.SiteError, Refused, Unreadable) as error:
+            blind = guard.left_open(name, file)
+            print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(blind)}, which may be open there" if blind else ""), file=sys.stderr)
             failed = 1
     return failed
 
@@ -70,11 +72,15 @@ def main(argv: list[str] | None = None) -> int:
         why = guard.switch_on()
         print(f"[guard] {guard.TIMER} not started: {why}" if why else f"[guard] {guard.TIMER} runs", file=sys.stderr if why else sys.stdout)
         return int(bool(why))
-    sites = gpu_jobs.load_site().outside
+    mine = machines.mine(gpu_jobs.load_site())
     if arguments.what == "guard":
-        return run_guard(sites)
+        return run_guard(mine.site)
+    for problem in mine.problems:
+        print(f"[credit] {problem}", file=sys.stderr)
+    sites = mine.site.outside
     if arguments.what is not None and arguments.what not in sites:
-        print(f"[credit] no [outside.{arguments.what}] in the site file (known: {', '.join(sorted(sites)) or 'none'})", file=sys.stderr)
+        print(f"[credit] no outside machine {arguments.what} in the site file or among your own (known: {', '.join(sorted(sites)) or 'none'})",
+              file=sys.stderr)
         return 1
     failed = 0
     for name in [arguments.what] if arguments.what else sites:

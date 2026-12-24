@@ -1,6 +1,6 @@
 """Run with the Python of Google's own Colab tool (`google-colab-cli`): the few calls its command line does not offer safely.
 
-    colab_tool.py credit | open NAME ACCELERATOR | find NAME ACCELERATOR | close NAME | names [NAME...]
+    colab_tool.py credit | offered | open NAME ACCELERATOR | find NAME ACCELERATOR | close NAME ACCELERATOR | names [NAME...]
 
 Each prints one JSON object. Why not the `colab` command: it opens a machine under a random id and writes the name here only
 after Google has answered, so a machine whose opening was cut short has no name anywhere. Here the id is derived from the
@@ -9,6 +9,7 @@ name: asking again with the same name finds that machine, and finding one never 
 Two ways lead to a machine. With `GPUJOBS_COLAB_PROJECT` set (a Google Cloud project of the account, with
 colaboratory.googleapis.com switched on) it is Google's public API: it gives the bigger GPUs, and says why when it does not.
 Without it, it is the way the `colab` command takes, which mostly gives a T4 or no GPU (measured 24 December 2026).
+That setting may change while a machine is open: `find` and `close` ask the tool's own way as well when the first knows none.
 Reference: https://developers.google.com/colab/api/reference/rest/v1beta/runtimes
 """
 
@@ -32,12 +33,12 @@ class Exit(IntEnum):
 
     NO_PLACE = 3  # HTTP 412: as many machines open as the account allows
     NO_MACHINE = 4  # HTTP 502 to 504: none of this kind is free now
-    REFUSED = 5  # HTTP 400, or 403 from the public API: this account may not have this kind
+    REFUSED = 5  # HTTP 400: this account may not have this kind
     SIGN_IN = 6  # the tool wants to be signed in, which nobody can do here
 
 
 NONE_FREE = frozenset({502, 503, 504})
-BAD_REQUEST, FORBIDDEN, NOT_FOUND = 400, 403, 404
+BAD_REQUEST, NOT_FOUND = 400, 404
 PROJECT, API = "GPUJOBS_COLAB_PROJECT", "https://colaboratory.googleapis.com/v1beta/"
 #: Errors of an operation (google.rpc.Code), and Google's reason for "none of this kind is free now".
 ALREADY_EXISTS, NO_RUNTIMES = 6, "NO_RUNTIMES"
@@ -67,8 +68,9 @@ def _call(method: str, path: str, **more) -> dict[str, object] | None:
     if answer.status_code == NOT_FOUND:
         return None
     if not answer.ok:
+        # 403 too is no refusal: Google gave it for three minutes after the API was switched on (24 December 2026)
         print(f"HTTP {answer.status_code}: {answer.text[:300]}", file=sys.stderr)
-        raise SystemExit(Exit.REFUSED if answer.status_code == FORBIDDEN else 1)
+        raise SystemExit(1)
     return answer.json() if answer.content else {}
 
 
@@ -88,13 +90,22 @@ def _find_public(name: str, accelerator: str) -> dict[str, object]:
     return _keep(name, *_kind(accelerator), SimpleNamespace(runtime_proxy_info=info, endpoint=link.endpoint or found["name"].removeprefix("runtimes/")))
 
 
+def _specs() -> list[dict[str, str]]:
+    """The kinds of machine Google offers this account now."""
+    return [spec["key"] for spec in (_call("GET", "runtimespecs") or {}).get("runtimeSpecs", []) if spec.get("eligible")]
+
+
+def offered() -> dict[str, object]:
+    """Their names; None without the public API, which alone says so."""
+    return {"offered": sorted({key["accelerator"] for key in _specs()}) if _public() else None}
+
+
 def _open_public(name: str, accelerator: str) -> dict[str, object]:
     began = time.monotonic()
-    offered = (_call("GET", "runtimespecs") or {}).get("runtimeSpecs", [])
-    keys = [spec["key"] for spec in offered if spec.get("eligible") and spec["key"].get("accelerator") == accelerator]
-    if not keys:
-        print(f"Colab does not offer {accelerator} to this account", file=sys.stderr)
-        raise SystemExit(Exit.REFUSED)
+    keys = [key for key in _specs() if key["accelerator"] == accelerator]
+    if not keys:  # it was offered when the job was sent, so this may pass
+        print(f"Colab does not offer {accelerator} to this account now", file=sys.stderr)
+        raise SystemExit(Exit.NO_MACHINE)
     key = min(keys, key=lambda k: k.get("shape") != "SHAPE_STANDARD")  # the catalogue's figures are the standard shape's
     step = _call("POST", "runtimes", params={"runtimeId": _runtime(name).removeprefix("runtimes/"), "requestId": str(uuid.uuid4())},
                  json={"runtimeSpec": key}) or {}
@@ -106,7 +117,7 @@ def _open_public(name: str, accelerator: str) -> dict[str, object]:
         return found
     reasons = [detail.get("reason") for detail in error.get("details", [])]
     print(f"code {error.get('code')} {reasons}: {error.get('message', f'not ready within {READY_S} s')}", file=sys.stderr)
-    close(name)
+    close(name, accelerator)
     raise SystemExit(Exit.NO_MACHINE if NO_RUNTIMES in reasons or not step.get("done") else 1)
 
 
@@ -129,19 +140,22 @@ def _keep(name: str, variant, accelerator, shape, found) -> dict[str, object]:
     return {"endpoint": found.endpoint}
 
 
-def find(name: str, accelerator: str) -> dict[str, object]:
-    """The machine opened under this name, `{}` when there is none. Asks only; Google lends nothing for a GET."""
-    if _public():
-        return _find_public(name, accelerator)
+def _find_listed(name: str, accelerator: str) -> dict[str, object]:
+    """By the tool's own way: under the id its opening gave, else by the tool's record of the name, which every opening and
+    finding here writes, whichever way it went."""
     from colab_cli.client import Assignment
     from colab_cli.common import state
 
     variant, chosen, shape = _kind(accelerator)
-    found = state.client._get_assignment(_hash(name), variant, chosen, shape)
-    if not isinstance(found, Assignment):
-        return {}
+    found, known = state.client._get_assignment(_hash(name), variant, chosen, shape), state.store.get(name)
+    endpoint = found.endpoint if isinstance(found, Assignment) else known.endpoint if known else ""
     listed = {a.endpoint: a for a in state.client.list_assignments()}  # the connection as it is now
-    return _keep(name, variant, chosen, shape, listed[found.endpoint]) if found.endpoint in listed else {}
+    return _keep(name, variant, chosen, shape, listed[endpoint]) if endpoint in listed else {}
+
+
+def find(name: str, accelerator: str) -> dict[str, object]:
+    """The machine opened under this name, `{}` when there is none. Asks only; Google lends nothing for a GET."""
+    return (_find_public(name, accelerator) if _public() else {}) or _find_listed(name, accelerator)
 
 
 def open_machine(name: str, accelerator: str) -> dict[str, object]:
@@ -164,18 +178,19 @@ def open_machine(name: str, accelerator: str) -> dict[str, object]:
     return _keep(name, variant, chosen, shape, found)
 
 
-def close(name: str) -> dict[str, object]:
+def close(name: str, accelerator: str) -> dict[str, object]:
+    """Give it back, whichever way it was opened, and also one whose opening was cut short."""
     from colab_cli.common import state
 
-    known = state.store.get(name)
-    endpoint = known.endpoint if known else ""
+    there = None
     if _public():
-        _call("DELETE", _runtime(name), params={"allowMissing": "true"})  # by its id: right for one whose answer was lost, too
-    elif endpoint and endpoint in {a.endpoint for a in state.client.list_assignments()}:
-        state.client.unassign(endpoint)
-    if known:
+        there = _call("GET", _runtime(name))
+        _call("DELETE", _runtime(name), params={"allowMissing": "true"})  # also when it is not seen yet: its answer may have been lost
+    if not there and (found := _find_listed(name, accelerator)):
+        state.client.unassign(found["endpoint"])
+    if known := state.store.get(name):
         state.store.remove(name)
-    return {"closed": endpoint}
+    return {"closed": known.endpoint if known else ""}
 
 
 def names(*ours: str) -> dict[str, object]:
@@ -199,7 +214,7 @@ def credit() -> dict[str, object]:
     return {"left": found.paid_compute_units_balance, "rate": found.consumption_rate_hourly, "open": found.assignments_count}
 
 
-CALLS = {"credit": credit, "open": open_machine, "find": find, "close": close, "names": names}
+CALLS = {"credit": credit, "offered": offered, "open": open_machine, "find": find, "close": close, "names": names}
 
 if __name__ == "__main__":
     os.environ.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")  # the driver decides when to ask again

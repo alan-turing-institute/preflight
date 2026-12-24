@@ -6,6 +6,7 @@ value; the fetch-back also reads a remote job's end from `sacct`. These are fact
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 
 #: rsync gives up a stalled transfer after this many seconds (`--timeout`; exit 30).
@@ -21,6 +22,16 @@ RSYNC_SSH_FAILED = 255
 #: rsync's stderr when the remote folder does not exist; the exit value is 23, the same as a partial transfer
 #: (measured with rsync 3.2.7: "change_dir ... failed: No such file or directory").
 MISSING_SOURCE = "change_dir"
+
+
+#: rsync -n --stats: "Total transferred file size: 88,716,298 bytes" (rsync 3.2.7).
+PLANNED = re.compile(r"^Total transferred file size: ([\d,]+) bytes", re.MULTILINE)
+
+
+def planned_bytes(stdout: str) -> int | None:
+    """What a dry run (`-n --stats`, in the C locale) says it would transfer; None when the line is not there."""
+    found = PLANNED.search(stdout)
+    return int(found.group(1).replace(",", "")) if found else None
 
 
 class EndState(StrEnum):
