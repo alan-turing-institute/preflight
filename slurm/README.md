@@ -1119,6 +1119,10 @@ the usual places. Without one the page shows what the machine is made of and the
 `/var/lib/gpujobs/measured/` for the machines of the site file, where only admins may write, and in `~/.local/state/gpujobs/measured/`
 for one of your own. Only an admin can time a machine of the site file, since everybody reads the result.
 
+Beside our own figures the page shows what others have published of a GPU: the maker's maximum memory speed, and the text a second that
+Llama 2 7B writes in llama.cpp. They stand in `slurm/published.toml`, by the GPU's name and each with its source; a GPU that is not
+there shows a dash.
+
 `submit.py --node NAME` keeps a job to one machine of this slurm; the timing uses it.
 
 ### Your own machines (`gpujobs-pool`)

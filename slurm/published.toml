@@ -1,0 +1,30 @@
+# What others have published of a GPU, by the name nvidia-smi gives it, for the Specifications page to show beside our own timings.
+# Every figure has the page it was read on; one that nobody has published stays out. Read on 24 December 2026.
+#   memory_gb_s   the maker's stated maximum
+#   tokens_s      text written a second with Llama 2 7B, 4-bit (Q4_0), in llama.cpp: `tg128` without flash attention, from its public list
+
+["NVIDIA GB10"]
+memory_gb_s = 273
+memory_source = "https://docs.nvidia.com/dgx/dgx-spark/hardware.html"
+tokens_s = 57
+tokens_source = "https://github.com/ggml-org/llama.cpp/discussions/15013#discussioncomment-14687095"
+
+["NVIDIA A100 80GB PCIe"]
+memory_gb_s = 1935
+memory_source = "https://www.nvidia.com/en-us/data-center/a100/"
+tokens_s = 186
+tokens_source = "https://github.com/ggml-org/llama.cpp/discussions/15013#discussioncomment-14322852"
+
+["NVIDIA A100-SXM4-40GB"]
+memory_gb_s = 1555
+memory_source = "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-us-nvidia-1758950-r4-web.pdf"
+
+["NVIDIA L4"]
+memory_gb_s = 300
+memory_source = "https://www.nvidia.com/en-us/data-center/l4/"
+
+["Tesla T4"]
+memory_gb_s = 320
+memory_source = "https://www.nvidia.com/en-us/data-center/tesla-t4/"
+tokens_s = 46
+tokens_source = "https://github.com/ggml-org/llama.cpp/discussions/15013#discussioncomment-14104555"

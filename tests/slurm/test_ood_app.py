@@ -661,13 +661,13 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     assert list(rows) == ["box", "twin", "far", "pc", "lent-T4", "lent-A100"]
     box, twin, far, laptop = rows["box"], rows["twin"], rows["far"], rows["pc"]
     assert "Speed of training: Our &lt;box&gt; = 1×; pale: from a machine with the same parts" in page
-    assert box.count("<b>1.0×</b>") == 3 and "GB10, shared memory" in box and "memory speed 200 GB/s" in box and "20 threads" in box and "up to 3.0 GHz" in box and "87 GB" in box and "90 GB/s" in box
+    assert box.count("<b>1.0×</b>") == 3 and "GB10, shared memory" in box and "memory speed 200 of 273 GB/s" in box and "20 threads" in box and "up to 3.0 GHz" in box and "87 GB" in box and "90 GB/s" in box
     assert "borrowed" not in box and twin.count('class="speed borrowed" title="the figure of Our &lt;box&gt;, which has the same') == 3 and "117 GB" in twin
     assert far.count("not timed yet") == 3 and "<svg" not in far and "4 × A100, 86 GB each" in far and "96 threads" in far and '<div class="why">2.8 GHz' in far
     assert laptop.count(">no GPU</td>") == 2 and laptop.count("<svg") == 1 and "none for jobs" in laptop and "not timed" not in laptop
     assert '<div class="why">up to 3.0 GHz' in laptop.split("</table>")[0]  # the cores it lends, not the faster ones it keeps
     paid = rows["lent-A100"].split("</table>")[0]
-    assert "<b>2.9×</b>" in paid and "<b>1.2×</b>" in paid and '<b>0.5×</b> <span class="muted small">on 2 threads</span>' in paid and "costs 10 credit units an hour" in paid and "1,500 GB/s" in paid
+    assert "<b>2.9×</b>" in paid and "<b>1.2×</b>" in paid and '<b>0.5×</b> <span class="muted small">on 2 threads</span>' in paid and "costs 10 credit units an hour" in paid and "memory speed 1,500 of 1,555 GB/s" in paid
     assert 'width="100.0"' in paid and 'width="35.0"' in box  # one scale for all bars: the fastest of all fills its own
     assert rows["lent-T4"].split("</table>")[0].count("not timed yet") == 3
     details = page[page.index("<summary>"):page.index("</details>")]
@@ -675,6 +675,10 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     assert "4 × Fast, 3.0 GHz" in mine and "<div>40</div>" in mine and "50.0" in mine and "100 GB" in mine
     assert "9 Sep 2001" in mine and "PyTorch 2.15.0+cu132, driver 580.1" in mine and "rounds differed by up to 40%" in mine
     assert "no: figures of Our &lt;box&gt;" in twins and "2001" not in twins and "48 × Xeon &lt;9&gt;, 2.8 GHz" in fars and "job 7 there" in fars and "not yet" in fars
+    assert '<a href="https://docs.nvidia.com/dgx/dgx-spark/hardware.html">273 GB/s</a>' in mine and ">57 tokens/s</a>" in mine
+    assert 'data-k="published">—</td>' in fars  # a GPU nobody has published anything of
+    untimed = app.SpecRow("a", "a", "", view.Spec(facts=app.replace(base.facts, cards=(gpu_jobs.Card("Tesla T4", 16.0, "1"),))), 1, "T4", 16.0, False, 2, 13.0)
+    assert app._gpu_memory_speed(untimed) == "memory speed up to 320 GB/s" and app._gpu_memory_speed(app.replace(untimed, gpus=0)) == ""
     assert "12 at once, 820,000 weights each" in details and "240 at once, 5,300 weights each" in details
     best = page[page.index("Best for"):page.index("h-specs")]
     assert "<strong>Large networks:</strong> Our &lt;box&gt;, Twin; faster, for credit: Colab A100 (2.9 times as fast as Our &lt;box&gt;, 10 Colab units an hour)." in best

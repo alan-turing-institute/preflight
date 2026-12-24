@@ -11,10 +11,12 @@ cores the one of a machine with the same processor.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
 import time
+import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +27,8 @@ import measure
 import site_config
 
 MEASURED = "measured"  # the folder's name, in either place
+#: what others say of a GPU, each figure with its source
+PUBLISHED = Path(__file__).resolve().parent / "published.toml"
 KIB = 1024
 GB = 10**9
 MHZ_PER_GHZ = 1000
@@ -106,6 +110,22 @@ class Figures:
     own: Record | None = None
     gpu: Record | None = None  # the record its GPU's times are from
     cores: Record | None = None  # the record its cores' times and its memory's speed are from
+
+
+@dataclass(frozen=True)
+class Published:
+    """What others have published of a GPU; None and "" where nobody has."""
+
+    memory_gb_s: float | None = None  # the maker's stated maximum
+    memory_source: str = ""
+    tokens_s: float | None = None  # text a language model writes on it a second
+    tokens_source: str = ""
+
+
+@functools.cache
+def published() -> Mapping[str, Published]:
+    """By the name the GPU's own tool gives it."""
+    return {name: Published(**said) for name, said in tomllib.loads(PUBLISHED.read_text(encoding="utf-8")).items()}
 
 
 # -- reading what the machine said --------------------------------------------------------------------------------------

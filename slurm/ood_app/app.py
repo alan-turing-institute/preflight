@@ -2090,6 +2090,21 @@ def _spec_rows(pool: pool_view.Pool) -> list[SpecRow]:
         for a in pool.accounts for o in sorted(a.offers, key=lambda o: o.rate)]
 
 
+def _published(row: SpecRow) -> specs.Published:
+    """What others say of its GPU, whether or not it was timed here."""
+    cards = row.spec.facts.cards if row.spec.facts else ()
+    name = cards[0].name if cards else row.spec.gpu.name if row.spec.gpu else ""
+    return specs.published().get(name, specs.Published()) if row.gpus else specs.Published()
+
+
+def _gpu_memory_speed(row: SpecRow) -> str:
+    """What the GPU reached in its memory, of what its maker states."""
+    reached, stated = row.spec.gpu.gb_s if row.gpus and row.spec.gpu else None, _published(row).memory_gb_s
+    if reached:
+        return f"memory speed {reached:,.0f}{f' of {stated:,.0f}' if stated else ''} GB/s"
+    return f"memory speed up to {stated:,.0f} GB/s" if stated else ""
+
+
 def _times(ratio: float) -> str:
     return f"{ratio:.1f} times"
 
@@ -2146,7 +2161,7 @@ def _spec_table(rows: list[SpecRow], unit: SpecRow | None, cores_unit: SpecRow |
             + "".join(_times_cell(label, one, fastest, borrowed=borrowed[0], without=without if row.gpus or not row.known else "no GPU")
                       for label, one in zip(SPEEDS_ON_GPU, speed[:2], strict=True))
             + _times_cell(SPEED_ON_CORES, speed[2], fastest, borrowed=borrowed[1], note=fewer, without=without)
-            + f'<td data-k="GPU"{"" if row.gpus else " class=\"muted\""}>{gpu}{_under(f"memory speed {spec.gpu.gb_s:,.0f} GB/s" if row.gpus and spec.gpu else "")}</td>'
+            + f'<td data-k="GPU"{"" if row.gpus else " class=\"muted\""}>{gpu}{_under(_gpu_memory_speed(row))}</td>'
             f'<td data-k="processor">{jobs_view.counted(row.cores, row.counted_in) if row.cores else "—"}{_under(_core_speed(row))}</td>'
             f'<td data-k="memory">{f"{row.memory_gb:.0f} GB" if row.memory_gb else "—"}{_under(f"speed {spec.copy_gb_s:.0f} GB/s" if spec.copy_gb_s else "")}</td></tr>')
 
@@ -2169,14 +2184,17 @@ def _details_table(rows: list[SpecRow]) -> str:
         driver = own.facts.cards[0].driver if own and own.facts.cards else ""
         unsteady = f"rounds differed by up to {100 * (own.spread - 1):.0f}%" if own and own.spread > specs.DISTURBED else ""
         with_what = ", ".join(filter(None, (f"PyTorch {esc(own.torch)}" if own and own.torch else "", f"driver {esc(driver)}" if driver else "")))
+        others = _published(row)
+        said = "".join(f'<div><a href="{esc(source)}">{figure:,.0f} {unit}</a></div>' for figure, unit, source in (
+            (others.memory_gb_s, "GB/s", others.memory_source), (others.tokens_s, "tokens/s", others.tokens_source)) if figure)
         whole = f"{spec.facts.memory_gb:.0f} GB" if spec.facts and spec.facts.memory_gb else "—"
         return (f'<tr><td class="lead"><span class="title">{esc(row.title)}</span></td>'
                 f'<td class="num" data-k="large networks">{ms(spec.gpu.large_ms if spec.gpu else None, 1)}</td><td class="num" data-k="small networks">{ms(spec.gpu.small_ms if spec.gpu else None, 1)}</td>'
                 f'<td class="num" data-k="small, on {measure.CORES} cores">{ms(spec.cores.small_ms if spec.cores else None)}</td><td class="num" data-k="small, on one core">{alone or "—"}</td>'
-                f'<td data-k="cores">{cores or "—"}</td><td class="num" data-k="whole memory">{whole}</td>'
+                f'<td data-k="cores">{cores or "—"}</td><td class="num" data-k="whole memory">{whole}</td><td class="num" data-k="published">{said or "—"}</td>'
                 f'<td data-k="timed">{when}{_under(with_what, unsteady, _ticks(spec.note))}</td></tr>')
 
-    head = _head(("Machine", ""), ("Large, ms", ""), ("Small, ms", ""), (f"Small on {measure.CORES} cores, ms", ""), ("Small on one core, ms", ""), ("Cores", ""), ("Whole memory", ""), ("Timed", ""))
+    head = _head(("Machine", ""), ("Large, ms", ""), ("Small, ms", ""), (f"Small on {measure.CORES} cores, ms", ""), ("Small on one core, ms", ""), ("Cores", ""), ("Whole memory", ""), ("Published", ""), ("Timed", ""))
     return _scrolling("Details of each machine", f'<table class="stack specs">{head}<tbody>{"".join(map(line, rows))}</tbody></table>')
 
 

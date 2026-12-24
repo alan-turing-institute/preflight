@@ -843,7 +843,7 @@ def test_a_site_with_outside_machines_gets_the_guards_timer_and_the_package():
     tools = components.load(SimpleNamespace(outside={}), ["tools"])[0]
     tree = tools._tree(SimpleNamespace(hostguard=False, dgx_gate=False))
     shipped = {p.name for p in tree if p.parent.name == "outside"}
-    assert {"measure.py", "specs.py", "specifications.html"} <= {p.name for p in tree}  # the pages and `gpujobs-pool measure` need them
+    assert {"measure.py", "specs.py", "published.toml", "specifications.html"} <= {p.name for p in tree}  # the pages and `gpujobs-pool measure` need them
     assert {"driver.py", "colab_tool.py", "__init__.py", "catalogue.toml"} <= shipped  # submit.py imports the package: without it no tool starts
     assert "pool" in tools.TOOLS
     assert "OnUnitActiveSec=300s" in outside.files(SimpleNamespace(outside={}, install_dir=Path("/x")))["/etc/systemd/user/gpujobs-outside.timer"].content

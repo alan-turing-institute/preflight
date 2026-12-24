@@ -8,6 +8,6 @@ $best
 $table
 <details class="code"><summary>Times, versions and how it is timed</summary>
 $details
-<p class="how">A job of about a minute times a training step of two sets of networks, large ($large) and small ($small): the best of $rounds rounds. Language models are not timed. Memory speeds are those reached, by the GPU and by $cores cores; the maker's maximum is higher. A new machine is timed by itself; <code>gpujobs-pool measure NAME</code> times one again.</p>
+<p class="how">A job of about a minute times a training step of two sets of networks, large ($large) and small ($small): the best of $rounds rounds. Memory speeds are those reached, by the GPU and by $cores cores; "of" gives the maker's maximum. Published figures are others', each linked to its source: that maximum, and the text a second that Llama 2 7B (4-bit) writes in llama.cpp; we time no language model ourselves. A new machine is timed by itself; <code>gpujobs-pool measure NAME</code> times one again.</p>
 </details>
 </section>
