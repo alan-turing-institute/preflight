@@ -1,21 +1,13 @@
 <div class="page-head">
-<div><h1>Specifications</h1><p class="sub">What each machine is made of and how fast it trains. The figures are read and timed automatically.</p></div>
+<div><h1>Specifications</h1><p class="sub">What each machine is, and how fast it trains.</p></div>
 </div>
 $problems
 $best
-<section class="card" aria-labelledby="h-compare">
-<div class="card-head"><h2 id="h-compare">How they compare</h2><span class="meta">$untimed</span></div>
-<div class="card-body measures">$charts</div>
-</section>
 <section class="card" aria-labelledby="h-specs">
-<div class="card-head"><h2 id="h-specs">What they are made of</h2></div>
+<div class="card-head"><h2 id="h-specs">Side by side</h2><span class="meta">$scale</span></div>
 $table
-</section>
-<section class="card" aria-labelledby="h-how">
-<div class="card-head"><h2 id="h-how">How it is timed</h2></div>
-<div class="card-body how">
-<p>One job of about a minute holds one GPU and $cores cores of the machine and trains two sets of networks with PyTorch: small ones ($small) and large ones ($large), each set trained together. A step is one pass forward, one back and one update. Each figure is the best of $rounds rounds, since others may be working there. On the processor each core trains its share of the small ones. The three speed charts share one scale: bars of the same length are the same number of times as fast. A pale bar is the figure of another machine with the same part.</p>
-<p>Much larger models, such as language models, are not timed, and your own job may differ. Neither the clock nor the memory's speed says how fast a machine trains: the first three charts do. A clock is the highest the machine's settings allow now. Credit is counted in the service's own units; how much is left stands on the page Machines. The driver and PyTorch versions are given because another version may be faster or slower.</p>
-<p>A machine you add with <code>gpujobs-pool add NAME</code> is read and timed by itself. One that costs nothing is timed again when its GPU, its driver or its PyTorch changes; <code>gpujobs-pool measure NAME</code> does it at any time.</p>
-</div>
+<details class="code"><summary>Times, versions and how it is timed</summary>
+$details
+<p class="how">A job of about a minute times a training step of two sets of networks, large ($large) and small ($small): the best of $rounds rounds. Language models are not timed. Memory speeds are those reached, by the GPU and by $cores cores; the maker's maximum is higher. A new machine is timed by itself; <code>gpujobs-pool measure NAME</code> times one again.</p>
+</details>
 </section>

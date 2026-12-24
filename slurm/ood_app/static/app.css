@@ -329,23 +329,19 @@ td .pill { margin-top: 2px; }
 tr.stale > td:not(.state, .lead), tr.stale > td.state .why + .why + .why, .card.stale table, .card.stale .pt-facts { --ink: var(--muted); --ink-2: var(--muted); color: var(--muted); }
 
 /* Specifications page */
-.measures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 28px 44px; }
-.measure h3 { font-size: 14px; font-weight: 650; }
-.measure p { margin: 3px 0 12px; }
-.measure .borrowed { opacity: 0.45; }
-.measure .hbars + p { margin: 12px 0 0; }
-.measure .hbars { grid-template-columns: minmax(96px, max-content) minmax(60px, 1fr) minmax(8.5em, max-content); gap: 9px 12px; font-size: 13px; }
 table.specs td { vertical-align: top; }
-@media (min-width: 641px) {
-  table.specs { table-layout: fixed; min-width: 1080px; }
-  table.specs th:nth-child(1) { width: 27%; } table.specs th:nth-child(2) { width: 23%; } table.specs th:nth-child(3) { width: 14%; }
-  table.specs th:nth-child(4) { width: 18%; }
-}
-table.specs .why + div { margin-top: 8px; }
+table.specs td.speed { min-width: 130px; }
+td.speed svg { display: block; width: 100%; height: 8px; margin-top: 6px; border-radius: 4px; }
+td.speed .track { fill: none; }
+td.speed.borrowed .series { opacity: 0.45; }
 table.specs code { white-space: normal; overflow-wrap: anywhere; }
-.suits { margin: 8px 0 0; color: var(--ink-2); font-size: 13px; line-height: 1.45; white-space: normal; }
-.how p { margin: 0; max-width: 78ch; }
-.how p + p { margin-top: 10px; }
+@media (max-width: 640px) {  /* a machine is three speeds above three facts */
+  table.stack.side tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px; }
+  table.stack.side td.lead { grid-column: 1 / -1; padding: 0; }
+  table.stack.side td.speed { min-width: 0; }
+  table.stack.side td[data-k]::before { display: block; }
+}
+p.how { margin: 14px 18px; max-width: 90ch; color: var(--ink-2); font-size: 13px; }
 tr:target > td { background: var(--surface-2); }
 
 /* Part-time machines card */

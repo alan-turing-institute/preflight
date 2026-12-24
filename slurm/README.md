@@ -1097,8 +1097,8 @@ machine. `gpujobs-pool list` and `gpujobs-credit` print the same figures.
 
 ### The Specifications page
 
-What each machine of the Machines page is made of (cores and their clock, memory, GPU) and how fast it is, as bars and in a table,
-with a sentence on what it suits. Nobody types any of it. The facts are read from the machine: in the call that reads another
+What each machine of the Machines page is made of (cores and their clock, memory, GPU) and how fast it is: first which machine suits
+which work, then one table with the speeds as bars, and the times, versions and kinds of core behind a closed line. Nobody types any of it. The facts are read from the machine: in the call that reads another
 slurm's queue, every `facts_every_s`, and by the measuring job elsewhere. The speeds come from that job, `slurm/measure.py`, which
 takes about a minute, holds one GPU and 8 cores, and reports the best of 5 rounds of each figure:
 
