@@ -144,6 +144,15 @@ def test_whoever_holds_a_gpu_there_is_counted_however_it_was_asked_for(there: Th
     assert [bool(job.gpus or job.shards) for job in seen.jobs] == [True] * mine
 
 
+def test_the_accounts_one_may_use_through_a_site_are_told_unless_its_tools_are_too_old(there: There) -> None:
+    own = dataclasses.replace(THERE, shared_account=False, submit_command="gpujobs-submit")
+    there.tool("gpujobs-pool", "exit 2")
+    assert read(there, own).accounts == ()
+    there.tool("gpujobs-pool", "echo 'colab@carol: colab, T4'")
+    assert read(there, own).accounts == ("colab@carol: colab, T4",)
+    assert read(there, dataclasses.replace(own, shared_account=True)).accounts == ()  # what is lent to a login many share is nobody's here
+
+
 def test_a_job_whose_number_was_never_told_is_found_by_name_and_time(there: There) -> None:
     sent("", "p:resume:a", at=1000.0, until=1030.0)
     sent("4", "p:resume:a", at=1005.0)  # another of the same name, whose number was told

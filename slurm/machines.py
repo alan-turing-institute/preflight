@@ -32,8 +32,14 @@ OTHERS_WRITE = 0o022
 KINDS = ("remote", "outside")
 LEAVING = "leaving"
 Machine = site_config.Remote | site_config.Outside
+#: Below the user's state folder: an empty file for each lent account this user has named in a `--site`.
+CHOSEN = borrowed.KEPT / "chosen"
 #: What reading and using such a file may raise.
 UNUSABLE = (site_config.SiteError, TypeError, ValueError)
+
+
+class NotLent(site_config.SiteError):
+    """Its owner has said that they do not lend it to this user, or no more."""
 
 
 @dataclass(frozen=True)
@@ -44,9 +50,8 @@ class Mine:
     own: frozenset[str] = frozenset()  # the names that came from the user's files
     leaving: frozenset[str] = frozenset()  # of those, the ones that take no new job
     problems: tuple[str, ...] = ()  # files that could not be used, and why
-    lent: Mapping[str, borrowed.Terms] = field(default_factory=dict)  # what others lend this user, by the name it has here
+    lent: Mapping[str, borrowed.Terms] = field(default_factory=dict)  # the accounts of others this user uses, by the name each has here
     nodes: Mapping[str, tuple[borrowed.Terms, ...]] = field(default_factory=dict)  # of this slurm, those lent with limits
-    unasked: frozenset[str] = frozenset()  # lent by somebody whose machines this user never named: no job goes there by itself
 
     def problem(self, name: str) -> str:
         """Why the user's file for the machine `name` is not used, "" when it is or there is none."""
@@ -100,27 +105,69 @@ def _read(path: Path) -> dict[str, object]:
 
 
 def mine(site: site_config.Site) -> Mine:
-    """The site with this user's own machines and those others lend them."""
-    return _with_lent(own(site))
+    """The site with this user's own machines and the accounts others lend them, as far as they use those: what an admin lends, and what the user
+    has named once (`choose`). Nothing goes to, and nothing is asked of, somebody only because they offer something (`offers`)."""
+    found = own(site)
+    owners = borrowed.lenders()
+    if not owners:
+        return found
+    picked, keepers = chosen(), {node.name: _keepers(site, node, owners) for node in site.part_time_nodes}
+    lent, nodes, leaving, problems = {}, {}, set(found.leaving), list(found.problems)
+    whole = found.site
+    for owner in owners:
+        admin = site_config.is_admin(site, owner)
+        if not (admin or any(name.endswith(f"{borrowed.AT}{owner}") for name in picked) or any(owner in theirs for theirs in keepers.values())):
+            continue
+        said = borrowed.lent_by(owner)
+        problems += [said.problem] if said.problem else []
+        for terms, there in said.machines:
+            if admin or terms.name in picked:
+                whole, lent[terms.name] = add(whole, terms.name, _with_refusals(site, there)), terms
+                leaving |= {terms.name} if terms.closed else set()
+        for terms in said.nodes:
+            if owner in keepers.get(terms.machine, ()):
+                nodes[terms.machine] = (*nodes.get(terms.machine, ()), terms)
+    return dataclasses.replace(found, site=whole, leaving=frozenset(leaving), problems=tuple(problems), lent=lent, nodes=nodes)
 
 
-def _with_lent(found: Mine) -> Mine:
-    site, lent, nodes, leaving, problems = found.site, {}, {}, set(found.leaving), list(found.problems)
-    for owner in borrowed.lenders():
-        theirs = borrowed.lent_by(owner)
-        problems += [theirs.problem] if theirs.problem else []
-        for terms, there in theirs.machines:
-            site, lent[terms.name] = add(site, terms.name, there), terms
-            leaving |= {terms.name} if terms.closed else set()
-        for terms in theirs.nodes:
-            nodes[terms.machine] = (*nodes.get(terms.machine, ()), terms)
-    unasked = {name for name, terms in lent.items() if not (site_config.is_admin(site, terms.owner) or named_before(name))}
-    return dataclasses.replace(found, site=site, leaving=frozenset(leaving), problems=tuple(problems), lent=lent, nodes=nodes, unasked=frozenset(unasked))
+def _keepers(site: site_config.Site, node: site_config.Node, lenders: list[str]) -> frozenset[str]:
+    """Who lends a node of this slurm: its owner; where it has none, the admins."""
+    return frozenset({node.access.owner}) if node.access.owner else frozenset(who for who in lenders if site_config.is_admin(site, who))
 
 
-def named_before(name: str) -> bool:
-    """Whether a job of this user has gone to that lent machine: the first goes there only by its name (`--site`)."""
-    return (fetch_record.user_state_home() / borrowed.STORE / name).is_dir()
+def _with_refusals(site: site_config.Site, there: site_config.Outside) -> site_config.Outside:
+    """What the site file keeps away from a service stays away from somebody else's account there too."""
+    same = [one for one in site.outside.values() if one.kind is there.kind]
+    more = {key: tuple(dict.fromkeys((*getattr(there, key), *(text for one in same for text in getattr(one, key))))) for key in ("projects_refused", "repos_refused")}
+    return dataclasses.replace(there, **more)
+
+
+def offers(seen: Mine) -> list[borrowed.Terms]:
+    """The accounts others lend this user that they have not used yet."""
+    return [terms for owner in borrowed.lenders() for terms, _ in borrowed.lent_by(owner).machines if terms.name not in seen.lent and not terms.closed]
+
+
+def chosen() -> frozenset[str]:
+    return frozenset(path.name for path in (fetch_record.user_state_home() / CHOSEN).glob(f"*{borrowed.AT}*"))
+
+
+def choose(name: str) -> bool:
+    """This user names a lent account in a `--site`: from now on it is one of theirs. False when nobody offers it."""
+    owner = name.rpartition(borrowed.AT)[2]
+    if owner not in borrowed.lenders() or not any(terms.name == name for terms, _ in borrowed.lent_by(owner, afresh=True).machines):
+        return False
+    folder_ = fetch_record.user_state_home() / CHOSEN
+    folder_.mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
+    (folder_ / name).touch(mode=fetch_record.PRIVATE_FILE)
+    return True
+
+
+def gone(name: str, file: str) -> bool:
+    """Whether a machine that did not come from the site file is out of the pool: its file is deleted, or its owner says they lend it no more."""
+    if not (owner := borrowed.owner_of(file)):
+        return bool(file) and not Path(file).exists()
+    said = borrowed.lent_by(owner)
+    return not said.problem and all(terms.name != name for terms, _ in said.machines)
 
 
 def own(site: site_config.Site) -> Mine:
@@ -143,9 +190,10 @@ def table_for[M: (site_config.Remote, site_config.Outside, site_config.Remote | 
     """The machine a job or a record was made for: of its user's own `file` when it names one, else of the site file, whatever
     has that name now. Raises `SiteError`, which names the file, when it cannot be read any more."""
     if owner := borrowed.owner_of(file):
-        found = next((there for terms, there in borrowed.lent_by(owner).machines if terms.name == name), None)
+        said = borrowed.lent_by(owner)
+        found = next((there for terms, there in said.machines if terms.name == name), None)
         if found is None:
-            raise site_config.SiteError(f"{name}: {borrowed.lent_by(owner).problem or f'{owner} lends it to you no more'}")
+            raise site_config.SiteError(f"{name}: {said.problem}") if said.problem else NotLent(f"{owner} lends {name} to you no more")
     elif not file:
         found = {**site.remotes, **site.outside}.get(name)
         found = None if found and found.access.file else found  # the user has one of that name now: another account

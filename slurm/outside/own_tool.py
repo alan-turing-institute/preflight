@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import ClassVar, Self
 
 from outside.colab_tool import Exit
-from outside.provider import NoMachine, NoPlace, Refused, Unreadable
+from outside.provider import NoMachine, NoPlace, Refused, SignedOut, Unreadable
 
 FAILURES = {Exit.NO_PLACE: NoPlace, Exit.NO_MACHINE: NoMachine, Exit.REFUSED: Refused}
 
@@ -47,6 +47,7 @@ class OwnTool:
     tool: Path  # the service's own command
     python: Path  # the interpreter it runs with, which has its library
     env: Mapping[str, str] = field(default_factory=dict)
+    env_file: str = ""  # where `env` stands, for a reader: a message never shows what is in it
     call_timeout_s: float = 60.0
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
 
@@ -62,7 +63,7 @@ class OwnTool:
         python = Path(first.removeprefix("#!").strip())
         if not first.startswith("#!") or not python.is_absolute():
             raise Refused(f"{tool} does not start with the path of its Python, so its library cannot be found")
-        return cls(path, python, read_env(env_file), **limits)
+        return cls(path, python, read_env(env_file), env_file, **limits)
 
     def _ask(self, *words: str, timeout: float | None = None) -> dict[str, object]:
         """The helper's answer. In a session of its own: a signal to the job must not cut an opening short."""
@@ -72,8 +73,9 @@ class OwnTool:
         except subprocess.TimeoutExpired:
             raise Unreadable(f"{self.SERVICE} did not answer `{words[0]}` in time") from None
         if done.returncode == Exit.SIGN_IN:  # not `Refused`: a job already there waits for the sign-in instead of failing
-            raise Unreadable(f"this user is not signed in to {self.SERVICE}, or the sign-in ran out: run `{shlex.join(self._tool(*self.SIGN_IN))}` "
-                             "once in a terminal and follow it")
+            settings = f"env $(cat {self.env_file}) " if self.env_file else ""
+            raise SignedOut(f"this user is not signed in to {self.SERVICE}, or the sign-in ran out: run `{settings}{shlex.join([str(self.tool), *self.SIGN_IN])}` "
+                            "once in a terminal and follow it")
         if done.returncode:
             why = done.stderr.strip()[-400:]
             raise FAILURES.get(done.returncode, Unreadable)(f"{self.SERVICE}, `{' '.join(words)}`: {why}")

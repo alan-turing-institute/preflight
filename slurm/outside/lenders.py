@@ -11,7 +11,7 @@ from site_config import Accelerator, Outside, OutsideKind, Remote, Runs
 from outside import borrowed, spool
 from outside.colab import Colab
 from outside.kaggle import Kaggle
-from outside.lent import LentColab, LentKaggle, Loan
+from outside.lent import LentColab, Loan
 from outside.other_slurm import OtherSlurm
 from outside.provider import Provider, Refused, Work
 from outside.pull import Pull
@@ -61,8 +61,6 @@ def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
 def _lent(loan: Loan, site: Outside) -> Provider:
     if site.kind is OutsideKind.COLAB:
         return LentColab(Path(), Path(), loan=loan, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)
-    if site.kind is OutsideKind.KAGGLE:
-        return LentKaggle(Path(), Path(), loan=loan, hours=Kaggle.hours_of(site.accelerators), idle_stop_s=site.idle_stop_s)
     raise Refused(f"{loan.name}: this version of the tools cannot use a lent machine of kind {site.kind.value!r}")
 
 

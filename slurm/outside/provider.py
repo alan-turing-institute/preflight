@@ -19,6 +19,10 @@ class Unreadable(Exception):
     """The service did not say what is left, or which machines are open: nothing is opened on a guess."""
 
 
+class SignedOut(Unreadable):
+    """The account's own user has to sign in to the service again."""
+
+
 class Unreachable(Exception):
     """The machine did not answer; whether it still exists is for its provider to say (`names`)."""
 

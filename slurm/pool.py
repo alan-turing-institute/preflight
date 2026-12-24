@@ -110,16 +110,28 @@ def listing(mine: machines.Mine, user: str, *, now: bool) -> Iterator[str]:
         if isinstance(machine, Node):
             what, use = "a node of this slurm", _busy(rooms.get(name))
         else:
-            use = sites_view.describe(sites_view.saved(name, sites_view.identity(machine)))
+            seen = sites_view.saved(name, sites_view.identity(machine))
+            use = sites_view.describe(seen)
             if isinstance(machine, Remote):
                 what = f"another slurm, over ssh to {machine.host}"
                 use = use if machine.submit_command else "takes no jobs from here: results are fetched"
+                use = "\n    ".join([use, *(gpu_jobs.printable(f"through it, --site {name}/{line}") for line in getattr(seen.good, "accounts", ()))])
             else:
                 what = f"a service, {machine.kind}"
                 use = (f"{len(guard.left_open(name, machine.access.file))} of {counted(machine.max_open, 'machine')} open for your jobs; "
                        f"kinds: {', '.join(a.name for a in machine.accelerators)}; {use}")
         yield f"{name}{f' ({machine.access.title})' if machine.access.title else ''}: {what} ({_owns(machine.access)}); {lend.said(mine.lent[name]) if name in mine.lent else _who(site, machine)}{_leaves(mine, name)}\n    {use}"
+    yield from map(lend.offer, machines.offers(mine))
     yield from mine.problems
+
+
+def accounts(mine: machines.Mine, user: str) -> Iterator[str]:
+    """The accounts this user may send jobs to, for another pool of theirs that sends them through this one."""
+    for name, there in mine.site.outside.items():
+        if there.access.admits(user) and name not in mine.leaving and there.kind is not OutsideKind.PULL:
+            limits = f"; {lend.said(mine.lent[name])}" if name in mine.lent else ""
+            yield f"{name}: {there.kind}, {', '.join(kind.name for kind in there.accelerators)}{limits}"
+    yield from map(lend.offer, machines.offers(mine))
 
 
 def _owns(access: Access) -> str:
@@ -505,6 +517,7 @@ def parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="action", required=True)
     show = sub.add_parser("list", help="every machine you may use")
     show.add_argument("--now", action="store_true", help="read the other sites and services afresh instead of showing the last reading")
+    show.add_argument("--accounts", action="store_true", help="only the accounts, a line each, for a pool elsewhere that sends jobs through this one")
     new = sub.add_parser("add", help="add a machine or an account of your own")
     new.add_argument("name", metavar="NAME")
     new.add_argument("--kind", required=True, choices=[SLURM, *OutsideKind], help="slurm: another slurm over ssh; else the service")
@@ -558,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser().parse_args(argv)
     user, mine = gpu_jobs.current_user(), machines.mine(gpu_jobs.load_site())
     actions: Mapping[str, Callable[[], int]] = {
-        "list": lambda: print("\n".join(map(str, listing(mine, user, now=arguments.now)))) or 0,
+        "list": lambda: print("\n".join(map(str, accounts(mine, user) if arguments.accounts else listing(mine, user, now=arguments.now)))) or 0,
         "add": lambda: add(arguments, mine, user),
         "worker": lambda: print(outside_door.WORKER_TEXT.read_text(encoding="utf-8"), end="") or 0,
         "test": lambda: int(not test(arguments.name, _known(mine, arguments.name), mine.site)),

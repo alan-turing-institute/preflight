@@ -15,7 +15,7 @@ import gpu_jobs
 import machines
 from outside import book, files, lenders
 from outside.driver import PREFIX, Driver, Exit
-from outside.provider import Refused
+from outside.provider import Refused, Work
 from outside.slurm_job import SlurmJob
 from site_config import Outside, SiteError
 
@@ -28,6 +28,16 @@ def wait_for_settings(job: SlurmJob, why: str) -> int:
     return 0 if job.park(time.time() + pause, why) else Exit.NOT_PARKED
 
 
+def refused(job: SlurmJob, work: Work, why: str) -> int:
+    """The account is lent to this user no more, and its owner's side says so only once no machine of theirs is open there. A placed job runs
+    elsewhere, unless its work would start from nothing."""
+    print(f"{PREFIX} REFUSED: {why}", file=sys.stderr, flush=True)
+    if not work.placed or not (work.resumes or not any(spell.worked for spell in job.spells())):
+        return Exit.REFUSED
+    job.leave(why)
+    return 0 if job.park(time.time() + Outside.retry_no_machine_s, why) else Exit.NOT_PARKED
+
+
 def main(argv: list[str]) -> int:
     work_file = Path(argv[1])
     work = files.load_work(work_file)
@@ -36,6 +46,8 @@ def main(argv: list[str]) -> int:
     try:
         site = lenders.terms(machines.table_for(gpu_jobs.load_site(), machines.Machine, work.site, work.machine_file))
         provider = lenders.lender(work.site, site, work)
+    except machines.NotLent as error:
+        return refused(job, work, str(error))
     except (SiteError, Refused) as error:
         return wait_for_settings(job, str(error))
     driver = Driver(work, site, provider, job, book.path_of(work.site))

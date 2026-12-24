@@ -739,6 +739,8 @@ def test_a_run_that_worked_and_waits_again_comes_home_with_its_results(drive: Ca
 def test_a_machine_that_is_not_lent_once_the_work_is_sent_counts_as_refused(drive: Callable[..., Driver], error: Exception, placed: bool, noted: bool) -> None:
     slurm = Slurm()
     assert drive(Service(error), slurm, placed=placed).run() == 0 and ("T4" in slurm.refusals()) == noted
+    slurm = Slurm()  # the same at the opening
+    assert drive(Service(refuse={"T4": error}), slurm, placed=placed).run() == 0 and ("T4" in slurm.refusals()) == noted
 
 
 @pytest.mark.parametrize(("worked", "code"), [(False, 0), (True, Exit.LOST)])

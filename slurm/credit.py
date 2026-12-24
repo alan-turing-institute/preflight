@@ -24,7 +24,7 @@ import machines
 import pool_view
 import site_config
 import sites_view
-from outside import balances, guard, lenders
+from outside import balances, guard, lenders, lent_runs
 from outside.provider import Refused, Unreadable
 from placement import record as placed
 
@@ -52,7 +52,8 @@ def run_guard(site: site_config.Site) -> int:
     queue, failed = gpu_jobs.read_queue(), 0
     kept = placed.folders_kept(queue or [])
     for name, file in guard.accounts(site.outside):
-        if file and not Path(file).exists() and not guard.left_open(name, file):  # taken out of the pool, with nothing open: only its old folders are left
+        still = [*guard.left_open(name, file), *(f"{run.spell.name}, lent to {run.user}" for run in lent_runs.still_open(name))]
+        if machines.gone(name, file) and not still:  # only its old folders are left
             guard.prune(name, queue, keep_days=site_config.Outside.keep_work_days, now=time.time(), kept=kept)
             continue
         try:
@@ -65,8 +66,7 @@ def run_guard(site: site_config.Site) -> int:
             if there.kind is not site_config.OutsideKind.SLURM:
                 balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
         except (site_config.SiteError, Refused, Unreadable) as error:
-            blind = guard.left_open(name, file)
-            print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(blind)}, which may be open there" if blind else ""), file=sys.stderr)
+            print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(still)}, which may be open there" if still else ""), file=sys.stderr)
             failed = 1
     placed.prune(queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
     return failed

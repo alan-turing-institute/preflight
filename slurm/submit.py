@@ -127,7 +127,7 @@ from gpu_jobs import (  # shared with the job wrapper's advice (D37)
     MB_PER_G,
     OOM_BUMP_RATIO,
 )
-from outside import guard, submission
+from outside import borrowed, guard, submission
 from outside import provider as outside_provider
 from placement import hand_in
 from placement import record as placement_record
@@ -546,6 +546,8 @@ def own_machine(site: site_config.Site, name: str) -> site_config.Site:
     if name in site.remotes or name in site.outside:
         return site
     mine = machines.mine(site)
+    if borrowed.AT in name and name not in mine.lent and machines.choose(name):
+        mine = machines.mine(site)
     if name in mine.lent and mine.lent[name].closed:
         raise Refused(f"--site {name}: {mine.lent[name].owner} lends it to you no more ({mine.lent[name].closed})")
     if name in mine.leaving:

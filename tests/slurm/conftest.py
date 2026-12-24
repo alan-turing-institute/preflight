@@ -24,10 +24,18 @@ os.environ["XDG_STATE_HOME"] = _STATE.name
 # outlive it (`tests/conftest.py`). A test that needs these commands puts its own before them.
 _GUARD = Path(_STATE.name) / "no-real-commands"
 _GUARD.mkdir()
-for _command in ("sbatch", "scancel", "ssh", "systemctl"):  # rsync stays: between two folders here it is real, and elsewhere it needs ssh
+for _command in ("sbatch", "scancel", "ssh", "systemctl", "gpujobs-pool"):  # rsync stays: between two folders here it is real, and elsewhere it needs ssh
     (_GUARD / _command).write_text(f"#!/bin/sh\necho 'a test tried to run the real {_command}' >&2\nexit 1\n")
     (_GUARD / _command).chmod(0o755)
 os.environ["PATH"] = f"{_GUARD}:{os.environ['PATH']}"
+
+
+@pytest.fixture(autouse=True)
+def nobody_lends(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Nor may one ask the people who really lend something on this machine (`borrowed.py`)."""
+    from outside import borrowed
+
+    monkeypatch.setattr(borrowed, "SOCKETS", tmp_path / "no-lenders")
 
 
 def a_reading(**fields: object) -> object:

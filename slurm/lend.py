@@ -1,8 +1,8 @@
 """Lending a machine or an account and taking it back: `gpujobs-pool lend`, `take-back` and `who`.
 
 A loan is a file of the lender's (`loans.py`), kept by their lending service (`lending.py`) for an account, and by slurm's own groups for a
-machine of this slurm. What cannot be lent safely is refused: a job on somebody's own computer, or at another slurm under their login, would
-run as them, with all their files.
+machine of this slurm. What cannot be lent safely is refused: a job on somebody's own computer would run as them, with all their files, and one
+at Kaggle holds a token of their account. Another slurm is not lent: the other person goes there with their own login, by an entry of their own.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import pwd
+import shlex
 import subprocess
 import time
 from collections.abc import Callable, Iterator
@@ -21,13 +22,16 @@ import machines
 import site_config
 from outside import book, borrowed, guard, lenders, lent_runs
 from outside.driver import End
-from outside.provider import Refused
+from outside.provider import Refused, Unreadable
 from site_config import Node, Outside, OutsideKind, Remote
 
 SOCKET_UNIT = "gpujobs-lend.socket"
 Run = Callable[..., subprocess.CompletedProcess]
-#: The accounts that can be lent: those whose words the lending service knows.
-LENDABLE = frozenset({OutsideKind.COLAB, OutsideKind.KAGGLE})
+#: Why an account or a machine of these kinds stays with its owner; those that can be lent are `borrowed.KINDS`.
+STAYS = {OutsideKind.PULL: "a job there runs as you, on your own computer, and could read everything you can",
+         OutsideKind.KAGGLE: "each run there holds a token of your account, with which it can read your private data and start runs in your name"}
+#: What the entry of another slurm needs beside its host, as the options of `gpujobs-pool add`.
+ENTRY = {"--root": "root", "--setup": "setup", "--submit-command": "submit_command", "--status-command": "status_command", "--data-root": "data_root"}
 
 
 def add_parsers(sub: argparse._SubParsersAction) -> None:
@@ -54,26 +58,26 @@ def _machine(mine: machines.Mine, name: str, user: str) -> Node | machines.Machi
     found = {**{node.name: node for node in site.nodes}, **site.remotes, **site.outside}.get(name)
     if found is None:
         raise Refused(mine.problem(name) or f"no machine called {name} (`gpujobs-pool list`)")
-    if not isinstance(found, Outside) and not found.access.file and user != found.access.owner and not (isinstance(found, Node) and site_config.is_admin(site, user)):
+    if isinstance(found, Node) and user != found.access.owner and (found.access.owner or not site_config.is_admin(site, user)):
         raise Refused(f"{name} is not yours to lend: " + (f"ask {found.access.owner}" if found.access.owner else "ask an admin"))
     return found
 
 
-def _refuse_kind(site: site_config.Site, name: str, there: Node | machines.Machine, loan: loans.Loan) -> None:
-    if isinstance(there, Outside) and there.kind not in LENDABLE:
-        raise Refused(f"{name} cannot be lent: a job there runs as you, on your own computer, and could read everything you can")
+def _refuse_kind(site: site_config.Site, name: str, there: Node | Outside, loan: loans.Loan) -> None:
     if isinstance(there, Outside):
+        if there.kind not in borrowed.KINDS:
+            raise Refused(f"{name} cannot be lent: {STAYS.get(there.kind, 'these tools cannot yet')}")
         return
     if loan.credit:
         raise Refused(f"--credit: {name} costs none; --hours limits its use")
-    if isinstance(there, Remote):
-        if loan.hours or loan.at_once:
-            raise Refused(f"--hours and --at-once: {loan.to} goes to {name} with a login of their own, and nobody here counts what they do there")
-    elif not there.part_time:
+    if not there.part_time:
         raise Refused(f"{name} is open to everybody with an account at this slurm, so there is nothing to lend. An admin gives an account with "
                       "`install.py user add USER`, and closes the machine to all but some with `users` in its table of the site file")
     elif not site.part_time_group:
         raise Refused(f"{name} is open to everybody here: the site file names no part_time_group")
+    elif len(owners := {node.access.owner for node in site.part_time_nodes}) > 1:
+        raise Refused(f"the machines of {', '.join(sorted(who or 'the site' for who in owners))} share the group {site.part_time_group}, so lending one would "
+                      "lend them all: each needs a partition and a group of its own first")
 
 
 def _group(site: site_config.Site, user: str, *, into: bool, run: Run) -> None:
@@ -98,6 +102,21 @@ def _switch_on(run: Run) -> None:
         raise Refused(f"the leak guard did not start ({why}), and without it a borrower's machine could stay open: put that right and lend it again")
 
 
+def _reached(user: str) -> None:
+    """Whether the borrowers' tools will find this user's service: they refuse a socket where somebody else listens."""
+    try:
+        borrowed.ask(user, "", "loans", timeout=borrowed.LIST_S)
+    except (Unreadable, Refused) as error:
+        raise Refused(f"your lending service cannot be reached ({error}). If {borrowed.SOCKETS / user} is not yours, an admin deletes it; then "
+                      f"`systemctl --user restart {SOCKET_UNIT}`, and lend it again") from None
+
+
+def entry_line(name: str, there: Remote) -> str:
+    """The command with which somebody else adds the same slurm for themselves."""
+    words = ["gpujobs-pool", "add", name, "--kind", "slurm", "--host", there.host, "--shared-account", "yes" if there.shared_account else "no"]
+    return shlex.join(words + [word for option, key in ENTRY.items() if (value := getattr(there, key)) for word in (option, str(value))])
+
+
 def lend(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: Run = subprocess.run) -> int:
     name, to = arguments.name, arguments.to
     there = _machine(mine, name, user)
@@ -107,6 +126,11 @@ def lend(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: Run
         raise Refused(f"--to {to}: no user of this machine") from None
     if to == user:
         raise Refused(f"--to {to}: that is you")
+    if isinstance(there, Remote):
+        print(gpu_jobs.printable(f"[pool] {name} is not lent: {to} goes there with a login of their own, by an entry of their own. Give them this line to read "
+                                 f"and run (`{there.host}` must lead there for their ssh):"))
+        print(gpu_jobs.printable(f"    {entry_line(name, there)}"))
+        return 0
     if arguments.at_once < 0:
         raise Refused("--at-once: a number above 0")
     before = loans.load(name, to)
@@ -115,18 +139,25 @@ def lend(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: Run
                       tuple(arguments.project))
     _refuse_kind(mine.site, name, there, loan)
     _switch_on(run)
-    loans.save(loan)
+    if isinstance(there, Outside):
+        _reached(user)
+    _save(loan)
     if isinstance(there, Node):
         try:
             _group(mine.site, to, into=True, run=run)
         except Refused:
             loans.forget(loan)
             raise
-    how = f"`gpujobs-submit --site {name}{borrowed.AT}{user} ...`" if not isinstance(there, Node) else "an ordinary submission: slurm sees it within 10 minutes"
+    how = (f"`gpujobs-submit --site {name}{borrowed.AT}{user} ...`" if isinstance(there, Outside) else
+           f"an ordinary submission, within 10 minutes, when slurm looks at the group again; they need an account on {name} too, with the same user id as here")
     print(gpu_jobs.printable(f"[pool] {name} is lent to {to}: {', '.join(loan.limits) or 'without limits'}. They use it with {how}"))
-    if isinstance(there, Remote):
-        print(f"[pool] {to} goes there with their own login: `ssh {there.host}` must work for them")
     return 0
+
+
+def _save(loan: loans.Loan) -> None:
+    """Between two openings, never during the judgement of one."""
+    with book.locked(book.path_of(loan.machine)):
+        loans.save(loan)
 
 
 def take_back(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: Run = subprocess.run) -> int:
@@ -137,16 +168,16 @@ def take_back(arguments: argparse.Namespace, mine: machines.Mine, user: str, run
     elif loan is None:
         raise Refused(f"{name} is not lent to {to} (`gpujobs-pool who`)")
     if loan:
-        loans.save(dataclasses.replace(loan, ended=time.time()))
+        _save(dataclasses.replace(loan, ended=time.time()))
     still = [run_ for run_ in lent_runs.still_open(name) if run_.user == to] if isinstance(there, Outside) else []
     if arguments.stop:
         provider = lenders.lender(name, there) if still else None
         for one in still:
-            guard.end_lent(name, there, provider, one, End.GUARD, time.time())
+            guard.end_lent(name, there, provider, one, End.GUARD)
             print(f"[pool] {one.spell.name} of {to}'s job {one.job} is given back")
         still = []
     settle(mine, run)
-    print(f"[pool] {name} is no longer lent to {to}" + (f"; {len(still)} machine(s) open for them stay until their jobs end (--stop gives them back now)" if still else ""))
+    print(f"[pool] {name} is no longer lent to {to}" + ("; slurm sees it within 10 minutes" if isinstance(there, Node) else "") + (f"; {len(still)} machine(s) open for them stay until their jobs end (--stop gives them back now)" if still else ""))
     return 0
 
 
@@ -154,7 +185,7 @@ def end_all(name: str) -> list[str]:
     """End every loan of a machine its owner takes out; the people it was lent to."""
     given = [loan for loan in loans.every(name) if not loan.ended]
     for loan in given:
-        loans.save(dataclasses.replace(loan, ended=time.time()))
+        _save(dataclasses.replace(loan, ended=time.time()))
     return [loan.to for loan in given]
 
 
@@ -193,8 +224,15 @@ def who(mine: machines.Mine) -> Iterator[str]:
         yield f"{name}: lent to you; {said(terms)}"
     for name, theirs in mine.nodes.items():
         yield from (f"{name}: lent to you by {terms.owner}; {said(terms)}" for terms in theirs)
-    if not (any_loan or mine.lent or mine.nodes):
+    offered = machines.offers(mine)
+    yield from map(offer, offered)
+    if not (any_loan or mine.lent or mine.nodes or offered):
         yield "nothing is lent, by you or to you (`gpujobs-pool lend NAME --to USER`)"
+
+
+def offer(terms: borrowed.Terms) -> str:
+    """The line for an account somebody lends that this user has not used yet."""
+    return f"{terms.name}: offered to you by {terms.owner}, who can read what you send there; {said(terms)}. The first `--site {terms.name}` makes it one of yours"
 
 
 def said(terms: borrowed.Terms) -> str:

@@ -19,7 +19,7 @@ from . import run
 NAME = "outside"
 UNITS = ("gpujobs-outside.service", "gpujobs-outside.timer",  # the guard
          "gpujobs-place.service", "gpujobs-place.timer",  # `placement/placer.py`
-         "gpujobs-lend.service", "gpujobs-lend.socket")  # `lending.py`
+         "gpujobs-lend@.service", "gpujobs-lend.socket")  # `lending.py`
 TMPFILES = Path("/etc/tmpfiles.d/gpujobs-lend.conf")
 UNIT_DIR = Path("/etc/systemd/user")
 

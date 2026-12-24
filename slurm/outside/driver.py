@@ -400,6 +400,8 @@ class Driver:
                 return self._wait(self.site.retry_no_machine_s, f"whether a {accelerator} was lent is not known")
             except NoPlace as error:
                 self._drop(spell)
+                if self.work.placed:  # else `placement` would send it here again at once
+                    self.job.note_refusal(accelerator, self.clock())
                 return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})", places=self._beside_ours)
             except Unreadable as error:
                 self._drop(spell)

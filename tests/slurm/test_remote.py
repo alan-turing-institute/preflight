@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ import fetch_back
 import pytest
 import remote
 import site_config
+import submit
 
 REMOTE = site_config.Remote("box", "sync", data_root="/data/ds")
 
@@ -118,6 +120,17 @@ def test_data_outside_the_repo_lands_under_data_root_and_the_job_is_told_where(
     assert data_sync[-2] == f"{store}/./gpe/laser/" and data_sync[-1] == "box:/data/ds/"  # nested name kept, fixed place
     assert "--no-implied-dirs" in data_sync and "--checksum" in data_sync  # shared parent folders are left alone
     assert box.calls[-1][-1].endswith("-- env DATASETS=/data/ds python run.py 'a b'")
+
+
+def test_a_job_goes_on_to_an_account_lent_at_the_other_site(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = Box(repo, stray="torch is not there")  # nor need it be: it runs elsewhere
+    monkeypatch.setattr(remote.subprocess, "run", box)
+    remote.submit(arguments(repo, onward="colab@carol", accel="T4", spend=["2"], setup="pip install x", fetch_back=["runs/a"], remote_python=None),
+                  SimpleNamespace(remotes={"turing": REMOTE}))
+    words = shlex.split(box.calls[-1][-1])
+    sent = submit.parser().parse_args([word.strip("{};") for word in words[words.index("gpujobs-submit") + 1:]])
+    assert (sent.site, sent.accel, sent.spend, sent.setup, sent.fetch_back) == ("colab@carol", "T4", ["2"], "pip install x", ["runs/a"])
+    assert (str(sent.repo), sent.entry, sent.data, [word for word in sent.command if word != "--"]) == (".", "run.py", ["data/set"], ["python", "run.py", "a b"]) and not box.sent
 
 
 def test_a_mismatch_after_the_copy_queues_nothing(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
