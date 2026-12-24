@@ -1,0 +1,12 @@
+# Runs gpujobs-place.service each minute. Rendered by slurm/install/components/outside.py.
+[Unit]
+Description=give placed jobs their machine each minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+# systemd's own default would let a run come up to a minute late
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

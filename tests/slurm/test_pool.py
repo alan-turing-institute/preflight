@@ -20,6 +20,8 @@ from conftest import a_reading
 from outside import files, pull_worker
 from outside.driver import End, Spell
 from outside.provider import Credit, Unreadable, Work
+from placement import record
+from placement.rules import Paid
 from sites_view import Job, Reading, Sent
 
 ADD = ["add", "far", "--kind", "slurm", "--host", "box", "--shared-account", "no", "--root", "sync", "--yes"]
@@ -264,3 +266,35 @@ def test_a_test_of_a_service_asks_the_service(monkeypatch: pytest.MonkeyPatch, c
     assert said in capsys.readouterr().out
 
 
+
+
+def placed(monkeypatch: pytest.MonkeyPatch, **jobs: str) -> dict[str, Path]:
+    """Placed jobs in the queue, `j<number>="project"`, each asked about and with its own `--paid no`; their folders."""
+    me, folders = gpu_jobs.current_user(), {}
+    for name, project in jobs.items():
+        job, folder = name[1:], record.folder_of(name)
+        folder.mkdir(parents=True)
+        record.save_asked(folder, record.Asked(job, project, name, True, record.Shape("gpu", 1, 0, 1), False, (), {}, {}, ("cuda",), None, None, "", (), (), ""))
+        record.save_state(folder, record.State(paid="no", ask="it is a lot"))
+        folders[job] = folder
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [gpu_jobs.QueuedJob(job, "gpu", "PENDING", "Resources", job, user=me) for job in folders])
+    monkeypatch.setattr(gpu_jobs, "read_sidecar", lambda job, _user=None: {gpu_jobs.PLACED: {"folder": str(folders[job])}})
+    return folders
+
+
+def test_paid_of_one_job_is_changed_only_for_a_placed_job_and_a_reason_goes_with_now(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    folders = placed(monkeypatch, j7="a", j8="a")
+    assert pool.main(["paid", "9", "no"]) == 1 and "no placed job of yours" in capsys.readouterr().err
+    assert pool.main(["paid", "7", "now", "--why", "  "]) == 1 and "--why is missing" in capsys.readouterr().err
+    assert record.load_state(folders["7"]).paid == "no"
+    assert pool.main(["paid", "7", "now", "--why", "a talk on Friday"]) == 0 and "within a minute" in capsys.readouterr().out
+    assert record.load_state(folders["7"]) == record.State(paid="now", paid_why="a talk on Friday")
+    assert record.load_state(folders["8"]).ask and not record.projects()
+
+
+def test_paid_of_a_project_takes_the_place_of_what_its_jobs_had(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    folders = placed(monkeypatch, j7="a", j8="b")
+    assert pool.main(["paid", "a", "now", "--why", "a talk"]) == 0 and "1 job in the queue" in capsys.readouterr().out
+    assert record.projects() == {"a": Paid.NOW}
+    assert record.load_state(folders["7"]) == record.State(paid_why="a talk")
+    assert record.load_state(folders["8"]) == record.State(paid="no", ask="it is a lot")

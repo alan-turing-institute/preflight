@@ -9,6 +9,7 @@
     gpujobs-pool measure NAME [--accel KIND] [--level L]
     gpujobs-pool measure --due
     gpujobs-pool remove NAME [--stop] [--forget]
+    gpujobs-pool paid JOB|PROJECT now|no|default [--why TEXT]                  # may placed jobs use machines that cost credit
 
 One you add serves only you. It is kept in a file of yours (`machines.py`); one of the site file is an admin's to change. `measure`
 queues a short job that times the machine for the Specifications page; `add` does so by itself where it costs nothing.
@@ -51,6 +52,8 @@ from jobs_view import counted
 from outside import guard, lenders
 from outside.provider import Refused as ServiceRefused
 from outside.provider import Unreadable
+from placement import record as placed_record
+from placement.rules import Paid
 from site_config import Node, OutsideKind, Remote, SiteError
 
 #: A machine's name is a file name, a word of `--site` and part of the notes about it.
@@ -454,6 +457,36 @@ def remove(arguments: argparse.Namespace, mine: machines.Mine, run: sites_view.R
     return 0
 
 
+# -- paid ---------------------------------------------------------------------------------------------------------------
+
+
+def set_paid(what: str, choice: Paid, why: str) -> int:
+    """Whether a placed job of this user, or all of a project's, may use machines that cost credit from now on."""
+    why = why.strip()
+    if choice is Paid.NOW and not why:
+        raise Refused("--why is missing: `now` spends credit at once, so say what waits for the result")
+    why = why if choice is Paid.NOW else ""
+    queue = gpu_jobs.read_queue()
+    if queue is None:
+        raise Refused("slurm does not answer: try again in a moment")
+    with placed_record.alone(wait=True):  # a pass of the placer writes these states too
+        placed = placed_record.queued(queue)
+        if what.isdecimal():
+            chosen, own = [one for one in placed if one.job.job_id == what], str(choice)
+            if not chosen:
+                raise Refused(f"{what} is no placed job of yours in the queue (`squeue --me`): only a job handed in with --fetch-back and "
+                              "without --site is placed")
+            done = f"job {what}: paid is {choice}"
+        else:
+            placed_record.set_project(what, choice)
+            chosen, own = [one for one in placed if one.asked.project == what], ""
+            done = f"project {what}: paid is {choice}, for {counted(len(chosen), 'job')} in the queue and those handed in later"
+        for one in chosen:
+            placed_record.save_state(one.folder, dataclasses.replace(one.state, paid=own, paid_why=why, ask=""))
+    print(gpu_jobs.printable(f"[pool] {done}; the next pass, within a minute, acts on it"))
+    return 0
+
+
 # -- the command --------------------------------------------------------------------------------------------------------
 
 
@@ -501,6 +534,10 @@ def parser() -> argparse.ArgumentParser:
     gone.add_argument("name", metavar="NAME")
     gone.add_argument("--stop", action="store_true", help="cancel the jobs you sent there")
     gone.add_argument("--forget", action="store_true", help="drop it now, and give up what is still there")
+    paid = sub.add_parser("paid", help="may a waiting or running job use machines that cost credit")
+    paid.add_argument("target", metavar="JOB|PROJECT", help="a number: that job; else all jobs of this project")
+    paid.add_argument("choice", type=Paid, choices=list(Paid), help="now: at once when nothing free is left; no: never; default: a cheap kind, after waiting")
+    paid.add_argument("--why", default="", metavar="TEXT", help="now: what waits for the result")
     for command in (new, gone):
         command.add_argument("--yes", action="store_true", help="do not ask")
     return p
@@ -516,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
         "test": lambda: int(not test(arguments.name, _known(mine, arguments.name), mine.site)),
         "measure": lambda: measure_due(mine) if arguments.due else measure_one(arguments.name, arguments, mine, user),
         "remove": lambda: remove(arguments, mine),
+        "paid": lambda: set_paid(arguments.target, arguments.choice, arguments.why),
     }
     try:
         if arguments.action == "add" and arguments.worker_key and not outside_door.WORKER_KEY.fullmatch(arguments.worker_key):

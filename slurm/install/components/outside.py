@@ -1,7 +1,8 @@
-"""Outside machines (`[outside.NAME]`): a user timer that runs `credit.py guard`, which gives back machines no job looks after.
+"""Outside machines (`[outside.NAME]`): a user timer that runs `credit.py guard`, which gives back machines no job looks after,
+and one that runs `placement/placer.py`, which gives each placed job its machine.
 On every site, since a user may add an outside machine of their own where the site file has none (`machines.py`).
 
-The unit runs as each user, since the sign-in at the service is theirs; a user starts it once with `gpujobs-credit enable`.
+The units run as each user, since the sign-in at the service is theirs; a user starts the guard's once with `gpujobs-credit enable`.
 """
 
 from __future__ import annotations
@@ -15,7 +16,8 @@ import site_config
 from . import run
 
 NAME = "outside"
-UNITS = ("gpujobs-outside.service", "gpujobs-outside.timer")
+UNITS = ("gpujobs-outside.service", "gpujobs-outside.timer",  # the guard
+         "gpujobs-place.service", "gpujobs-place.timer")  # `placement/placer.py`
 UNIT_DIR = Path("/etc/systemd/user")
 
 
