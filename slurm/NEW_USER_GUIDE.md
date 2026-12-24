@@ -125,6 +125,7 @@ One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job nu
 ## 5. Watching and controlling your jobs
 
     gpujobs-status                       # everything running and waiting, and the GPU's state
+    gpujobs-usage                        # hours used in the last 30 days, by person, machine and project
     squeue -u $USER                      # your jobs, slurm's own view
     gpujobs-wait J                       # block until J and everything chained after it has finished
     sacct -j J -o JobID,State,ExitCode,Elapsed,MaxRSS   # a finished job's record
@@ -205,7 +206,7 @@ network (for example over Tailscale), with a sign-in page:
   anyone else.
 
 One sign-in lasts for many days on the same browser, through restarts. The page shows every unfinished job, and
-pause, resume and kill buttons on your own jobs only. Views: Queue, History, Use per project, Machines (every machine you may
+pause, resume and kill buttons on your own jobs only. Views: Queue, History, Use, Machines (every machine you may
 use: whether it is free, what it is, what it costs and how to send a job there), and a page per job with its command, log
 (with an errors-only filter), usage and events.
 

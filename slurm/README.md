@@ -586,7 +586,8 @@ defaults, not set by this installer.
 to `install_dir/slurm/` (plus `hostguard/hostguard.py` to `install_dir/hostguard/` when `hostguard` or `dgx_gate` is
 on, and `dgx/assert_code_parity.py`, by which `--site` finds the code a job needs, to `install_dir/dgx/`, with the rest of `dgx/` when `dgx_gate` is on), and installs one small shim per tool in `/usr/local/bin`: `gpujobs-submit`,
 `gpujobs-status`, `gpujobs-pause`, `gpujobs-resume`, `gpujobs-kill`, `gpujobs-urgent`, `gpujobs-wait`,
-`gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`, `gpujobs-fetch-back`, `gpujobs-credit`, `gpujobs-pool`. Each runs the tool with `/usr/bin/python3`.
+`gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`, `gpujobs-fetch-back`, `gpujobs-credit`, `gpujobs-pool`,
+`gpujobs-usage`. Each runs the tool with `/usr/bin/python3`.
 
 **`agent`** (always on). A system service `gpujobs-agent.service` run as slurm's `SlurmUser` (`slurm`), plus the
 site file copy `/etc/gpujobs/site.toml`, the group `admin_group`, and the state directories (section 8). Every
@@ -668,8 +669,8 @@ written. In both modes our page is linked at `/var/www/ood/apps/sys/gpujobs`.
 unfinished GPU job to everybody, and shows the pause, resume and kill buttons only on jobs the viewer owns, or
 on any job for an admin ("Signed in as NAME (admin)"). The buttons call the same tools as the command line, so
 slurm still decides. The page has four views: Jobs (job, user, project, class, name, description, state, level, plain-language
-waiting reason, elapsed, GPUs, memory), History (filter by date, user, project and state), Use per project
-(GPU-hours per project and period), and a job page (record, link to Jobstats when metrics are on, actions,
+waiting reason, elapsed, GPUs, memory), History (filter by date, user, project and state), Use
+(GPU-hours per project and period, and by person and machine), and a job page (record, link to Jobstats when metrics are on, actions,
 command and batch script, dependency chain, efficiency, events, and a log viewer with a text filter and an errors-only filter).
 Page-changing requests must carry an `Origin` header that matches `Host`.
 
@@ -780,6 +781,15 @@ the job may have); after a memory kill (the job's cap killed a process, or the h
 1.2 times what the run was given and its peak plus 10 percent (the rule `submit --mem auto` applies); `--mem 0` (the whole box) when that is more than any node gives jobs. GPU jobs get no
 `--cpus` advice. The report is per job, never per user, and changes nothing by itself: the project decides its next
 request. A figure that cannot be read shows as unknown.
+
+### What was used, and by whom
+
+`gpujobs-usage` counts GPU hours, core hours and credit by person, machine and project (`--by kind` for the kind of GPU) over
+this slurm, your own accounts at services (a job lent your account counts as the borrower's) and your jobs on other slurms,
+which stay counted when a machine is gone. It counts hours held, not hours busy; `--until` is the first day left out. Other
+people's own accounts are private to them and are not in it. The jobs page shows the same by person and machine, under Use.
+
+    gpujobs-usage --since 2026-03-01 --until 2026-04-01 --by person --by machine   # --csv for a spreadsheet
 
 ### Why a job waits
 

@@ -87,13 +87,18 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     assert "sacct" not in there.asked[-1]  # nothing was sent: `sacct -j ''` is never run
     for number, name in (("7", "p:resume:a"), ("8", "p:resume:b"), ("9", "p:resume:c")):
         sent(number, name)
-    there.ended = "7|CANCELLED by 5|1400|1500|p:resume:a\n8|COMPLETED|1500|1600|somebody:else:s\n"
+    # a requeued job: a line for each time it ran
+    there.ended = "7|REQUEUED|1100|1200|4|100|p:resume:a\n7|CANCELLED by 5|1400|1500|4|60|p:resume:a\n8|COMPLETED|1500|1600|1|100|somebody:else:s\n"
     first = read(there)
     assert {job.job: job.state for job in first.jobs} == {"7": "CANCELLED", "8": sites_view.GONE, "9": sites_view.GONE}
     assert [(job.started, job.ended) for job in first.jobs if job.job == "7"] == [(1400.0, 1500.0)]
-    assert sites_view._ended("7|CANCELLED by 5|None|1500|p:resume:a", {"7": Sent("7", "box", "p:resume:a", "", 1, 1000.0)})["7"].started == 0  # never started
+    assert [(job.cpus, job.elapsed_s) for job in first.jobs if job.job == "7"] == [(4, 160.0)]
+    sites_view._keep_used("far", first)
+    sites_view._keep_used("far", first)  # read again: written once
+    assert [(job.name, job.started, job.cpus, job.elapsed_s) for job in sites_view.used("far")] == [("p:resume:a", 1400.0, 4, 160.0)]
+    assert sites_view._ended("7|CANCELLED by 5|None|1500|0|0|p:resume:a", {"7": Sent("7", "box", "p:resume:a", "", 1, 1000.0)})["7"].started == 0  # never started
     second = read(there, before=first)
-    assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -n -P -j 8,9 ") and second.jobs == first.jobs
+    assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -D -n -P -j 8,9 ") and second.jobs == first.jobs
     there.jobs = [queued(8, "p:resume:b")]
     late = read(there, SHARED, before=second, now=1000.0 + 15 * sites_view.DAY_S)
     assert [(job.job, job.over) for job in late.jobs] == [("8", False)]  # what has ended is not shown for ever, what still runs is ours at any age

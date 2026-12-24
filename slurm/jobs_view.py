@@ -541,12 +541,29 @@ def _tres_count(tres: object, kind: str, name: str = "") -> int | None:
     return None
 
 
+def _tres(tres: object) -> dict[tuple[str, str], int]:
+    """A TRES list as (type, name) -> count, the first entry of each counting, as in `_tres_count`."""
+    entries = tres if isinstance(tres, list) else []
+    keys = [(str(_field(e, "type")), str(_field(e, "name") or "").split(":")[0]) for e in entries]
+    return {key: _tres_count(tres, *key) for key in keys if _tres_count(tres, *key) is not None}
+
+
+def held(job: Mapping[str, object]) -> dict[tuple[str, str], int]:
+    """What one leg held, by (type, name): the allocated TRES. A restart of slurm's daemons can drop the node and the GPU from these
+    for a job that goes on running; where they name no node, the requested ones fill in what they lack. A job that never ran held
+    only what they say."""
+    allocated = _tres(_field(job, "tres", "allocated"))
+    if not allocated or ("node", "") in allocated or str(job.get("nodes") or "") == NO_NODE:
+        return allocated
+    return {**_tres(_field(job, "tres", "requested")), **allocated}
+
+
 def _time(epoch: object) -> datetime | None:
     """Slurm's epoch seconds as the local time its text output printed; 0 and the never-started marker are None."""
     return datetime.fromtimestamp(epoch) if isinstance(epoch, int) and 0 < epoch < _NEVER else None  # noqa: DTZ006 - local, as sacct printed
 
 
-def _sacct(runner: Runner, *selection: str) -> list[dict[str, object]]:
+def sacct(runner: Runner, *selection: str) -> list[dict[str, object]]:
     """The job records of `sacct --json -a <selection>`, steps nested in each; [] when slurm does not answer.
 
     JSON, not `-P` text: a job name may hold `|` and newlines, which in text shift columns or forge rows.
@@ -584,6 +601,7 @@ def _row(job: Mapping[str, object]) -> HistoryRow:
     name = str(job.get("name", ""))
     states = _field(job, "state", "current")
     elapsed = _field(job, "time", "elapsed")
+    had = held(job)
     return HistoryRow(
         job_id=str(job.get("job_id", "")),
         name=name,
@@ -597,12 +615,12 @@ def _row(job: Mapping[str, object]) -> HistoryRow:
         start=_time(_field(job, "time", "start")),
         end=_time(_field(job, "time", "end")),
         elapsed_s=elapsed if isinstance(elapsed, int) else 0,
-        gpus=_tres_count(_field(job, "tres", "allocated"), "gres", "gpu") or 0,
+        gpus=had.get(("gres", "gpu"), 0),
         req_mem_bytes=_mib(_tres_count(_field(job, "tres", "requested"), "mem")),
         max_rss_bytes=_peak_rss(job),
         node="" if str(job.get("nodes") or "") == NO_NODE else str(job.get("nodes") or ""),
         avg_rss_bytes=_avg_rss(job),
-        cpus=_tres_count(_field(job, "tres", "allocated"), "cpu"),
+        cpus=had.get(("cpu", "")),
         cpu_s=_cpu_seconds(job),
     )
 
@@ -613,12 +631,12 @@ def _cpu_seconds(job: Mapping[str, object]) -> float | None:
 
 
 def _rows(runner: Runner, since: str, until: str | None) -> list[HistoryRow]:
-    return [_row(job) for job in _sacct(runner, "-S", since, *(["-E", until] if until else []))]
+    return [_row(job) for job in sacct(runner, "-S", since, *(["-E", until] if until else []))]
 
 
 def finished_job(job_id: str, runner: Runner = run_command) -> HistoryRow | None:
     """Slurm's accounting record of one job (finished or not), None when slurm has none."""
-    return next((_row(j) for j in _sacct(runner, "-j", job_id) if str(j.get("job_id")) == job_id), None)
+    return next((_row(j) for j in sacct(runner, "-j", job_id) if str(j.get("job_id")) == job_id), None)
 
 
 def history(
@@ -698,9 +716,9 @@ def efficiency(
 
     Peak GPU memory comes from the job's record (the wrapper's footprint samples), max over its legs.
     """
-    job = next((j for j in _sacct(runner, "-j", job_id) if str(j.get("job_id")) == job_id), {})
+    job = next((j for j in sacct(runner, "-j", job_id) if str(j.get("job_id")) == job_id), {})
     elapsed = _field(job, "time", "elapsed")
-    cpus = _tres_count(_field(job, "tres", "allocated"), "cpu")
+    cpus = held(job).get(("cpu", ""))
     cpu_seconds = _field(job, "time", "total", "seconds")
     cpu_micros = _field(job, "time", "total", "microseconds")
     available = elapsed * cpus if isinstance(elapsed, int) and cpus else 0
