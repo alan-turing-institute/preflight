@@ -912,6 +912,8 @@ def submit(argv: list[str]) -> str:
     arguments.gpus = 1 if arguments.gpu else arguments.gpus or 0
     arguments.gpu = arguments.gpus > 0
     placing = bool(arguments.fetch_back) and not arguments.site
+    arguments.site, _, arguments.onward = (arguments.site or "").partition("/")  # an account of the other site's, which that site's tools know
+    arguments.site = arguments.site or None
     if arguments.site:
         arguments.remote_python = arguments.remote_python[-1] if arguments.remote_python else None
     if placing:
@@ -945,7 +947,9 @@ def submit(argv: list[str]) -> str:
         site = own_machine(site, arguments.site)
     closed = refuse_by_access(arguments, site)
     outside = drive_outside(arguments, site) if arguments.site in site.outside else None
-    if (arguments.accel or arguments.spend or arguments.setup) and not placing:
+    if arguments.onward and arguments.site not in site.remotes:
+        raise Refused(f"--site {arguments.site}/{arguments.onward}: {arguments.site} is no other slurm ([remote.{arguments.site}])")
+    if (arguments.accel or arguments.spend or arguments.setup) and not (placing or arguments.onward):
         msg = f"--accel, --spend and --setup go with --site and an outside machine (this site has: {', '.join(sorted(site.outside)) or 'none'})"
         raise Refused(msg)
     if arguments.site and arguments.run_check:  # an outside machine's job is checked here, like any local one

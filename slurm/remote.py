@@ -336,6 +336,21 @@ def forwarded(arguments: argparse.Namespace, env: list[str] = ()) -> list[str]:
     return out
 
 
+def onward(arguments: argparse.Namespace, remote: site_config.Remote) -> list[str]:
+    """The options with which that site's own `submit.py` sends the job on to an account this user may use there (`--site NAME/ACCOUNT`), from the
+    project folder there. Its results come back to that folder, and from there home by the fetch-back."""
+    out = ["--site", arguments.onward, "--repo", os.path.relpath(arguments.repo.resolve(), arguments.workdir.resolve()), "--entry", str(arguments.entry)]
+    for flag, values in (("--search", arguments.search), ("--spend", arguments.spend), ("--fetch-back", arguments.fetch_back)):
+        out += [word for value in values or () for word in (flag, str(value))]
+    for flag, value in (("--accel", arguments.accel), ("--setup", arguments.setup), ("--remote-python", arguments.remote_python)):
+        out += [flag, value] if value else []
+    shipped = plan(arguments, remote)
+    out += [word for name in shipped.data for word in ("--data", name)]
+    out += [word for _, name in shipped.outside for word in ("--data", f"{remote.data_root}/{name}")]
+    out += ["--data-base", remote.data_root] if shipped.outside else []
+    return out + (["--data-env", arguments.data_env] if arguments.data_env else [])
+
+
 def fetch_pairs(arguments: argparse.Namespace, remote: site_config.Remote) -> list[tuple[str, str]]:
     """`fetch_folders` as (folder there, folder here) pairs."""
     root = project_root(remote, arguments.project)
@@ -376,8 +391,9 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
         raise RemoteRefused(f"--workdir {workdir} is outside --repo {repo}: the command runs from the same place there")
     inside = f"{root}/{workdir.relative_to(repo)}"
     python = interpreter(arguments)
-    env = ["env", f"{arguments.data_env}={remote.data_root}"] if arguments.data_env else []
-    line = f"{remote.submit_command} {shlex.join([*forwarded(arguments, env), '--', *env, *arguments.command])}"
+    further = onward(arguments, remote) if getattr(arguments, "onward", "") else []
+    env = ["env", f"{arguments.data_env}={remote.data_root}"] if arguments.data_env and not further else []  # else the last machine's own folder counts
+    line = f"{remote.submit_command} {shlex.join([*forwarded(arguments, env), *further, '--', *env, *arguments.command])}"
     command = there_line(remote.setup, line, inside)
     print(f"[remote] {len(files)} code file(s) and {len(data)} data folder(s) -> {remote.host}:{root}"
           + (f"; {len(outside)} outside it -> {remote.data_root}" if outside else ""))
@@ -389,8 +405,14 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
     changed = sync(there, root, repo, files, data, outside)
     verify(there, root, repo, files)
     print(f"[remote] copied {changed} changed item(s); code on {remote.host} matches this clone")
+    if further:  # it runs elsewhere, and the imports are checked on that machine
+        return _queued(arguments, remote, command)
     check_imports(there, inside, shipped, python, os.path.relpath(repo, workdir))
     print(f"[remote] Python on {remote.host} loads the code's {len(shipped.names)} top-level name(s) from {root}")
+    return _queued(arguments, remote, command)
+
+
+def _queued(arguments: argparse.Namespace, remote: site_config.Remote, command: str) -> str:
     try:
         return _run([*shared_ssh(), remote.host, command], f"{remote.submit_command} on {remote.host}").strip()
     except RemoteUnreachable as error:
