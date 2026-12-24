@@ -566,6 +566,25 @@ def test_our_jobs_at_other_sites_are_shown_running_then_waiting_then_ended() -> 
     assert "None of our jobs" in app.index_page(app.replace(fake.backend, other_sites=lambda: [app.OtherSite("far", "x")]))
 
 
+def test_the_job_page_says_where_a_placed_job_runs_and_why(tmp_path: Path) -> None:
+    lab = site_config.Remote("lab", "r", access=site_config.Access(title="The <lab>"))
+    gpu_jobs.write_json(tmp_path / app.pool_view.placed.STATE,
+                        {"why": "no `free` GPU <here>", "ask": "much of the credit", "paid_why": "the <paper>"})
+    record = {gpu_jobs.PLACED: {"folder": str(tmp_path)}}
+
+    def page(folder_record: dict[str, object] = record, **job: object) -> str:
+        fake = Fake("alice")
+        backend = app.replace(fake.backend, record=lambda *_a, **_k: folder_record, queue=lambda: [app.replace(queued("7", "alice"), **job)],
+                              pool_site=lambda: app.replace(site_config.load(), remotes={"lab": lab}))
+        return app.job_page(backend, "7")
+
+    away = page(outside="lab")
+    assert ">Runs on<" in away and "The &lt;lab&gt;" in away and "no <code>free</code> GPU &lt;here&gt;" in away
+    assert "until the owner says so: much of the credit" in away and "waits for its result: the &lt;paper&gt;" in away
+    assert "this machine" in page() and "no machine yet" in page(state="PENDING", node="")
+    assert ">Runs on<" not in page({gpu_jobs.PLACED: {"folder": str(tmp_path / "unreadable")}}) and ">Runs on<" not in page({})
+
+
 def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> None:
     fake, view = Fake("alice"), app.pool_view
     assert "No machine is open to you" in app.machines_page(fake.backend)
@@ -594,6 +613,13 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "none on the machines at no cost; Lent &lt;it&gt; opens a machine (T4, A100)" in first and "13 on box. Jobs already waiting" in first and "The &lt;far&gt; one: what to do" in first and "72" not in first
     assert "50 h" in lent and "10 h" in lent and "2.5×" in lent  # what is promised to queued jobs is not left
     assert "/x/old.toml is not used: &lt;why&gt;" in page
+    assert "At the rate of" not in page and "Jobs that use it" not in page
+    spent = app.replace(account, lasts_days=12.4, rate_days=7.0, spenders=(view.Spender(view.Holder("7", "p: <b>", True), 2.25, "it is <faster>", "the paper"),))
+    spending = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(spent,))), "/r/")
+    assert "At the rate of the last 7 days it lasts 12 days." in spending and 'href="/r/job/7"' in spending and "p: &lt;b&gt;" in spending
+    assert "2.2 units used" in spending and "it is &lt;faster&gt;" in spending and "waits for its result: the paper" in spending
+    short = app.replace(spent, lasts_days=0.3, spenders=())
+    assert "it lasts under 1 day." in app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(short,))))
     broken = app.replace(account, failure="No answer since 09:20: sign in", promised=None, promised_why="slurm is silent")
     page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(broken, app.replace(broken, name="new", credit=None, read_at=None, failure="")))))
     broken, new = page[page.index("h-account-lent"):page.index("h-account-new")], page[page.index("h-account-new"):]
@@ -606,6 +632,8 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(given, endless))))
     gift, unlimited = page[page.index("h-account-gift"):page.index("h-account-open")], page[page.index("h-account-open"):]
     assert "(T4x2) when a job asks for one, at no cost" in page and "Paid with credit" not in page and "an hour (" not in page
+    free_spent = app.replace(given, spenders=spent.spenders, lasts_days=3.0)
+    assert "Jobs that use it" not in app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(free_spent,))))
     assert "Lent for nothing" in gift and "free of charge" in gift and "2 × 16 GB" in gift and "19 h" in gift and "Credit renews" in gift
     assert unlimited.count("no limit") == 2 and "Credit renews" not in unlimited and "inf" not in unlimited
     assert "for credit" not in app.specifications_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(given,))))

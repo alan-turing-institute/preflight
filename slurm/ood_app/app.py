@@ -302,6 +302,7 @@ class Backend:
     elsewhere: Callable[[], Mapping[str, guard.Elsewhere]] = lambda: _elsewhere()  # by outside site: the viewer's machines there this pool did not open
     other_sites: Callable[[], list[OtherSite]] = _other_sites
     pool: Callable[[], pool_view.Pool | None] = _pool
+    pool_site: Callable[[], site_config.Site | None] = lambda: _pool_site()  # with the viewer's own machines
     live_memory: Callable[[str], Mapping[str, int]] = lambda job_id: _live_memory(job_id)
     finished: Callable[[str], jobs_view.HistoryRow | None] = jobs_view.finished_job
     now: Callable[[], datetime] = datetime.now
@@ -1538,6 +1539,17 @@ def _works_html(job_id: str, queue: list[QueuedJob]) -> str:
     return "".join(f'<option value="{esc(w)}">' for w in sorted(works | {w.split(":", 1)[0] for w in works}))
 
 
+def _placement_line(backend: Backend, job: QueuedJob, record: Mapping[str, object]) -> str:
+    """Where a placed job runs and why, as HTML; "" for any other job."""
+    site = backend.pool_site() if gpu_jobs.PLACED in record else None
+    found = pool_view.placement(machines.Mine(site), job, record) if site else None
+    if found is None:
+        return ""
+    notes = (found.why, f"uses no credit until the owner says so: {found.ask}" if found.ask else "",
+             f"waits for its result: {found.paid_why}" if found.paid_why else "")
+    return esc(found.where) + "".join(f' <span class="muted small">{_ticks(note)}</span>' for note in notes if note)
+
+
 def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
     queue = backend.queue() or []
     by_id = {j.job_id: j for j in queue}
@@ -1575,6 +1587,8 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         ("Memory asked", esc(_size(row.req_mem_bytes) if job is None and row and row.req_mem_bytes
                              else _asked_memory(asked_mb) if asked_mb is not None else _size(row.req_mem_bytes) if row else "—")),
     ]
+    if job is not None and (line := _placement_line(backend, job, record)):
+        facts.insert(1, ("Runs on", line))
     if name and name != _short(name):
         facts.append(("Slurm name", f'<span class="mono">{esc(name)}</span>'))
     facts.append(("Checked before queuing", esc(_checked(record.get("check")))))
@@ -1962,6 +1976,19 @@ def _machines_table(pool: pool_view.Pool, first: SpecRow | None, viewer: str, ro
     return _scrolling("Machines at no cost", f'<table class="stack">{head}<tbody>{rows}</tbody></table>')
 
 
+def _spending(a: pool_view.Account, unit_name: str, root: str) -> str:
+    """The jobs that use the account's credit, and how long it lasts at the present rate."""
+    if a.free:
+        return ""
+    days = a.lasts_days
+    lasts = "" if days is None else (f'<p class="muted small">At the rate of the last {a.rate_days:g} days it lasts '
+                                     f'{jobs_view.counted(round(days), "day") if days >= 1 else "under 1 day"}.</p>')
+    jobs = "".join(
+        f'<li>{_job_link(root, s.holder.job, s.holder.label, "")}: {s.used:.1f} {esc(unit_name)} used'
+        f'{_under(_ticks(s.why), f"waits for its result: {esc(s.paid_why)}" if s.paid_why else "")}</li>' for s in a.spenders)
+    return lasts + (f'<p class="meta">Jobs that use it</p><ul class="waits">{jobs}</ul>' if jobs else "")
+
+
 def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     """One account at a service: what is left, what is open and used, and each kind of machine with its price."""
     credit, unit_name, unit = a.credit, a.credit.unit if a.credit else "units", first.spec.gpu if first else None
@@ -2002,6 +2029,7 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
         + (f'<p class="notice err">{_ticks(a.failure)}</p>' if a.failure else "")
         + f'<div class="card-body account"><div class="pt-facts">{shown}<div class="pt-fact"><span class="meta">Who may use it</span>'
         f'<div class="who-may">{_who(a.terms, viewer)}{_going(a.terms, warn_days, now.date())}</div></div></div>'
+        + _spending(a, unit_name, root) +
         '<p class="muted small">The service may have no machine of a kind free. The job then waits and asks again by itself. '
         f'Credit is counted in the service\'s own {esc(unit_name)}; <code>--spend N</code> is the most of them the job may use. '
         'Credit lasts: what is left and not promised to queued jobs, divided by the cost an hour, if spent on that kind alone.</p></div>'

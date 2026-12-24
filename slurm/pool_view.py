@@ -24,8 +24,9 @@ import node_check
 import site_config
 import sites_view
 import specs
-from outside import balances, book, guard, submission
+from outside import balances, book, guard, slurm_job, submission
 from outside.provider import Credit, Unreadable
+from placement import record as placed
 
 #: The size in a GPU's name ("A100 80GB PCIe") counts in units of 2^30; every size shown here is decimal, so it is left out.
 SIZE = re.compile(r"[ -]\d+GB\b")
@@ -73,6 +74,26 @@ class Holder:
     job: str
     label: str  # its project and name
     here: bool  # it is in this slurm, so it has a page
+
+
+@dataclass(frozen=True)
+class Spender:
+    """A queued or running job of ours that uses an account's credit."""
+
+    holder: Holder
+    used: float  # of the account's unit, so far
+    why: str = ""  # of a placed job: why it is where it is
+    paid_why: str = ""  # ... and what waits for its result
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where a placed job is, and why."""
+
+    where: str
+    why: str
+    ask: str = ""  # why its owner is asked before it uses credit
+    paid_why: str = ""  # what waits for its result
 
 
 @dataclass(frozen=True)
@@ -138,6 +159,9 @@ class Account:
     read_at: float | None = None
     failure: str = ""
     old: bool = False  # what it said is no news any more; it is being asked
+    spenders: tuple[Spender, ...] = ()
+    lasts_days: float | None = None  # what is left, at the rate of the last `rate_days`; None: not paid with, or nothing was used
+    rate_days: float = 0.0
 
     @property
     def free(self) -> bool:
@@ -217,6 +241,18 @@ class Measured:
                 else f"timing it costs a little credit: `gpujobs-pool measure {target.name} --accel {target.accelerator}`" if isinstance(target.machine, site_config.Outside) and target.machine.spend_required and self.may_time(target) else "")
         return Spec(found.facts, found.gpu.gpu if found.gpu else None, elsewhere(found.gpu), found.cores.cores if found.cores else None,
                     found.cores.copy_gb_s if found.cores else found.own.copy_gb_s if found.own else None, elsewhere(found.cores), found.own, note)
+
+
+def placement(mine: machines.Mine, job: gpu_jobs.QueuedJob, record: Mapping[str, object]) -> Placement | None:
+    """Of a placed job; None for any other, and when its folder, which is private to its user, says nothing."""
+    folder = placed.of_job(record)
+    state = placed.load_state(folder) if folder else placed.State()
+    if not (state.why or state.ask or state.paid_why):
+        return None
+    there = {**mine.site.remotes, **mine.site.outside}.get(job.outside)
+    running_here = job.state == gpu_jobs.State.RUNNING and job.uses_card
+    where = (there.access.title or job.outside) if there else job.outside or ("this machine" if running_here else "no machine yet")
+    return Placement(where, state.why, state.ask, state.paid_why)
 
 
 # -- machines with a slurm ----------------------------------------------------------------------------------------------
@@ -343,6 +379,26 @@ def renews(there: site_config.Outside, credit: Credit | None, now: float) -> dat
     return next(day for day in found if day >= today)
 
 
+def _spenders(name: str, queue: Sequence[gpu_jobs.QueuedJob], entries: Sequence[book.Entry]) -> tuple[Spender, ...]:
+    """Our queued and running jobs that drive a machine of this account, and the placed ones that have used some of its credit."""
+    ours = {one.job.job_id: one for one in placed.queued(queue)}
+    found = {job.job_id: (job, folder.name if folder else "") for job, folder in slurm_job.submissions(queue, name)}
+    for job_id, one in ours.items():
+        if name in one.asked.works and (job_id in found or book.used_by(entries, one.asked.id)):
+            found[job_id] = (one.job, one.asked.id)
+    states = {job_id: one.state for job_id, one in ours.items()}
+    return tuple(Spender(Holder(job_id, _label(job.name), True), book.used_by(entries, work), states.get(job_id, placed.State()).why,
+                         states.get(job_id, placed.State()).paid_why) for job_id, (job, work) in found.items())
+
+
+def _lasts_days(credit: Credit | None, entries: Sequence[book.Entry], rate_days: float, now: float) -> float | None:
+    """How long what is left lasts at the rate of the last `rate_days`, as `placement.rules.must_ask` counts it."""
+    used = sum(book.by_project(entries, now - rate_days * guard.DAY_S).values())
+    if credit is None or credit.free or math.isinf(credit.left) or used <= 0:
+        return None
+    return credit.left / (used / rate_days)
+
+
 def account(mine: machines.Mine, name: str, there: site_config.Outside, view: sites_view.View, *, days: float, now: float,
             measured: Measured | None = None) -> Account:
     """The account as `view` (what the service last said) and this user's own book show it."""
@@ -357,12 +413,14 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
     opened = guard.left_open(name, there.access.file)
     promised, why = _promised(name)
     good, failure = view.good, view.failure
+    rate_days = mine.site.tuning.credit_rate_days
     return Account(
         name, there.kind, _terms(mine, there, name), tuple(map(offer, there.accelerators)), there.max_open, len(opened), there.spend_required,
         book.by_project(entries, now - days * guard.DAY_S), days, good.credit if good else None, renews(there, good.credit if good else None, now),
         balances.last_rise(balances.read(name, there.access.file)), promised, why,
         good.at if good else None, _silence(failure),
-        bool(good) and _old(mine.site, there, good.at, now))
+        bool(good) and _old(mine.site, there, good.at, now),
+        _spenders(name, measured.queue, entries), _lasts_days(good.credit if good else None, entries, rate_days, now), rate_days)
 
 
 # -- all of it ----------------------------------------------------------------------------------------------------------

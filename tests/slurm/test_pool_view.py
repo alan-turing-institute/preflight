@@ -17,6 +17,7 @@ from gpu_jobs import Card, QueuedJob
 from conftest import a_reading, a_record
 from outside import balances, book
 from outside.provider import Credit, Unreadable
+from placement import record as placed
 from pool_view import State
 
 NOW = 5e6
@@ -114,7 +115,7 @@ def test_another_site_shows_its_last_answer_and_that_it_is_old(seen, monkeypatch
     assert look(None, old and sites_view.Failure(NOW, NOW, "x")).label == "No answer" and look(None).label == "Not read yet"
 
 
-def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
     cuda = site_config.Runs.CUDA
     lent = site_config.Outside(site_config.OutsideKind.COLAB, tuple(site_config.Accelerator(n, cuda, 2, 12.0, rate=9.0) for n in ("T4", "new")), max_open=2)
     monkeypatch.setattr(pool_view.guard, "left_open", lambda *_: ["m2"])
@@ -132,6 +133,22 @@ def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen,
     assert (timed.spec.note, new.spec.note) == ("", "")  # no admin: they are not told to time a machine of the site file
     assert [h.job for h in timed.ours] == ["2"]  # m3 has no submission that may still have it open
     assert account.terms.people == "everyone, each with their own account"
+    assert account.lasts_days == pytest.approx(7.0 / (4.5 / 7)) and not account.spenders  # m0 is older than the window
+    # a job that drives the machine, and a placed one that used some of the credit and is back here
+    me, folder = gpu_jobs.current_user(), tmp_path / "placed"
+    asked = placed.Asked("x", "p", "p:resume:b", True, placed.Shape(1, 1, 0), False, (), {"gpu": str(tmp_path / "x")}, {}, ("cuda",), None, None, "", (), (), "")
+    folder.mkdir()
+    gpu_jobs.write_json(folder / placed.JOB, dataclasses.asdict(asked))
+    gpu_jobs.write_json(folder / placed.STATE, dataclasses.asdict(placed.State(why="it is faster here", paid_why="the paper")))
+    records = {"2": {gpu_jobs.OUTSIDE: {"folder": str(tmp_path / "w")}}, "9": {gpu_jobs.PLACED: {"folder": str(folder)}}}
+    monkeypatch.setattr(gpu_jobs, "read_sidecar", lambda job_id, _user=None: records.get(job_id))
+    book.write(book.path_of("gpu"), book.Entry("m4", "x", "9", "p", "T4", NOW - 3600, NOW, rate=1.5, measured=True, ended="done"))
+    queue = (QueuedJob("2", "normal", "RUNNING", "None", "p:resume:a", user=me, outside="gpu"), QueuedJob("9", "normal", "PENDING", "Priority", "p:resume:b", user=me),
+             QueuedJob("5", "normal", "RUNNING", "None", "p:resume:c", user="other", outside="gpu"))
+    spent = seen(outside={"gpu": lent}, queue=queue).accounts[0].spenders
+    assert [(s.holder.job, s.used, s.why, s.paid_why) for s in spent] == [("2", 6.0, "", ""), ("9", 1.5, "it is faster here", "the paper")]
+    sites_view._save("unused", sites_view.identity(lent), sites_view.View(sites_view.Balance(NOW, Credit(7.0, "units", 1))))
+    assert seen(outside={"unused": lent}).accounts[0].lasts_days is None
 
     def silent(_: str) -> float:
         raise Unreadable("slurm is silent")

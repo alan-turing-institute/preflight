@@ -165,6 +165,8 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # max_open = 2                 # machines the jobs of one user may have open at once
 # tool = "~/.local/bin/colab"
 # env_file = "~/.config/colab-pool/env"
+# cheap = ["T4"]               # kinds that cost credit and that a job may use without naming them (none by default)
+# paid_after_s = 3600          # how long such a job waits before it may use one of them
 # projects_refused = ["private-project"]
 # repos_refused = ["github.com/my-employer", "/data/customers"]   # required ([] = none): matched against git remotes and real paths
 # Which kinds to offer; leave these tables out to offer those measured for the service (slurm/outside/catalogue.toml):
@@ -276,6 +278,10 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # ends_warn_days = 30             # a machine with an `ends` date is marked this many days before
 # pause_settle_s = 120            # a hand pause's work is done once none of it was queued this long (D62)
 # room_search_sets = 5000         # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
+# move_cost_s = 360               # what moving a job to another machine takes, until the job has made such a copy and set-up itself
+# credit_ask_share = 0.1          # its owner is asked before a project's queued jobs may use over this share of an account's credit
+# credit_ask_days = 30            # ... and when, at the rate of the last credit_rate_days, the credit would be gone within this many days
+# credit_rate_days = 7            # the days that rate is measured over
 
 [metrics]
 mode = "off"            # local (install Prometheus and Grafana here), external (use the URLs below), or off. Default: off

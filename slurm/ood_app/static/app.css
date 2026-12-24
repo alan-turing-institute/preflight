@@ -319,6 +319,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 .account { border-bottom: 1px solid var(--border); }
 .account .meta { color: var(--muted); }
 .account > p { margin: 14px 0 0; }
+.account ul.waits { list-style: none; margin: 4px 0 0; padding: 0; font-size: 12.5px; }
 .accounts .notice { margin: 12px 18px 0; }
 .who-may { font-size: 14px; }
 td .pill { margin-top: 2px; }
