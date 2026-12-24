@@ -25,7 +25,7 @@ from outside.slurm_job import LEFT, SlurmJob
 from site_config import Outside, Remote, Runs
 
 from placement import rules
-from placement.record import CODE, Asked, folder_of
+from placement.record import CODE, DRIVER, Asked, folder_of
 from placement.rules import HOUR_S, Network, Paid, Place
 
 UNKNOWN_MEMORY = "how much memory it needs is not known: say --mem, or --card-gb for the GPU's part"
@@ -41,6 +41,7 @@ class Option:
     busy: str = ""  # why it cannot be had now, "" when it can
     last: bool = False  # it is the account's last free place
     after_s: float = 0.0  # the account's owner lets a job use it once it has waited this long
+    left_s: float = math.inf  # how long the job could use it with what is left of its --spend
 
     @property
     def free(self) -> bool:
@@ -93,6 +94,7 @@ class Now:
         self.records = specs.load()
         self.rooms = jobs_view.rooms_now({job.job_id: job for job in queue}, mine.site)
         self.before_here = 0  # GPUs here that jobs before this one in the line wait for
+        self.still_to_come = 0  # and, while a job that runs elsewhere is judged, those that jobs behind it wait for: slurm gives them to these
         self.given: Counter[str] = Counter()
 
     def take(self, option: Option, gpus: int = 1) -> None:
@@ -101,8 +103,9 @@ class Now:
         else:
             self.before_here += gpus
 
-    def options(self, asked: Asked, works: Mapping[str, Work], job: str = "", *, elsewhere_before: bool = False) -> list[Option]:
-        """Every place for the job, the fastest first. `elsewhere_before`: it has run on another machine, from the frozen copy."""
+    def options(self, asked: Asked, works: Mapping[str, Work], job: str = "", *, elsewhere_before: bool = False, drives: bool = False) -> list[Option]:
+        """Every place for the job, the fastest first. `elsewhere_before`: it has run on another machine, from the frozen copy. `drives`: it
+        has its core here for that already."""
         found = [self._here(asked, elsewhere_before=elsewhere_before)]
         for name, why in asked.out.items():
             there = {**self.mine.site.remotes, **self.mine.site.outside}.get(name)
@@ -115,11 +118,18 @@ class Now:
             if there is None or gone:
                 found.append(Option(Place(name, name, out=gone), name))
             elif isinstance(there, Remote):
-                found.append(self._slurm(name, there, asked, left))
+                found.append(self._slurm(name, there, asked, left, job))
             else:
                 found += self._service(name, there, asked, work, job, left)
+        if not drives and (none := self._no_core(asked)):
+            found = [replace(option, busy=option.busy or none) if option.site else option for option in found]
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
         return sorted(found, key=lambda option: (bool(option.place.out), order[option.place.name]))
+
+    def _no_core(self, asked: Asked) -> str:
+        """Why the job could not drive a machine elsewhere now, "" when it could or slurm does not say."""
+        need = jobs_view.Need(DRIVER.mem_mb, DRIVER.cpus, partitions=DRIVER.partition, excluded=frozenset(asked.excluded))
+        return "no core is free here for the job that drives it" if self.rooms and all(room.lacks for room in self.rooms(need)) else ""
 
     def _ms(self, asked: Asked, name: str, machine: site_config.Node | machines.Machine, kind: str = "", known: specs.Facts | None = None) -> float | None:
         on = specs.figures(self.records, specs.key(name, machine, kind), specs.identity(name, machine, kind), known).gpu
@@ -139,13 +149,13 @@ class Now:
             return Option(place, busy="slurm does not say what is free")
         need = jobs_view.Need(asked.here.mem_mb, asked.here.cpus, asked.here.gpus, 0, asked.bound, asked.here.partition, frozenset(asked.excluded))
         rooms = self.rooms(need)
-        if any(not room.lacks and room.free_gpus - self.before_here >= asked.here.gpus for room in rooms):
+        if any(not room.lacks and room.free_gpus - self.before_here - self.still_to_come >= asked.here.gpus for room in rooms):
             return Option(place)
         if any(not room.lacks for room in rooms):
             return Option(place, busy="jobs before it in the line wait for it")
         return Option(place, busy="; ".join(f"no free {', '.join(room.lacks)}" for room in rooms) or "it takes no jobs now")
 
-    def _slurm(self, name: str, there: Remote, asked: Asked, left: str) -> Option:
+    def _slurm(self, name: str, there: Remote, asked: Asked, left: str, job: str) -> Option:
         good = sites_view.saved(name, sites_view.identity(there)).good
         good = good if isinstance(good, sites_view.Reading) else None
         cards = good.cards or (good.facts.cards if good.facts else ()) if good else ()
@@ -154,11 +164,16 @@ class Now:
             out = ("it has no GPU for jobs" if not good.gpus else "how much memory its GPU has is not known" if not cards
                    else short_of_memory(asked, cards[0].memory_gb, good.mem_mb / site_config.SLURM_MB_PER_GB))
         place = Place(name, there.access.title or name, self._ms(asked, name, there, known=good.facts if good else None), out=out)
-        busy = "" if out else sites_view.busy(name, there)
+        busy = "" if out else self._refused(name, lenders.ANY_GPU, lenders.terms(there)) or sites_view.busy(name, there)
+        if not busy and good and (asked.here.mem_mb or good.mem_mb) > good.mem_free_mb:  # its own queue would take the job, and not start it
+            busy = f"only {good.mem_free_mb / site_config.SLURM_MB_PER_GB:.0f} GB of its memory is free"
         if not busy and good:
-            coming = sum(self._not_counted_yet(folder, good.at) for _, folder in slurm_job.submissions(self.queue, name)) + self.given[name]
+            coming = sum(self._not_counted_yet(folder, good.at) for other, folder in slurm_job.submissions(self.queue, name) if other.job_id != job) + self.given[name]
             busy = "" if good.gpus_free > coming else "other jobs of yours are on their way there"
         return Option(place, name, lenders.ANY_GPU, busy)
+
+    def _refused(self, name: str, kind: str, terms: Outside) -> str:
+        return "none was free there a while ago" if files.refusals(name).get(kind, -math.inf) + terms.retry_no_machine_s > self.now else ""
 
     @staticmethod
     def _not_counted_yet(folder: Path | None, read_at: float) -> bool:
@@ -172,7 +187,6 @@ class Now:
         entries = book.read(book.path_of(name)).values()
         mine = None if work.spend is None else work.spend - book.used_by(entries, work.id)
         busy, last = self._account(name, there, credit, mine, job, files.folder_of(work))
-        refused = files.refusals(name)
         out = left or ("it has used all it may (--spend)" if mine is not None and mine <= 0 else
                        f"say the most it may use there: --spend {name}=N" if there.spend_required and work.spend is None else "")
         found = []
@@ -184,8 +198,8 @@ class Now:
                           kind.name in asked.named, there.session_max_h * HOUR_S)
             why = out or ("" if kind.runs in asked.runs else f"its code does not run on {kind.runs}") or short_of_memory(asked, kind.memory_gb or None, kind.ram_gb)
             why = why or ("" if asked.resumes else rules.cut_off(place, mine))
-            none = refused.get(kind.name, -math.inf) + there.retry_no_machine_s > self.now
-            found.append(Option(replace(place, out=why), name, kind.name, busy or ("none was free there a while ago" if none else ""), last, there.paid_after_s))
+            left_s = max(mine, 0.0) / place.price * HOUR_S if place.paid and mine is not None else math.inf
+            found.append(Option(replace(place, out=why), name, kind.name, busy or self._refused(name, kind.name, there), last, there.paid_after_s, left_s))
         return found
 
     def _account(self, name: str, there: Outside, credit: Credit | None, mine: float | None, job: str, folder: Path) -> tuple[str, bool]:

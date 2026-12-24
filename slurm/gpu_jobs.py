@@ -221,10 +221,10 @@ class QueuedJob:
 
     @property
     def restarts(self) -> bool:
-        """A requeue loses its run: a `steady` job, or a `cpu` job not known to resume from a checkpoint. One that drives a machine elsewhere
-        loses none: the work goes on there, and its next start finds it."""
-        return not self.outside and (self.partition == Partition.STEADY or (
-            self.partition == Partition.CPU and self.job_class is not JobClass.RESUME))
+        """A requeue loses its run: a `steady` job, or a `cpu` job not known to resume from a checkpoint."""
+        return self.partition == Partition.STEADY or (
+            self.partition == Partition.CPU and self.job_class is not JobClass.RESUME
+        )
 
     @property
     def depends_on(self) -> tuple[str, ...]:

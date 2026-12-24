@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 import site_config
-from outside import other_slurm
+from outside import lenders, other_slurm
+from outside.driver import Driver
 from outside.other_slurm import OtherSlurm, SlurmRun
 from outside.provider import (
     NoMachine,
@@ -25,6 +26,7 @@ from outside.provider import (
     Unreadable,
     Work,
 )
+from test_outside_driver import Slurm
 
 NAME = "gj-50-0"
 #: `ssh OPTIONS HOST WORDS...`: the words run as one line in a shell, from the login's home.
@@ -114,7 +116,7 @@ def test_a_run_is_one_job_there_and_its_results_log_and_code_come_home(lender: O
     assert ended(run) == Status(Phase.ENDED, 3)
     run.fetch(work(), ended=True)
     assert (work().repo / "out" / "state").read_text() == "5" and run.log(0) == b"said a b\n"
-    assert f"--project p --gpus 1 --name {NAME} -- sh -c " in (home / "asked").read_text()
+    assert f"--project p --gpus 1 --name {NAME}.spark-me -- sh -c " in (home / "asked").read_text()
     lender.close(NAME, "gpu")
     assert lender.names() == [] and lender.attach(NAME, "gpu") is None
     assert (home / "sync" / "p" / "in" / "x").read_text() == "5"  # the data stays for the next run, which goes on from what came home
@@ -151,10 +153,29 @@ def test_a_run_handed_in_is_not_handed_in_again_when_the_answer_was_lost(lender:
     assert run.poll().phase is Phase.ENDED
 
 
+def test_a_run_whose_answer_was_lost_is_cancelled_with_its_folder_and_nobody_elses_is(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:
+    (home / "queue" / "70").write_text(f"other_project:resume:{NAME}.laptop-me RUNNING")  # another installation's, by the same login
+    (home / "cut").touch()
+    run = lender.open(NAME, "gpu")
+    with pytest.raises(Unreachable):
+        run.start(work("sh", "-c", "sleep 61"), check="", until=0)
+    lender.close(NAME, "gpu")
+    assert [path.name for path in (home / "queue").iterdir()] == ["70"] and (home / "cancelled").read_text() == "72\n" and not lender.names()
+
+
+def test_a_second_try_takes_data_that_changed_here_in_between(lender: OtherSlurm, work: Callable[..., Work]) -> None:
+    run = lender.open(NAME, "gpu")
+    run._send_data(work())
+    changed = work().repo / "in" / "x"
+    changed.write_text("66")
+    run._send_data(work())
+    assert (Path(run.root) / "in" / "x").read_text() == "66"
+
+
 def test_a_job_that_is_gone_there_and_a_slurm_that_does_not_answer_are_told_apart(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:
     run = started(lender, work("sh", "-c", "sleep 61"))
     (home / "slurm-down").touch()
-    with pytest.raises(Refused):
+    with pytest.raises(Unreachable):  # not `Refused`: nothing is known of the run then
         run.poll()
     (home / "slurm-down").unlink()
     (home / "queue" / "71").unlink()
@@ -163,6 +184,23 @@ def test_a_job_that_is_gone_there_and_a_slurm_that_does_not_answer_are_told_apar
     for ask in (lender.names, lambda: lender.attach(NAME, "gpu"), lambda: lender.close(NAME, "gpu"), lender.credit):
         with pytest.raises(Unreadable):
             ask()
+
+
+def test_a_run_goes_on_there_while_that_slurm_does_not_answer(lender: OtherSlurm, home: Path, work: Callable[..., Work], tmp_path: Path) -> None:
+    job, looks = Slurm(), []
+
+    def between(_: float) -> None:
+        """The first wait: that slurm stops answering; the second: it is back; the third: the run may end."""
+        looks.append(1)
+        (home / "slurm-down").touch() if len(looks) == 1 else (home / "slurm-down").unlink(missing_ok=True)
+        if len(looks) == 3:
+            (home / "end").touch()
+        time.sleep(0.1)
+
+    long = work("sh", "-c", "until [ -e $HOME/end ]; do sleep 0.05; done; mkdir -p out; echo 1 > out/state; exit 4")
+    terms = replace(lenders.terms(lender.site), poll_every_s=1)
+    assert Driver(long, terms, lender, job, tmp_path / "book.jsonl", sleep=between).run() == 4
+    assert (work().repo / "out" / "state").read_text() == "1\n" and len(looks) >= 3
 
 
 def test_over_a_link_with_a_limit_only_the_end_comes_home_and_too_much_stays_there(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:

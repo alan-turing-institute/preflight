@@ -742,9 +742,18 @@ def machine_elsewhere(job_id: str, *, wait_s: float = RECORD_WAIT_S, sleep: Call
     return None
 
 
+def drives(job_id: str, site: str) -> bool:
+    """Whether slurm marks the job for that machine too, or does not say: `placement` writes the record first, and by the mark the machine's guard
+    knows that somebody watches it."""
+    shown = next((job for job in gpu_jobs.read_queue() or [] if job.job_id == job_id), None)
+    return shown is None or shown.outside == site
+
+
 def hold_for_a_machine(job_id: str, folder: Path) -> int:
     from outside.slurm_job import SlurmJob  # noqa: PLC0415  only a placed job needs the outside package
 
+    if gpu_jobs.PLACED not in (gpu_jobs.read_json(gpu_jobs.sidecar_path(job_id), gpu_jobs.current_user()) or {}):  # its submission was cut short
+        best_effort("sidecar", lambda: gpu_jobs.update_sidecar(job_id, **{gpu_jobs.PLACED: {"folder": str(folder)}}))
     why = "it waits to be given a machine"
     print(f"[job] {why}: held until then", flush=True)
     until = time.time() + site_config.Outside.retry_no_machine_s
@@ -777,7 +786,7 @@ def main() -> int:
     restart = int(os.environ.get("SLURM_RESTART_COUNT", "0") or 0)
     elsewhere = ""  # the machine this start drives
     if arguments.placed and not holds_gpu(os.environ):
-        if (found := machine_elsewhere(job_id)) is None:
+        if (found := machine_elsewhere(job_id)) is None or not drives(job_id, found[0]):
             return hold_for_a_machine(job_id, arguments.placed)
         elsewhere, command = found
         arguments.needs_lease = arguments.needs_card = False

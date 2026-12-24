@@ -1034,7 +1034,7 @@ def submit(argv: list[str]) -> str:
     )
     queue = gpu_jobs.read_queue()  # once: the places, room, device and chain lines all describe the same moment
     handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX), arguments.gpus), named=named,
-                   bound=bool(bound), excluded=excluded, log=log, mem=mem, queue=queue) if placing else None
+                   bound=bool(bound), excluded=excluded, log=log, mem=mem, named_cpus=named_cpus, queue=queue) if placing else None
     if outside:  # never requeued to make room: the machine there goes on meanwhile
         partition = gpu_jobs.Partition.CPU
     told = None if arguments.service else priority_line(site, pwd.getpwuid(os.getuid()).pw_name, cpu_only=not arguments.gpus)

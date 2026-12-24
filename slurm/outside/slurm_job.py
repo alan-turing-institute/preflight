@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
 import time
 from collections.abc import Iterable, Iterator
@@ -154,9 +156,14 @@ def own_pause(job_id: str, folder: Path) -> tuple[Path, dict[str, object]] | Non
     return (records[-1], raw) if records and str(records[-1]) == raw.get("pause") else None
 
 
-def end_pause(record: Path) -> None:
-    """The agent releases the job by it, in its order, unless something else holds the job too."""
-    gpu_jobs.write_json(record, pauses.PauseEnd(at=int(time.time())).saved())
+def end_pause(job_id: str, folder: Path) -> None:
+    """End the pause the job made itself, if it is in that one still: the agent releases it by the record, in its order, unless something else
+    holds the job too. The record keeps its time: of several the agent takes the newest, and a pause by hand made this moment is that."""
+    if found := own_pause(job_id, folder):
+        with contextlib.suppress(FileNotFoundError):  # released meanwhile
+            written = found[0].stat()
+            gpu_jobs.write_json(found[0], pauses.PauseEnd(at=int(time.time())).saved())
+            os.utime(found[0], ns=(written.st_atime_ns, written.st_mtime_ns))
 
 
 def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> tuple[Path, int | None] | None:
@@ -189,11 +196,11 @@ def let_next(site: str, places: int, queue: Iterable[gpu_jobs.QueuedJob]) -> Non
     open_now = {folder for folder, _ in _with_machine(site)}
     jobs = [(job, folder) for job, folder in submissions(queue, site) if folder is not None and folder not in open_now]
     coming = [job for job, folder in jobs if _starts(job, folder)]
-    waiting = sorted((_place(job), *waits) for job, folder in jobs if job not in coming and not job.active and (waits := _waits(job, folder)))
+    waiting = sorted((_place(job), job.job_id, folder, waits[1]) for job, folder in jobs if job not in coming and not job.active and (waits := _waits(job, folder)))
     taken = len(open_now) + len(coming)
-    for _, record, allowed in waiting:
+    for _, job_id, folder, allowed in waiting:
         if taken < min(places, places if allowed is None else allowed):
-            end_pause(record)
+            end_pause(job_id, folder)
             taken += 1
 
 

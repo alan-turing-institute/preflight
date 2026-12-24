@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import json
 import time
 from datetime import datetime
@@ -68,6 +70,14 @@ def test_classes_of_what_is_in_the_way() -> None:
     only_fill, victims_fill, _, _ = urgent.plan([job("6", "cpu_fill", gpus=0, cls="resume")], gpu=False, whole_box=False, leases=[],
                                                 unregistered=[], services={}, cores_short=True)
     assert victims_fill == ["6"] and not any("KNOCK-ON" in line for line in only_fill)
+
+
+def test_a_job_that_drives_a_machine_elsewhere_is_only_in_the_way_of_the_whole_box() -> None:
+    """Requeued, it would leave that machine unwatched until it is given back."""
+    driving = [dataclasses.replace(job(number, "cpu", gpus=0, cls=cls), outside="colab") for number, cls in (("7", "restart"), ("8", "resume"))]
+    plan = functools.partial(urgent.plan, driving, gpu=True, leases=[], unregistered=[], services={})
+    assert plan(whole_box=False, memory_short=True, cores_short=True)[1:] == ([], [], [])
+    assert plan(whole_box=True)[1:] == (["8"], ["7"], [])
 
 
 def test_a_running_shard_job_is_in_the_way_of_an_urgent_gpu_job() -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import re
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,16 +15,18 @@ from pathlib import Path
 import gpu_jobs
 import machines
 import remote
+import site_config
 import sites_view
+import slurm_release
 from outside import book, files, lenders, submission
 from outside.provider import Refused, Work
 from outside.slurm_job import submissions
 from site_config import Remote, Runs
 
 from placement import places, record, rules
-from placement.placer import DRIVER, Choice, points_at, ready, settle
+from placement.placer import Choice, points_at, ready, settle
 from placement.places import Now, Option
-from placement.record import Asked, Shape, State
+from placement.record import DRIVER, Asked, Shape, State
 from placement.rules import DAY_S, Network, Paid
 
 #: The owner's own words in `--paid-why`: their answer to the question whether credit may be used.
@@ -172,10 +175,13 @@ def _must_ask(mine: machines.Mine, options: Sequence[Option], works: Mapping[str
 
 
 def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, name: str | None, bound: bool, excluded: Sequence[str], log: Path, mem: str | None,
-            queue: Sequence[gpu_jobs.QueuedJob] | None, now: float, seconds: Callable[[str], float]) -> Handed:
-    """Judge every machine and choose the first; writes nothing. `name`: the one its earlier runs are known by, None without `--name`."""
+            named_cpus: int | None, queue: Sequence[gpu_jobs.QueuedJob] | None, now: float, seconds: Callable[[str], float]) -> Handed:
+    """Judge every machine and choose the first; writes nothing. `name`: the one its earlier runs are known by, None without `--name`.
+    `named_cpus`: the cores its user asked for: another machine has its own default."""
     if queue is None:
         raise Refused("slurm does not answer, so nothing is known of what is free")
+    if why := too_old():
+        raise Refused(f"--fetch-back without --site: {why}. Name the machine with --site")
     user, site = gpu_jobs.current_user(), mine.site
     there = {each: found for each, found in {**site.remotes, **site.outside}.items()
              if found.access.admits(user) and each not in mine.leaving and (not isinstance(found, Remote) or found.submit_command)}
@@ -185,11 +191,12 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
     plain = argparse.Namespace(**{**vars(arguments), "log": None})  # the log is written here
+    there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus})
     sent, work_id = submission.parcel(plain), submission.new_id(arguments.name)
     works, out = {}, {}
     for each, found in there.items():
         try:
-            works[each] = _work(arguments, each, found, sent, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem)
+            works[each] = _work(there_asked, each, found, sent, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem)
         except Refused as error:
             out[each] = str(error)
     card_gb, other_gb = places.needs(name, here.mem_mb or None, arguments.card_gb)
@@ -216,12 +223,21 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
 
 
+def too_old() -> str:
+    """Why this slurm cannot let a job change machines, "" when it can."""
+    try:
+        version = slurm_release.installed(subprocess.run)
+    except (OSError, SystemExit) as error:
+        return str(error)
+    return "" if version[:2] >= site_config.RESHAPES else f"slurm {slurm_release.text_of(version)} here cannot take a waiting job's GPU request away, {slurm_release.text_of((*site_config.RESHAPES, 0))} can"
+
+
 def where_else(mine: machines.Mine) -> str:
     """The line for an ordinary GPU job that will wait: how it could run on another machine; "" for a user who has none."""
     user, site = gpu_jobs.current_user(), mine.site
     lent = {name: there for name, there in site.outside.items() if any(kind.runs is Runs.CUDA for kind in there.accelerators)}
     others = [name for name, there in {**site.remotes, **lent}.items() if there.access.admits(user) and name not in mine.leaving]
-    if not others:
+    if not others or too_old():
         return ""
     pays = [name for name in others if name in lent and lent[name].cheap]
     more = f"; one that costs credit ({', '.join(pays)}) also needs --spend N, and is used after an hour of waiting (--paid now: at once, --paid no: never)" if pays else ""

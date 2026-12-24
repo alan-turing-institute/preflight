@@ -30,7 +30,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "slurm"))
 from levels import Level, priority_for  # noqa: E402 - stdlib only; the priority the agent gives each waiting job
-from site_config import RELEASE_SHA256, RELEASE_VERSION, with_slurm_pin  # noqa: E402 - stdlib only
+from site_config import RELEASE_SHA256, RELEASE_VERSION, RESHAPES, with_slurm_pin  # noqa: E402 - stdlib only
 
 TOP_PRIORITY = 0xFFFF0000  # slurm's job_mgr.c: the most priority/basic gives a job by itself
 RUN = HERE / "run.sh"
@@ -2309,7 +2309,7 @@ elif what == "go":
     found = slurm_job.own_pause(rest[0], folder)
     print(json.dumps({"pause": str(found[0]) if found else "", "noted": found[1] if found else {}}))
     if found:
-        slurm_job.end_pause(found[0])
+        slurm_job.end_pause(rest[0], folder)
 """.replace("__HERE__", repr(PLACE_HERE))
 
 
@@ -2343,6 +2343,9 @@ def held_job(*flags: str, command: str = "sleep 600") -> str:
 
 def stage_placement() -> None:
     section("placement: a waiting job changes what it asks slurm for, and the same job runs in either shape")
+    if (found := RELEASE_VERSION.search(sh("sinfo -V").text)) and tuple(map(int, found[0].split(".")[:2])) < RESHAPES:
+        note(f"placement left out: slurm {found[0]} keeps the GPU of a job that is to run elsewhere, and `gpujobs-submit` refuses such jobs on it")
+        return
     clear_queue()
     put("/tmp/place_probe.py", PLACE_PROBE)
     saved = place_probe("save")

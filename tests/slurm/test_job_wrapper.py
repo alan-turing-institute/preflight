@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import pwd
@@ -625,10 +626,17 @@ def test_a_placed_job_without_a_gpu_drives_the_machine_its_record_names_or_holds
     folder.mkdir()
     line = ["job_wrapper.py", "--needs-lease", "--needs-card", "--manifest", str(tmp_path / "none.json"), "--placed", str(folder), "--", "python", "train.py"]
     monkeypatch.setattr(sys, "argv", line)
-    gpu_jobs.update_sidecar("80", placed={"folder": str(folder)}, outside=None)
+    shown = gpu_jobs.QueuedJob("80", "cpu", "RUNNING", "None", "p:resume:x")
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [shown])
+    monkeypatch.setattr(job_wrapper, "RECORD_WAIT_S", 0)
+    monkeypatch.setattr(job_wrapper, "machine_elsewhere", functools.partial(job_wrapper.machine_elsewhere, wait_s=0))
     assert job_wrapper.main() == 0 and not ran and asked == [["scontrol", "requeuehold", "80"]]
     assert gpu_jobs.read_json(folder / "parked.json")["placed"]
+    record = gpu_jobs.read_json(gpu_jobs.sidecar_path("80"))
+    assert record["placed"] == {"folder": str(folder)}  # its submission was cut before it wrote this: `placement` finds the job by it
     gpu_jobs.update_sidecar("80", outside={"site": "c", "folder": str(tmp_path / "w")})
+    assert job_wrapper.main() == 0 and not ran and len(asked) == 2  # slurm does not mark it for that machine: nobody would know it is watched
+    shown = dataclasses.replace(shown, outside="c")
     assert job_wrapper.main() == 0 and ran.pop()[-1] == str(tmp_path / "w" / "work.json")  # the card, the lease and the manifest were not asked
     record = gpu_jobs.read_json(gpu_jobs.sidecar_path("80"))
     assert record["last_leg"]["outside"] == "c" and not gpu_jobs.legs_here(record)  # it sizes no job

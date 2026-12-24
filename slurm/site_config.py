@@ -889,6 +889,9 @@ def _parse_service(raw: Any, nodes: tuple[Node, ...]) -> Service:
 #: A slurm release as SchedMD numbers it, and its tarball's digest: the `[slurm]` pin and the release tool check both.
 RELEASE_VERSION = re.compile(r"\d+\.\d+\.\d+")
 RELEASE_SHA256 = re.compile(r"[0-9a-f]{64}")
+#: The first slurm on which a waiting job's GPU request can be taken away: 26.11.1 does it, 23.11.4 says yes and keeps the GPU (measured on
+#: 24 December 2026; none between them was tried).
+RESHAPES = (26, 11)
 
 
 class UpgradeExit(IntEnum):

@@ -55,8 +55,20 @@ class SlurmRun(SshMachine):
     sleep: Callable[[float], None] = time.sleep
 
     def _slurm(self, line: str, *, timeout: float | None = None) -> str:
-        """A line that talks to slurm there, which may need the site's own setup first."""
+        """A line that asks slurm there something, or cancels a job. One that fails says nothing of the run: slurm may be starting again."""
+        try:
+            return self._there(line, timeout=timeout)
+        except Refused as error:
+            raise Unreachable(str(error)) from None
+
+    def _there(self, line: str, *, timeout: float | None = None) -> str:
+        """A line that needs the site's own setup first."""
         return self._call(remote.there_line(self.site.setup, line), timeout=timeout).decode(errors="replace")
+
+    @property
+    def _job_name(self) -> str:
+        """Its name there tells whose it is too: another installation may use the same login, and have a job of the same number."""
+        return f"{self.name}.{Path(self.root).parent.name}"
 
     def _send_data(self, work: Work) -> None:
         if not (work.data or work.data_outside):
@@ -65,16 +77,16 @@ class SlurmRun(SshMachine):
         remote.sync(self.there, project, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
         for name in work.data:
             target = shlex.quote(f"{self.root}/{name}")
-            self._call(f"mkdir -p {target} && cp -al {shlex.quote(f'{project}/{name}')}/. {target}/", timeout=self.copy_timeout_s)
+            self._call(f"mkdir -p {target} && cp -alf {shlex.quote(f'{project}/{name}')}/. {target}/", timeout=self.copy_timeout_s)
 
     def start(self, work: Work, *, check: str, until: float) -> None:
         """`until` is for machines that cost credit: none does here."""
-        if not self._number(work):  # else handed in by a try whose answer was lost
+        if not self._number():  # else handed in by a try whose answer was lost
             self._prepare(work, check)
             state = shlex.quote(self._state)
-            line = shlex.join([*work.asks, "--name", self.name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
+            line = shlex.join([*work.asks, "--name", self._job_name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
             self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent")
-            self._slurm(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {line}) || exit; "
+            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {line}) || exit; "
                         f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)
         given = self.clock()
         while self.poll().phase is Phase.QUEUED:
@@ -82,13 +94,13 @@ class SlurmRun(SshMachine):
                 raise NoMachine(f"it did not start there within {START_WITHIN_S / 60:.0f} minutes, so it was taken back")
             self.sleep(LOOK_S)
 
-    def _number(self, work: Work) -> str:
+    def _number(self) -> str:
         """The run's job there, "" when it was not handed in. By its name when the number was lost with the connection."""
         state = shlex.quote(self._state)
         found = self._slurm(f"cat {state}/job 2>/dev/null || squeue -h -o '%i %j'").strip()
         if gpu_jobs.JOB_ID.fullmatch(found):
             return found
-        number = next((number for number, _, name in (line.partition(" ") for line in found.splitlines()) if name.endswith(f":{self.name}")), "")
+        number = next((number for number, _, name in (line.partition(" ") for line in found.splitlines()) if name.rpartition(":")[2] == self._job_name), "")
         if number:
             self._call(f"echo {number} > {state}/job")
         return number
@@ -128,8 +140,8 @@ class SlurmRun(SshMachine):
             self.sleep(1)
 
     def _cancel(self) -> None:
-        state = shlex.quote(self._state)
-        self._slurm(f"n=$(cat {state}/job 2>/dev/null) || exit 0; scancel \"$n\" || ! squeue -h -o %i | grep -qx \"$n\"")
+        if number := self._number():
+            self._slurm(f"scancel {number} || {{ all=$(squeue -h -o %i) && ! printf '%s\\n' \"$all\" | grep -qx {number}; }}")
 
     def remove(self) -> None:
         """Take the job out of the queue there, and the run's folder with it."""

@@ -28,6 +28,7 @@ from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Protocol
 
+import gpu_jobs
 from site_config import Outside
 
 from outside import book
@@ -127,6 +128,7 @@ class Spell:
     stopping: End = End.OPEN  # why the command was told to stop, written before it was: its code is then not the job's
     begun: float = 0.0  # when the command was started there: what came before, the copy and the set-up, is what a move costs
     queued: bool = False  # at the last look it still waited in the service's own queue
+    worked: bool = False  # the command was seen at work there, or has ended: a job that cannot go on from a checkpoint would start from nothing
 
 
 def reading(work: Work, job: str, spell: Spell, at: float, site: Outside) -> book.Entry:
@@ -141,7 +143,8 @@ def with_times(spell: Spell, status: Status, now: float) -> Spell:
     began = now if status.phase is Phase.QUEUED else status.began
     if began is not None and began > spell.opened_at:
         spell = dataclasses.replace(spell, opened_at=began, begun=max(spell.begun, began), until=spell.until and spell.until + began - spell.opened_at)
-    return dataclasses.replace(spell, over=status.over or spell.over, queued=status.phase is Phase.QUEUED)
+    worked = not status.unbegun and (spell.worked or status.phase is Phase.RUNNING or (status.phase is Phase.ENDED and not status.refused))
+    return dataclasses.replace(spell, over=status.over or spell.over, queued=status.phase is Phase.QUEUED, worked=worked)
 
 
 def with_end(spell: Spell, status: Status, now: float) -> Spell:
@@ -245,7 +248,6 @@ class Driver:
     _deferring: bool = field(default=False, init=False)
     _told: bool = field(default=False, init=False)
     _parked: bool = field(default=False, init=False)  # this job holds itself, or is about to
-    _began: bool = field(default=False, init=False)  # the command was seen at work
     _beside: int = field(default=0, init=False)  # machines open for other jobs here when this one asked for its own
 
     # -- signals ----------------------------------------------------------------------------------------------------
@@ -334,6 +336,13 @@ class Driver:
         free = credit.left - self._claimed(rivals)
         return "" if free >= mine else f"{free:.2f} {credit.unit} free of {credit.left:.2f}, and this job may use {mine:.2f}"
 
+    def _short_of_spend(self, kind: str) -> str:
+        """Why a machine of this kind beside the one at work is not worth its price, "" when it is: its copy and set-up would use all that is left."""
+        left, at_work = self._left_to_spend(), self._spell()
+        set_up_s = at_work.begun - at_work.opened_at if at_work and at_work.begun > at_work.opened_at else gpu_jobs.TUNING.move_cost_s
+        needs = self._listed_rate(kind) * set_up_s / book.HOUR_S
+        return "" if left is None or left >= needs else f"{max(left, 0):.2f} left of --spend, and the copy and set-up there take {needs:.2f}"
+
     # -- steps --------------------------------------------------------------------------------------------------------
 
     def _wait(self, seconds: float, why: str, until: float | None = None, *, places: int | None = None) -> int:
@@ -403,7 +412,7 @@ class Driver:
         listed = self.site.accelerator(kind)
         try:
             with book.locked(self.ledger):
-                why = "not one of its kinds" if listed is None else self._no_place(self.job.rivals(), mine=1)
+                why = "not one of its kinds" if listed is None else self._no_place(self.job.rivals(), mine=1) or self._short_of_spend(kind)
                 credit = self.provider.credit()
                 if why := why or ("" if credit.left > 0 else f"no {credit.unit} left"):
                     self.out(f"{PREFIX} it stays: no {kind} beside this machine ({why})")
@@ -523,7 +532,8 @@ class Driver:
                     continue
                 ended, spell = status.phase is Phase.ENDED, with_times(spell, status, self.clock())
                 if status.phase is Phase.RUNNING:
-                    self._began = True
+                    if not self._saved_as_worked(spell):
+                        spell = self._update(spell)
                     before, spell = spell, self._onward(machine, spell)
                     if spell.stopping is not before.stopping:
                         continue
@@ -534,8 +544,9 @@ class Driver:
                     self._update(spell)
                     return self._wait(self.site.retry_no_machine_s, f"{spell.name}: {status.away}")
                 if status.phase is Phase.QUEUED and self.job.wish() == "":
-                    self._give_back(spell, End.MOVED, tries=1)
-                    if self.provider.attach(spell.name, spell.accelerator) is None:
+                    if self.provider.results_while_running:  # it may have worked there before it was put back in the queue
+                        spell = self._bring_home(machine, spell, ended=True)
+                    if self._give_back(spell, End.MOVED, tries=1):
                         return self._settled(dataclasses.replace(spell, ended=End.MOVED))
                 if status.phase is Phase.QUEUED and self.clock() - began >= self.site.sync_every_s:
                     self._update(spell)
@@ -552,16 +563,18 @@ class Driver:
                     return self._ended(spell, status)
                 trouble = ""
             except (NoMachine, NoPlace) as error:  # from a service that lends only once it has the work; nothing was used
+                if isinstance(error, NoMachine) or self.work.placed:  # else `placement` would send it here again at once
+                    self.job.note_refusal(spell.accelerator, self.clock())
                 return self._not_taken(spell, str(error), places=self._beside_ours if isinstance(error, NoPlace) else None)
-            except (Unreachable, NotCopied) as error:
+            except (Unreachable, Unreadable, NotCopied) as error:
                 if isinstance(error, Unreachable) and self._gone(spell):
                     self.out(f"{PREFIX} {spell.name} is lost: {error}")
                     return self._settled(self._update(dataclasses.replace(spell, ended=end_of(spell, End.LOST))))
                 if str(error) != trouble:
                     self.out(f"{PREFIX} {spell.name}: {error}; it is tried again")
                 trouble = str(error)
-                if ended and self.provider.goes_on_alone and self.provider.results_while_running and self.clock() - began >= self.site.sync_every_s:
-                    return self._wait(self.site.retry_no_machine_s, f"{spell.name} has ended, but its results do not come home ({trouble})")
+                if (ended or spell.queued) and self.provider.goes_on_alone and self.provider.results_while_running and self.clock() - began >= self.site.sync_every_s:
+                    return self._wait(self.site.retry_no_machine_s, f"{spell.name} {'has ended' if ended else 'waits in the queue there'}, but its results do not come home ({trouble})")
                 spell = self._spell() or spell  # a start that failed on the way has already set its `until`
             if self.clock() > (spell.until or spell.opened_at) + SESSION_MARGIN_S:  # one that never answered never got an `until`
                 return self._overdue(machine, spell, trouble, ended=ended)
@@ -569,10 +582,13 @@ class Driver:
                 spell, booked = self._update(spell), self.clock()  # what it uses counts for other jobs, whatever fails here
             self.sleep(self.site.poll_every_s)
 
+    def _saved_as_worked(self, spell: Spell) -> bool:
+        return any(saved.worked for saved in self.job.spells() if saved.name == spell.name)
+
     def _ended(self, spell: Spell, status: Status) -> int | None:
         """The command ended and its results are home."""
         if status.refused:
-            self._began = self._began and not status.unbegun
+            self._update(spell)
             raise Refused(status.refused)
         if status.why:
             self.out(f"{PREFIX} {spell.name}: {status.why}")
@@ -591,8 +607,6 @@ class Driver:
                      "far are home. Do such work here, and send only what needs that machine")
             return Exit.IDLE
         if last.exit is not None:
-            for spare in (s for s in self._open_ones() if s.name != last.name):  # opened to go to, and not needed any more
-                self._give_back(spare, End.NOT_OPENED)
             self.out(f"{PREFIX} the command ended with {last.exit} on {last.name}")
             return last.exit
         if last.ended is End.REFUSED:
@@ -639,7 +653,7 @@ class Driver:
         if self.work.resumes and lost < self.site.max_lost:
             return None
         self.out(f"{PREFIX} " + (f"{lost} machines lost: the job fails" if self.work.resumes else
-                                 "a restart job is not run again by itself: it fails"))
+                                 "its machine is lost, and a restart job is not run again there"))
         return Exit.LOST
 
     def _after_time_up(self) -> int | None:
@@ -672,8 +686,11 @@ class Driver:
 
     def _ending(self, code: int, why: str = "") -> int:
         """How the job ends, or goes on elsewhere. `code` is an `Exit` only where the driver ended it: a command may well end with the same number."""
+        if not self._parked and self.provider.results_while_running:
+            for spare in (s for s in self._open_ones() if not (s.until or s.worked)):  # opened to go to, and not needed any more
+                self._give_back(spare, End.NOT_OPENED)
         if not (self.work.placed and isinstance(code, Exit) and code in GOES_BACK
-                and (self.work.resumes or (code is Exit.REFUSED and not self._began))):
+                and (self.work.resumes or not any(spell.worked for spell in self.job.spells()))):
             return code
         self.job.leave(why or GOES_BACK[code])
         return self._wait(self.site.retry_no_machine_s, f"{why or GOES_BACK[code]}; it goes back to the line and runs elsewhere")
@@ -700,6 +717,8 @@ class Driver:
                 return self._watch(machine, spell)
             # one that never got its work is no loss: its opening was cut short, or the driver was before it started
             self._update(dataclasses.replace(spell, ended=end_of(spell, End.LOST if spell.until else End.NOT_OPENED)))
+            if self._spell():
+                return None  # the one it was to go to is still there
         before = self.job.spells()
         if before and (code := self._settled(before[-1])) is not None:
             return code

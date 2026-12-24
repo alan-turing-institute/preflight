@@ -27,7 +27,7 @@ import gpu_jobs
 import levels
 import machines
 import site_config
-from outside import book, files, lenders, slurm_job, submission
+from outside import book, files, lenders, slurm_job
 from outside.driver import End, Spell
 from outside.provider import Unreadable, Work
 from outside.slurm_job import WISH, SlurmJob
@@ -35,12 +35,10 @@ from site_config import Outside
 
 from placement import places, record, rules
 from placement.places import Now, Option
-from placement.record import Placed, Shape, State
+from placement.record import DRIVER, Placed, State
 from placement.rules import Paid, Stay
 
 TIMER = "gpujobs-place.timer"
-#: What a placed job asks for while it drives a machine, or waits to be given one.
-DRIVER = Shape(gpu_jobs.Partition.CPU, submission.DRIVER_CPUS, gpu_jobs.mem_mb(submission.DRIVER_MEM))
 #: From a job that holds itself to its next start, beyond its own copy and set-up: measured 31 to 90 s on slurm 26.11.1 (24 December 2026).
 REQUEUE_S = 60.0
 #: A job that leaves this machine is let go by the next passes; should none come, by the agent after this long.
@@ -157,7 +155,10 @@ class Pass:
         names = {name for one in self.placed.values() for name in one.asked.works}
         places.look(self.mine, names, self.now)
         self.free = Now(self.mine, self.queue, self.now)
+        self.to_come = sum(max(job.gpus, 1) for job in self.queue if job.uses_card and in_line(job))
         for job in sorted((job for job in self.queue if job.job_id in self.placed or (job.uses_card and in_line(job))), key=self._order):
+            if job.uses_card and in_line(job):
+                self.to_come -= max(job.gpus, 1)
             one = self.placed.get(job.job_id)
             if one is None:
                 self.free.before_here += max(job.gpus, 1)
@@ -184,6 +185,8 @@ class Pass:
         held = self._own_pause(one, works)
         if held is None and not in_line(one.job, one.state.behind):
             self._settle(one, waiting_since=0.0)  # paused by hand, or it waits for another job
+            if one.job.outside and all_home(works):  # its driver would open a machine there as soon as it starts, whatever holds by then
+                self._send(one, works, None, (), "it gets a machine when it may start", None)
             return
         if not all_home(works):
             if held and one.job.outside in works and any(spell.queued for spell in works[one.job.outside].open):
@@ -193,11 +196,11 @@ class Pass:
 
     @staticmethod
     def _own_pause(one: Placed, works: Mapping[str, There]) -> Path | None:
-        """The record of the pause the job is in, when it, or an earlier pass, made it."""
+        """The folder that names the pause the job is in, when it, or an earlier pass, made it."""
         for folder in (one.folder, *(there.folder for there in works.values())):
             found = slurm_job.own_pause(one.job.job_id, folder)
             if found and found[1].get("placed") and one.job.state == gpu_jobs.State.PENDING and not in_line(one.job):
-                return found[0]
+                return folder
         return None
 
     def _settle(self, one: Placed, **changed: object) -> State:
@@ -208,7 +211,8 @@ class Pass:
 
     def _options(self, one: Placed, works: Mapping[str, There]) -> list[Option]:
         before = any(spell.begun and not spell.queued for there in works.values() for spell in there.spells)
-        found = self.free.options(one.asked, {name: there.work for name, there in works.items()}, one.job.job_id, elsewhere_before=before)
+        found = self.free.options(one.asked, {name: there.work for name, there in works.items()}, one.job.job_id, elsewhere_before=before,
+                                  drives=one.job.active and not one.job.uses_card)
         self.choices[one.job.job_id] = found
         return found
 
@@ -216,7 +220,7 @@ class Pass:
         """A job that runs nowhere gets the best machine that can take it now, or its place in the line here."""
         state = self._settle(one, waiting_since=one.state.waiting_since or self.now)
         paid, waited = record.paid_of(one.asked, state, self.projects), max(self.now - state.waiting_since, 0.0)
-        chosen = settle(self._options(one, works), paid, waited, one.asked.wait_first_s)
+        chosen = settle(self._options(one, works), paid, waited, 0.0 if stays(one, works, self.now) else one.asked.wait_first_s)  # until it has run once
         if chosen.to:
             if held or not chosen.to.site or chosen.to.site != one.job.outside:  # else its place there is counted already
                 self.free.take(chosen.to, one.asked.here.gpus)
@@ -234,19 +238,24 @@ class Pass:
         if site and (len(at_work) != 1 or not at_work[0].begun or at_work[0].stopping or lenders.sends_whole(self._terms(site).kind)
                      or (works[site].folder / WISH).exists()):
             return  # not at work yet, or on its way already
+        self.free.still_to_come = self.to_come
         options = self._options(one, works)
+        self.free.still_to_come = 0
         kind = at_work[0].accelerator if site else ""
         now_at = next((option for option in options if (option.site, option.kind) == (site, kind)), None)
         if now_at is None:
             return
         paid = record.paid_of(one.asked, one.state, self.projects)
+        if now_at.place.paid and paid is Paid.NO:
+            self._leave(one, works, None, "it may use no credit any more")
+            return
         ran, move = rules.ran_there(stays(one, works, self.now)), move_cost(works, self.mine.site.tuning)
         home = rules.home(option.place for option in options)
         for option in options:
             if option is now_at or not option.free:
                 continue
             goes_home = now_at.place.paid and option.place == home and rules.goes_home(paid, ran, move)
-            if option.place.paid and (not now_at.place.paid or option.shut(paid, option.after_s, moving=True)):
+            if option.place.paid and (not now_at.place.paid or option.left_s <= move or option.shut(paid, option.after_s, moving=True)):
                 continue
             if not (goes_home or self._faster(one, option, now_at, ran, move)):
                 continue
@@ -265,12 +274,13 @@ class Pass:
 
     # -- what is done -----------------------------------------------------------------------------------------------------
 
-    def _leave(self, one: Placed, works: Mapping[str, There], to: Option, why: str) -> None:
+    def _leave(self, one: Placed, works: Mapping[str, There], to: Option | None, why: str) -> None:
+        """`to` None: back to the line."""
         site = one.job.outside
-        self._say(one, f"leaves for {to.place.title}: {why}")
+        self._say(one, f"leaves for {to.place.title if to else 'the line'}: {why}")
         if site:
-            gpu_jobs.write_json(works[site].folder / WISH, {"to": to.kind if to.site == site else ""})
-        else:
+            gpu_jobs.write_json(works[site].folder / WISH, {"to": to.kind if to and to.site == site else ""})
+        elif to:
             SlurmJob(one.job.job_id, one.folder, "", placed=True).park(self.now + LEAVE_WITHIN_S, f"it goes to {to.place.title}")
 
     def _back_from_a_queue(self, one: Placed, works: Mapping[str, There], held: Path) -> None:
@@ -282,11 +292,12 @@ class Pass:
             self.free.take(home, one.asked.here.gpus)
             self._say(one, "comes back from the queue there: this machine has room")
             gpu_jobs.write_json(there.folder / WISH, {"to": ""})
-            slurm_job.end_pause(held)
+            slurm_job.end_pause(one.job.job_id, held)
 
     def _send(self, one: Placed, works: Mapping[str, There], to: Option | None, kinds: tuple[str, ...], why: str, held: Path | None) -> None:
         """Give a waiting job what it is to ask for and let it start. `to` None: it holds itself until a machine is found."""
         site, job = to.site if to else "", one.job
+        waits = held is not None or in_line(job, one.state.behind)
         here = to is not None and not site
         if job.outside == site and job.uses_card == here and (here or job.partition == DRIVER.partition):
             if site and (held or kinds != works[site].work.accelerators):
@@ -297,11 +308,16 @@ class Pass:
                 self._point(one, works[site])
             elif not here:
                 self._point(one, None)
-            free_of_others = ["Dependency="] if job.depends_on and not here else []  # `_keep_turns` made it wait for a turn here
+            free_of_others = ["Dependency="] if not here and one.state.behind in job.depends_on else []  # `_keep_turns` made it wait for a turn here
             self.run(["scontrol", "update", f"JobId={job.job_id}", *(one.asked.here if here else DRIVER).words(site), *free_of_others])
             shown = next((j for j in self.read() or [] if j.job_id == job.job_id), None)
             if shown is None:
                 self.out(f"[place] job {job.job_id}: slurm does not show it now; the next pass looks again")
+                return
+            if shown.uses_card and shown.partition == DRIVER.partition and not shown.active:  # a slurm that keeps the GPU: never leave a mix
+                self.run(["scontrol", "update", f"JobId={job.job_id}", *one.asked.here.words()])
+                self._point(one, None)
+                self.out(f"[place] job {job.job_id} stays here: slurm did not take its GPU request away")
                 return
             if (shown.outside, shown.uses_card) != (site, here):  # it has started, or slurm refused
                 self._point(one, works.get(shown.outside))
@@ -309,10 +325,10 @@ class Pass:
                 return
             if here:
                 self._point(one, None)
-            self._settle(one, waiting_since=one.state.waiting_since or self.now, why=why, behind=one.state.behind if here else "")
+            self._settle(one, waiting_since=(one.state.waiting_since or self.now) if waits else 0.0, why=why, behind=one.state.behind if here else "")
             self._say(one, f"goes to {to.place.title}: {why}" if to else why)
         if held and to:
-            slurm_job.end_pause(held)
+            slurm_job.end_pause(job.job_id, held)
 
     def _ready(self, one: Placed, there: There, kinds: tuple[str, ...]) -> None:
         """What the driver is to do there: which kinds it may ask for, and whether the account's last place is for it."""
@@ -348,12 +364,19 @@ class Pass:
             one = self.placed.get(job.job_id)
             if one is None:
                 continue
-            behind = first.job_id if first and job is not first else ""
-            if behind != self._behind(job) and (behind or job.depends_on):
-                self.run(["scontrol", "update", f"JobId={job.job_id}", f"Dependency={f'after:{behind}' if behind else ''}"])
+            wanted = first.job_id if first and job is not first else ""
+            if job.depends_on == ((wanted,) if wanted else ()):
+                saved = wanted
+            else:  # what slurm shows decides: a change that was cut or refused is made again. One it waits for wrongly goes first
+                saved = self._behind(job) if job.depends_on else wanted
             state = record.load_state(one.folder)
-            if state.behind != behind:
-                record.save_state(one.folder, dataclasses.replace(state, behind=behind))
+            if state.behind != saved:  # before the change: a job that waits for one this record does not name is left alone
+                record.save_state(one.folder, dataclasses.replace(state, behind=saved))
+            if job.depends_on:
+                if job.depends_on != (wanted,):
+                    self.run(["scontrol", "update", f"JobId={job.job_id}", "Dependency="])
+            elif wanted:
+                self.run(["scontrol", "update", f"JobId={job.job_id}", f"Dependency=after:{wanted}"])
 
     def _behind(self, job: gpu_jobs.QueuedJob) -> str:
         one = self.placed.get(job.job_id)

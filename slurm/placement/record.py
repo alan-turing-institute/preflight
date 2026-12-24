@@ -19,6 +19,7 @@ from pathlib import Path
 import fetch_record
 import gpu_jobs
 import site_config
+from outside import submission
 
 from placement.rules import DAY_S, Network, Paid
 
@@ -39,6 +40,10 @@ class Shape:
         """What `scontrol update` is told to give a waiting job this shape; `site`: the machine it will drive."""
         return [f"Partition={self.partition}", f"NumCPUs={self.cpus}", f"CPUsPerTask={self.cpus}", f"MinMemoryNode={self.mem_mb}",
                 f"TresPerNode={f'gres/gpu:{self.gpus}' if self.gpus else ''}", f"Extra={site_config.outside_mark(site) if site else ''}"]
+
+
+#: What a placed job asks for while it drives a machine, or waits to be given one.
+DRIVER = Shape(gpu_jobs.Partition.CPU, submission.DRIVER_CPUS, gpu_jobs.mem_mb(submission.DRIVER_MEM))
 
 
 @dataclass(frozen=True)

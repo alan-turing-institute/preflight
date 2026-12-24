@@ -993,7 +993,8 @@ A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetc
 ### A job for the best machine that is free
 
 A job with one GPU that names its results folder and no `--site` starts on the best machine that can take it, this one or
-another of yours, and may move while it runs. It stays one job here, with one number and one log.
+another of yours, and may move while it runs. It stays one job here, with one number and one log. This needs slurm 26.11 or newer here (23.11 keeps
+the GPU of a job that is to run elsewhere); with an older one, name the machine with `--site`.
 
     gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --name train1 --gpu --mem 24G \
         --repo ~/myproj --entry train.py --data data/small --fetch-back runs/train1 --spend 5 \
@@ -1034,7 +1035,7 @@ machine has room.
 |---|---|
 | not given | a cheap kind (`cheap` in the site file), after the job has waited an hour (`paid_after_s`), and never the account's last free place |
 | `now` | at once when no machine without a price is free, and the job stays there |
-| `no` | never |
+| `no` | never; set while a `resume` job works on such a machine, it brings the job back to the line |
 
 A dear kind is used only when `--accel` names it. A machine whose credit fills up again by itself counts as without a
 price. The job's owner is asked first when the project's queued jobs could use over a tenth of what is left

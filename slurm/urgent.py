@@ -100,6 +100,8 @@ def plan(
         in_way = whole_box or memory_short or cores_short or (gpu and job.uses_card)
         if not in_way or not (job.active or job.partition == gpu_jobs.Partition.URGENT):
             continue
+        if job.outside and not whole_box:
+            continue  # it drives a machine elsewhere, which would be given back unwatched; here it holds next to nothing
         if job.partition == gpu_jobs.Partition.PART_TIME:
             continue  # on another machine: it holds none of the cores, memory or card this urgent job needs
         what = _describe(job)
