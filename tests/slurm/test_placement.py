@@ -208,6 +208,8 @@ def test_a_paid_machine_is_used_after_an_hour_or_at_once_and_its_last_place_is_k
     assert world.where(second) == "here"  # one place is left, and that stays free
     third = world.hand_in("--paid", "now", "--paid-why", "the paper")
     assert world.where(third) == "paid"
+    world.step()
+    assert world.where(third) == "paid"  # its own place is not one that somebody else has
     assert world.where(world.hand_in("--paid", "no")) == "here"
 
 
@@ -263,6 +265,9 @@ def test_a_running_job_moves_up_only_when_it_pays_and_nobody_waits(world: World)
     world.step()
     assert world.where(job) == "here" and not world.jobs[job].held
     assert "leaves for n1" in Path(gpu_jobs.read_sidecar(job)["log"]).read_text()
+    world.gpu_free = False
+    world.step()
+    assert world.where(job) == "free" and not (folder / WISH).exists()  # else it would leave again at once
 
 
 def test_a_job_without_a_checkpoint_stays(world: World) -> None:
@@ -270,6 +275,8 @@ def test_a_job_without_a_checkpoint_stays(world: World) -> None:
     job = world.hand_in()
     world.at_work(job, "T4", for_s=7200)
     checkpoint(world, 9000)  # from before it came here
+    results = (str(world.repo / "results"),)
+    assert placer.checkpoint_age(results, world.now - 7200, world.now) is None and placer.checkpoint_age(results, world.now - 9999, world.now) == pytest.approx(9000)
     world.gpu_free = True
     world.step()
     assert not (world.folder(job) / WISH).exists()
