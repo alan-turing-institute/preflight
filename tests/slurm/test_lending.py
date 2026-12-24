@@ -726,6 +726,14 @@ def test_an_account_is_lent_only_once_its_owners_service_answers(world: SimpleNa
     assert loans.load("lab", "daemon") is None
 
 
+def test_a_file_of_somebody_else_in_the_sockets_place_is_named_before_systemd_fails_on_it(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lend.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=-1))
+    ran: list[list[str]] = []
+    with pytest.raises(Refused, match="somebody else's file.*an admin deletes it"):
+        lend.lend(commands("lend", "lab", "--to", "root"), machines.own(world.site), ME, lambda argv, **_: ran.append(argv) or ok(argv))
+    assert not ran
+
+
 def test_a_node_is_lent_by_its_group_and_nothing_is_kept_when_that_fails(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     node = dataclasses.replace(world.site.nodes[0], name="lap", part_time=True, access=site_config.Access(ME))
     mine = machines.Mine(dataclasses.replace(world.site, nodes=(node,), part_time_group="g"))

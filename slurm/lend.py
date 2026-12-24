@@ -8,6 +8,7 @@ at Kaggle holds a token of their account. Another slurm is not lent: the other p
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import pwd
 import shlex
@@ -102,13 +103,24 @@ def _switch_on(run: Run) -> None:
         raise Refused(f"the leak guard did not start ({why}), and without it a borrower's machine could stay open: put that right and lend it again")
 
 
+def _in_the_way(user: str) -> None:
+    """Refuse when somebody else's file has the name of this user's socket: systemd could not make it, and says only that it failed."""
+    with contextlib.suppress(FileNotFoundError):
+        if (borrowed.SOCKETS / user).lstat().st_uid != pwd.getpwnam(user).pw_uid:
+            raise _unreachable(user, "somebody else's file is in its place")
+
+
+def _unreachable(user: str, why: str) -> Refused:
+    return Refused(f"your lending service cannot be reached ({why}). If {borrowed.SOCKETS / user} is not yours, an admin deletes it; then "
+                   f"`systemctl --user restart {SOCKET_UNIT}`, and lend it again")
+
+
 def _reached(user: str) -> None:
     """Whether the borrowers' tools will find this user's service: they refuse a socket where somebody else listens."""
     try:
         borrowed.ask(user, "", "loans", timeout=borrowed.LIST_S)
     except (Unreadable, Refused) as error:
-        raise Refused(f"your lending service cannot be reached ({error}). If {borrowed.SOCKETS / user} is not yours, an admin deletes it; then "
-                      f"`systemctl --user restart {SOCKET_UNIT}`, and lend it again") from None
+        raise _unreachable(user, str(error)) from None
 
 
 def entry_line(name: str, there: Remote) -> str:
@@ -138,6 +150,7 @@ def lend(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: Run
     loan = loans.Loan(name, to, since, arguments.credit, arguments.hours, arguments.at_once, arguments.until.isoformat() if arguments.until else "",
                       tuple(arguments.project))
     _refuse_kind(mine.site, name, there, loan)
+    _in_the_way(user)
     _switch_on(run)
     if isinstance(there, Outside):
         _reached(user)
