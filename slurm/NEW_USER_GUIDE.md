@@ -136,6 +136,27 @@ One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job nu
 You can act only on your own jobs. A `resume` job you see go back to `PENDING` was requeued to make room; it
 restarts by itself from its checkpoint. Urgent work (administrators only) may requeue `resume` jobs.
 
+### A job for the best machine that is free
+
+A job with one GPU that names its results folder and no `--site` starts on the fastest machine of yours that can take it,
+this one or another, and may move while it runs:
+
+    gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --name train1 --gpu --mem 24G \
+        --repo ~/myproj --entry train.py --data data/small --fetch-back runs/train1 -- python train.py
+
+It stays one job here, with one number and one log, and its results come home to `runs/train1` all the time. Write
+checkpoints into that folder: a `resume` job moves to a faster machine when that saves time, and goes on from them. A
+`restart` job never moves. Its page says where it is and why.
+
+A machine that costs credit is used only when you give `--spend N`, the most the job may use there. `--paid` then says when:
+
+- not given: a cheap kind, after the job has waited an hour.
+- `--paid now`: at once when no machine without a price is free; say what waits for the result with `--paid-why 'TEXT'`.
+- `--paid no`: never.
+
+If your jobs could use much of what is left, you are asked first; the job's log says how to answer
+(`gpujobs-pool paid JOB now|default|no`, `now` with `--why 'TEXT'`). The README, section 7, has every option.
+
 ### Using a machine a service lends (Google Colab, Kaggle)
 
 Where the site offers one, `--site colab` sends a job to a machine of your own Colab account and brings its results home. You
