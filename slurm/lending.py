@@ -189,7 +189,7 @@ class Desk:
         if there or not run.opened:
             self._change(name, lambda known: dataclasses.replace(known, opened=known.opened or there))
         else:
-            self._change(name, lambda known: lent_runs.ended(known, End.LOST, lent_runs.last_seen(self.name, known)))
+            self._change(name, lambda known: lent_runs.ended(known, End.LOST, lent_runs.gone_at(self.name, self.there, known, self.clock())))
         return there
 
     # -- an opening -------------------------------------------------------------------------------------------------------

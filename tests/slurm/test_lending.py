@@ -316,12 +316,14 @@ def test_a_job_waits_for_the_hours_its_tools_were_told_and_for_enough_of_them_to
         world.at(spend=0.1).open("gj-13-0", "T4")
 
 
-def test_a_machine_that_is_gone_is_charged_to_its_last_reading(world: SimpleNamespace) -> None:
+@pytest.mark.parametrize(("later_s", "charged_s"), [(48 * 3600, LAB.unwatched_s), (240, 240)])
+def test_a_machine_that_is_gone_is_charged_until_a_while_after_its_last_reading(world: SimpleNamespace, later_s: int, charged_s: int) -> None:
     world.at().open("gj-7-0", "T4")
-    world.service.open.clear()
+    world.service.open.clear()  # ended from inside, or by the service
     now = time.time()
-    guard.lent("lab", LAB, Lab(Path(), Path()), world.queue, clock=lambda: now + 48 * 3600, out=lambda _: None)  # this machine was off
-    assert lent_runs.load("lab", "gj-7-0").spell.ended is End.LOST and book.read(book.path_of("lab"))["gj-7-0"].used < 0.01
+    guard.lent("lab", LAB, Lab(Path(), Path()), world.queue, clock=lambda: now + later_s, out=lambda _: None)  # this machine was off for two days, or not
+    assert lent_runs.load("lab", "gj-7-0").spell.ended is End.LOST
+    assert book.read(book.path_of("lab"))["gj-7-0"].used == pytest.approx(1.5 * charged_s / 3600, rel=0.02)
 
 
 @pytest.mark.parametrize("problem", ["a mistake in the file", ""])
@@ -672,6 +674,15 @@ def test_a_borrowers_machine_is_named_when_the_accounts_file_is_gone_or_wrong(wo
     monkeypatch.setattr(guard, "accounts", lambda _: [("lab", ""), ("other", "/gone")])
     monkeypatch.setattr(guard, "prune", lambda name, *_, **__: seen.append(name))
     assert credit.run_guard(world.site) == 1 and seen == ["other"] and "gj-8-0.json cannot be read (KeyError" in capsys.readouterr().err
+
+
+def test_a_damaged_record_of_ones_own_stops_no_other_accounts_guard(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    folder = files.save_work(dataclasses.replace(work(), site="lab")).parent
+    (folder / "machines.json").write_text("{}")
+    seen: list[str] = []
+    monkeypatch.setattr(guard, "accounts", lambda _: [("lab", ""), ("other", "/gone")])
+    monkeypatch.setattr(guard, "prune", lambda name, *_, **__: seen.append(name))
+    assert credit.run_guard(world.site) == 1 and seen == ["other"] and "a record of it cannot be read (KeyError" in capsys.readouterr().err
 
 
 def test_a_borrowers_records_end_once_the_owner_says_it_is_lent_no_more(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:

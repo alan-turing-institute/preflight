@@ -13,6 +13,7 @@ from pathlib import Path
 
 import fetch_record
 import gpu_jobs
+from site_config import Outside
 
 from outside import book, files
 from outside.driver import End, Spell
@@ -114,10 +115,11 @@ def keep(site: str, run: LentRun, at: float) -> LentRun:
     return run
 
 
-def last_seen(site: str, run: LentRun) -> float:
-    """When the book last had a reading of it: nobody knows when one that is gone ended, so only what was seen of it counts."""
+def gone_at(site: str, there: Outside, run: LentRun, now: float) -> float:
+    """When one that is gone counts as ended, which nobody knows: a while after the book's last reading of it, as long as one may go unwatched. So
+    ending it from inside between two readings saves nothing, and days in which this machine was off are not charged."""
     entry = book.read(book.path_of(site)).get(run.spell.name)
-    return max(entry.at if entry else 0.0, run.spell.opened_at)
+    return min(now, max(entry.at if entry else 0.0, run.spell.opened_at) + there.unwatched_s)
 
 
 def ended(run: LentRun, how: End, at: float) -> LentRun:

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Protocol
 
 import gpu_jobs
-from site_config import Outside
+from site_config import Outside, SiteError
 
 from outside import book
 from outside.provider import (
@@ -259,6 +259,7 @@ class Driver:
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
     out: Callable[[str], None] = lambda line: print(line, flush=True)
+    terms: Callable[[], Outside] | None = None  # of an account somebody lends: read again before each opening, for the time left of a loan shrinks
     _deferring: bool = field(default=False, init=False)
     _told: bool = field(default=False, init=False)
     _parked: bool = field(default=False, init=False)  # this job holds itself, or is about to
@@ -373,6 +374,9 @@ class Driver:
 
     def _open(self) -> tuple[Machine, Spell] | int:
         """A machine for this job, or the exit code when it has to wait or cannot go on."""
+        if self.terms:
+            with contextlib.suppress(SiteError):  # its owner's side judges the opening in any case
+                self.site = self.terms()
         mine = self._left_to_spend()
         if mine is not None and mine <= 0:
             self.out(f"{PREFIX} this job has used the {self.work.spend:g} it was allowed (--spend)")

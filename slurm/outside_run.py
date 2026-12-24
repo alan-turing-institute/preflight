@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs
 import machines
-from outside import book, files, lenders
+from outside import book, borrowed, files, lenders
 from outside.driver import PREFIX, Driver, Exit
 from outside.provider import Refused, Work
 from outside.slurm_job import SlurmJob
@@ -26,6 +26,10 @@ def wait_for_settings(job: SlurmJob, why: str) -> int:
     pause = Outside.unwatched_s // 3 if any(not spell.ended for spell in job.spells()) else Outside.retry_no_machine_s
     print(f"{PREFIX} waiting: {why}; it tries again in {pause // 60} minutes", file=sys.stderr, flush=True)
     return 0 if job.park(time.time() + pause, why) else Exit.NOT_PARKED
+
+
+def _terms(work: Work) -> Outside:
+    return lenders.terms(machines.table_for(gpu_jobs.load_site(), machines.Machine, work.site, work.machine_file))
 
 
 def refused(job: SlurmJob, work: Work, why: str) -> int:
@@ -44,13 +48,13 @@ def main(argv: list[str]) -> int:
     job = SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site, work.placed)
     job.begin()
     try:
-        site = lenders.terms(machines.table_for(gpu_jobs.load_site(), machines.Machine, work.site, work.machine_file))
+        site = _terms(work)
         provider = lenders.lender(work.site, site, work)
     except machines.NotLent as error:
         return refused(job, work, str(error))
     except (SiteError, Refused) as error:
         return wait_for_settings(job, str(error))
-    driver = Driver(work, site, provider, job, book.path_of(work.site))
+    driver = Driver(work, site, provider, job, book.path_of(work.site), terms=(lambda: _terms(work)) if borrowed.owner_of(work.machine_file) else None)
     signal.signal(signal.SIGTERM, driver.on_signal)
     return driver.run()
 

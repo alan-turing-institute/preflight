@@ -743,6 +743,12 @@ def test_a_machine_that_is_not_lent_once_the_work_is_sent_counts_as_refused(driv
     assert drive(Service(refuse={"T4": error}), slurm, placed=placed).run() == 0 and ("T4" in slurm.refusals()) == noted
 
 
+def test_the_terms_of_a_lent_account_are_read_again_before_each_opening(drive: Callable[..., Driver]) -> None:
+    driver = drive(Service(UNSTARTED, RUNNING, ENDED), Slurm(), spend=None)
+    driver.terms = lambda: dataclasses.replace(SITE, session_max_h=2.0)
+    assert driver.run() == 0 and driver.job.saved[0].until == pytest.approx(1000 + 2 * 3600 - 600, abs=60)
+
+
 @pytest.mark.parametrize(("worked", "code"), [(False, 0), (True, Exit.LOST)])
 def test_a_restart_job_whose_machine_is_lost_goes_back_only_while_its_command_never_worked(drive: Callable[..., Driver], worked: bool, code: int) -> None:
     slurm = Slurm()

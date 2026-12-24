@@ -179,7 +179,7 @@ def give_back(name: str, site: Outside, provider: Provider, run: lent_runs.LentR
     """Close it, write its use down, and let the lender's own jobs that wait for a place know. Whoever calls has its `lent_runs.turn`."""
     provider.close(run.spell.name, run.spell.accelerator)
     with book.locked(book.path_of(name)):
-        lent_runs.keep(name, lent_runs.ended(run, how, lent_runs.last_seen(name, run) if how is End.LOST else now), now)
+        lent_runs.keep(name, lent_runs.ended(run, how, lent_runs.gone_at(name, site, run, now) if how is End.LOST else now), now)
         if (queue := gpu_jobs.read_queue()) is not None:
             let_next(name, site.max_open, queue)
 

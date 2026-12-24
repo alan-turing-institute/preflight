@@ -76,8 +76,9 @@ def run_guard(site: site_config.Site) -> int:
             guard.sweep(name, provider, time.time())
             if there.kind is not site_config.OutsideKind.SLURM:
                 balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
-        except (site_config.SiteError, Refused, Unreadable, *lent_runs.DAMAGED) as error:  # one account's trouble leaves the others looked after
-            print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(still)}, which may be open there" if still else ""), file=sys.stderr)
+        except (site_config.SiteError, Refused, Unreadable, *lent_runs.DAMAGED, KeyError, TypeError) as error:  # one account's trouble leaves the others looked after
+            why = f"a record of it cannot be read ({type(error).__name__}: {error})" if isinstance(error, KeyError | TypeError) else str(error)
+            print(f"[guard] {name}: {why}" + (f"; nobody looks after {', '.join(still)}, which may be open there" if still else ""), file=sys.stderr)
             failed = 1
     placed.prune(queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
     return failed
