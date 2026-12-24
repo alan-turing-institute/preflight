@@ -126,7 +126,7 @@ def test_every_get_route_answers(path: str) -> None:
     if path == "/":  # both jobs hold a GPU; a CPU-only job running beside them is not said to be on it
         assert "On the GPU now" in body and "on the GPU now" in body
         assert "Job #596 waits for memory with the GPU unreserved; held by #611 p&lt;b&gt; holds 24.0 GB (restart, cannot be moved)" in body  # the agent's idle finding, escaped
-        assert (app._running_note(2, 0), app._running_note(2, 1)) == ("none on the GPU", "1 on the GPU")
+        assert (app._running_note(2, 0), app._running_note(2, 1)) == ("none on the GPU, 2 without it", "1 on the GPU, 1 without it")
         # the State cell lists each job waited on by name, one per line, its description on hover (2026-11-08)
         waiting = gpu_jobs.QueuedJob("9", "normal", "PENDING", "Dependency", "p:restart:x", dependency="afterok:2203:2206")
         upstream = gpu_jobs.QueuedJob("2203", "normal", "PENDING", "Resources", "p:restart:store<b>")
@@ -686,7 +686,7 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs() -> None
     assert "Mac &lt;b&gt;" in there and 'href="/r/job/8"' in there and 'href="/r/machines#mac"' in there
     assert "Opens for a job" in colab and "1 machine open<" in colab and "credit left: 100 units, renews 30 Oct<" in colab and "2 × T4 or A100<" in colab and "1 for people you lend the account to" in colab
     now = page[page.index("On the GPU now"):page.index('class="tiles"')]
-    assert "1 CPU-only job beside it" in now and "1 on Mac &lt;b&gt;" in now and "1 on the GPU, 1 on other machines" in page
+    assert "1 CPU-only job beside it" in now and "1 on Mac &lt;b&gt;" in now and "1 on the GPU, 1 without it, 1 on other machines" in page
     queue = page[page.index('id="h-queue"'):]
     assert queue.count("on gpu-node-1") == 2
     assert queue.count("on Mac &lt;b&gt;") == 1 and '<td class="num hide-sm">M2</td>' in queue

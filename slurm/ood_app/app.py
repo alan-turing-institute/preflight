@@ -970,11 +970,13 @@ def _notice_card(label: str, lines: list[str], *, icon: str = "") -> str:
 
 
 def _running_note(running: int, on_gpu: int, elsewhere: int = 0) -> str:
-    """The Running tile's line: how many of the running jobs hold the GPU (a CPU-only job runs beside it), and how many work on another machine."""
+    """The Running tile's line: how many of the running jobs hold the GPU, run beside it without one, and work on another machine."""
     if not running:
         return "nothing running"
-    note = "on the GPU now" if on_gpu == running else f"{on_gpu} on the GPU" if on_gpu else "none on the GPU"
-    return note + (f", {elsewhere} on other machines" if elsewhere else "")
+    if on_gpu == running:
+        return "on the GPU now"
+    parts = (f"{on_gpu or 'none'} on the GPU", f"{beside} without it" if (beside := running - on_gpu - elsewhere) else "", f"{elsewhere} on other machines" if elsewhere else "")
+    return ", ".join(filter(None, parts))
 
 
 def _in_use(per_node: Sequence[Mapping[str, int | str]], card: gpu_jobs.CardReading | None, use: Mapping[str, float]) -> dict[str, dict[str, float]]:
@@ -1079,7 +1081,7 @@ def _pool_row(name: str, terms: pool_view.Terms, state: tuple[pool_view.State, s
     return (f'<tr{old}><td class="lead"><a class="title" href="{root}{Tab.MACHINES}#{esc(name)}">{esc(terms.title)}</a>{_under(esc(credit))}</td>'
             f'<td class="state inline">{_badge(STATE_BADGES[kind], label)}{_under(_ticks(note))}</td><td class="inline" data-k="GPU">{gpu}</td>'
             f'<td class="num inline" data-k="cores free">{esc(cores) or _NOTHING}</td><td class="num inline" data-k="memory free">{esc(memory) or _NOTHING}</td>'
-            f'<td class="num inline" data-k="really in use">{esc(in_use) or _NOTHING}</td><td data-k="running">{jobs or _NOTHING}</td></tr>')
+            f'<td class="num inline" data-k="really in use">{esc(in_use) or _NOTHING}</td><td data-k="running">{jobs or (_NOTHING if kind in {pool_view.State.UNREAD, pool_view.State.SILENT} else '<span class="muted">nothing</span>')}</td></tr>')
 
 
 _NOTHING = '<span class="muted">—</span>'
@@ -1118,7 +1120,7 @@ def _pool_card(pool: pool_view.Pool, rows: list[dict[str, object]], in_use: Mapp
         return _pool_row(a.name, a.terms, a.now, root, note=a.failure or opened, credit=left, gpu=esc(" or ".join(filter(None, (", ".join([*kinds][:-1]), *[*kinds][-1:])))) or _NOTHING,
                          jobs=_links(on(a.name), root) + _under(lent))
 
-    head = _head(("Machine", ""), ("Now", ""), ("GPU", ""), ("Cores free", ""), ("Memory free", ""), ("Really in use", ""), ("Running there", ""))
+    head = _head(("Machine", ""), ("Now", ""), ("GPU", ""), ("Cores free", ""), ("Memory free", ""), ("Really in use now", ""), ("Running there", ""))
     table = f'<table class="stack">{head}<tbody>{"".join(map(machine, pool.machines))}{"".join(map(account, pool.accounts))}</tbody></table>'
     return ('<section class="card pool" aria-labelledby="h-pool"><div class="card-head"><h2 id="h-pool">Machines</h2>'
             f'<span class="meta">free: not reserved by a job; really in use: by every program on the machine · <a href="{root}{Tab.MACHINES}">who may use them, and what they cost →</a></span></div>{_scrolling("Machines", table)}</section>')
