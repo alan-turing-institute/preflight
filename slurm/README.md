@@ -1039,7 +1039,7 @@ machine has room.
 A dear kind is used only when `--accel` names it. A machine whose credit fills up again by itself counts as without a
 price. The job's owner is asked first when the project's queued jobs could use over a tenth of what is left
 (`credit_ask_share`), or when at the rate of the last 7 days (`credit_rate_days`) it would be gone within 30
-(`credit_ask_days`). Until the answer the job uses none; its log says so. Answer for one job or for a whole project:
+(`credit_ask_days`). Until the answer the job uses none; `gpujobs-submit` and the job's page say so. Answer for one job or for a whole project:
 
     gpujobs-pool paid JOB|PROJECT now|no|default      # now needs --why TEXT
 

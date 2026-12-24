@@ -154,7 +154,7 @@ A machine that costs credit is used only when you give `--spend N`, the most the
 - `--paid now`: at once when no machine without a price is free; say what waits for the result with `--paid-why 'TEXT'`.
 - `--paid no`: never.
 
-If your jobs could use much of what is left, you are asked first; the job's log says how to answer
+If your jobs could use much of what is left, you are asked first; `gpujobs-submit` says how to answer
 (`gpujobs-pool paid JOB now|default|no`, `now` with `--why 'TEXT'`). The README, section 7, has every option.
 
 ### Using a machine a service lends (Google Colab, Kaggle)
