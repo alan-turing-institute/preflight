@@ -550,6 +550,9 @@ def own_machine(site: site_config.Site, name: str) -> site_config.Site:
         mine = machines.mine(site)
     if name in mine.lent and mine.lent[name].closed:
         raise Refused(f"--site {name}: {mine.lent[name].owner} lends it to you no more ({mine.lent[name].closed})")
+    if borrowed.AT in name and name not in mine.lent:
+        machine, _, owner = name.partition(borrowed.AT)
+        raise Refused(f"--site {name}: {owner} lends you nothing called {machine} (`gpujobs-pool list` shows what is lent to you)")
     if name in mine.leaving:
         raise Refused(f"--site {name}: it is being removed and takes no new job (`gpujobs-pool list`)")
     if why := mine.problem(name):

@@ -459,7 +459,7 @@ def test_the_time_in_a_services_own_queue_costs_nothing_and_is_not_the_runs(driv
     assert driver.run() == 0
     spell, (entry,) = slurm.saved[0], book.read(tmp_path / "book.jsonl").values()
     assert (spell.opened_at, spell.over, spell.ended) == (1100.0, 1160.0, End.DONE) and entry.used == pytest.approx(1.25 * 60 / 3600)
-    assert spell.until == pytest.approx(1100 + 3600, abs=SITE.poll_every_s)  # the whole hour it may use, from its own start
+    assert spell.until == pytest.approx(1100 + 3600 / 1.25, abs=SITE.poll_every_s)  # all of the time its spend allows, from its own start
     assert service.seen[-2:] == ["fetch ended=True", "close gj-50-0"]
 
 

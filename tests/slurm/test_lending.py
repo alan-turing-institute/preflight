@@ -30,6 +30,7 @@ import pool_view
 import private_machines
 import pytest
 import site_config
+import submit
 from outside import book, borrowed, files, guard, lenders, lent_runs, slurm_job
 from outside.colab import Colab
 from outside.driver import End, Exit, Spell
@@ -586,6 +587,15 @@ def test_the_limits_of_a_lent_node_count_unasked_but_only_from_its_owner(world: 
     mine = seen(ME)
     assert [terms.at_once for terms in mine.nodes["lap"]] == [1] and not mine.lent  # their account stays an offer
     assert not seen("carol").nodes
+
+
+def test_the_first_site_that_names_an_offer_makes_it_ones_own_and_one_nobody_lends_is_refused(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(borrowed, "lenders", lambda: [ME])
+    monkeypatch.setattr(site_config, "is_admin", lambda *_: False)
+    assert f"lab@{ME}" in submit.own_machine(world.site, f"lab@{ME}").outside
+    for name in (f"other@{ME}", "lab@carol"):
+        with pytest.raises(submit.Refused, match="lends you nothing called"):
+            submit.own_machine(world.site, name)
 
 
 def test_a_job_whose_account_was_taken_back_ends_instead_of_waiting() -> None:

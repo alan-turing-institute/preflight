@@ -627,7 +627,7 @@ to `install_dir/slurm/` (plus `hostguard/hostguard.py` to `install_dir/hostguard
 on, and `dgx/assert_code_parity.py`, by which `--site` finds the code a job needs, to `install_dir/dgx/`, with the rest of `dgx/` when `dgx_gate` is on), and installs one small shim per tool in `/usr/local/bin`: `gpujobs-submit`,
 `gpujobs-status`, `gpujobs-pause`, `gpujobs-resume`, `gpujobs-kill`, `gpujobs-urgent`, `gpujobs-wait`,
 `gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`, `gpujobs-fetch-back`, `gpujobs-credit`, `gpujobs-pool`,
-`gpujobs-usage`. Each runs the tool with `/usr/bin/python3`.
+`gpujobs-usage`. Each runs the tool with `/usr/bin/python3`. Package `git`: `gpujobs-submit --site` asks it which code may leave the machine.
 
 **`agent`** (always on). A system service `gpujobs-agent.service` run as slurm's `SlurmUser` (`slurm`), plus the
 site file copy `/etc/gpujobs/site.toml`, the group `admin_group`, and the state directories (section 8). Every
@@ -1662,7 +1662,7 @@ machine instead of leaving the job waiting for the main node. Slurm cannot tell 
    A node with older tools is left out until the tools are reinstalled there.
 
 To make a project's job eligible: run it with a system tool (or one on a shared NAS folder built for both architectures)
-and put its working folder on a NAS share both machines mount. Every decision is printed (`[submit] part_time fedora:
+and put its working folder on a NAS share both machines mount. Every decision is printed (`[submit] part_time NODE:
 included` or `excluded: why`, with `--dry-run` too) and stored in the job's record under `part_time`; a node left out is
 named in the job's `--exclude`. `--no-anywhere` keeps one job off the part-time machines. `--anywhere` is the
 submitter's word that the job is fit for them: it skips checks 2 to 5 (not the size check, and it is refused if no node
