@@ -4,6 +4,7 @@
     gpujobs-pool list [--now]
     gpujobs-pool add NAME --kind slurm --host H --shared-account yes|no [--root DIR] [--setup LINE] ...
     gpujobs-pool add NAME --kind colab --refuse-repo TEXT ... | --refuse-none [--tool PATH] [--env-file PATH] ...
+    ssh HOST gpujobs-pool worker | python3 - install --host HOST --name NAME      # on a machine that accepts no logins: it adds itself
     gpujobs-pool test NAME
     gpujobs-pool measure NAME [--accel KIND] [--level L]
     gpujobs-pool measure --due
@@ -17,17 +18,19 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import re
 import shlex
 import subprocess
 import sys
 import time
-import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 from pathlib import Path
+
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -37,6 +40,7 @@ import leaving
 import machines
 import measure
 import measuring
+import outside_door
 import pool_view
 import remote
 import site_config
@@ -296,8 +300,16 @@ def _set(words: list[str]) -> dict[str, object]:
 def values_of(arguments: argparse.Namespace) -> dict[str, object]:
     """The table of the new machine, from the options and, on a terminal, the answers."""
     a = arguments
-    if a.kind == SLURM:
-        table: dict[str, object] = {
+    if a.kind == OutsideKind.PULL:
+        try:
+            kind = json.loads(a.facts or "")
+            table: dict[str, object] = PULL_TABLE | {"kind": a.kind, "accelerators": [
+                {key: kind[key] for key in ("name", "runs", "cores", "ram_gb")} | {"rate": 1}]}  # so that the account book counts its hours
+        except (ValueError, KeyError, TypeError):
+            raise Refused(ADDS_ITSELF) from None
+        given: dict[str, object] = {"torch_python": kind.get("torch_python")}
+    elif a.kind == SLURM:
+        table = {
             "host": _asked(a.host, "--host", "how ssh reaches it (an alias of ~/.ssh/config, or user@machine)"),
             "root": _asked(a.root, "--root", "the folder there for code and results", "gpujobs-sync"),
         }
@@ -317,12 +329,25 @@ def values_of(arguments: argparse.Namespace) -> dict[str, object]:
         if not renews.isdecimal():
             raise Refused(f"--renews-day {renews}: the day of the month, 1 to 31, or 0 for not known")
         given = {"env_file": a.env_file, "max_open": a.max_open, "renews_day": int(renews)}
-    given |= {"title": a.title, "projects": a.project, "ends": a.ends, "torch_python": a.torch_python}
+    given |= {"title": a.title, "projects": a.project, "ends": a.ends, "torch_python": a.torch_python or given.get("torch_python")}
     return table | {key: value for key, value in given.items() if value} | _set(a.set)
+
+
+ADDS_ITSELF = ("a machine that accepts no logins adds itself: run on it `ssh HOST gpujobs-pool worker | python3 - install --host HOST --name NAME`, "
+               "HOST being how ssh reaches this machine from there")
+#: A machine of one's own that fetches its work: nothing to pay, no time limit (D4), and it is soon back after a nap.
+PULL_TABLE = {"repos_refused": [], "spend_required": False, "session_max_h": 720, "retry_no_machine_s": 600}
 
 
 def add(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: sites_view.Runner = subprocess.run) -> int:
     name, path = arguments.name, machines.path_of(arguments.name)
+    pull = arguments.kind == OutsideKind.PULL
+    if pull and not arguments.worker_key:
+        raise Refused(ADDS_ITSELF)
+    if path.exists() and pull and name in mine.own and mine.site.outside.get(name, None) and mine.site.outside[name].kind is OutsideKind.PULL:
+        outside_door.let_in(name, arguments.worker_key)  # installed again there
+        print(f"[pool] {name} was here already; its worker is let in")
+        return 0
     if path.exists():
         raise Refused(f"you have a machine called {name} already: change {path}, or `gpujobs-pool remove {name}` first")
     if still := guard.left_open(name, str(path)):  # the guard would ask the new account about it, hear of none, and look no more
@@ -337,15 +362,17 @@ def add(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: site
         site = machines.add(mine.site, name, found)
     except (SiteError, TypeError, ValueError) as error:
         raise Refused(str(error).removeprefix("site file: ")) from None
-    good = test(name, found, site, run)
+    good = pull or test(name, found, site, run)  # its worker has not called yet
     print(f"\n{content}")
     if not good:
         print("[pool] not everything is good yet: see the lines above")
     if not arguments.yes and not _yes(f"Save this as {path}?"):
         raise Refused("nothing was saved" + ("" if sys.stdin.isatty() else ": --yes saves it without a question"))
+    if pull:
+        outside_door.let_in(name, arguments.worker_key)
     machines.save(name, content)
     print(f"[pool] saved; send a job there with `gpujobs-submit --site {name} ...`, take it out with `gpujobs-pool remove {name}`")
-    if good:
+    if good and not pull:
         _time_new(name, machines.mine(gpu_jobs.load_site()), user)
     return 0
 
@@ -400,7 +427,7 @@ def _forget(name: str, mine: machines.Mine) -> None:
     for record in leaving.fetches(name):
         fetch_record.save(dataclasses.replace(record, state=fetch_record.RecordState.FAILED, note=f"{name} was taken out of this user's machines"),
                           fetch_record.store_dir(name))
-    machines.path_of(name).unlink(missing_ok=True)
+    leaving.gone(name)
     print(f"[pool] {name} is gone from your machines")
 
 
@@ -459,6 +486,9 @@ def parser() -> argparse.ArgumentParser:
     new.add_argument("--torch-python", default="", metavar="PATH", help="the Python there that has PyTorch, to time the machine with (default: found by "
                      "itself in the usual places)")
     new.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="any other key of its table (site.example.toml), the value as TOML writes it")
+    new.add_argument("--worker-key", default="", help=argparse.SUPPRESS)  # these two come from the worker's own installer
+    new.add_argument("--facts", default="", help=argparse.SUPPRESS)
+    sub.add_parser("worker", help="print the program that lets a machine without logins fetch its jobs (`python3 - install` there)")
     tried = sub.add_parser("test", help="try a machine: is everything there that a job needs?")
     tried.add_argument("name", metavar="NAME")
     timed = sub.add_parser("measure", help="time a machine for the Specifications page")
@@ -482,15 +512,18 @@ def main(argv: list[str] | None = None) -> int:
     actions: Mapping[str, Callable[[], int]] = {
         "list": lambda: print("\n".join(map(str, listing(mine, user, now=arguments.now)))) or 0,
         "add": lambda: add(arguments, mine, user),
+        "worker": lambda: print(outside_door.WORKER_TEXT.read_text(encoding="utf-8"), end="") or 0,
         "test": lambda: int(not test(arguments.name, _known(mine, arguments.name), mine.site)),
         "measure": lambda: measure_due(mine) if arguments.due else measure_one(arguments.name, arguments, mine, user),
         "remove": lambda: remove(arguments, mine),
     }
     try:
+        if arguments.action == "add" and arguments.worker_key and not outside_door.WORKER_KEY.fullmatch(arguments.worker_key):
+            raise Refused(f"--worker-key {arguments.worker_key!r}: the line of an ssh public key file")
         if not NAME.fullmatch(getattr(arguments, "name", None) or "x"):
             raise Refused(f"{arguments.name!r}: a name of letters, digits, _ and -")
         done = actions[arguments.action]()
-        if arguments.action != "remove":  # which looks itself
+        if arguments.action not in {"remove", "worker"}:  # the first looks itself
             leaving.settle(mine)
         return done
     except (Refused, SiteError) as error:

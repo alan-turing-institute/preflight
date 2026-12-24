@@ -1986,6 +1986,7 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
     renews = f"{a.renews:%-d %b %Y}" if a.renews else "not known"
     left = (a.renews - now.date()).days if a.renews else None
     facts = [
+        *([("Now", credit.note, "")] if credit and credit.note and not stale else []),
         ("Credit left", "no limit" if a.endless else f"{credit.left:.1f} {unit_name}" if credit else "not known", "" if a.endless else promised),
         *([] if a.endless else [("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else ""))]),
         ("Machines open now", str(a.open_here), f"at most {a.places} at once"),

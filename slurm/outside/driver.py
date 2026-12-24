@@ -10,7 +10,7 @@ These rules hold it together:
 - An account has so many places (`max_open`), counted here under the lock of its book: a higher level first, then the lower
   number. A job without a place waits held like any other, and the job that ends lets the next one go.
 - Where a service queues the work itself, that wait costs neither credit nor the work's own time, and a long one is not watched:
-  the job holds itself and looks again now and then.
+  the job holds itself and looks again now and then. So it does while a machine that goes on alone is away (asleep, off the network).
 - Told to stop, it asks slurm why. Cancelled or paused: stop the command, bring the results home, give the machine back.
   Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it. A
   service that gives results only at the end keeps a paused job's run as well: stopping it would lose all of it.
@@ -221,6 +221,7 @@ class Driver:
     out: Callable[[str], None] = lambda line: print(line, flush=True)
     _deferring: bool = field(default=False, init=False)
     _told: bool = field(default=False, init=False)
+    _parked: bool = field(default=False, init=False)  # this job holds itself, or is about to
     _beside: int = field(default=0, init=False)  # machines open for other jobs here when this one asked for its own
 
     # -- signals ----------------------------------------------------------------------------------------------------
@@ -309,8 +310,9 @@ class Driver:
         until = until if until is not None and until > self.clock() else self.clock() + seconds
         self.out(f"{PREFIX} waiting: {why}; it tries again {'when one of those here closes, or ' if places else ''}at "
                  f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
-        with self._whole():  # holding the job makes slurm stop it, this very process included
-            held = self.job.park(until, why, places=places)
+        self._parked = True  # holding the job makes slurm stop it, this very process included: that stop asks nothing of the machine
+        with self._whole():
+            held = self._parked = self.job.park(until, why, places=places)
         if held:
             return 0
         self.out(f"{PREFIX} slurm refused to hold the job, so it ends here")
@@ -449,6 +451,9 @@ class Driver:
                 if not spell.until and not self.provider.results_while_running:
                     spell = self._update(spell)  # first, for the sending cost nothing
                     spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
+                if status.away:
+                    self._update(spell)
+                    return self._wait(self.site.retry_no_machine_s, f"{spell.name}: {status.away}")
                 if status.phase is Phase.QUEUED and self.clock() - began >= self.site.sync_every_s:
                     self._update(spell)
                     return self._wait(self.site.retry_no_machine_s, f"{spell.name} is in the queue of {self.work.site} and runs there by itself when its turn comes")
@@ -472,6 +477,8 @@ class Driver:
                 if str(error) != trouble:
                     self.out(f"{PREFIX} {spell.name}: {error}; it is tried again")
                 trouble = str(error)
+                if ended and self.provider.goes_on_alone and self.provider.results_while_running and self.clock() - began >= self.site.sync_every_s:
+                    return self._wait(self.site.retry_no_machine_s, f"{spell.name} has ended, but its results do not come home ({trouble})")
                 spell = self._spell() or spell  # a start that failed on the way has already set its `until`
             if self.clock() > (spell.until or spell.opened_at) + SESSION_MARGIN_S:  # one that never answered never got an `until`
                 return self._overdue(machine, spell, trouble, ended=ended)
@@ -522,7 +529,7 @@ class Driver:
 
     def _overdue(self, machine: Machine, spell: Spell, trouble: str, *, ended: bool) -> int | None:
         """The command's time there is over, or it never got one, and its results are not home or its machine does not answer."""
-        if not self.provider.results_while_running:
+        if self.provider.goes_on_alone:
             return self._overdue_run(machine, spell, trouble, ended=ended)
         self.out(f"{PREFIX} {spell.name}: " + ("its time is over; the last results did not come home" if spell.until else "its work could not be started")
                  + f": {trouble or 'the command still runs'}")
@@ -618,6 +625,8 @@ class Driver:
     def _stop(self) -> int:
         """Slurm gives 120 s, copying ends at STOP_COPY_UNTIL_S. A paused job whose results did not come home by then leaves
         its machine to whoever is first, its own next start or the leak guard: both try once more."""
+        if self._parked:
+            return 0
         began = self.clock()
         code = 128 + signal.SIGTERM
         spell = self._spell()

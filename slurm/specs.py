@@ -171,8 +171,19 @@ def _other_gpu(devices: str) -> str:
     return ""
 
 
+def _mac(said: str, displays: str) -> Facts:
+    """macOS tells the chip, the cores of each kind (level 0 the fastest) and the memory, but no clock."""
+    told = dict(line.partition(": ")[::2] for line in said.splitlines())
+    chip, gpu_cores = told.get("machdep.cpu.brand_string", ""), re.search(r"Total Number of Cores: (\d+)", displays)
+    kinds = (int(told.get(f"hw.perflevel{level}.physicalcpu", 0)) for level in (0, 1))
+    return Facts(tuple(CoreKind(number, number, f"{chip} {kind}", None) for number, kind in zip(kinds, ("performance", "efficiency"), strict=True) if number),
+                 int(told.get("hw.memsize", 0)) / GB, (), f"{chip} GPU{f' ({gpu_cores[1]} cores)' if gpu_cores else ''}")
+
+
 def facts(raw: Mapping[str, str]) -> Facts:
     """`measure.FACTS`'s output, by name; a part that did not answer stays empty."""
+    if raw.get("mac"):
+        return _mac(raw["mac"], raw.get("mac_gpu", ""))
     memory = re.search(r"MemTotal:\s*(\d+) kB", raw.get("memory", ""))
     cards = gpu_jobs.parse_cards(raw.get("cards", ""))
     return Facts(core_kinds(raw.get("cores", ""), raw.get("lscpu", "")), int(memory[1]) * KIB / GB if memory else 0.0, cards,

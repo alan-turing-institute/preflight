@@ -19,7 +19,7 @@ SITE = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerat
 
 class Service:
     def __init__(self, *open_now: str, live: bool = True) -> None:
-        self.open_now, self.results_while_running, self.seen, self.dead = list(open_now), live, [], False
+        self.open_now, self.goes_on_alone, self.seen, self.dead = list(open_now), not live, [], False
         self.status = Status(Phase.RUNNING)
 
     def attach(self, name: str, accelerator: str) -> Service | None:

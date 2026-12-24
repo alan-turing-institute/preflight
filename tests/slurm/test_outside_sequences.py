@@ -36,7 +36,7 @@ REFUSES, LOSES_ANSWER = 0.2, 0.8
 class World:
     """One account at a service, the machines open there, and what works right now."""
 
-    results_while_running = True
+    results_while_running, goes_on_alone = True, False
 
     def __init__(self, seed: int) -> None:
         self.random, self.now, self.looks = random.Random(seed), 1000.0, 0
@@ -141,7 +141,7 @@ class Slurm:
 class BatchWorld(World):
     """A service that takes the run whole, queues it, and gives its results only at the end; a push may be refused, or its answer lost."""
 
-    results_while_running = False
+    results_while_running, goes_on_alone = False, True
     pushed = 0
 
     def open(self, name: str, accelerator: str) -> Lent:

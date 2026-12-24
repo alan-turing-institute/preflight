@@ -12,6 +12,7 @@ from collections.abc import Callable
 import fetch_record
 import gpu_jobs
 import machines
+import outside_door
 import site_config
 import sites_view
 from outside import files, guard, slurm_job
@@ -54,6 +55,12 @@ def needed_by(site: site_config.Site, name: str) -> list[str]:
     return lines + [f"the results of job {', '.join(r.jobs)} are still to be brought home ({', '.join(p.local for p in r.paths)})" for r in fetches(name)]
 
 
+def gone(name: str) -> None:
+    """Delete the user's file for the machine, and the entry of its worker's key, if it has one."""
+    outside_door.let_in(name, "")
+    machines.path_of(name).unlink(missing_ok=True)
+
+
 def settle(mine: machines.Mine, out: Callable[[str], None] = print) -> None:
     """Delete the files of the machines that are leaving and that nothing needs any more."""
     leaving = [name for name in mine.leaving if name in mine.site.outside or name in mine.site.remotes]
@@ -66,5 +73,5 @@ def settle(mine: machines.Mine, out: Callable[[str], None] = print) -> None:
         except (site_config.SiteError, OSError, ValueError, TypeError, KeyError) as error:
             out(f"[pool] {name} stays for now: {error}")
             continue
-        machines.path_of(name).unlink(missing_ok=True)
+        gone(name)
         out(f"[pool] {name}: its last job there has ended, so it is gone from your machines")

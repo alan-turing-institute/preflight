@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import BinaryIO
@@ -19,14 +20,30 @@ from typing import BinaryIO
 #: Files held open at once: well under the 1024 a process may usually have.
 BATCH = 200
 PROCESSES = "[0-9]*"  # their folders in /proc
+WRITES = ("w", "u")  # lsof's words for open for writing, and for both
 
 
 def stamp(at: os.stat_result) -> tuple[int, ...]:
     return at.st_dev, at.st_ino, at.st_size, at.st_mtime_ns
 
 
-def being_written() -> set[tuple[int, ...]]:
-    """The files (device, inode) that a process has open for writing (proc(5), `fdinfo`)."""
+def told_by_lsof(names: list[str]) -> set[tuple[int, ...]]:
+    """The same for these files, as `lsof` says, where there is no /proc (macOS). Its lines are one field each: `a` how a file is open,
+    then `n` which (lsof(8), OUTPUT FOR OTHER PROGRAMS)."""
+    done = subprocess.run(["lsof", "-F", "an", "--", *names], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, check=False)
+    found, how = set(), ""
+    for line in os.fsdecode(done.stdout).splitlines():
+        how = line[1:] if line[:1] == "a" else how
+        if line[:1] == "n" and how in WRITES:
+            with contextlib.suppress(OSError):
+                found.add(stamp(os.stat(line[1:]))[:2])
+    return found
+
+
+def being_written(names: list[str]) -> set[tuple[int, ...]]:
+    """The files (device, inode) that a process has open for writing (proc(5), `fdinfo`): all there are, or those of `names`."""
+    if not Path("/proc/self/fdinfo").is_dir():
+        return told_by_lsof([os.path.abspath(name) for name in names])
     found = set()
     for info in Path("/proc").glob(f"{PROCESSES}/fdinfo/*"):
         try:
@@ -63,7 +80,7 @@ def whole(names: list[str], aside: Path) -> list[str]:
                 with contextlib.suppress(OSError):  # gone meanwhile
                     opened[name] = files.enter_context(open(name, "rb"))
             before = {name: stamp(os.fstat(file.fileno())) for name, file in opened.items()}
-            busy = being_written()
+            busy = being_written(list(opened))
             done += [name for name, file in opened.items() if before[name][:2] not in busy and copy(file, before[name], aside / name)]
     return done
 

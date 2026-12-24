@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ import pytest
 import site_config
 import sites_view
 from conftest import a_reading
-from outside import files
+from outside import files, pull_worker
 from outside.driver import End, Spell
 from outside.provider import Credit, Unreadable, Work
 from sites_view import Job, Reading, Sent
@@ -62,6 +63,20 @@ def test_a_machine_is_saved_as_the_site_file_would_hold_it(home: Path, capsys: p
     assert pool.main(["list"]) == 0
     shown = capsys.readouterr().out
     assert "far: another slurm, over ssh to box (your own file)" in shown and "ends 11 Jan 2027" in shown and "lab: another slurm, over ssh to lab (the site file)" in shown
+
+
+def test_a_machine_that_fetches_its_jobs_adds_itself_and_takes_its_key_along(home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    keys = home / "keys"
+    monkeypatch.setattr(pool.outside_door, "KEY_FILE", keys)
+    facts = json.dumps(pull_worker.facts())
+    words = ["add", "mac", "--kind", "pull", "--worker-key", "ssh-ed25519 AAAA gpujobs-worker-mac", "--facts", facts, "--yes"]
+    assert pool.main(["add", "mac", "--kind", "pull", "--yes"]) == 1 and "adds itself" in capsys.readouterr().err
+    assert pool.main([*words[:5], 'ssh-ed25519 AAAA" x\nssh-rsa B', *words[6:]]) == 1 and not keys.exists()
+    assert pool.main(words) == pool.main([word.replace("AAAA", "BBBB") for word in words]) == 0  # installed there a second time
+    mac = machines.mine(gpu_jobs.load_site()).site.outside["mac"]
+    assert mac.kind is site_config.OutsideKind.PULL and not mac.spend_required and mac.accelerators[0].name == json.loads(facts)["name"]
+    assert keys.read_text().count("outside_door.py mac") == 1 and "BBBB" in keys.read_text()
+    assert pool.main(["remove", "mac"]) == 0 and not keys.read_text() and not machines.path_of("mac").exists()
 
 
 @pytest.mark.parametrize(("words", "why"), [

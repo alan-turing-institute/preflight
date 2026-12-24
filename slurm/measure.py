@@ -39,6 +39,8 @@ RESULT = "measured.json"
 #: gets fewer.
 CORES = 8
 ROUNDS = 5
+#: Whether a program can be kept on a core. macOS has no way to, so single cores are not timed there.
+PINS = hasattr(os, "sched_setaffinity")
 #: Prints the version of the PyTorch a Python has, without loading it; fails when it has none.
 TORCH_PACKAGE = 'import importlib.metadata as m; print(m.version("torch"))'
 #: What `nvidia-smi` is asked about each GPU; `gpu_jobs.parse_cards` reads the answer.
@@ -50,6 +52,9 @@ FACTS = {
     "memory": ("head", "-1", "/proc/meminfo"),
     "cards": ("nvidia-smi", *CARDS_QUERY),
     "devices": ("env", "LC_ALL=C", "lspci"),
+    # macOS, where none of the others answers
+    "mac": ("sysctl", "machdep.cpu.brand_string", "hw.memsize", "hw.perflevel0.physicalcpu", "hw.perflevel1.physicalcpu"),
+    "mac_gpu": ("system_profiler", "SPDisplaysDataType"),
 }
 FACT_WAIT_S = 20
 #: Importing PyTorch from a network disk may take a minute by itself.
@@ -183,11 +188,20 @@ def training(torch, device, shape):
     return step
 
 
-def time_gpu(torch):
-    watch = Stopwatch(torch.cuda.synchronize)
-    found = {"name": torch.cuda.get_device_name(), "small_ms": watch.best(training(torch, "cuda", SMALL), 20, 100),
-             "large_ms": watch.best(training(torch, "cuda", LARGE), 10, 20)}
-    a, b, c = (torch.ones(TRIAD_NUMBERS, device="cuda") for _ in range(3))
+def gpu_here(torch):
+    """(what PyTorch calls the kind of GPU, its name), the first "" when it can use none."""
+    if torch.cuda.is_available():
+        return "cuda", torch.cuda.get_device_name()
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps", told(FACTS["mac"][:1] + ("-n", "machdep.cpu.brand_string")).strip() + " GPU"
+    return "", ""
+
+
+def time_gpu(torch, device, name):
+    watch = Stopwatch(getattr(torch, device).synchronize)
+    found = {"name": name, "small_ms": watch.best(training(torch, device, SMALL), 20, 100),
+             "large_ms": watch.best(training(torch, device, LARGE), 10, 20)}
+    a, b, c = (torch.ones(TRIAD_NUMBERS, device=device) for _ in range(3))
     ms = watch.best(lambda: torch.add(b, c, alpha=3.0, out=a), 3, 10)
     return dict(found, gb_s=3 * a.element_size() * TRIAD_NUMBERS / ms / 1e6, spread=watch.spread)
 
@@ -237,10 +251,13 @@ def timings(asked):
     import torch
 
     # the cores first: a process that has used the GPU, or PyTorch's own threads, must not be forked
-    found = {"torch": torch.__version__, "cpu": time_cores(torch, asked["cpus"], {int(mhz): cpu for mhz, cpu in asked["kinds"].items()})}
+    found = {"torch": torch.__version__}
+    if PINS:
+        found["cpu"] = time_cores(torch, asked["cpus"], {int(mhz): cpu for mhz, cpu in asked["kinds"].items()})
     if asked["gpu"]:
-        if torch.cuda.is_available():
-            found["gpu"] = time_gpu(torch)
+        device, name = gpu_here(torch)
+        if device:
+            found["gpu"] = time_gpu(torch, device, name)
         else:
             found["problem"] = "the PyTorch there cannot use the GPU"
     return found
@@ -275,12 +292,14 @@ def timed(python, asked):
 
 def measure(named, gpu, run):
     facts = {name: told(argv) for name, argv in FACTS.items()}
-    held, table = os.sched_getaffinity(0), cores_table(facts["cores"])
+    held, table = os.sched_getaffinity(0) if PINS else set(range(os.cpu_count() or 1)), cores_table(facts["cores"])
     cpus = chosen(held, table)
     found = {"schema": SCHEMA, "run": run, "at": time.time(), "host": os.uname().nodename, "facts": facts}
-    os.sched_setaffinity(0, cpus)
+    if PINS:
+        os.sched_setaffinity(0, cpus)
     found["copy"] = {"cores": len(cpus), "gb_s": copy_speed(len(cpus))}
-    os.sched_setaffinity(0, held)
+    if PINS:
+        os.sched_setaffinity(0, held)
     python = with_torch(named)
     if not python:
         return dict(found, problem="no PyTorch in %s there" % (named or "python3"))

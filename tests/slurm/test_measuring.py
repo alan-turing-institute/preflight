@@ -313,3 +313,10 @@ def test_a_job_can_be_kept_to_one_machine_and_the_tools_own_errand_is_no_project
     for asked.project, asked.command in (("y", asked.command), (TOOLS_PROJECT, ["python3", "train.py"])):  # the project's name alone opens nothing
         with pytest.raises(submit.Refused, match="takes only jobs of x"):
             submit.refuse_by_access(asked, limited)
+
+
+def test_a_mac_tells_its_chip_its_cores_and_its_memory() -> None:
+    said = "machdep.cpu.brand_string: Apple M2 Pro\nhw.memsize: 34359738368\nhw.perflevel0.physicalcpu: 6\nhw.perflevel1.physicalcpu: 4\n"
+    found = specs.facts({"mac": said, "mac_gpu": "      Chipset Model: Apple M2 Pro\n      Total Number of Cores: 16\n", "cores": ""})
+    assert [(kind.number, kind.name, kind.ghz) for kind in found.cores] == [(6, "Apple M2 Pro performance", None), (4, "Apple M2 Pro efficiency", None)]
+    assert round(found.memory_gb, 1) == 34.4 and found.other_gpu == "Apple M2 Pro GPU (16 cores)"

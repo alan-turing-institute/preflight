@@ -214,7 +214,7 @@ class Measured:
 
         going = self.under_way.get(target.key)
         note = (measuring.said(going, target.machine, self.queue, again=found.own is not None) if going else found.own.problem if found.own
-                else f"timing it costs a little credit: `gpujobs-pool measure {target.name} --accel {target.accelerator}`" if target.accelerator and self.may_time(target) else "")
+                else f"timing it costs a little credit: `gpujobs-pool measure {target.name} --accel {target.accelerator}`" if isinstance(target.machine, site_config.Outside) and target.machine.spend_required and self.may_time(target) else "")
         return Spec(found.facts, found.gpu.gpu if found.gpu else None, elsewhere(found.gpu), found.cores.cores if found.cores else None,
                     found.cores.copy_gb_s if found.cores else found.own.copy_gb_s if found.own else None, elsewhere(found.cores), found.own, note)
 

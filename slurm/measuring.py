@@ -253,7 +253,7 @@ def has_gpu(target: Target) -> bool:
         return bool(target.machine.gpus)
     if isinstance(target.machine, Outside):
         kind = target.machine.accelerator(target.accelerator)
-        return kind is not None and kind.runs is site_config.Runs.CUDA  # the one kind `measure.py` can time
+        return kind is not None and kind.runs in {site_config.Runs.CUDA, site_config.Runs.MPS}  # the kinds `measure.py` can time
     seen = sites_view.saved(target.name, target.machine.host).good
     return bool(seen and seen.gpus)
 
@@ -263,7 +263,7 @@ def due(mine: machines.Mine, user: str) -> Iterator[tuple[Target, str]]:
     or another slurm that does not answer."""
     records, going, queued = specs.load(), under_way(), {job.name for job in gpu_jobs.read_queue() or []}
     for target in targets(mine, user):
-        if isinstance(target.machine, Outside) or target.key in going or _job_name(target) in queued:  # another admin's, perhaps
+        if (isinstance(target.machine, Outside) and target.machine.spend_required) or target.key in going or _job_name(target) in queued:  # another admin's, perhaps
             continue
         if isinstance(target.machine, Remote):
             view = sites_view.saved(target.name, target.machine.host)

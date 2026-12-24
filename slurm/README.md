@@ -990,7 +990,7 @@ blocks and expiries go through `notify_command` once each; a fetch that worked i
 Limits: the check of the job's end needs a shell there for `sacct`, so a key restricted to `rrsync -ro` cannot be used.
 A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetches from: `submit.py --site` refuses it.
 
-### Running a job on an outside machine (Colab, Kaggle)
+### Running a job on an outside machine (Colab, Kaggle, a laptop that accepts no logins)
 
 A site file may also name machines that belong to no slurm: a service that lends them, such as Google Colab
 (`[outside.NAME]`, section 4). A job for one is an ordinary job of this queue. It asks for 1 core and 1 GB here and drives the
@@ -1110,6 +1110,30 @@ Setting it up, once per user, with that user's own account, whose phone number K
     kaggle auth login                                        # sign in
     gpujobs-credit kaggle                                    # must print the hours left
 
+**A machine that accepts no logins** (`kind = "pull"`), such as a laptop whose firewall lets nobody in, fetches its jobs itself. A small
+program on it, its worker, calls this machine over ssh every half minute (every 10 s while it has a job), takes one job at a time, and
+sends the log and the results back. One command on that machine adds it, for a user who can already log in here from it:
+
+    ssh HOST gpujobs-pool worker | python3 - install --host HOST --name mymac --title "My Mac"
+
+`HOST` is how ssh there reaches this machine. The command makes a key that can do nothing here but serve this worker (a `restrict,command=`
+line in `~/.ssh/authorized_keys`), adds the machine as that user's own ("Your own machines" below) with its processor, cores and memory,
+and starts the worker: under launchd on macOS, by hand elsewhere. It needs Python 3.9 or newer there and no root. Then:
+
+    gpujobs-submit --site mymac --accel M2Pro --repo ~/myproj --entry train.py --setup 'uv sync' \
+        --fetch-back results --class resume --resume-ok --no-check 'why' --project myproj -- .venv/bin/python train.py
+
+- `gpujobs-pool list --now` names the kind for `--accel` and says whether the machine is ready. The code must support what it has: `mps` on an Apple GPU.
+- **A closed lid loses nothing.** The run sleeps with the machine and goes on when it wakes, and its time limit stands still
+  meanwhile. (`--spend`, in hours and optional here, counts by the clock on the wall.) After 3 minutes without a call the job here holds itself and looks again every `retry_no_machine_s`, so it keeps no
+  core. After a restart of the machine a `resume` job goes on from the results that had come home.
+- **On battery** the run stands still and no new one is taken; `--on-battery` at the installation changes that. While a job runs on mains, a
+  Mac does not go to sleep by itself. Jobs run under `nice` (`--nice`, 10).
+- `python3 ~/.gpujobs/worker.py off` there stops it taking jobs and lets the one at work stand still; `on` undoes that; `status` and
+  `uninstall` do what they say. `gpujobs-pool remove mymac` here takes the machine out, with its key.
+- Results come home every `sync_every_s`: files unchanged for a minute, and newer ones no program has open for writing.
+- The worker renews itself from the tools installed here. An unused GPU is not noticed there, so nothing is stopped for it.
+
 ### The Machines page
 
 The jobs page lists every machine the signed-in person may use: those of this slurm, the other slurm sites and their accounts at a
@@ -1162,7 +1186,7 @@ there shows a dash.
 ### Your own machines (`gpujobs-pool`)
 
 Any user can add a machine or an account of their own, without root and without a restart: another slurm they reach over ssh,
-or their own Colab or Kaggle account. It serves their jobs only.
+their own Colab or Kaggle account, or a machine that accepts no logins and fetches its jobs (it adds itself, see above). It serves their jobs only.
 
     gpujobs-pool list                     # every machine you may use, how busy it is, and whose entry it is; --now reads afresh
     gpujobs-pool add lab --kind slurm --host lab-login --shared-account no --project ~/myproj

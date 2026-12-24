@@ -62,7 +62,7 @@ class Slurm:
 class Service:
     """Machines by name. `script` says what each look at one gives, the last answer for ever; an exception is raised."""
 
-    results_while_running = True
+    results_while_running, goes_on_alone = True, False
 
     def __init__(self, *script: object, left: float = 100.0, refuse: dict[str, Exception] | None = None) -> None:
         self.script, self.left, self.refuse = list(script), left, refuse or {}
@@ -424,7 +424,7 @@ QUEUED = Status(Phase.QUEUED)
 class Batch(Service):
     """A service that takes a run whole and starts it when it can: nothing is there before `start`, and nothing comes home before the end."""
 
-    results_while_running = False
+    results_while_running, goes_on_alone = False, True
 
     def open(self, name: str, accelerator: str) -> Service:
         self.seen.append(f"open {name} {accelerator}")
@@ -564,3 +564,26 @@ def test_a_stop_that_comes_as_the_others_are_told_changes_nothing(drive: Callabl
     told = slurm.let_next
     slurm.let_next = lambda places: driver.on_signal() or told(places)
     assert driver.run() == 0 and slurm.parked and slurm.told == 1
+
+
+def test_a_machine_that_is_away_keeps_its_run_and_nobody_watches_it(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(RUNNING, Status(Phase.RUNNING, away="asleep")), Slurm()
+    service.goes_on_alone = True
+    assert drive(service, slurm).run() == 0
+    assert "asleep" in slurm.parked[0][1] and service.open_now and not slurm.saved[-1].ended and "stop" not in service.seen
+
+
+def test_results_that_lie_here_already_wait_for_room_and_not_the_driver(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(ENDED), Slurm()
+    service.goes_on_alone, service.copies = True, [NotCopied("disk full")]
+    assert drive(service, slurm).run() == 0
+    assert "disk full" in slurm.parked[0][1] and service.open_now and not slurm.saved[-1].ended
+
+
+def test_the_stop_slurm_sends_a_job_that_holds_itself_does_not_reach_the_machine(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(Status(Phase.RUNNING, away="asleep")), Slurm()
+    service.goes_on_alone, slurm.why = True, Why.HELD
+    driver = drive(service, slurm)
+    park = slurm.park
+    slurm.park = lambda *given, **more: driver.on_signal(signal.SIGTERM) or park(*given, **more)
+    assert driver.run() == 0 and "stop" not in service.seen and service.open_now and not slurm.saved[-1].stopping

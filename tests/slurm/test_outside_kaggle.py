@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
-from outside import kaggle, kaggle_run
+from outside import kaggle, kaggle_run, packed
 from outside.provider import (
     Credit,
     NotCopied,
@@ -101,7 +101,7 @@ def work(tmp_path: Path) -> Work:
                                  "(out / 'deep').mkdir()\n(out / 'deep' / 'new').write_text('new')\n(out / 'link').symlink_to('/etc/passwd')\nsys.exit(3)\n"),
         repo / "inside" / "a.txt": "A", tmp_path / "else" / "far" / "b.txt": "B", repo / "out" / "step": "7", repo / "out" / "old": "old",
         repo / "out" / "was" / "kept": "kept",
-        repo / "out" / kaggle.PARTS / "half": "x",
+        repo / "out" / packed.PARTS / "half": "x",
     }.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
@@ -126,7 +126,7 @@ def test_a_run_from_the_pack_to_its_results_at_home(service: Service, work: Work
     assert (out / "step").read_text() == "8" and (out / "deep" / "new").read_text() == "new"
     assert (out / "same").read_text() == "8" and (out / "now" / "kept").read_text() == "kept"  # a second name of a file, a folder renamed
     assert (out / "old").read_text() == "changed here since"  # what was only sent there never comes back
-    assert not (out / "link").exists() and not (out / kaggle.PARTS).exists() and not (service.base / "there" / "project" / "out" / kaggle.PARTS).exists()
+    assert not (out / "link").exists() and not (out / packed.PARTS).exists() and not (service.base / "there" / "project" / "out" / packed.PARTS).exists()
     assert not list(work.code.parent.glob("to-kaggle-*"))  # nothing of the packing stays
 
 

@@ -47,11 +47,12 @@ class Credit:
     rate: float | None = None  # what all open machines of the account use an hour now, if the service says so
     refreshes_at: float | None = None  # when the service fills it up again, if it says so
     free: bool = False  # the service gives it for nothing
+    note: str = ""  # what else a reader should know of it now
 
     @property
     def said(self) -> str:
         """What is left, for a reader."""
-        return "no limit" if math.isinf(self.left) else f"{self.left:.2f} {self.unit} left"
+        return ("no limit" if math.isinf(self.left) else f"{self.left:.2f} {self.unit} left") + (f", {self.note}" if self.note else "")
 
 
 class Phase(StrEnum):
@@ -71,6 +72,7 @@ class Status:
     over: float | None = None  # when it ended, if the service says so: it may be asked long after
     refused: str = ""  # why the work could not be run there, where only the service could tell; the command did not end by itself then
     why: str = ""  # what the service says of an end the command did not make itself
+    away: str = ""  # why the machine is out of reach for a while; the work waits or goes on there, and nobody has to watch it
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,7 @@ class Machine(Protocol):
 
 class Provider(Protocol):
     results_while_running: bool  # False: `fetch` brings nothing before the command has ended
+    goes_on_alone: bool  # a run costs nothing once it has ended, and ends by itself: it may be left unwatched, and its results stay there
 
     def credit(self) -> Credit: ...
 

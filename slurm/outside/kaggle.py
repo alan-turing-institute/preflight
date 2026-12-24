@@ -13,23 +13,19 @@ import binascii
 import contextlib
 import json
 import math
-import os
-import shutil
-import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import remote
 from site_config import Accelerator, Runs
 
 from outside import kaggle_run
 from outside.own_tool import OwnTool
+from outside.packed import bring, pack, plan_of
 from outside.provider import (
     Credit,
-    NotCopied,
     Phase,
     Refused,
     Status,
@@ -37,7 +33,7 @@ from outside.provider import (
     Unreadable,
     Work,
 )
-from outside.ssh_machine import GPU_USE, TIME_UP_GRACE_S, WARDEN
+from outside.ssh_machine import GPU_USE
 
 RUN_SCRIPT = Path(kaggle_run.__file__).resolve()
 UNIT = "hours"
@@ -45,11 +41,8 @@ UNIT = "hours"
 HOURS = {Runs.CUDA: "gpu", Runs.XLA: "tpu", Runs.CPU: "none"}
 #: Kaggle's own limit for a run is this much later than ours, for a command that is slow to end and for saving its results.
 SAVE_S = 480
-#: `warden.py` only stops an idle command there: the run ends by itself, so nobody has to give it back.
-NEVER_S = 10**7
 #: How much of the log holds its first line, and what is not worth looking for again.
 HEAD = 200
-PARTS = ".gpujobs-partial"
 PHASES = {"none": Phase.UNSTARTED, "waits": Phase.QUEUED, "runs": Phase.RUNNING}
 #: Kaggle's word for a run whose script came to its end: it has then written its outcome, which may show a little later.
 COMPLETE = "COMPLETE"
@@ -57,8 +50,6 @@ COMPLETE = "COMPLETE"
 STOPPED = "CANCEL_ACKNOWLEDGED"
 #: How long the files of a run that has ended may take to show, before it counts as one that wrote none.
 SHOW_S = 600
-#: Room for a pack and what is in it.
-COPIES = 2
 
 
 @contextlib.contextmanager
@@ -68,37 +59,6 @@ def _of_a_machine() -> Iterator[None]:
         yield
     except Unreadable as error:
         raise Unreachable(str(error)) from None
-
-
-def pack(work: Work, target: Path) -> None:
-    """Everything the run needs in one file. It keeps its name there: a `.tar` or `.zip` Kaggle would unpack by itself, links and all."""
-    project, data = Path(kaggle_run.PROJECT), Path(kaggle_run.DATA)
-    with tarfile.open(target, "w") as made:
-        for name in work.files:
-            made.add(work.code / name, project / name)
-        for name in work.data:
-            made.add(work.repo / name, project / name)
-        for parent, name in work.data_outside:
-            made.add(Path(parent, name), data / name)
-        for inside, here in work.fetch if work.resumes else ():
-            if Path(here).is_dir():
-                made.add(here, project / inside, filter=lambda entry: None if PARTS in Path(entry.name).parts else entry)
-        for tool in (WARDEN, remote.IMPORT_CHECK):
-            made.add(tool, Path(kaggle_run.TOOLS) / tool.name)
-
-
-def plan_of(work: Work, *, check: str, limit_s: float, use: str, idle_s: float) -> dict[str, object]:
-    """What `kaggle_run.main` is given: the shell lines that must succeed first, each with its folder in the project, then the command."""
-    to_root = os.path.relpath(".", work.workdir)
-    shipped = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
-    imports = f"{remote.import_check_line(shipped, list(work.python), to_root)} < {kaggle_run.ROOT / kaggle_run.TOOLS / remote.IMPORT_CHECK.name}"
-    steps = [("the set-up (--setup)", work.setup, "."), ("the check of the machine", check, "."), ("the import check", imports, work.workdir)]
-    env = ["env", f"{work.data_env}={kaggle_run.ROOT / kaggle_run.DATA}"] if work.data_env else []
-    return {
-        "limit_s": limit_s, "grace_s": TIME_UP_GRACE_S, "workdir": work.workdir, "steps": [step for step in steps if step[1]],
-        "command": [*env, *work.command], "results": [inside for inside, _ in work.fetch],
-        "warden": {"ends_in_s": NEVER_S, "copy_s": NEVER_S, "start_s": NEVER_S, "unseen_s": NEVER_S, "idle_s": idle_s if use else 0, "use": use,
-                   "give_back": "true"}}
 
 
 def script_of(plan: dict[str, object]) -> str:
@@ -128,7 +88,7 @@ class KaggleRun:
                 data = Path(folder, "data")
                 data.mkdir()
                 try:
-                    pack(work, data / kaggle_run.PACK)
+                    pack(work, data / kaggle_run.PACK)  # not `.tar` or `.zip`, which Kaggle would unpack by itself, links and all
                 except OSError as error:
                     raise Refused(f"the code and data could not be packed: {error}") from None
                 self.ask("upload", self.name, str(data), timeout=self.copy_timeout_s)
@@ -179,27 +139,12 @@ class KaggleRun:
                     self._bring(f"results-{number}.tar", size, Path(here), limit_s or self.copy_timeout_s)
 
     def _bring(self, file: str, size: int, here: Path, limit_s: float) -> None:
-        """One pack of results: unpacked beside, on the same disk, then each file is put in its place whole."""
-        parts = here / PARTS
-        try:
-            here.mkdir(parents=True, exist_ok=True)
-            shutil.rmtree(parts, ignore_errors=True)
-            if (free := shutil.disk_usage(here).free) < COPIES * size:
-                raise NotCopied(f"{here} has {free / kaggle_run.GB:.1f} GB free, and the results need {COPIES * size / kaggle_run.GB:.1f} while they are unpacked")
-            parts.mkdir()
-            if not self.ask("bring", self.name, file, str(parts), timeout=limit_s).get("there"):
+        def get(folder: Path) -> Path:
+            if not self.ask("bring", self.name, file, str(folder), timeout=limit_s).get("there"):
                 raise Unreachable(f"{file} of {self.name} does not show yet")
-            with tarfile.open(parts / file) as made:
-                plain = [entry for entry in made if entry.isreg()]
-                made.extractall(parts / "new", plain, filter="data")
-            for entry in plain:
-                target = here / entry.name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(parts / "new" / entry.name, target)
-        except (OSError, tarfile.TarError) as error:
-            raise NotCopied(f"the results could not be put into {here}: {error}") from None
-        finally:
-            shutil.rmtree(parts, ignore_errors=True)
+            return folder / file
+
+        bring(here, size, get)
 
     def stop(self, grace_s: float) -> None:
         """There is no way to: a run that is given up is deleted (`Kaggle.close`), another goes on to its own end."""
@@ -213,6 +158,7 @@ class Kaggle(OwnTool):
     copy_timeout_s: float = 3600.0
     idle_stop_s: float = 900.0
     results_while_running: bool = False
+    goes_on_alone: bool = True
 
     @staticmethod
     def hours_of(accelerators: Iterable[Accelerator]) -> str:

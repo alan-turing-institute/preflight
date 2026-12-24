@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -84,13 +85,22 @@ def limited(limit_s: float, grace_s: int, argv: list[str]) -> list[str]:
 
 def files(folder: Path) -> dict[Path, int]:
     """The plain files of a result folder, each with its change time, which no program can set."""
-    return {path: path.stat().st_ctime_ns for path in sorted(folder.rglob("*")) if path.is_file() and not path.is_symlink()}
+    found = {}
+    for path in sorted(folder.rglob("*")) if folder.is_dir() else ():
+        with contextlib.suppress(FileNotFoundError):  # the command renamed or deleted it meanwhile
+            at = path.lstat()
+            if stat.S_ISREG(at.st_mode):
+                found[path] = at.st_ctime_ns
+    return found
 
 
-def save(folder: Path, before: dict[Path, int], target: Path) -> int:
-    """Pack what the command wrote into a result folder: files that were not there before under that name, or have changed since. How many
-    bytes the pack has, 0 when there is nothing."""
-    names = [path for path, changed in files(folder).items() if before.get(path) != changed]
+def changed(folder: Path, before: dict[Path, int]) -> list[Path]:
+    """What the command wrote into a result folder: files that were not there before under that name, or have changed since."""
+    return [path for path, at in files(folder).items() if before.get(path) != at]
+
+
+def save(folder: Path, names: list[Path], target: Path) -> int:
+    """Pack these files of a folder. How many bytes the pack has, 0 when there is nothing."""
     if not names:
         return 0
     beside = target.with_suffix(".part")
@@ -136,7 +146,7 @@ def run(plan: dict, began: float) -> dict[str, object]:
     outcome = {"exit": code, "idle": idle, "time_up": code in STOPPED_BY_TIME and left_then <= 1, "sizes": []}
     for number, folder in enumerate(plan["results"]):
         try:
-            outcome["sizes"].append(save(project / folder, before[number], OUT / f"results-{number}.tar"))
+            outcome["sizes"].append(save(project / folder, changed(project / folder, before[number]), OUT / f"results-{number}.tar"))
         except OSError as error:  # the others are saved all the same
             outcome["sizes"].append(0)
             size = sum(path.stat().st_size for path in files(project / folder)) / GB

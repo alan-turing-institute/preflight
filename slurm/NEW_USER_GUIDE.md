@@ -162,6 +162,12 @@ jobs only.
     gpujobs-pool list                                      # every machine you may use, and how busy each is
     gpujobs-pool remove lab                                # no new jobs; it goes once its last job has ended
 
+A laptop that accepts no logins, such as a MacBook, can take your jobs too. Run this on it, `HOST` being how ssh there reaches this machine:
+
+    ssh HOST gpujobs-pool worker | python3 - install --host HOST --name mymac
+
+It works on mains power only, one job at a time, and a closed lid only pauses a job. `python3 ~/.gpujobs/worker.py off` there stops it.
+
 Then send a job there with `--site lab`. `gpujobs-pool test lab` says what is missing when that does not work. The tools also read what
 the machine is made of and time it with a job of about a minute; the page "Specifications" shows both.
 
