@@ -1,0 +1,103 @@
+"""access.py and machines.py: who may send what where, and the machines a user added for themselves."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import machines
+import pytest
+import site_config
+from access import Access
+
+SITE = """
+name = 'x'
+[[nodes]]
+name = 'n'
+cpus = 4
+real_memory_mb = 1000
+[remote.there]
+host = 'h'
+root = 'r'
+"""
+REMOTE = "[remote.lent]\nhost = 'box'\nroot = 'sync'\n"
+
+
+def test_a_project_counts_by_name_or_by_where_its_code_really_is(tmp_path: Path) -> None:
+    inside, elsewhere = tmp_path / "team" / "study", tmp_path / "other"
+    for repo in (inside, elsewhere):
+        repo.mkdir(parents=True)
+        for words in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", "-C", str(repo), *words], check=True)
+    worktree, link = tmp_path / "cache" / "wt", tmp_path / "team" / "link"
+    subprocess.run(["git", "-C", str(inside), "worktree", "add", "-q", str(worktree)], check=True, capture_output=True)
+    link.symlink_to(elsewhere)
+    rule = Access(projects=("named", str(tmp_path / "team")))
+    assert not rule.refusal("m", "me", "study", inside) and not rule.refusal("m", "me", "study", worktree)
+    assert not rule.refusal("m", "me", "named", elsewhere)
+    assert not rule.refusal("m", "me", "x", tmp_path / "team")  # the folder itself
+    for place in (elsewhere, link, tmp_path / "team2"):  # a link out of the folder, and a folder that only begins alike
+        assert "m takes only jobs of named" in rule.refusal("m", "me", "study", place)
+    assert "takes only" in Access(projects=("team",)).refusal("m", "me", "study", inside)  # a bare name is no folder
+
+
+def test_a_machine_is_open_to_its_owner_and_those_named(tmp_path: Path) -> None:
+    rule = Access(owner="ann", users=("bob",))
+    assert not rule.refusal("m", "ann", "p", tmp_path) and not rule.refusal("m", "bob", "p", tmp_path)
+    assert rule.refusal("m", "eve", "p", tmp_path) == "m is not open to eve: ask ann, whose machine it is"
+    assert not Access(owner="ann").refusal("m", "eve", "p", tmp_path)  # nobody named: open to all, as before the rule
+
+
+@pytest.fixture
+def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    return machines.folder()
+
+
+@pytest.fixture
+def site(tmp_path: Path) -> site_config.Site:
+    (tmp_path / "site.toml").write_text(SITE)
+    return site_config.load(tmp_path / "site.toml")
+
+
+def test_a_users_file_adds_a_machine_for_that_user_only(folder: Path, site: site_config.Site) -> None:
+    assert machines.mine(site).site == site  # no folder yet
+    path = machines.save("lent", REMOTE)
+    assert path.stat().st_mode & 0o777 == 0o600
+    mine = machines.mine(site)
+    me = machines.gpu_jobs.current_user()
+    assert mine.own == {"lent"} and set(mine.site.remotes) == {"there", "lent"} and not mine.problems
+    assert mine.site.remotes["lent"].access == Access(owner=me, users=(me,))
+    machines.mark_leaving("lent")
+    machines.mark_leaving("lent")  # said twice, written once
+    assert machines.mine(site).leaving == {"lent"} and machines.mine(site).site.remotes["lent"].host == "box"
+
+
+def test_a_file_that_cannot_be_used_is_named_and_the_others_count(folder: Path, site: site_config.Site) -> None:
+    machines.save("lent", REMOTE)
+    bad = {
+        "there": REMOTE.replace("lent", "there"),  # the site's own name
+        "typo": REMOTE.replace("lent", "typo") + "hots = 1\n",
+        "two": REMOTE.replace("lent", "two") + REMOTE,
+        "other": REMOTE,  # not the machine the file is named after
+        "extra": "admin_group = 'all'\n" + REMOTE.replace("lent", "extra"),  # nothing else of a site file is read here
+        "broken": "[remote",
+    }
+    for name, content in bad.items():
+        machines.save(name, content)
+    machines.save("open", REMOTE.replace("lent", "open")).chmod(0o666)  # anyone could put a command there
+    mine = machines.mine(site)
+    assert mine.own == {"lent"} and set(mine.site.remotes) == {"there", "lent"}
+    assert len(mine.problems) == len(bad) + 1
+    text = "\n".join(mine.problems)
+    for said in ("already has a machine called there", "unknown key(s) in [remote.typo]: hots", "writable by nobody else", "expected one [remote.other]"):
+        assert said in text
+
+
+def test_what_is_written_is_what_is_read(folder: Path, site: site_config.Site) -> None:
+    values = {"host": 'a"b\\c', "root": "r\u00e9", "setup": "source ~/x; export A='1'", "link_max_mb": 50, "shared_account": True, "projects": ("~/dev", "p")}
+    machines.save("lent", machines.text("remote", "lent", values))
+    found = machines.mine(site).site.remotes["lent"]
+    assert {key: getattr(found, key) for key in ("host", "root", "setup", "link_max_mb", "shared_account")} == {k: v for k, v in values.items() if k != "projects"}
+    assert found.access.projects == ("~/dev", "p")

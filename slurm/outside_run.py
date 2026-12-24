@@ -29,7 +29,9 @@ def main(argv: list[str]) -> int:
     except Refused as error:
         print(f"{PREFIX} REFUSED: {error}", file=sys.stderr, flush=True)
         return Exit.REFUSED
-    driver = Driver(work, site, provider, SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site), book.path_of(work.site))
+    job = SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site)
+    job.begin()
+    driver = Driver(work, site, provider, job, book.path_of(work.site))
     signal.signal(signal.SIGTERM, driver.on_signal)
     return driver.run()
 

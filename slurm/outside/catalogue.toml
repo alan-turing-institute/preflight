@@ -1,0 +1,22 @@
+# The kinds of machine each service offers, as measured: what an [outside.NAME] table without accelerators of its own offers.
+# One list per `kind`; the keys are those of [[outside.NAME.accelerators]] in the site file (site.example.toml). Colab's units are
+# its credit. A kind without a measured rate stays out: without one, --spend could not stop a job on it.
+
+# Measured 24 December 2026, at 2 to 3 decimals; a job measures the rate again each time it opens one.
+[[colab]]
+name = "T4"
+runs = "cuda"
+memory_gb = 15
+cores = 2
+ram_gb = 12
+rate = 1.32
+check = "nvidia-smi --query-gpu=name --format=csv,noheader | grep -q T4"
+
+[[colab]]
+name = "A100"
+runs = "cuda"
+memory_gb = 40
+cores = 12
+ram_gb = 83
+rate = 9.67
+check = "nvidia-smi --query-gpu=name --format=csv,noheader | grep -q A100"

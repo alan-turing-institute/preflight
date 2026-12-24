@@ -10,11 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import gpu_jobs
+import pauses
 import pytest
 import site_config
 import submit
 from outside import book, files, slurm_job, submission
-from outside.driver import Rival, Spell, Why
+from outside.driver import End, Rival, Spell, Why
 from outside.provider import Credit, Refused, Unreadable
 
 T4 = site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0)
@@ -59,11 +60,11 @@ def send(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callabl
     return run
 
 
-def test_it_becomes_a_small_local_job_with_a_licence_and_a_frozen_copy(
+def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
     send: Callable[..., str], repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     script = send("--dry-run")
-    for part in ("--partition=cpu\n", "--licenses=outside_c:1\n", "--cpus-per-task=1\n", "--mem=1G\n", "outside_run.py"):
+    for part in ("--partition=cpu\n", "--extra=outside=c\n", "--cpus-per-task=1\n", "--mem=1G\n", "outside_run.py"):
         assert part in script, part
     assert "--gres" not in script and "--manifest" not in script  # it runs from the frozen copy, not from the live repository
     assert not files.site_dir("c").exists() and not (tmp_path / "guard").exists()  # a dry run leaves nothing behind
@@ -154,14 +155,17 @@ def test_other_jobs_claims_are_read_from_their_own_files_and_a_missing_answer_is
         folders[job] = files.save_work(base).parent
     files.save_spells(folders["60"], "60", [Spell("gj-60-0", "T4", 0.0)])
 
-    def job(number: str, user: str = "me", licences: str = "outside_c:1") -> gpu_jobs.QueuedJob:
-        return gpu_jobs.QueuedJob(number, "cpu", "PENDING", "", "p:restart:x", user=user, licences=licences)
+    def job(number: str, user: str = "me", outside: str = "c") -> gpu_jobs.QueuedJob:
+        return gpu_jobs.QueuedJob(number, "cpu", "PENDING", "", "p:restart:x", user=user, outside=outside)
 
-    queue = [job("60"), job("61"), job("62", user="her"), job("63", licences="outside_cc:1"), job("50")]
+    queue = [job("60"), job("61"), job("62", user="her"), job("63", outside="cc"), job("50")]
     monkeypatch.setattr(gpu_jobs, "read_queue", lambda: queue)
     monkeypatch.setattr(gpu_jobs, "read_sidecar", lambda number, user=None: {"outside": {"folder": str(folders[number])}} if number in folders else None)
     me = slurm_job.SlurmJob("50", tmp_path, "c")
     assert me.rivals() == [Rival("w60", 60, 4.0, True), Rival("w61", 61, 3.0, False)]
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: queue[1:])  # job 60 was killed: its machine still takes a place
+    assert me.rivals() == [Rival("w61", 61, 3.0, False), Rival("w60", 60, None, True)]
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: queue)
     book.write(book.path_of("c"), book.Entry("gj-60-0", "w60", "60", "p", "T4", 0.0, 3600.0, rate=1.5))
     assert submission.promised("c") == 2.5 + 3.0
     monkeypatch.setattr(gpu_jobs, "read_queue", lambda: None)
@@ -196,3 +200,50 @@ def test_a_parked_job_has_its_end_on_record_before_it_is_held(tmp_path: Path, mo
     monkeypatch.setattr(gpu_jobs, "run_slurm", held)
     assert slurm_job.SlurmJob("5", tmp_path, "c").park(5000.4, "no machine")
     assert seen == [(["scontrol", "requeuehold", "5"], [5001])]
+
+
+def test_one_place_goes_to_the_highest_level_first_and_a_hand_pause_stays(tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path / "shared")
+    monkeypatch.setattr(gpu_jobs, "current_user", lambda: "me")
+    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda _: 0)
+    (tmp_path / "shared" / "requests").mkdir(parents=True)
+    folders, queue = {}, {}
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: list(queue.values()))
+    monkeypatch.setattr(gpu_jobs, "read_sidecar", lambda number, user=None: {"outside": {"folder": str(folders[number])}})
+
+    def add(number: str, state: str, level: str = "normal", reason: str = "") -> slurm_job.SlurmJob:
+        work = submission.Work(id=f"w{number}", project="p", site="c", command=("x",), accelerators=("T4",), code=tmp_path, files=(), roots=(),
+                               names=(), python=(), repo=repo, workdir=".")
+        folders[number] = files.save_work(work).parent
+        queue[number] = gpu_jobs.QueuedJob(number, "cpu", state, reason, "p:resume:x", user="me", outside="c", level=gpu_jobs.Level(level), priority=5)
+        return slurm_job.SlurmJob(number, folders[number], "c")
+
+    def firsts(me: slurm_job.SlurmJob) -> list[int]:
+        return [r.job for r in me.rivals() if r.first]
+
+    holder, low, high, hand = add("60", "RUNNING"), add("61", "RUNNING", "low"), add("62", "RUNNING", "high"), add("58", "RUNNING", "high")
+    add("59", "PENDING", "high", "Dependency")  # it cannot start: it keeps nobody waiting
+    holder.keep([Spell("gj-60-0", "T4", 0.0)])
+    assert [r.job for r in low.rivals() if r.has_machine] == [60] and firsts(low) == [62, 58] and firsts(high) == [58]
+    records = {}
+    for me in (low, high, hand):
+        assert me.park(9e9, "full", for_place=True)
+        queue[me.id] = replace(queue[me.id], state="PENDING", reason="JobHeldUser")
+        records[me.id] = pauses.folder() / next(p.name for p in pauses.folder().glob(f"pause-{me.id}-*"))
+    assert firsts(low) == []  # held jobs are not on their way
+    by_hand = pauses.arm("58", pauses.PauseEnd())  # its owner paused it for good meanwhile
+    holder.let_next(1)  # it still has its machine
+    ends = lambda: {n: pauses.PauseEnd.parse(gpu_jobs.read_json(p)).at for n, p in records.items()}  # noqa: E731
+    assert ends() == dict.fromkeys(records, 9_000_000_001)
+    holder.keep([Spell("gj-60-0", "T4", 0.0, ended=End.DONE)])
+    holder.let_next(1)  # slurm still shows it as running
+    assert ends()["62"] < 9e9 and ends()["61"] == ends()["58"] == 9_000_000_001 and pauses.PauseEnd.parse(gpu_jobs.read_json(by_hand)).at is None
+    holder.let_next(1)  # the place is spoken for
+    assert ends()["61"] == 9_000_000_001 and firsts(low) == [62]
+    holder.begin()  # requeued and started again: it counts as running once more
+    assert firsts(low) == [60, 62]
+    queue["60"] = replace(queue["60"], state="COMPLETING")  # and one that just ends does not
+    queue["64"] = replace(queue["59"], job_id="64", reason="Priority", priority=0)  # held, though its reason does not say so yet
+    folders["64"] = folders["59"]
+    assert firsts(low) == [62]

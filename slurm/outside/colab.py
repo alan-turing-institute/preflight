@@ -7,7 +7,7 @@ import json
 import os
 import shlex
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -107,8 +107,8 @@ class Colab:
         except (KeyError, TypeError, ValueError):
             raise Unreadable(f"Colab's balance is not readable: {answer}") from None
 
-    def names(self) -> list[str]:
-        return [str(name) for name in self._ask("names").values()]
+    def names(self, ours: Iterable[str] = ()) -> list[str]:
+        return [str(name) for name in self._ask("names", *ours).values()]
 
     def _machine(self, name: str, accelerator: str) -> SshMachine:
         # `cmd` is the tool's mode that fails for a name it does not know; its default mode would open a new machine
@@ -128,5 +128,5 @@ class Colab:
         return self._machine(name, accelerator)
 
     def close(self, name: str, accelerator: str) -> None:
-        self._ask("find", name, accelerator)  # writes the tool's record of it, which an opening cut short never did
+        self._ask("find", name, accelerator)  # writes the tool's record of it, by which it is closed, and which an opening cut short never did
         self._ask("close", name)

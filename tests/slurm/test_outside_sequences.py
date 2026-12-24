@@ -124,9 +124,12 @@ class Slurm:
     def rivals(self) -> list:
         return []
 
-    def park(self, until: float, why: str) -> bool:
+    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
         self.parked = True
         return True
+
+    def let_next(self, places: int) -> None:
+        pass
 
     def why_stopped(self) -> Why:
         return self.why
@@ -163,7 +166,7 @@ def lives(world: World, slurm: Slurm, work: Work) -> int:
             driver.on_signal()
         return None
 
-    waiting = [gpu_jobs.QueuedJob(slurm.id, "cpu", "PENDING", "", "p:resume:x", licences="outside_c:1")]
+    waiting = [gpu_jobs.QueuedJob(slurm.id, "cpu", "PENDING", "", "p:resume:x", outside="c")]
     for life in range(200):
         slurm.parked = False
         driver = Driver(work, SITE, world, slurm, book.path_of("c"), clock=lambda: world.now, sleep=sleep, out=lambda _: None)

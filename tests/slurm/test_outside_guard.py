@@ -28,7 +28,7 @@ class Service:
             raise Unreadable("no answer")
         return self if name in self.open_now else None
 
-    def names(self) -> list[str]:
+    def names(self, ours: object = ()) -> list[str]:
         return self.open_now
 
     def close(self, name: str, accelerator: str) -> None:
@@ -51,7 +51,7 @@ class Service:
 
 
 def job(number: str, state: str = "RUNNING") -> gpu_jobs.QueuedJob:
-    return gpu_jobs.QueuedJob(number, "cpu", state, "", "p:resume:x", licences="outside_c:1")
+    return gpu_jobs.QueuedJob(number, "cpu", state, "", "p:resume:x", outside="c")
 
 
 @pytest.fixture
@@ -118,10 +118,14 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
 def test_what_is_open_elsewhere_is_kept_with_the_time_it_was_first_seen(folder: Path) -> None:
     service = Service("gj-7-0", "", "mine")
     assert guard.elsewhere("c") is None
-    guard.note_elsewhere("c", service, 100.0)
+    guard.sweep("c", service, 100.0)
     service.open_now = ["gj-7-0", "mine"]
-    guard.note_elsewhere("c", service, 400.0)
+    guard.sweep("c", service, 400.0)
     assert guard.elsewhere("c") == guard.Elsewhere(400.0, {"mine": 100.0})  # the job's own machine is no stranger; the closed one is gone
+    assert "gj-7-0" in service.open_now  # its job still has it
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended=End.NOT_OPENED)])  # given up, but the service lent it after all
+    guard.sweep("c", service, 500.0, out=lambda _: None)
+    assert service.open_now == ["mine"] and guard.elsewhere("c").since == {"mine": 100.0}
 
 
 def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(
@@ -161,7 +165,7 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     asked: list[str | int] = []
     monkeypatch.setattr(credit.guard, "step", lambda name, *_a, **_k: asked.append(name))
     monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
-    monkeypatch.setattr(credit.guard, "note_elsewhere", lambda name, *_: asked.append(f"note {name}"))
+    monkeypatch.setattr(credit.guard, "sweep", lambda name, *_: asked.append(f"sweep {name}"))
     monkeypatch.setattr(credit.guard, "prune", lambda name, *_a, keep_days, **_k: asked.append(keep_days))
-    assert credit.main(["guard"]) == 0 and asked == ["c", 30, "note c"]  # nothing was ever opened at d
+    assert credit.main(["guard"]) == 0 and asked == ["c", 30, "sweep c"]  # nothing was ever opened at d
     assert credit.main(["nowhere"]) == 1

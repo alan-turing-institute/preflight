@@ -54,7 +54,7 @@ def run_guard(sites: dict[str, site_config.Outside]) -> int:
             provider = lenders.lender(name, site)
             guard.step(name, site, provider, queue)
             guard.prune(name, queue, keep_days=site.keep_work_days, now=time.time())
-            guard.note_elsewhere(name, provider, time.time())
+            guard.sweep(name, provider, time.time())
         except (Refused, Unreadable) as error:
             print(f"[guard] {name}: {error}", file=sys.stderr)
             failed = 1

@@ -20,6 +20,7 @@ import site_config
 import submit
 import turing_first
 import wait
+from access import Access
 
 DIRECTIVE = "#S" + "BATCH"  # spelled in two halves so a text-matching guard does not read a submission here
 
@@ -33,6 +34,9 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               remotes: dict | None = None, fill_fast_cores: bool = False, refuse_jobs: tuple = (),
               gpu_check_hint: site_config.CheckHint | None = None) -> None:
     """`load` returns just the fields submit.py reads."""
+    for node in nodes:
+        if isinstance(node, SimpleNamespace):
+            node.name, node.access = getattr(node, "name", "n"), getattr(node, "access", Access())
     site = SimpleNamespace(lease=lease, dgx_gate=dgx_gate, nodes=nodes, cpu_job_cap=cpu_job_cap, service=service,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
@@ -212,6 +216,48 @@ def test_a_node_that_fails_is_barred_by_name_and_every_decision_is_printed(
     fake_decide(monkeypatch, portability.Verdict("fedora", "x"), portability.Verdict("lap", "y"))
     none = dry(*RESUME, "--", "x")
     assert "part_time" not in none and "--exclude" not in none  # nothing passed: plain cpu_fill, nothing to bar
+
+
+def test_a_machine_kept_for_some_projects_takes_no_other_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def site_with(**kept: str) -> None:
+        nodes = "".join(f"[[nodes]]\nname = '{name}'\ncpus = 8\nreal_memory_mb = 9000\n{more}\n" for name, more in kept.items())
+        (tmp_path / "site.toml").write_text(f"name = 'x'\nrequire_check = 'off'\n{nodes}[remote.far]\nhost = 'h'\nroot = 'r'\nprojects = ['p']\n")
+        loaded = real_load(tmp_path / "site.toml")
+        monkeypatch.setattr(site_config, "load", lambda *_p: loaded)
+
+    monkeypatch.undo()  # the real reader; then what `default_site` keeps away from the live cluster again
+    real_load = site_config.load
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: None)
+    monkeypatch.setattr(gpu_jobs, "node_capacity", lambda *_a, **_k: None)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    job = ["--class", "restart", "--what", "w", "--cpus", "1", "--mem", "1G", "--workdir", str(tmp_path)]
+    lap = "part_time = true\naddress = 'a'\n"
+    site_with(big="projects = ['p']", other="")
+    assert "--exclude=big\n" in dry("--project", "q", *job, "--", "x") and "big takes only jobs of p" in capsys.readouterr().out
+    assert "--exclude" not in dry("--project", "p", *job, "--", "x")
+    site_with(big=f"projects = ['p', '{tmp_path}']")
+    assert "--exclude" not in dry("--project", "q", *job, "--", "x")  # its folder counts, whatever its name
+    site_with(big="projects = ['p']", lap=lap)
+    with pytest.raises(submit.Refused, match="no machine of this site takes the job"):
+        dry("--project", "q", *job, "--", "x")
+    fake_decide(monkeypatch, portability.Verdict("lap", None))
+    resume = ["--class", "resume", "--resume-ok", *job[2:]]
+    assert "--exclude=big\n" in dry("--project", "q", *resume, "--", "x")  # the part-time machine is still open to it
+    monkeypatch.setattr(submit.remote, "submit", lambda *_a, **_k: "sent")
+    assert dry("--project", "p", "--site", "far", *job, "--", "x") == "sent"
+    with pytest.raises(submit.Refused, match="far takes only jobs of p; project q"):
+        dry("--project", "q", "--site", "far", *job, "--", "x")
+    own = submit.machines.save("mine", "[remote.mine]\nhost = 'h'\nroot = 'r'\n")
+    assert dry("--project", "q", "--site", "mine", *job, "--", "x") == "sent"
+    submit.machines.mark_leaving("mine")
+    with pytest.raises(submit.Refused, match="being removed"):
+        dry("--project", "q", "--site", "mine", *job, "--", "x")
+    own.write_text("[remote.mine")
+    with pytest.raises(submit.Refused, match="mine.toml is not used"):
+        dry("--project", "q", "--site", "mine", *job, "--", "x")
+    assert "x\n" in dry("--project", "p", *job, "--", "x")  # and stops no job that stays here
 
 
 def test_size_is_checked_even_for_a_vouched_job_and_the_refusal_does_not_teach_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:

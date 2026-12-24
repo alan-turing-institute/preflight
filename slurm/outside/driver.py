@@ -7,6 +7,8 @@ Three rules hold it together:
   the agent releases it (`pauses.py`, D62), so it keeps no core meanwhile.
 - A machine is written down before it is opened, and counts as lost only when the service says it is gone. One
   that merely does not answer goes on being asked, and no second one is opened beside it.
+- An account has so many places (`max_open`), counted here under the lock of its book: a higher level first, then the lower
+  number. A job without a place waits held like any other, and the job that ends lets the next one go.
 - Told to stop, it asks slurm why. Cancelled or paused: stop the command, bring the results home, give the machine back.
   Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it. A
   service that gives results only at the end keeps a paused job's run as well: stopping it would lose all of it.
@@ -161,12 +163,13 @@ def end_of(spell: Spell, why: End) -> End:
 
 @dataclass(frozen=True)
 class Rival:
-    """Another job's claim on the same credit."""
+    """Another job's claim on the same account."""
 
     work: str
     job: int
-    spend: float
+    spend: float | None  # the most it may use; None: no cap
     has_machine: bool
+    first: bool = False  # it has no machine, could open one now, and goes before this job (its level, then its number)
 
 
 class Job(Protocol):
@@ -182,8 +185,11 @@ class Job(Protocol):
     def rivals(self) -> list[Rival]:
         """The other queued and running jobs of this site; raises Unreadable when slurm does not answer."""
 
-    def park(self, until: float, why: str) -> bool:
-        """Requeue this job held until then; False when slurm refuses."""
+    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
+        """Requeue this job held until then, or with `for_place` until `let_next` picks it; False when slurm refuses."""
+
+    def let_next(self, places: int) -> None:
+        """Start the jobs that wait for a place, as many as there are places free, now that this job may have left one."""
 
     def why_stopped(self) -> Why: ...
 
@@ -263,24 +269,32 @@ class Driver:
     def _claimed(self, rivals: list[Rival]) -> float:
         """What must stay for others: all that jobs with a machine may still use, and jobs that wait with a lower number.
         Every waiting job reaches the same answer, so two never wait for each other."""
-        ahead = {r.work: r.spend for r in rivals if r.has_machine or r.job < int(self.job.id)}
+        ahead = {r.work: r.spend for r in rivals if r.spend is not None and (r.has_machine or r.job < int(self.job.id))}
         return book.promised(book.read(self.ledger).values(), ahead)
 
-    def _short_of_credit(self, credit: Credit) -> str:
+    def _no_place(self, rivals: list[Rival]) -> str:
+        """Why this job may not open a machine now because of the others, "" when it may."""
+        taken = [r.job for r in rivals if r.has_machine] + [r.job for r in rivals if r.first]
+        if len(taken) < self.site.max_open:
+            return ""
+        return f"{self.site.max_open} machine(s) may be open at once, and job(s) {', '.join(map(str, taken))} have them or go first"
+
+    def _short_of_credit(self, credit: Credit, rivals: list[Rival]) -> str:
         """Why this job may not open a machine now, "" when it may."""
         mine = self._left_to_spend()
         if mine is None:
             return "" if credit.left > 0 else f"no {credit.unit} left"
-        free = credit.left - self._claimed(self.job.rivals())
+        free = credit.left - self._claimed(rivals)
         return "" if free >= mine else f"{free:.2f} {credit.unit} free of {credit.left:.2f}, and this job may use {mine:.2f}"
 
     # -- steps --------------------------------------------------------------------------------------------------------
 
-    def _wait(self, seconds: float, why: str, until: float | None = None) -> int:
+    def _wait(self, seconds: float, why: str, until: float | None = None, *, for_place: bool = False) -> int:
         until = until if until is not None and until > self.clock() else self.clock() + seconds
-        self.out(f"{PREFIX} waiting: {why}; it tries again at {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
+        self.out(f"{PREFIX} waiting: {why}; it tries again {'when one of them ends, or ' if for_place else ''}at "
+                 f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
         with self._whole():  # holding the job makes slurm stop it, this very process included
-            held = self.job.park(until, why)
+            held = self.job.park(until, why, for_place=for_place)
         if held:
             return 0
         self.out(f"{PREFIX} slurm refused to hold the job, so it ends here")
@@ -293,13 +307,16 @@ class Driver:
             self.out(f"{PREFIX} this job has used the {self.work.spend:g} it was allowed (--spend)")
             return Exit.SPENT
         try:
-            with book.locked(self.ledger):
+            with book.locked(self.ledger):  # until this job has its claim or is parked, so `let_next` never comes in between
+                rivals = self.job.rivals()
+                if full := self._no_place(rivals):
+                    return self._wait(self.site.retry_no_machine_s, full, for_place=True)
                 credit = self.provider.credit()
-                if short := self._short_of_credit(credit):
+                if short := self._short_of_credit(credit, rivals):
                     return self._wait(self.site.retry_no_credit_s, f"too little credit: {short}", credit.refreshes_at)
                 spell = self._update(self._new_spell())  # the claim, before the lock goes and before anything is opened
         except Unreadable as error:
-            return self._wait(self.site.retry_no_machine_s, f"the credit could not be read ({error})")
+            return self._wait(self.site.retry_no_machine_s, f"what is left or open there could not be read ({error})")
         for accelerator in self.work.accelerators:
             spell = self._update(dataclasses.replace(spell, accelerator=accelerator, rate=self._listed_rate(accelerator), opened_at=self.clock()))
             try:
@@ -307,12 +324,12 @@ class Driver:
                     machine = self.provider.open(spell.name, accelerator)
             except NoMachine as error:
                 self.out(f"{PREFIX} no {accelerator} free now: {error}")
-                if self._drop(spell):  # else the next kind would be asked for beside one that may be open under this name
+                if self._closed(spell):  # else the next kind would be asked for beside one that may be open under this name
                     continue
                 return self._wait(self.site.retry_no_machine_s, f"whether a {accelerator} was lent is not known")
             except NoPlace as error:
                 self._drop(spell)
-                return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})")
+                return self._wait(self.site.retry_no_machine_s, f"the account has no place for another machine ({error})", for_place=True)
             except Unreadable as error:
                 self._drop(spell)
                 return self._wait(self.site.retry_no_machine_s, f"{accelerator} could not be asked for ({error})")
@@ -321,11 +338,23 @@ class Driver:
                 raise
             self.out(f"{PREFIX} {spell.name} opened: {accelerator}")
             return machine, self._measure(spell, credit)
+        self._update(dataclasses.replace(spell, ended=End.NOT_OPENED))
         return self._wait(self.site.retry_no_machine_s, f"none of {', '.join(self.work.accelerators)} is free")
 
     def _new_spell(self) -> Spell:
         first = self.work.accelerators[0]
         return Spell(f"gj-{self.job.id}-{len(self.job.spells())}", first, self.clock(), self._listed_rate(first))
+
+    def _closed(self, spell: Spell) -> bool:
+        """Close a kind that was not lent, in case its answer was wrong. The record stays open, and with it this job's place: no
+        other job may take that between two kinds."""
+        try:
+            with self._whole():
+                self.provider.close(spell.name, spell.accelerator)
+        except (Unreadable, Refused) as error:
+            self.out(f"{PREFIX} {spell.name} could not be closed: {error}")
+            return False
+        return True
 
     def _drop(self, spell: Spell) -> bool:
         """A machine that did not open. Its name is still closed: the service may have lent it after its answer was lost."""
@@ -478,6 +507,17 @@ class Driver:
             if spell := self._spell():
                 self._give_back(spell, End.REFUSED)
             return Exit.REFUSED
+        finally:
+            self._let_next()
+
+    def _let_next(self) -> None:
+        """Whatever ended this start, a place may be free now. Nothing here may change how the job ends: a job that is not
+        let go now starts at its own time."""
+        try:
+            with book.locked(self.ledger):
+                self.job.let_next(self.site.max_open)
+        except (Unreadable, OSError) as error:
+            self.out(f"{PREFIX} the jobs that wait for a place were not told: {error}")
 
     def _one_machine(self) -> int | None:
         spell = self._spell()

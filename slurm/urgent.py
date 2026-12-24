@@ -223,6 +223,12 @@ def run(argv: list[str]) -> int:
         return 1
     if ruled:
         print(gpu_jobs.printable(f"[urgent] {ruled}"), file=sys.stderr)
+    try:
+        closed = submit.refuse_by_access(arguments, site, said="[urgent]") & {node.name for node in site.full_nodes}
+        submit.refuse_without_node(site, closed)
+    except submit.Refused as refused:
+        print(f"[urgent] REFUSED: {refused}", file=sys.stderr)
+        return 1
     services = site.lease.services if site.lease else {}
     named = arguments.name
     if arguments.mem == "auto":  # a job with no measured run (the whole box) is sized as with no --mem
@@ -252,7 +258,7 @@ def run(argv: list[str]) -> int:
     if bound and free is not None:  # held to the fast cores: the slow ones free are no room for it
         free = (free[0], min(free[1], jobs_view.free_fast_cores(queue, site_config.gpu_node(site))))
     need = jobs_view.Need(None if whole_box else mem_mb(arguments.mem), arguments.cpus, arguments.gpus, 0, bool(bound),
-                          gpu_jobs.Partition.URGENT.value)
+                          gpu_jobs.Partition.URGENT.value, closed)
     rooms = None if whole_box else room_now(need, {job.job_id: job for job in queue}, site)
     if rooms is not None:  # per node (D48): short only when no node has room, then whatever a node lacks is in the way
         fits = any(not r.lacks for r in rooms)
@@ -299,6 +305,7 @@ def run(argv: list[str]) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log = arguments.log or gpu_jobs.STATE_DIR / "logs" / f"{arguments.name}-{stamp}.log"
     extra = [f"--time={arguments.time}"] + (["--exclusive"] if whole_box else []) + list(bound)
+    extra += [f"--exclude={','.join(sorted(closed))}"] if closed else []
     mem = "0" if whole_box else arguments.mem  # --mem=0: all of the node's memory
     gated = bool(arguments.entry) and site.dgx_gate
     manifest = gpu_jobs.STATE_DIR / "manifests" / f"{arguments.name}-{stamp}.json" if gated else None

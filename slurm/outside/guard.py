@@ -29,7 +29,7 @@ from site_config import Outside
 from outside import book, files
 from outside.driver import End, Spell, end_of, reading, rest_of_log, told_to_stop
 from outside.provider import Machine, Phase, Provider, Refused, Unreachable, Unreadable, Work
-from outside.slurm_job import submissions
+from outside.slurm_job import let_next, submissions
 
 SEEN, ELSEWHERE = "guard.json", "elsewhere.json"
 TIMER = "gpujobs-outside.timer"
@@ -102,6 +102,8 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
         out(f"[guard] {spell.name} of job {job} ({work.project}) {'given back' if machine else 'is gone'}: {spell.ended}")
     if base.is_dir():
         gpu_jobs.write_json(base / SEEN, alone)
+        with book.locked(book.path_of(name)):  # each time: also for a driver that ended too suddenly to say so
+            let_next(name, site.max_open, queue)
     return closed
 
 
@@ -143,11 +145,17 @@ class Elsewhere:
     since: dict[str, float]  # name ("" for one opened in a browser) -> when a pass first saw it
 
 
-def note_elsewhere(site: str, provider: Provider, now: float) -> None:
-    """Write them down for the jobs page, which must not wait for the service."""
+def sweep(site: str, provider: Provider, now: float, out: Callable[[str], None] = print) -> None:
+    """Close what is still open under a name whose record says it ended (an opening whose answer came too late, a closing the
+    service forgot), and write down for the jobs page, which must not wait for the service, what nobody here looks after."""
+    names = provider.names(_opened(site))
+    mine = _opened(site)  # read again after the asking: a job may have opened one under that name meanwhile
+    for name in {n for n in names if n in mine and mine[n].ended}:
+        provider.close(name, mine[name].accelerator)
+        out(f"[guard] {name} was still open at {site} although its job had given it up: closed")
     known = elsewhere(site)
     before = known.since if known else {}
-    gpu_jobs.write_json(files.site_dir(site) / ELSEWHERE, {"at": now, "since": {name: before.get(name, now) for name in strangers(site, provider)}})
+    gpu_jobs.write_json(files.site_dir(site) / ELSEWHERE, {"at": now, "since": {name: before.get(name, now) for name in names if name not in mine}})
 
 
 def elsewhere(site: str) -> Elsewhere | None:
@@ -158,7 +166,12 @@ def elsewhere(site: str) -> Elsewhere | None:
         return None
 
 
+def _opened(site: str) -> dict[str, Spell]:
+    """Every machine a submission still on this machine opened there, by name."""
+    return {spell.name: spell for folder, _ in files.works(site) for spell in files.spells(folder)[1]}
+
+
 def strangers(site: str, provider: Provider) -> list[str]:
     """Open machines of the account that no submission here knows, by the name they have ("" for one opened elsewhere)."""
-    mine = {spell.name for folder, _ in files.works(site) for spell in files.spells(folder)[1]}
-    return [name for name in provider.names() if name not in mine]
+    mine = _opened(site)
+    return [name for name in provider.names(mine) if name not in mine]

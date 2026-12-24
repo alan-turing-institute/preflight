@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
+import levels
 import pauses
-import site_config
 
 from outside import files
 from outside.driver import Rival, Spell, Why
-from outside.provider import Unreadable
+from outside.provider import Unreadable, Work
 
 SHOW_TIMEOUT_S = 20
+#: In a job's folder: the record of the pause it made because no place was free.
+PARKED = "parked.json"
+#: There once a driver has ended or parked itself: slurm shows its job as running for a while yet.
+OVER = "over.json"
 
 
 @dataclass(frozen=True)
@@ -32,32 +37,44 @@ class SlurmJob:
         files.save_spells(self.folder, self.id, spells)
 
     def rivals(self) -> list[Rival]:
-        """This user's other jobs of the site: the credit is this user's, so another user's jobs draw on another's."""
-        queue = gpu_jobs.read_queue()
-        if queue is None:
-            raise Unreadable("slurm does not answer, so what other jobs may still use is unknown")
-        found = []
+        """This user's other jobs of the site, and the machines still open for jobs that are gone: the account is this user's, so
+        another user's jobs draw on another's."""
+        queue = _queue()
+        mine = next((job for job in queue if job.job_id == self.id), None)
+        found, seen = [], {self.folder}
         for job, folder in submissions(queue, self.site):
             if job.job_id == self.id or folder is None:
                 continue
             try:
                 work = files.load_work(folder / "work.json")
-                machines = files.spells(folder)[1]
+                machine = _has_machine(folder)
             except (OSError, ValueError, TypeError, KeyError) as error:
                 raise Unreadable(f"what job {job.job_id} may still use cannot be read ({error})") from None
-            if work.spend is not None:
-                found.append(Rival(work.id, int(job.job_id), work.spend, bool(machines) and not machines[-1].ended))
-        return found
+            seen.add(folder)
+            first = not machine and mine is not None and _place(job) < _place(mine) and _starts(job, folder)
+            found.append(Rival(work.id, int(job.job_id), work.spend, machine, first))
+        return found + [Rival(work.id, int(files.spells(folder)[0]), None, True) for folder, work in _with_machine(self.site) if folder not in seen]
 
-    def park(self, until: float, why: str) -> bool:
+    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
         """The record of the pause's end goes first (`pause.py`): a job held without one would stay held."""
         try:
-            pauses.arm(self.id, pauses.PauseEnd(at=int(until) + 1))
+            record = pauses.arm(self.id, pauses.PauseEnd(at=int(until) + 1))
+            if for_place:
+                gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record)})
         except OSError as error:
             print(f"[outside] could not record when to try again: {error}", flush=True)
             return False
         gpu_jobs.write_event(self.id, gpu_jobs.EventAction.PAUSE, reason=why, until=pauses.PauseEnd(at=int(until) + 1).saved())
         return gpu_jobs.run_slurm(["scontrol", "requeuehold", self.id]) == 0
+
+    def begin(self) -> None:
+        """A driver starts: what the last start of this job left about the waiting line is over."""
+        for name in (PARKED, OVER):
+            (self.folder / name).unlink(missing_ok=True)
+
+    def let_next(self, places: int) -> None:
+        gpu_jobs.write_json(self.folder / OVER, {})  # slurm shows this job as running a while longer
+        let_next(self.site, places, _queue())
 
     def why_stopped(self) -> Why:
         """Measured on slurm 23.11.4 inside a job that had just been told to stop: cancelled gives CANCELLED; a requeue gives
@@ -71,14 +88,68 @@ class SlurmJob:
         return Why.CANCELLED if "CANCELLED" in (job.get("job_state") or []) else Why.HELD if job.get("hold") is True else Why.AGAIN
 
 
+def _queue() -> list[gpu_jobs.QueuedJob]:
+    queue = gpu_jobs.read_queue()
+    if queue is None:
+        raise Unreadable("slurm does not answer, so what other jobs have or may still use is unknown")
+    return queue
+
+
+def _has_machine(folder: Path) -> bool:
+    machines = files.spells(folder)[1]
+    return bool(machines) and not machines[-1].ended
+
+
+def _with_machine(site: str) -> list[tuple[Path, Work]]:
+    """The submissions whose machine may be open, their job in the queue or not: a driver killed too suddenly leaves one."""
+    try:
+        return [(folder, work) for folder, work in files.works(site) if _has_machine(folder)]
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise Unreadable(f"which machines are open for jobs of this user cannot be read ({error})") from None
+
+
+def _place(job: gpu_jobs.QueuedJob) -> tuple[int, int]:
+    """Its place among jobs that wait for the same thing, the first the smallest: a higher level, then the lower number."""
+    return -levels.rank(job.level), int(job.job_id)
+
+
+def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> Path | None:
+    """The record of the pause this job made because no place was free, None when it is not (or no longer) in that pause: one
+    who pauses the job by hand writes a newer record, one who resumes it removes this."""
+    raw = gpu_jobs.read_json(folder / PARKED) or {}
+    records = sorted(pauses.folder().glob(f"pause-{job.job_id}-*.json"))  # named by the time they were made
+    return records[-1] if records and str(records[-1]) == raw.get("pause") else None
+
+
+def _starts(job: gpu_jobs.QueuedJob, folder: Path) -> bool:
+    """Whether its driver runs, or starts by itself as soon as slurm has a core for it."""
+    if job.state == gpu_jobs.State.COMPLETING:
+        return False
+    if job.active:
+        return not (folder / OVER).exists()
+    if job.waiting:  # priority 0: slurm holds it, whatever the reason it still shows
+        return bool(job.priority) and not job.depends_on and job.reason != gpu_jobs.Reason.DEPENDENCY
+    record = _waits(job, folder)
+    end = pauses.PauseEnd.parse(gpu_jobs.read_json(record)) if record else None
+    return end is not None and end.at is not None and end.at <= time.time()
+
+
+def let_next(site: str, places: int, queue: Iterable[gpu_jobs.QueuedJob]) -> None:
+    """End the pause of the jobs that wait for a place at the site, the first ones, as many as there are places free. Only by
+    the record they wrote themselves: one paused by hand since then stays paused. Called under the lock of the account's book."""
+    open_now = {folder for folder, _ in _with_machine(site)}
+    jobs = [(job, folder) for job, folder in submissions(queue, site) if folder is not None and folder not in open_now]
+    coming = [job for job, folder in jobs if _starts(job, folder)]
+    waiting = sorted((_place(job), record) for job, folder in jobs if job not in coming and not job.active and (record := _waits(job, folder)))
+    for _, record in waiting[:max(places - len(open_now) - len(coming), 0)]:
+        gpu_jobs.write_json(record, pauses.PauseEnd(at=int(time.time())).saved())
+
+
 def submissions(queue: Iterable[gpu_jobs.QueuedJob], site: str) -> Iterator[tuple[gpu_jobs.QueuedJob, Path | None]]:
     """This user's unfinished jobs for the site, each with its folder (None when its record does not name one)."""
     me = gpu_jobs.current_user()
     for job in queue:
-        if job.user == me and holds(job, site):
+        if job.user == me and job.outside == site:
             yield job, files.of_job(gpu_jobs.read_sidecar(job.job_id, me))
 
 
-def holds(job: gpu_jobs.QueuedJob, site: str) -> bool:
-    """Whether the job asks for this site's licence (`name:count`, several split by commas)."""
-    return site_config.licence(site) in {entry.partition(":")[0] for entry in job.licences.split(",")}

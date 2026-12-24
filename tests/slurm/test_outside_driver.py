@@ -26,7 +26,7 @@ from site_config import Accelerator, Outside, OutsideKind, Runs
 
 RUNNING, ENDED = Status(Phase.RUNNING), Status(Phase.ENDED, 0)
 SITE = Outside(OutsideKind.COLAB, (Accelerator("L4", Runs.CUDA, 12, 52.0, rate=4.0), Accelerator("T4", Runs.CUDA, 2, 12.0, rate=1.0, check="is-t4")),
-               poll_every_s=60, sync_every_s=300, session_max_h=12)
+               poll_every_s=60, sync_every_s=300, session_max_h=12, max_open=2)
 
 
 class Slurm:
@@ -47,9 +47,13 @@ class Slurm:
     def rivals(self) -> list[Rival]:
         return self.others
 
-    def park(self, until: float, why: str) -> bool:
+    def park(self, until: float, why: str, *, for_place: bool = False) -> bool:
         self.parked.append((until, why))
+        self.for_place = for_place
         return self.holds
+
+    def let_next(self, places: int) -> None:
+        self.told = getattr(self, "told", 0) + 1
 
     def why_stopped(self) -> Why:
         return self.why
@@ -76,7 +80,7 @@ class Service:
         rates = {"L4": 4.5, "T4": 1.5}
         return Credit(self.left, "units", len(self.open_now), refreshes_at=self.refreshes_at, rate=sum(rates[a] for a in self.open_now.values()))
 
-    def names(self) -> list[str]:
+    def names(self, ours: object = ()) -> list[str]:
         if self.unreadable:
             raise Unreadable("no answer")
         return list(self.open_now)
@@ -419,3 +423,20 @@ def test_a_refused_start_gives_the_machine_back(drive: Callable[..., Driver]) ->
     driver = drive(service)
     assert driver.run() == Exit.REFUSED and service.open_now == {}
     assert any("setup failed" in line for line in driver.said)
+
+
+def test_no_machine_is_opened_beyond_the_places_and_whoever_ends_tells_the_others(drive: Callable[..., Driver]) -> None:
+    has, first, behind = Rival("a", 9, None, has_machine=True), Rival("b", 60, 5.0, has_machine=False, first=True), Rival("c", 70, 5.0, has_machine=False)
+    slurm, service = Slurm(), Service(ENDED)
+    slurm.others = [has, first, behind]
+    assert drive(service, slurm).run() == 0 and not service.seen and slurm.for_place and slurm.told == 1  # two places
+    assert slurm.parked[0][0] == 1000.0 + SITE.retry_no_machine_s and "9, 60 have them" in slurm.parked[0][1]
+    slurm, service = Slurm(), Service(ENDED)
+    slurm.others = [has, behind]
+    ask, open_during = service.open, []
+    service.open = lambda name, accel: open_during.append(slurm.saved[-1].ended) or ask(name, accel)
+    service.refuse = {"L4": NoMachine("none")}
+    first_kind = service.close
+    service.close = lambda name, accel: open_during.append(slurm.saved[-1].ended) or first_kind(name, accel)
+    assert drive(service, slurm, id="fresh", accelerators=("L4", "T4")).run() == 0 and "open gj-50-0 T4" in service.seen and slurm.told == 1
+    assert not any(open_during)  # its place is its own from the first kind asked for to the end

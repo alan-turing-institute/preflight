@@ -1,0 +1,53 @@
+"""Who may send jobs to a machine through the pool, and from which projects: one rule for every kind of machine.
+
+The same four keys stand in every machine's table of the site file (`[[nodes]]`, `[remote.NAME]`, `[outside.NAME]`):
+`owner`, `users`, `projects`, `ends`. It is a rule for jobs sent through these tools, not a lock on the machine: what
+slurm or an account there allows is theirs to say.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+
+#: The keys an `Access` is read from, with what each means when it is left out.
+KEYS = {"owner": "", "users": (), "projects": (), "ends": None}
+
+
+def git(repo: Path, *words: str) -> str:
+    """What git prints there, "" when it is no repository or git fails."""
+    done = subprocess.run(["git", "-C", str(repo), *words], capture_output=True, text=True, check=False)
+    return done.stdout if done.returncode == 0 else ""
+
+
+def _is_folder(entry: str) -> bool:
+    return "/" in entry or entry.startswith("~")
+
+
+def _checkouts(place: Path) -> list[Path]:
+    """The real path of `place` and, for a git worktree kept elsewhere, of the main checkout it belongs to."""
+    found = [place.resolve()]
+    if place.is_dir() and (common := git(place, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()):
+        found.append(Path(common).resolve().parent)
+    return found
+
+
+@dataclass(frozen=True)
+class Access:
+    owner: str = ""  # the Unix user whose machine or account it is; "": the site's own
+    users: tuple[str, ...] = ()  # who may use it beside its owner; empty: everyone
+    projects: tuple[str, ...] = ()  # project names, or folders ("~/dev/x"): what lies inside counts; empty: every project
+    ends: date | None = None  # the day it goes; shown with it, and blocks nothing
+
+    def refusal(self, machine: str, user: str, project: str, place: Path) -> str:
+        """Why this user's job may not go there, "" when it may. `place` is where the project's code is."""
+        if self.users and user != self.owner and user not in self.users:
+            return f"{machine} is not open to {user}" + (f": ask {self.owner}, whose machine it is" if self.owner else ": ask an admin")
+        if not self.projects or project in self.projects:
+            return ""
+        folders = [Path(entry).expanduser().resolve() for entry in self.projects if _is_folder(entry)]
+        if folders and any(checkout.is_relative_to(folder) for checkout in _checkouts(place) for folder in folders):
+            return ""
+        return f"{machine} takes only jobs of {', '.join(self.projects)}; project {project} in {place} is none of them"

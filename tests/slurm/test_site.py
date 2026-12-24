@@ -297,7 +297,7 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + OUTSIDE.replace("repos_refused = []\n", "") + T4, "missing repos_refused"),  # an empty list is a decision
         (MINIMAL + OUTSIDE + "accelerators = []\n", "at least one [[outside.c.accelerators]]"),
         (MINIMAL + OUTSIDE.replace("colab", "cloud") + T4 + RATE, "outside.c.kind = 'cloud'"),
-        (MINIMAL + (OUTSIDE + T4).replace("outside.c", "outside.C-1"), "it names a slurm licence"),  # the licence would end at the '-'
+        (MINIMAL + (OUTSIDE + T4).replace("outside.c", "outside.C-1"), "it marks the jobs that drive its machines"),
         (MINIMAL + "[remote.c]\nhost = 'h'\nroot = 'r'\n" + OUTSIDE + T4, "would mean both"),
         (MINIMAL + OUTSIDE + "max_open = 0\n" + T4 + RATE, "outside.c.max_open = 0"),
         (MINIMAL + OUTSIDE + "projects_refused = 'p'\n" + T4, "projects_refused = 'p'"),  # would match by its letters
@@ -309,6 +309,11 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[remote.t]\nhost = 'h'\n", "[remote.t] is missing root"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = '../x'\n", "no '..'"),
         (MINIMAL + "[remote.t]\nhost = ' '\nroot = 'r'\n", "remote.t.host = ' '"),
+        (MINIMAL + "[remote.t]\nhost = '-oProxyCommand=x'\nroot = 'r'\n", "ssh would read it as an option"),
+        (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nprojects = 'p'\n", "remote.t.projects = 'p'; expected a list"),  # would match by its letters
+        (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nends = '2027-01-11'\n", "expected a date without quotes"),
+        (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nshared_account = 'no'\n", "shared_account = 'no'"),  # a string is truthy
+        (MINIMAL + OUTSIDE.replace("colab", "kaggle"), "catalogue.toml lists none for kaggle"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\ndata_root = 'd'\n", "expected an absolute path"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nstatus_command = ''\n", "remote.t.status_command = ''"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nfetch_retry_s = []\n", "remote.t.fetch_retry_s = []"),

@@ -16,11 +16,14 @@ import re
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
+from datetime import date, datetime
 from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any
 
 import levels
+from access import KEYS as ACCESS_KEYS
+from access import Access
 
 SITE_FILE = Path(os.environ.get("GPUJOBS_SITE", "/etc/gpujobs/site.toml"))
 MB_PER_GB = 1000  # site-file sizes are decimal gigabytes
@@ -122,6 +125,7 @@ class Node:
     cores_per_socket: int | None = None  # CoresPerSocket as `slurmd -C` prints it, when that is not `cpus` (hybrid Intel CPUs); None: cpus
     default_jobs: bool = True  # part-time: false keeps the node opt-in (`submit.py --anywhere`); true lets portable jobs go there unasked
     fast_cpus: str | None = None  # GPU node with two equal core kinds: OS CPUs of the fast kind, e.g. "5-9,15-19" (D46)
+    access: Access = Access()  # who may use it, and from which projects (`access.py`)
 
     @property
     def gpu_cores(self) -> int:
@@ -284,10 +288,15 @@ class Remote:
     auth_expired_text: str = ""  # text in ssh's error when the login there has expired (a certificate); "" = never checked
     renew_hint: str = ""  # what to tell the user to run when it has
     status_timeout_s: float = 30.0  # how long a read of its queue may take (`submit.py` "Turing first"); then it counts as unreachable
+    setup: str = ""  # a shell line run there before each of that site's own commands, for one whose tools are not on every shell's path
+    link_max_mb: float = 0.0  # the most one submission may send there, or one fetched folder may bring home; 0 = no limit
+    shared_account: bool = False  # several people log in there as one user: only jobs recorded here, or of `my_projects`, are ours
+    my_projects: tuple[str, ...] = ()  # projects whose jobs there count as ours, whoever sent them
+    access: Access = Access()  # who may use it, and from which projects (`access.py`)
 
 
 #: `[remote.NAME]` texts that may be empty (an empty `submit_command` makes the remote fetch-only).
-REMOTE_MAY_BE_EMPTY = frozenset({"submit_command", "data_root", "auth_expired_text", "renew_hint"})
+REMOTE_MAY_BE_EMPTY = frozenset({"submit_command", "data_root", "auth_expired_text", "renew_hint", "setup"})
 
 
 class OutsideKind(StrEnum):
@@ -326,7 +335,7 @@ class Outside:
 
     kind: OutsideKind
     accelerators: tuple[Accelerator, ...]
-    max_open: int = 1  # machines open at once, over all users: slurm's licence count
+    max_open: int = 1  # machines the account may have open at once; each user counts their own (`outside/driver.py`)
     session_max_h: float = 12.0  # the service ends a machine after this long
     spend_required: bool = True  # a job must say the most it may use (`--spend`)
     poll_every_s: int = 30  # the driver looks at the command this often
@@ -344,6 +353,7 @@ class Outside:
     repos_refused: tuple[str, ...] = ()
     tool: str = ""  # the service's own command line, each user's (`~` allowed)
     env_file: str = ""  # `NAME=value` lines set for it, each user's (`~` allowed); never a key or an account name in this file
+    access: Access = Access()  # who may use it, and from which projects (`access.py`)
 
     def accelerator(self, name: str) -> Accelerator | None:
         return next((a for a in self.accelerators if a.name == name), None)
@@ -516,6 +526,25 @@ def _enum[E: StrEnum](cls: type[E], value: str, where: str) -> E:
         raise SiteError(f"site file: {where} = {value!r}; expected one of {allowed}") from None
 
 
+def _names(value: Any, where: str, what: str) -> tuple[str, ...]:
+    """A list of non-empty texts. A single text is refused: it would match by its letters."""
+    if not isinstance(value, list | tuple) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise SiteError(f"site file: {where} = {value!r}; expected a list of {what}")
+    return tuple(value)
+
+
+def _access(table: dict[str, Any], where: str) -> Access:
+    """`access.KEYS` of one machine's table."""
+    ends = table["ends"]
+    if ends is not None and (not isinstance(ends, date) or isinstance(ends, datetime)):  # a datetime is a date to Python
+        raise SiteError(f"site file: {where}.ends = {ends!r}; expected a date without quotes, such as 2027-01-31")
+    owner = _text(table["owner"], f"{where}.owner")
+    if owner and not _UNIX_USER.fullmatch(owner):
+        raise SiteError(f"site file: {where}.owner = {owner!r}; expected a Unix user's name")
+    return Access(owner, _names(table["users"], f"{where}.users", "Unix users"),
+                  _names(table["projects"], f"{where}.projects", "project names or folders"), ends)
+
+
 def _networks(value: Any, where: str) -> tuple[str, ...]:
     """IP networks (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or one address), as systemd's IPAddressAllow= takes."""
     if not isinstance(value, list):
@@ -551,12 +580,12 @@ def _parse_node(raw: Any, i: int) -> Node:
     t = _table(raw, where, {"name", "cpus", "real_memory_mb"}, {
         "gpus": [], "cores_per_gpu": None, "part_time": False, "address": None, "keep_cpus": None,
         "jobs_memory_gb": None, "mains_only": None, "close_below_gb": None, "push_back_below_gb": None,
-        "cores_per_socket": None, "default_jobs": True, "fast_cpus": None,
+        "cores_per_socket": None, "default_jobs": True, "fast_cpus": None, **ACCESS_KEYS,
     })
     gpus = tuple(_parse_gpu(g, f"{where}.gpus[{j}]", t["cores_per_gpu"]) for j, g in enumerate(t["gpus"]))
     node = Node(t["name"], t["cpus"], t["real_memory_mb"], gpus, t["cores_per_gpu"], t["part_time"], t["address"],
                 t["keep_cpus"], t["jobs_memory_gb"], t["mains_only"], t["close_below_gb"], t["push_back_below_gb"],
-                t["cores_per_socket"], t["default_jobs"], t["fast_cpus"])
+                t["cores_per_socket"], t["default_jobs"], t["fast_cpus"], _access(t, where))
     _check_part_time(node, where)
     _check_fast_cpus(node, where)
     if node.cores_per_socket is not None and not (type(node.cores_per_socket) is int and 1 <= node.cores_per_socket <= node.cpus):
@@ -657,16 +686,18 @@ def _parse_lease(raw: Any) -> Lease:
 def _parse_remotes(raw: Any) -> dict[str, Remote]:
     if not isinstance(raw, dict):
         raise SiteError(f"site file: [remote] must hold one [remote.NAME] table per site; {_HINT}")
-    defaults = {f.name: f.default for f in fields(Remote) if f.name not in {"host", "root"}}
+    defaults = {f.name: f.default for f in fields(Remote) if f.name not in {"host", "root", "access"}} | ACCESS_KEYS
     remotes = {}
     for name, table in raw.items():
         t = _table(table, f"remote.{name}", {"host", "root"}, defaults)
         where = f"site file: remote.{name}"
         for key, value in t.items():
-            if not isinstance(defaults.get(key, ""), str):
+            if key in ACCESS_KEYS or not isinstance(defaults.get(key, ""), str):
                 continue
             if not isinstance(value, str) or value != value.strip() or not (value or key in REMOTE_MAY_BE_EMPTY):
                 raise SiteError(f"{where}.{key} = {value!r}; expected a non-empty text")
+        if t["host"].startswith("-"):
+            raise SiteError(f"{where}.host = {t['host']!r}; ssh would read it as an option")
         if ".." in Path(t["root"]).parts:
             raise SiteError(f"{where}.root = {t['root']!r}; no '..' in it")
         if t["data_root"] and not t["data_root"].startswith("/"):
@@ -678,21 +709,34 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
             raise SiteError(f"{where}.fetch_retry_s = {retry!r}; expected a list of whole seconds above 0")
         if not _whole(t["fetch_lost_after_s"]) or t["fetch_lost_after_s"] <= 0:
             raise SiteError(f"{where}.fetch_lost_after_s = {t['fetch_lost_after_s']!r}; expected whole seconds above 0")
-        for key, above_zero in (("fetch_keep_free_gb", False), ("fetch_wait_days", True), ("status_timeout_s", True)):
+        if not isinstance(t["shared_account"], bool):
+            raise SiteError(f"{where}.shared_account = {t['shared_account']!r}; expected true or false")
+        for key, above_zero in (("fetch_keep_free_gb", False), ("fetch_wait_days", True), ("status_timeout_s", True), ("link_max_mb", False)):
             value = t[key]
             if (isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value)
                     or value < 0 or (above_zero and value == 0)):
                 raise SiteError(f"{where}.{key} = {value!r}; expected a finite number{' above 0' if above_zero else ', 0 or more'}")
         remotes[name] = Remote(**{
-            **t, "fetch_exclude": tuple(exclude), "fetch_retry_s": tuple(retry),
+            **{key: value for key, value in t.items() if key not in ACCESS_KEYS}, "access": _access(t, f"remote.{name}"),
+            "my_projects": _names(t["my_projects"], f"remote.{name}.my_projects", "project names"),
+            "link_max_mb": float(t["link_max_mb"]), "fetch_exclude": tuple(exclude), "fetch_retry_s": tuple(retry),
             "fetch_keep_free_gb": float(t["fetch_keep_free_gb"]), "fetch_wait_days": float(t["fetch_wait_days"]),
             "status_timeout_s": float(t["status_timeout_s"]),
         })
     return remotes
 
 
-#: A `[outside.NAME]` name is part of a slurm licence name, which ends at the first other character.
+#: A `[outside.NAME]` name is part of the mark on its jobs (`outside_mark`) and of file names.
 _OUTSIDE_NAME = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)
+#: The kinds of machine each service offers, as measured: what a table without `accelerators` of its own offers.
+CATALOGUE = Path(__file__).resolve().parent / "outside" / "catalogue.toml"
+
+
+def _catalogue() -> dict[str, Any]:
+    try:
+        return tomllib.loads(CATALOGUE.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise SiteError(f"{CATALOGUE} cannot be read ({error}): install the tools again") from None
 
 
 def _text(value: Any, where: str) -> str:
@@ -725,23 +769,24 @@ def _parse_accelerator(raw: Any, where: str) -> Accelerator:
 def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
     if not isinstance(raw, dict):
         raise SiteError(f"site file: [outside] must hold one [outside.NAME] table per site; {_HINT}")
-    defaults = {f.name: f.default for f in fields(Outside) if f.name not in {"kind", "accelerators"}}
+    defaults = {f.name: f.default for f in fields(Outside) if f.name not in {"kind", "accelerators", "access", "repos_refused"}} | ACCESS_KEYS
     found = {}
     for name, table in raw.items():
         where = f"outside.{name}"
-        t = _table(table, where, {"kind", "accelerators", "repos_refused"}, {k: v for k, v in defaults.items() if k != "repos_refused"})
+        t = _table(table, where, {"kind", "repos_refused"}, {"accelerators": None, **defaults})
         if not _OUTSIDE_NAME.fullmatch(name):
-            raise SiteError(f"site file: [{where}]: a name of small letters, digits and _ (it names a slurm licence)")
+            raise SiteError(f"site file: [{where}]: a name of small letters, digits and _ (it marks the jobs that drive its machines)")
         if name in remotes:
             raise SiteError(f"site file: [{where}] and [remote.{name}] share a name, so --site {name} would mean both")
+        kind = _enum(OutsideKind, t["kind"], f"{where}.kind")
+        if t["accelerators"] is None:
+            t["accelerators"] = _catalogue().get(kind)
         if not isinstance(t["accelerators"], list) or not t["accelerators"]:
-            raise SiteError(f"site file: {where}.accelerators: at least one [[{where}.accelerators]] table")
+            raise SiteError(f"site file: {where}.accelerators: at least one [[{where}.accelerators]] table ({CATALOGUE.name} lists none for {kind})")
         accelerators = tuple(_parse_accelerator(a, f"{where}.accelerators[{i}]") for i, a in enumerate(t["accelerators"]))
         if len({a.name for a in accelerators}) < len(accelerators):
             raise SiteError(f"site file: {where}.accelerators: two share a name")
-        for key, what in (("projects_refused", "project names"), ("repos_refused", "texts")):
-            if not isinstance(t[key], list | tuple) or not all(isinstance(p, str) and p.strip() for p in t[key]):
-                raise SiteError(f"site file: {where}.{key} = {t[key]!r}; expected a list of {what}")
+        refused = {key: _names(t[key], f"{where}.{key}", what) for key, what in (("projects_refused", "project names"), ("repos_refused", "texts"))}
         if not isinstance(t["spend_required"], bool):
             raise SiteError(f"site file: {where}.spend_required = {t['spend_required']!r}; expected true or false")
         if t["spend_required"] and (free := [a.name for a in accelerators if not a.rate]):
@@ -752,17 +797,26 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
                              "keep_work_days")}
         whole["idle_stop_s"] = int(_number(t["idle_stop_s"], f"{where}.idle_stop_s", whole=True, zero=True))
         found[name] = Outside(
-            kind=_enum(OutsideKind, t["kind"], f"{where}.kind"), accelerators=accelerators, projects_refused=tuple(t["projects_refused"]),
-            repos_refused=tuple(t["repos_refused"]),
+            kind=kind, accelerators=accelerators, access=_access(t, where), **refused,
             session_max_h=float(_number(t["session_max_h"], f"{where}.session_max_h")), spend_required=t["spend_required"],
             tool=_text(t["tool"], f"{where}.tool"), env_file=_text(t["env_file"], f"{where}.env_file"), **whole,
         )
     return found
 
 
-def licence(name: str) -> str:
-    """The slurm licence a job of `[outside.NAME]` holds while it runs."""
-    return f"outside_{name}"
+#: What `--extra` of a job that drives a machine of `[outside.NAME]` begins with; the name follows. Slurm keeps that text with
+#: the job and shows it in its queue; it only acts on it at a site with `SchedulerParameters=extra_constraints`.
+OUTSIDE_MARK = "outside="
+
+
+def outside_mark(name: str) -> str:
+    return f"{OUTSIDE_MARK}{name}"
+
+
+def machine_tables(raw: dict[str, Any], remotes: dict[str, Remote]) -> tuple[dict[str, Remote], dict[str, Outside]]:
+    """The machines of `[remote.*]` and `[outside.*]` tables that stand in a file of their own (`machines.py`)."""
+    found = _parse_remotes(raw.get("remote", {}))
+    return found, _parse_outside(raw.get("outside", {}), {**remotes, **found})
 
 
 def _idle_alternative(value: Any, remotes: dict[str, Remote]) -> str:

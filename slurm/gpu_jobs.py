@@ -198,13 +198,13 @@ class QueuedJob:
     start: int = 0  # epoch seconds slurm started the running job (`start_time`); 0 when it has not started
     bound: bool = False  # slurm enforces the job's GPU binding (`--gres-flags=enforce-binding`): its cores must be the card's
     excluded: str = ""  # the raw `excluded_nodes` host list (`--exclude`); "" for none
-    licences: str = ""  # slurm licences it asks for (`--licenses`), e.g. "outside_colab:1"; "" for none
+    outside: str = ""  # the `[outside.NAME]` whose machine it drives (`site_config.outside_mark`); "" for any other job
 
     @property
     def pausable(self) -> bool:
-        """A running CPU job the agent may suspend. One that holds a licence works on something outside this node, which goes
-        on (and may cost money) while nobody watches it."""
-        return self.partition in PAUSABLE_PARTITIONS and self.state == State.RUNNING and not self.uses_card and not self.licences
+        """A running CPU job the agent may suspend. One that drives a machine outside this node is none: that machine goes on
+        (and may cost money) while nobody watches it."""
+        return self.partition in PAUSABLE_PARTITIONS and self.state == State.RUNNING and not self.uses_card and not self.outside
 
     @property
     def uses_card(self) -> bool:
@@ -330,10 +330,15 @@ def parse_squeue(text: str) -> list[QueuedJob]:
                 int(submitted.get("number", 0)) if submitted.get("set") else 0,
                 str(raw.get("nodes") or ""), _sluid(raw),
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
-                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), str(raw.get("licenses") or ""),
+                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), _outside(raw),
             )
         )
     return jobs
+
+
+def _outside(raw: dict) -> str:
+    extra = str(raw.get("extra") or "")
+    return extra.removeprefix(site_config.OUTSIDE_MARK) if extra.startswith(site_config.OUTSIDE_MARK) else ""
 
 
 def _sluid(raw: dict) -> str:
@@ -778,12 +783,13 @@ def _level_beneficiaries(
     here: list[QueuedJob], rules: RoomRules, given_up: frozenset[str], held_below: int | None,
 ) -> list[tuple[QueuedJob, Level]]:
     """The waiting jobs a higher level may make room for (plan D59, Decision 3), best first: waiting for `Resources`, no
-    GPU or shards, listing `cpu` or `cpu_fill`, not given up, a memory ask known, above 0 and within the node's, and not
+    GPU or shards, listing `cpu` or `cpu_fill`, not driving an outside machine (its core only waits: no work here makes
+    way for that), not given up, a memory ask known, above 0 and within the node's, and not
     below `held_below` (such a job is held, not helped: Decision 7). The lowest level is left out: nothing runs below
     it."""
     ranked = [
         (j, levels.effective(j.level, j.user, rules.floors)) for j in here
-        if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and j.job_id not in given_up
+        if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and not j.outside and j.job_id not in given_up
         and PAUSABLE_PARTITIONS & j.partitions and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
     ]
     return sorted((r for r in ranked if levels.has_lower(r[1]) and (held_below is None or levels.rank(r[1]) >= held_below)),

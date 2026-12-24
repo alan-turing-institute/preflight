@@ -107,6 +107,7 @@ import cores
 import fetch_back
 import gpu_jobs  # noqa: E402
 import jobs_view
+import machines
 import portability
 import remote
 import site_config
@@ -515,8 +516,48 @@ def sbatch_script(
     return "\n".join(lines) + "\n"
 
 
-def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, mem: str | None) -> portability.Decision | None:
-    """The part-time nodes this job may use and why not the others (printed, one line each); None when the job is not
+def _place(arguments: argparse.Namespace) -> Path:
+    """Where the project's code is, for a machine open to the projects of one folder."""
+    return arguments.repo or arguments.workdir
+
+
+def own_machine(site: site_config.Site, name: str) -> site_config.Site:
+    """The site with this user's own machine `name` in it, when the site file has none of that name (`machines.py`)."""
+    if name in site.remotes or name in site.outside:
+        return site
+    mine = machines.mine(site)
+    if name in mine.leaving:
+        raise Refused(f"--site {name}: it is being removed and takes no new job (`gpujobs-pool list`)")
+    if name not in mine.own and (why := [line for line in mine.problems if line.startswith(str(machines.path_of(name)))]):
+        raise Refused(f"--site {name}: {why[0]}")
+    return mine.site
+
+
+def refuse_by_access(arguments: argparse.Namespace, site: site_config.Site, said: str = "[submit]") -> frozenset[str]:
+    """The one place that asks who and which project a machine is open to (`access.py`): refuses for the machine that
+    `--site` names; without one, the names of the nodes here that do not take the job, each with a line."""
+    user, project = gpu_jobs.current_user(), arguments.project
+    named = getattr(arguments, "site", None)
+    if named:
+        machine = site.remotes.get(named) or site.outside.get(named)
+        if machine and (why := machine.access.refusal(named, user, project, _place(arguments))):
+            raise Refused(why)
+        return frozenset()
+    closed = {node.name: why for node in site.nodes if (why := node.access.refusal(node.name, user, project, _place(arguments)))}
+    for why in closed.values():
+        print(gpu_jobs.printable(f"{said} left out: {why}"))
+    return frozenset(closed)
+
+
+def refuse_without_node(site: site_config.Site, closed: frozenset[str]) -> None:
+    """Refuse a job for the full machines when `refuse_by_access` closed every one of them."""
+    if closed.issuperset(node.name for node in site.full_nodes):
+        raise Refused("no machine of this site takes the job: see the lines above for who and which projects each is open to")
+
+
+def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, mem: str | None,
+                       closed: frozenset[str] = frozenset()) -> portability.Decision | None:
+    """The part-time nodes this job may use, `closed` ones aside, and why not the others (printed, one line each); None when the job is not
     offered to any (not an eligible job, or the site has no node that takes unasked jobs, or `--mem` is not slurm's
     notation, which sbatch reports). `--anywhere` is a vouching: size is still checked, the paths are not."""
     if not gpu_jobs.part_time_eligible(gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service,
@@ -530,7 +571,7 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
                           "user id on those machines")
         print(f"[submit] part_time: {user} is not in group {site.part_time_group}, so this job stays on the full machines")
         return None
-    nodes = [n for n in site.part_time_nodes if arguments.anywhere or n.default_jobs]
+    nodes = [n for n in site.part_time_nodes if (arguments.anywhere or n.default_jobs) and n.name not in closed]
     try:
         memory_mb = None if mem is None else gpu_jobs.mem_mb(mem)
     except (ValueError, IndexError):
@@ -836,6 +877,9 @@ def submit(argv: list[str]) -> str:
         raise Refused(str(refusal)) from None
     if ruled:
         print(gpu_jobs.printable(f"[submit] {ruled}"), file=sys.stderr)
+    if arguments.site:
+        site = own_machine(site, arguments.site)
+    closed = refuse_by_access(arguments, site)
     outside = drive_outside(arguments, site) if arguments.site in site.outside else None
     if arguments.accel or arguments.spend is not None or arguments.setup:
         msg = f"--accel, --spend and --setup go with --site and an outside machine (this site has: {', '.join(sorted(site.outside)) or 'none'})"
@@ -918,8 +962,14 @@ def submit(argv: list[str]) -> str:
     gated = bool(arguments.entry) and site.dgx_gate
     manifest = gpu_jobs.STATE_DIR / "manifests" / f"{arguments.name}-{stamp}.json" if gated else None
     consent = may_suspend(arguments) if arguments.service else None
-    placed = None if outside else place_on_part_time(arguments, site, mem)
+    placed = None if outside else place_on_part_time(arguments, site, mem, closed)
     included = bool(placed and placed.included)
+    # of the machines the job's partitions reach, the ones it must not start on: one kept for `--anywhere` jobs is among them
+    excluded = {*placed.excluded, *(n.name for n in site.part_time_nodes if n.name not in placed.included)} if included else set()
+    if closed:
+        if not included:
+            refuse_without_node(site, closed)
+        excluded |= closed & {node.name for node in site.full_nodes}
     partition = gpu_jobs.partition_for(
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )
@@ -928,10 +978,10 @@ def submit(argv: list[str]) -> str:
     told = None if arguments.service else priority_line(site, pwd.getpwuid(os.getuid()).pw_name, cpu_only=not arguments.gpus)
     if told:
         print(told)
-    barred = (f"--exclude={','.join(placed.excluded)}",) if included and placed.excluded else ()
+    barred = (f"--exclude={','.join(sorted(excluded))}",) if excluded else ()
     barred += bound + fill_request(partition, site)
     if outside:
-        barred += (f"--licenses={site_config.licence(outside.work.site)}:1",)
+        barred += (f"--extra={site_config.outside_mark(outside.work.site)}",)
     script = sbatch_script(
         arguments, mem=mem, log=log, manifest=manifest, node_python=site.node_python, partition=partition, extra=barred,
         requirements=placed.requirements if included else (), shards=packing.shards,
@@ -939,7 +989,7 @@ def submit(argv: list[str]) -> str:
     card_gpus = 0 if packing.shards else arguments.gpus  # a shard job holds shards of a card, no whole GPU
     queue = gpu_jobs.read_queue()  # once: the room, device and chain lines all describe the same moment
     need = jobs_view.Need(gpu_jobs.mem_mb_or_none(mem), arguments.cpus, card_gpus, packing.shards, bool(bound),
-                          partition, frozenset(placed.excluded) if included else frozenset())
+                          partition, frozenset(excluded))
     rooms = room_for(need, site, queue)
     print_room(need, rooms)
     first = settle_turing_first(argv, arguments, site, rooms)

@@ -7,6 +7,7 @@ its `fetch` brings nothing until the run has ended.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -110,8 +111,9 @@ class Provider(Protocol):
 
     def credit(self) -> Credit: ...
 
-    def names(self) -> list[str]:
-        """The open machines this layer knows by name (any prefix: the caller picks its own)."""
+    def names(self, ours: Iterable[str] = ()) -> list[str]:
+        """Every open machine of the account by its name, "" for one opened elsewhere. `ours`: names given out before, by which
+        the service may know one whose opening was cut short."""
 
     def attach(self, name: str, accelerator: str) -> Machine | None:
         """The machine opened earlier under this name, None when it is gone."""

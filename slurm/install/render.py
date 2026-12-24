@@ -13,7 +13,7 @@ from pathlib import Path
 from string import Template
 from typing import TYPE_CHECKING
 
-from site_config import FILL_GRES, licence
+from site_config import FILL_GRES
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -288,14 +288,6 @@ def job_containers_epilog() -> str:
     return (TEMPLATES / "slurm" / "job-containers-epilog.sh").read_text()
 
 
-def _licences(site: Site) -> str:
-    """slurm.conf(5) Licenses: how many machines each outside site may have open at once, so slurm itself queues the rest."""
-    if not site.outside:
-        return ""
-    counts = ",".join(f"{licence(name)}:{outside.max_open}" for name, outside in site.outside.items())
-    return f"# One licence per machine open at an outside site ([outside.NAME] in the site file).\nLicenses={counts}\n"
-
-
 def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
     names = [n.name for n in site.full_nodes]  # slurmctld and the partitions' Nodes: full nodes; part-time ones have theirs
     extra_conf = extra.get("slurm_conf", "")
@@ -310,7 +302,6 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         "preempt_reorder_count": sum(n.cores_lent for n in site.full_nodes),
         "node_lines": "".join(_node_line(n, fill=site.fill_fast_cores) for n in site.full_nodes),
         "part_time_include": _part_time_include(site),
-        "licences": _licences(site),
         "gres_lines": _gres_lines(site),
         "gres_types": ",".join(["gpu", *(["shard"] if site.sharing else []), *([FILL_GRES] if site.fill_fast_cores else [])]),
         "accounting_tres": "gres/gpu,gres/shard" if site.sharing else "gres/gpu",

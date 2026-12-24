@@ -11,7 +11,6 @@ import argparse
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable
@@ -23,6 +22,7 @@ import fetch_record
 import gpu_jobs
 import remote
 import site_config
+from access import git
 
 from outside import book, files, lenders
 from outside.provider import Credit, Provider, Refused, Unreadable, Work
@@ -57,17 +57,12 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="with an outside machine: a shell line run once on each fresh machine, in the project folder, before the command")
 
 
-def _git(repo: Path, *words: str) -> str:
-    done = subprocess.run(["git", "-C", str(repo), *words], capture_output=True, text=True, check=False)
-    return done.stdout if done.returncode == 0 else ""
-
-
 def refuse_private(site: site_config.Outside, name: str, project: str, repo: Path, data: Iterable[Path], results: Iterable[Path]) -> None:
     """Code and data that may not go there: by the project's name, by the repository's git remotes, and by real paths, so
     that the same repository under another project name is refused too."""
     if project in site.projects_refused:
         raise Refused(f"project {project} may not go to {name} (projects_refused in the site file)")
-    places = {"the repository's git remotes": _git(repo, "remote", "-v"), "--repo": str(repo.resolve()),
+    places = {"the repository's git remotes": git(repo, "remote", "-v"), "--repo": str(repo.resolve()),
               **{f"--data {path}": str(path.resolve()) for path in data},
               **{f"the result folder {path}": str(path.resolve()) for path in results}}  # sent there too, for a job that resumes
     for what, text in places.items():
@@ -80,7 +75,7 @@ def refuse_source_folders(repo: Path, folders: Iterable[str], code: Iterable[str
     """A machine there writes into the --fetch-back folders here, so none may hold code: neither files git tracks nor files
     the job itself imports."""
     for folder in folders:
-        tracked = _git(repo, "ls-files", "--", folder).splitlines()
+        tracked = git(repo, "ls-files", "--", folder).splitlines()
         mine = [name for name in code if Path(name).is_relative_to(folder)]
         if tracked or mine:
             raise Refused(f"--fetch-back {folder}: it holds source files ({(tracked or mine)[0]}), which that machine could then "
@@ -167,4 +162,4 @@ def promised(name: str) -> float:
     from outside.slurm_job import SlurmJob
 
     rivals = SlurmJob("0", Path(), name).rivals()
-    return book.promised(book.read(book.path_of(name)).values(), {r.work: r.spend for r in rivals})
+    return book.promised(book.read(book.path_of(name)).values(), {r.work: r.spend for r in rivals if r.spend is not None})
