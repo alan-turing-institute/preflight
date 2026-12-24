@@ -30,6 +30,16 @@ def terms(there: Remote | Outside) -> Outside:
                    poll_every_s=min(pace, Outside.sync_every_s), sync_every_s=max(pace, Outside.sync_every_s), access=there.access, slurm=there)
 
 
+def away(name: str, site: Outside, now: float) -> str:
+    """Why a machine that calls here takes no work now, "" for any other."""
+    return spool.away(spool.of(name), now) if site.kind is OutsideKind.PULL else ""
+
+
+def sends_whole(kind: OutsideKind) -> bool:
+    """Whether results come home only when a run has ended: then nothing is gained by taking one away while it works."""
+    return kind is OutsideKind.KAGGLE and not Kaggle.results_while_running
+
+
 def lender(name: str, site: Outside) -> Provider:
     if site.kind is OutsideKind.COLAB:
         return Colab.of(site.tool, site.env_file, uncollected_s=site.uncollected_s, idle_stop_s=site.idle_stop_s)

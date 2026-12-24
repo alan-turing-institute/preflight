@@ -8,7 +8,7 @@ is used by default only for a job that has waited, never for the account's last 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -22,6 +22,13 @@ class Paid(StrEnum):
     DEFAULT = "default"  # a cheap kind, once it has waited
     NOW = "now"  # at once when no machine without a price is free, and it stays there
     NO = "no"
+
+
+class Network(StrEnum):
+    """`--network`: which of the two timed networks the job is most like."""
+
+    LARGE = "large"  # it keeps the GPU busy
+    SMALL = "small"
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,12 @@ class Place:
 def ranked(places: Iterable[Place]) -> list[Place]:
     """The fastest first; of two alike, the one without a price, then this slurm's own. One that was not timed comes last."""
     return sorted(places, key=lambda place: (place.ms is None, place.ms or 0.0, place.price, not place.here, place.name))
+
+
+def choose(free: Iterable[Place]) -> Place | None:
+    """Of the places a waiting job can have at once: the fastest without a price, else the fastest it may pay for."""
+    order = ranked(free)
+    return next((place for place in order if not place.paid), order[0] if order else None)
 
 
 def times_as_fast(place: Place, other: Place) -> float | None:
@@ -108,3 +121,23 @@ def must_ask(*, project_may_use: float, left: float, used: float, over_days: flo
     if used > 0 and left / (used / over_days) < days:
         return f"at the rate of the last {over_days:g} days the {left:.1f} left are gone in {left / (used / over_days):.0f} days"
     return ""
+
+
+@dataclass(frozen=True)
+class Stay:
+    """A time the job spent on one machine, waiting for it left out."""
+
+    start: float
+    end: float
+    where: str  # `Place.name`
+
+
+def ran_there(stays: Sequence[Stay]) -> float:
+    """How long the job has run on the machine it is on now, all its starts there since it was on another one."""
+    order = sorted(stays, key=lambda stay: stay.start)
+    total = 0.0
+    for stay in reversed(order):
+        if stay.where != order[-1].where:
+            break
+        total += max(stay.end - stay.start, 0.0)
+    return total

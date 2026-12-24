@@ -38,6 +38,7 @@ def folder_of(work: Work) -> Path:
 
 def save_work(work: Work) -> Path:
     folder = folder_of(work)
+    folder.mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
     raw = dataclasses.asdict(work)
     gpu_jobs.write_json(folder / "work.json", {key: str(value) if isinstance(value, Path) else value for key, value in raw.items()})
     (folder / "work.json").chmod(fetch_record.PRIVATE_FILE)

@@ -18,7 +18,7 @@ import json
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,9 +43,9 @@ TIMER = "gpujobs-outside.timer"
 DAY_S = 86400
 
 
-def switch_on(run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
+def switch_on(run: Callable[..., subprocess.CompletedProcess] = subprocess.run, timer: str = TIMER) -> str:
     """Start this user's timer, now and at every start of the machine; why not, "" when it runs. Safe to repeat."""
-    done = run(["systemctl", "--user", "enable", "--now", TIMER], capture_output=True, text=True, check=False)
+    done = run(["systemctl", "--user", "enable", "--now", timer], capture_output=True, text=True, check=False)
     return (done.stderr.strip()[-300:] or f"systemctl ended with {done.returncode}") if done.returncode else ""
 
 
@@ -136,9 +136,11 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
     return closed
 
 
-def prune(site: str, queue: Sequence[gpu_jobs.QueuedJob] | None, *, keep_days: float, now: float, out: Callable[[str], None] = print) -> int:
+def prune(site: str, queue: Sequence[gpu_jobs.QueuedJob] | None, *, keep_days: float, now: float, out: Callable[[str], None] = print,
+          kept: Collection[Path] = ()) -> int:
     """Delete the folders (frozen code, record) of submissions that ended over `keep_days` ago; how many. The account book
-    keeps their use. Nothing goes while slurm is silent, a queued job's folder is unknown, or a machine may be open."""
+    keeps their use. Nothing goes while slurm is silent, a queued job's folder is unknown, or a machine may be open. `kept`: folders a
+    job may still need that is somewhere else now."""
     if queue is None:
         return 0
     live = [folder for _, folder in submissions(queue, site)]
@@ -148,7 +150,7 @@ def prune(site: str, queue: Sequence[gpu_jobs.QueuedJob] | None, *, keep_days: f
     for folder, _ in files.works(site):
         machines = files.spells(folder)[1]
         newest = max(path.stat().st_mtime for path in (folder / "work.json", folder / "machines.json") if path.exists())
-        if folder in live or any(not machine.ended for machine in machines) or now - newest < keep_days * DAY_S:
+        if folder in live or folder in kept or any(not machine.ended for machine in machines) or now - newest < keep_days * DAY_S:
             continue
         shutil.rmtree(folder)
         gone += 1

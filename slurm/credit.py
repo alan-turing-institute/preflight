@@ -25,6 +25,7 @@ import site_config
 import sites_view
 from outside import balances, guard, lenders
 from outside.provider import Refused, Unreadable
+from placement import record as placed
 
 
 def report(mine: machines.Mine, name: str, days: float) -> list[str]:
@@ -48,15 +49,16 @@ def report(mine: machines.Mine, name: str, days: float) -> list[str]:
 def run_guard(site: site_config.Site) -> int:
     """`site`: with this user's own machines. A machine whose settings cannot be read is named: nobody can judge it then."""
     queue, failed = gpu_jobs.read_queue(), 0
+    kept = placed.folders_kept(queue or [])
     for name, file in guard.accounts(site.outside):
         if file and not Path(file).exists() and not guard.left_open(name, file):  # taken out of the pool, with nothing open: only its old folders are left
-            guard.prune(name, queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
+            guard.prune(name, queue, keep_days=site_config.Outside.keep_work_days, now=time.time(), kept=kept)
             continue
         try:
             there = lenders.terms(machines.table_for(site, machines.Machine, name, file))
             provider = lenders.lender(name, there)
             guard.step(name, there, provider, queue)
-            guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time())
+            guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time(), kept=kept)
             guard.sweep(name, provider, time.time())
             if there.kind is not site_config.OutsideKind.SLURM:
                 balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
@@ -64,6 +66,7 @@ def run_guard(site: site_config.Site) -> int:
             blind = guard.left_open(name, file)
             print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(blind)}, which may be open there" if blind else ""), file=sys.stderr)
             failed = 1
+    placed.prune(queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
     return failed
 
 

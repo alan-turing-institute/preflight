@@ -45,10 +45,10 @@ class SlurmJob:
     def keep(self, spells: list[Spell]) -> None:
         files.save_spells(self.folder, self.id, spells)
 
-    def rivals(self) -> list[Rival]:
+    def rivals(self, queue: list[gpu_jobs.QueuedJob] | None = None) -> list[Rival]:
         """This user's other jobs of the site, and the machines still open for jobs that are gone: the account is this user's, so
-        another user's jobs draw on another's."""
-        queue = _queue()
+        another user's jobs draw on another's. `queue`: slurm's, when it was read just now."""
+        queue = _queue() if queue is None else queue
         mine = next((job for job in queue if job.job_id == self.id), None)
         found, seen = [], {self.folder}
         for job, folder in submissions(queue, self.site):
@@ -195,6 +195,14 @@ def let_next(site: str, places: int, queue: Iterable[gpu_jobs.QueuedJob]) -> Non
         if taken < min(places, places if allowed is None else allowed):
             end_pause(record)
             taken += 1
+
+
+def places_taken(site: str, queue: Iterable[gpu_jobs.QueuedJob], but: str = "") -> int:
+    """How many places of the site have a machine that may be open or a job, `but` aside, that is to have the next one. Not a job that
+    holds itself for `placement`: where that goes is not settled."""
+    open_now = {folder for folder, _ in _with_machine(site)}
+    return len(open_now) + sum(job.job_id != but and (folder is None or (folder not in open_now and (_starts(job, folder) or _waits(job, folder) is not None)))
+                               for job, folder in submissions(queue, site))
 
 
 def submissions(queue: Iterable[gpu_jobs.QueuedJob], site: str) -> Iterator[tuple[gpu_jobs.QueuedJob, Path | None]]:

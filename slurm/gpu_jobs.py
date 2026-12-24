@@ -1193,6 +1193,8 @@ def own_records_where(match: Callable[[Mapping[str, object]], bool]) -> Iterator
 
 #: The field of a job's record that says it drives an outside machine (`outside/files.py`).
 OUTSIDE = "outside"
+#: The field that says it may run on several machines, with its folder (`placement/record.py`).
+PLACED = "placed"
 
 
 def own_records(name: str) -> Iterable[dict[str, object]]:

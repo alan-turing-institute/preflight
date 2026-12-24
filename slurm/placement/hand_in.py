@@ -1,0 +1,230 @@
+"""`submit.py --gpu --fetch-back OUT` without `--site`: a job for the best machine that can take it. What is asked is frozen, each machine
+this user may use is judged, and the job is queued in the shape its first place needs; from then on `placer.py` looks after it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import gpu_jobs
+import machines
+import remote
+import sites_view
+from outside import book, files, lenders, submission
+from outside.provider import Refused, Work
+from outside.slurm_job import submissions
+from site_config import Remote, Runs
+
+from placement import places, record, rules
+from placement.placer import DRIVER, Choice, points_at, ready, settle
+from placement.places import Now, Option
+from placement.record import Asked, Shape, State
+from placement.rules import DAY_S, Network, Paid
+
+#: The owner's own words in `--paid-why`: their answer to the question whether credit may be used.
+OWNERS_WORDS = re.compile(r"""\bowner:\s*(['"]).+\1""")
+#: Options of a job sent to one named site that a placed job cannot have.
+NOT_WITH = submission.FETCH_ONLY | {"fetch_to": "--fetch-to", "service": "--service", "anywhere": "--anywhere", "node": "--node", "size": "--size"}
+
+
+def add_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--paid", type=Paid, choices=list(Paid), default=None,
+                   help="for a job with --fetch-back and no --site: may it use a machine that costs credit. default: a cheap kind, once it has "
+                        "waited (an hour, unless the account's owner says otherwise); now: at once when no machine without a price is free, and it stays there; no: never")
+    p.add_argument("--paid-why", default="", metavar="TEXT",
+                   help="with --paid now, or a dear kind named with --accel: what waits for the result. The owner's answer goes here too: \"owner: '...'\"")
+    p.add_argument("--network", type=Network, choices=list(Network), default=Network.LARGE,
+                   help="which timed network the job is most like: small for one that does not keep the GPU busy; it ranks the machines")
+    p.add_argument("--card-gb", type=float, default=None, metavar="GB", help="how much of the GPU's own memory the job needs (default: as measured under --name, else all of --mem)")
+    p.add_argument("--runs", default=Runs.CUDA.value, metavar="KIND[,KIND]", help=f"what the job's code can run on: {', '.join(Runs)} (default cuda)")
+    p.add_argument("--wait-first", default="0", metavar="TIME", help="wait up to this long for the fastest machine that can take the job, before it goes to another (2h)")
+
+
+def given_only_here(arguments: argparse.Namespace) -> list[str]:
+    """The options above that were given."""
+    said = {"--paid": arguments.paid, "--paid-why": arguments.paid_why, "--network": arguments.network is not Network.LARGE, "--card-gb": arguments.card_gb,
+            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0"}
+    return [flag for flag, value in said.items() if value]
+
+
+@dataclass(frozen=True)
+class Handed:
+    """A placed job, ready to be queued."""
+
+    folder: Path
+    asked: Asked
+    state: State
+    works: Mapping[str, Work]
+    choice: Choice
+    lines: tuple[str, ...]
+
+    @property
+    def site(self) -> str:
+        """The machine the job drives first, "" when it starts here or holds itself."""
+        return self.choice.to.site if self.choice.to else ""
+
+    @property
+    def shape(self) -> Shape:
+        return self.asked.here if self.choice.to and not self.site else DRIVER
+
+    def fields(self) -> dict[str, object]:
+        """What the job's own record says of it."""
+        found: dict[str, object] = {gpu_jobs.PLACED: {"folder": str(self.folder)}}
+        return found | ({gpu_jobs.OUTSIDE: points_at(files.folder_of(self.works[self.site]), self.works[self.site])} if self.site else {})
+
+    def freeze(self) -> None:
+        """Keep the one copy of the code, and what was asked. Last the job's own file: without it the folder is nobody's."""
+        first = next(iter(self.works.values()), None)
+        self.folder.mkdir(parents=True, mode=0o700)
+        if first:
+            submission.freeze_code(first.code, first.repo, first.files)
+        for work in self.works.values():
+            files.save_work(work)
+        record.save_state(self.folder, self.state)
+        record.save_asked(self.folder, self.asked)
+
+
+def refuse(arguments: argparse.Namespace) -> None:
+    """What a placed job cannot ask for, before anything is looked at."""
+    for dest, flag in NOT_WITH.items():
+        if getattr(arguments, dest, None):
+            raise Refused(f"{flag} does not go with --fetch-back without --site: the job runs on the best machine that can take it, and its "
+                          "results come home to their own folder all the time. Name one with --site, or leave the option out")
+    if arguments.gpus != 1:
+        raise Refused("--fetch-back without --site is for a job with one GPU (--gpu): one without a GPU, or with several, runs here or at the --site it names")
+    if arguments.max_jobs and arguments.max_jobs > 1:
+        raise Refused("--max-jobs: a job that may run on several machines has a whole GPU on each")
+    if arguments.card_gb is not None and not 0 < arguments.card_gb < float("inf"):
+        raise Refused(f"--card-gb {arguments.card_gb:g}: a number above 0")
+
+
+def _runs(text: str) -> tuple[Runs, ...]:
+    try:
+        return tuple(dict.fromkeys(Runs(word.strip()) for word in text.split(",")))
+    except ValueError:
+        raise Refused(f"--runs {text}: one or more of {', '.join(Runs)}") from None
+
+
+def _pythons(given: Sequence[str], known: Sequence[str]) -> dict[str, str]:
+    found = {}
+    for text in given:
+        name, _, path = text.partition("=")
+        if not path or name not in known:
+            raise Refused(f"--remote-python {text}: NAME=PATH, with NAME one of {', '.join(known) or 'your machines (there are none)'}")
+        found[name] = path
+    return found
+
+
+def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine], paid: Paid) -> tuple[str, ...]:
+    """The kinds of `--accel`; a dear one, as `--paid now`, says what waits for it."""
+    kinds = {kind.name: kind.name in found.cheap or not found.spend_required for found in map(lenders.terms, there.values()) for kind in found.accelerators}
+    named = tuple(word.strip() for word in (arguments.accel or "").split(",") if word.strip())
+    if odd := [name for name in named if name not in kinds]:
+        raise Refused(f"--accel {', '.join(odd)}: your machines have {', '.join(kinds)}")
+    if (paid is Paid.NOW or not all(kinds[name] for name in named)) and not arguments.paid_why.strip():
+        raise Refused("--paid now, and a dear kind named with --accel, need --paid-why 'TEXT': what waits for the result")
+    return named
+
+
+def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | None) -> tuple[str, ...]:
+    """The options for the other slurm's own `submit.py`: this job's, less what holds only here."""
+    env = ["env", f"{arguments.data_env}={there.data_root}"] if arguments.data_env else []
+    its_own = argparse.Namespace(**{**vars(arguments), "after": [], "max_jobs": None, "check": check, "mem": mem, "size": None})
+    return tuple(remote.forwarded(its_own, env))
+
+
+def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, work_id: str, *, python: str, spend: float | None, mem: str | None) -> Work:
+    """The job's work at one machine; raises `Refused` with why it cannot go there."""
+    terms = lenders.terms(there)
+    if why := there.access.refusal(name, gpu_jobs.current_user(), arguments.project, sent.plan.repo):
+        raise Refused(why)
+    submission.refuse_private_parcel(terms, name, arguments.project, sent)
+    if isinstance(there, Remote) and not there.data_root and (sent.plan.outside or arguments.data_env):
+        raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
+    words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python)
+    asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
+    return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
+                              kinds=tuple(kind.name for kind in terms.accelerators), spend=spend, check="" if asks else words.check, asks=asks, placed=True)
+
+
+def _must_ask(mine: machines.Mine, options: Sequence[Option], works: Mapping[str, Work], project: str, queue: Sequence[gpu_jobs.QueuedJob], now: float) -> str:
+    """Why the owner is asked before this job may use credit (`rules.must_ask`), at any service it could pay."""
+    tuning = mine.site.tuning
+    for name in dict.fromkeys(option.site for option in options if option.place.paid and not option.place.out):
+        good = sites_view.saved(name, sites_view.identity(mine.site.outside[name])).good
+        if not isinstance(good, sites_view.Balance):
+            continue
+        entries = list(book.read(book.path_of(name)).values())
+        folders = {folder for _, folder in submissions(queue, name) if folder} | {
+            Path(one.asked.works[name]) for one in record.queued(queue) if name in one.asked.works and one.state.paid != Paid.NO}
+        spends = {work.id: work.spend for folder in folders if (work := files.load_work(folder / "work.json")).project == project and work.spend is not None}
+        may_use = book.promised(entries, spends) + (works[name].spend or 0.0)
+        used = sum(book.by_project(entries, now - tuning.credit_rate_days * DAY_S).values())
+        if why := rules.must_ask(project_may_use=may_use, left=good.credit.left, used=used, over_days=tuning.credit_rate_days,
+                                 share=tuning.credit_ask_share, days=tuning.credit_ask_days):
+            return f"{name}: {why}"
+    return ""
+
+
+def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, name: str | None, bound: bool, excluded: Sequence[str], log: Path, mem: str | None,
+            queue: Sequence[gpu_jobs.QueuedJob] | None, now: float, seconds: Callable[[str], float]) -> Handed:
+    """Judge every machine and choose the first; writes nothing. `name`: the one its earlier runs are known by, None without `--name`."""
+    if queue is None:
+        raise Refused("slurm does not answer, so nothing is known of what is free")
+    user, site = gpu_jobs.current_user(), mine.site
+    there = {each: found for each, found in {**site.remotes, **site.outside}.items()
+             if found.access.admits(user) and each not in mine.leaving and (not isinstance(found, Remote) or found.submit_command)}
+    runs, paid = _runs(arguments.runs), arguments.paid or Paid.DEFAULT
+    there = {each: found for each, found in there.items() if any(kind.runs in runs for kind in lenders.terms(found).accelerators)}
+    named, spends, pythons = _named(arguments, there, paid), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
+    if odd := set(spends) - {"", *there}:
+        raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
+    plain = argparse.Namespace(**{**vars(arguments), "log": None})  # the log is written here
+    sent, work_id = submission.parcel(plain), submission.new_id(arguments.name)
+    works, out = {}, {}
+    for each, found in there.items():
+        try:
+            works[each] = _work(arguments, each, found, sent, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem)
+        except Refused as error:
+            out[each] = str(error)
+    card_gb, other_gb = places.needs(name, here.mem_mb or None, arguments.card_gb)
+    asked = Asked(work_id, arguments.project, arguments.name, arguments.job_class == gpu_jobs.JobClass.RESUME, here, bound, tuple(sorted(excluded)),
+                  {each: str(files.folder_of(work)) for each, work in works.items()}, out, tuple(map(str, runs)), card_gb, other_gb, str(sent.plan.repo),
+                  tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, seconds(arguments.wait_first))
+    places.look(mine, works, now)
+    options = Now(mine, queue, now).options(asked, works)
+    lines, ask = [], ""
+    set_for_all = record.projects()
+    state = State(str(arguments.paid or ""), arguments.paid_why.strip(), waiting_since=0.0 if arguments.after else now)
+    if record.paid_of(asked, state, set_for_all) is not Paid.NO and not OWNERS_WORDS.search(arguments.paid_why):
+        ask = _must_ask(mine, options, works, arguments.project, queue, now)
+    if ask:
+        lines.append(f"it uses no credit until the owner says so ({ask}). Ask, then: gpujobs-pool paid JOB now|default, or --paid-why \"owner: '...'\"")
+    state = dataclasses.replace(state, ask=ask)
+    paid = record.paid_of(asked, state, set_for_all)
+    choice = settle(options, paid, 0.0, asked.wait_first_s)
+    if arguments.after:  # it is given a machine when it could start
+        choice = Choice(next(option for option in options if option.place.here), (), "it waits for another job")
+    if choice.to and choice.to.site:
+        works[choice.to.site] = ready(works[choice.to.site], choice.kinds, options, paid)
+    lines = [*places.table(options, paid, choice.to), *lines, choice.why]
+    return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
+
+
+def where_else(mine: machines.Mine, project: str) -> str:
+    """The line for an ordinary GPU job that will wait: how it could run on another machine; "" for a user who has none."""
+    user = gpu_jobs.current_user()
+    others = {name: there for name, there in {**mine.site.remotes, **mine.site.outside}.items()
+              if there.access.admits(user) and any(kind.runs is Runs.CUDA for kind in lenders.terms(there).accelerators)}
+    if not others:
+        return ""
+    pays = [name for name, there in others.items() if lenders.terms(there).cheap]
+    more = f"; one that costs credit ({', '.join(pays)}) also needs --spend N, and is used after an hour of waiting (--paid now: at once, --paid no: never)" if pays else ""
+    return (f"it could also run on {', '.join(others)}: with --repo, --entry and --fetch-back RESULTS (and --data for folders it reads) it starts on the best "
+            f"machine that is free{more}")
+

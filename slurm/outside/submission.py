@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+import command_words
 import fetch_record
 import gpu_jobs
 import remote
@@ -46,13 +48,31 @@ class Prepared:
     lines: tuple[str, ...]  # what to tell the submitter
 
 
+@dataclass(frozen=True)
+class Parcel:
+    """What a submission ships, wherever it goes."""
+
+    plan: remote.Plan
+    folders: tuple[tuple[str, str], ...]  # `Work.fetch`
+    workdir: str
+
+
+@dataclass(frozen=True)
+class Words:
+    """The command as it is run on one machine."""
+
+    command: tuple[str, ...]
+    python: tuple[str, ...]  # `Work.python`
+    check: str
+
+
 def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--accel", default=None, metavar="A[,B]",
                    help="with --site and an outside machine ([outside.NAME] in the site file): the kinds of machine the job may "
                         "use, the preferred first")
-    p.add_argument("--spend", type=float, default=None, metavar="N",
+    p.add_argument("--spend", action="append", default=[], metavar="N|NAME=N",
                    help="with an outside machine: the most the job may use, in that service's own unit; it is stopped there when "
-                        "it is used up (a limit, not an estimate)")
+                        "it is used up (a limit, not an estimate). NAME=N: at that service only, for a job that may run on several")
     p.add_argument("--setup", default="", metavar="CMD",
                    help="with an outside machine: a shell line run once on each fresh machine, in the project folder, before the command")
 
@@ -100,6 +120,74 @@ def refuse_not_offered(provider: Provider, name: str, wanted: Iterable[str]) -> 
                       "leave it out of --accel")
 
 
+def spends(given: Iterable[str]) -> dict[str, float]:
+    """`--spend`, by the service it holds for; "" holds for every other one."""
+    found = {}
+    for text in given:
+        name, _, number = text.rpartition("=")
+        try:
+            most = float(number)
+        except ValueError:
+            most = float("nan")
+        if not 0 < most < float("inf"):
+            raise Refused(f"--spend {text}: a number above 0")
+        found[name] = most
+    return found
+
+
+def new_id(name: str) -> str:
+    return f"{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+
+
+def parcel(arguments: argparse.Namespace) -> Parcel:
+    """The files, data and result folders; refuses what cannot be shipped, and a result folder that holds code."""
+    try:
+        shipped = remote.plan(arguments, SimpleNamespace(data_root="there"))  # where it lands is the machine's own business
+        folders = remote.fetch_folders(arguments)
+    except remote.RemoteRefused as error:
+        raise Refused(str(error)) from None
+    workdir = arguments.workdir.resolve()
+    if not workdir.is_relative_to(shipped.repo):
+        raise Refused(f"--workdir {workdir} is outside --repo {shipped.repo}: the command runs from the same place there")
+    refuse_source_folders(shipped.repo, [inside for inside, _ in folders], shipped.files)
+    return Parcel(shipped, tuple(folders), str(workdir.relative_to(shipped.repo)))
+
+
+def refuse_private_parcel(there: site_config.Outside, name: str, project: str, sent: Parcel) -> None:
+    plan = sent.plan
+    refuse_private(there, name, project, plan.repo, [*(plan.repo / d for d in plan.data), *(parent / d for parent, d in plan.outside)],
+                   [Path(here) for _, here in sent.folders])
+
+
+def words_there(command: list[str], check: str, python: str, *, named: str = "") -> Words:
+    """The command, and its check, for a machine with another Python than this one: the word that starts Python is replaced, in both, by
+    `named` (`--remote-python`) or else by the machine's own `python`. Raises `Refused` when no word is a Python and none is named."""
+    try:
+        at = command_words.program_index(command)
+    except ValueError as error:
+        raise Refused(str(error)) from None
+    word, use = command[at], named or python
+    home = use.startswith("~/")  # the login's home there: a shell has to say where that is
+    there = ("sh", "-c", f'exec "$HOME"/{shlex.quote(use[2:])} "$@"', remote.INTERPRETER_PREFIX) if home else (use,)
+    if not Path(word).name.startswith(remote.INTERPRETER_PREFIX):
+        if not named:
+            raise Refused(f"the command starts with {word!r}, not a Python: --remote-python NAME=PATH names the Python its imports are checked with there")
+        return Words(tuple(command), there, check)
+    shown = f'"$HOME"/{shlex.quote(use[2:])}' if home else shlex.quote(use)
+    checked = re.sub(rf"(?<![\w./-]){re.escape(word)}(?![\w./-])", lambda _: shown, check)
+    return Words((*command[:at], *there, *command[at + 1:]), (*command[:at], *there), checked)
+
+
+def work_of(arguments: argparse.Namespace, name: str, there: site_config.Outside, sent: Parcel, words: Words, *, work_id: str, code: Path,
+            kinds: tuple[str, ...], spend: float | None, **more: object) -> Work:
+    plan = sent.plan
+    return Work(
+        id=work_id, project=arguments.project, site=name, command=words.command, accelerators=kinds, code=code, files=tuple(plan.files),
+        roots=tuple(plan.roots), names=tuple(plan.names), python=words.python, repo=plan.repo, workdir=sent.workdir, data=tuple(plan.data),
+        data_outside=tuple((str(parent), d) for parent, d in plan.outside), data_env=arguments.data_env or "", fetch=sent.folders,
+        setup=arguments.setup, spend=spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME, machine_file=there.access.file, **more)
+
+
 def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: bool,
             lender: Callable[[str, site_config.Outside], Provider] = lenders.lender,
             rivals: Callable[[], float] | None = None) -> Prepared:
@@ -114,36 +202,26 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     wanted = tuple(dict.fromkeys(a.strip() for a in (arguments.accel or "").split(",") if a.strip()))
     if not wanted or any(there.accelerator(a) is None for a in wanted):
         raise Refused(f"--accel {arguments.accel or ''}: name one or more of {known}, the preferred first")
-    if arguments.spend is not None and not 0 < arguments.spend < float("inf"):
-        raise Refused(f"--spend {arguments.spend:g}: a number above 0")
-    if there.spend_required and arguments.spend is None:
+    given = spends(arguments.spend)
+    if other := set(given) - {"", name}:
+        raise Refused(f"--spend {', '.join(sorted(other))}=...: this job goes to {name}")
+    spend = given.get(name, given.get(""))
+    if there.spend_required and spend is None:
         raise Refused(f"--spend is required for {name}: the most this job may use; it is stopped there when that is used up")
     if not arguments.fetch_back:
         raise Refused(f"--fetch-back is required for {name}: the folder of --repo the job writes its results to. The machine is "
                       "given back when the job ends, with everything on it")
     try:
-        shipped = remote.plan(arguments, SimpleNamespace(data_root="there"))  # where it lands is the machine's own business
-        folders = remote.fetch_folders(arguments)
         python = remote.interpreter(arguments)
     except remote.RemoteRefused as error:
         raise Refused(str(error)) from None
-    workdir = arguments.workdir.resolve()
-    if not workdir.is_relative_to(shipped.repo):
-        raise Refused(f"--workdir {workdir} is outside --repo {shipped.repo}: the command runs from the same place there")
-    refuse_private(there, name, arguments.project, shipped.repo,
-                   [*(shipped.repo / d for d in shipped.data), *(parent / d for parent, d in shipped.outside)],
-                   [Path(here) for _, here in folders])
-    refuse_source_folders(shipped.repo, [inside for inside, _ in folders], shipped.files)
+    sent = parcel(arguments)
+    refuse_private_parcel(there, name, arguments.project, sent)
     provider = lender(name, there)
-    work_id = f"{re.sub(r'[^A-Za-z0-9_.-]', '_', arguments.name)}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    work_id = new_id(arguments.name)
     folder = files.site_dir(name) / work_id
-    work = Work(
-        id=work_id, project=arguments.project, site=name, command=tuple(arguments.command), accelerators=wanted, code=folder / "code",
-        files=tuple(shipped.files), roots=tuple(shipped.roots), names=tuple(shipped.names), python=tuple(python), repo=shipped.repo,
-        workdir=str(workdir.relative_to(shipped.repo)), data=tuple(shipped.data),
-        data_outside=tuple((str(parent), d) for parent, d in shipped.outside), data_env=arguments.data_env or "",
-        fetch=tuple(folders), setup=arguments.setup, spend=arguments.spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME,
-        machine_file=there.access.file)
+    work = work_of(arguments, name, there, sent, Words(tuple(arguments.command), tuple(python), ""), work_id=work_id, code=folder / "code",
+                   kinds=wanted, spend=spend)
     try:
         refuse_not_offered(provider, name, wanted)
         said = enough(provider.credit(), work.spend, rivals() if rivals else promised(name))
@@ -158,13 +236,17 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
 
 def freeze(work: Work) -> None:
     """Copy the import closure and save the record: what was checked now is what runs there, whatever is edited meanwhile."""
-    work.code.mkdir(parents=True, mode=fetch_record.PRIVATE_DIR)
-    work.code.parent.chmod(fetch_record.PRIVATE_DIR)
-    for name in work.files:
-        target = work.code / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(work.repo / name, target)
+    freeze_code(work.code, work.repo, work.files)
     files.save_work(work)
+
+
+def freeze_code(code: Path, repo: Path, names: Iterable[str]) -> None:
+    code.mkdir(parents=True, mode=fetch_record.PRIVATE_DIR)
+    code.parent.chmod(fetch_record.PRIVATE_DIR)
+    for name in names:
+        target = code / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / name, target)
 
 
 def promised(name: str) -> float:

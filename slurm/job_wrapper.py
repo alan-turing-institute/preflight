@@ -39,6 +39,9 @@ sbatch script whose only line runs this wrapper. In order:
    state folder and requeues the job. A job cannot bar a node from itself while it runs (slurm: "Job is no longer
    pending execution", measured 2026-10-31), so `node_check.py` (root) reads the event and, once the job waits again,
    sets its `ExcNodeList` if the event's owner is the job's owner. LAUNCH_REFUSALS_LIMIT refusals in a row fail the job.
+8. A PLACED job (`--placed DIR`, `placement/`) may run on another machine. What slurm gave it decides: with a GPU all of the above;
+   without one the wrapper runs the driver of the machine the job's record names, and none of the card, lease and code checks, for the
+   work runs there from its frozen copy. Without a machine in the record the job holds itself until `placement` gives it one.
 """
 
 from __future__ import annotations
@@ -89,6 +92,7 @@ SHARDS_ENV = "SLURM_SHARDS_ON_NODE"
 JOB_GPUS_ENV = "SLURM_JOB_GPUS"
 PREFLIGHT = Path(__file__).resolve().parents[1]
 PARITY = PREFLIGHT / "dgx" / "assert_code_parity.py"
+DRIVER = Path(__file__).resolve().parent / "outside_run.py"
 
 
 class Exit(IntEnum):
@@ -99,6 +103,7 @@ class Exit(IntEnum):
     CODE_CHANGED = 4  # the manifest re-check failed
     KILLED_FOR_MEMORY = 5  # the host's OOM guard killed the run, whatever the command's own exit status
     LAUNCH_CHECK_FAILED = 6  # a part-time machine was unfit for the job: requeued, or failed after LAUNCH_REFUSALS_LIMIT in a row
+    NOT_HELD = 7  # a placed job had no machine yet, and slurm refused to hold it
 
 
 #: After the command ends, how long to wait for the agent's record of an OOM-guard kill. The agent writes it as the
@@ -113,6 +118,10 @@ KILLED_LEGS_LIMIT = 3
 #: A job whose launch check fails this many times in a row fails instead of being requeued again: the node's exclusion
 #: is applied by `node_check.py` within about a minute, and if it never lands the job would otherwise loop for ever.
 LAUNCH_REFUSALS_LIMIT = 3
+
+
+#: `submit.py` writes a job's record once sbatch has given its number, and the job may start before that.
+RECORD_WAIT_S = 10.0
 
 
 def foreign_gpu_processes(own_pids: set[int], output: str | None = None) -> list[tuple[int, str]] | None:
@@ -355,6 +364,11 @@ def note_sender(senders: list[str], info: signal.struct_siginfo) -> None:
     print(f"[job] {senders[-1]}", file=sys.stderr, flush=True)
 
 
+def holds_gpu(environ: Mapping[str, str]) -> bool:
+    """Whether slurm gave this job GPUs, or shards of one."""
+    return JOB_GPUS_ENV in environ or SHARDS_ENV in environ
+
+
 def hide_gpu_unless_held(environ: MutableMapping[str, str], *, gpu_asked: bool) -> str:
     """Hide every GPU from a job that holds none, in `environ` (the command inherits it), and say which was decided.
 
@@ -362,7 +376,7 @@ def hide_gpu_unless_held(environ: MutableMapping[str, str], *, gpu_asked: bool) 
     it GPUs or shards. Any other job gets `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` empty, so a library that
     looks for a GPU by itself (torch, in each worker process) opens no context on the card outside slurm and the lease
     (2026-12-03: CPU job workers were reported holding contexts on the card while a GPU job waited)."""
-    if gpu_asked or JOB_GPUS_ENV in environ or SHARDS_ENV in environ:
+    if gpu_asked or holds_gpu(environ):
         return "[job] GPU: held by this job, left visible"
     environ.update(dict.fromkeys(gpu_jobs.GPU_VISIBILITY_VARS, ""))
     return f"[job] GPU: none held, hidden ({', '.join(f'{name}=' for name in gpu_jobs.GPU_VISIBILITY_VARS)})"
@@ -713,6 +727,30 @@ def refuse_launch(job_id: str, problems: list[str], run: Callable[[list[str]], i
     return Exit.LAUNCH_CHECK_FAILED
 
 
+def machine_elsewhere(job_id: str, *, wait_s: float = RECORD_WAIT_S, sleep: Callable[[float], None] = time.sleep) -> tuple[str, list[str]] | None:
+    """The machine a placed job without a GPU here works on, and the command that drives it; None when its record names none."""
+    tries = max(int(wait_s), 1)
+    for left in reversed(range(tries)):
+        record = gpu_jobs.read_json(gpu_jobs.sidecar_path(job_id), gpu_jobs.current_user()) or {}
+        field = record.get(gpu_jobs.OUTSIDE)
+        if isinstance(field, dict) and isinstance(field.get("folder"), str):
+            return str(field.get("site")), [sys.executable, str(DRIVER), str(Path(field["folder"]) / "work.json")]
+        if gpu_jobs.PLACED in record:  # it is written, and names no machine
+            return None
+        if left:
+            sleep(1.0)
+    return None
+
+
+def hold_for_a_machine(job_id: str, folder: Path) -> int:
+    from outside.slurm_job import SlurmJob  # noqa: PLC0415  only a placed job needs the outside package
+
+    why = "it waits to be given a machine"
+    print(f"[job] {why}: held until then", flush=True)
+    until = time.time() + site_config.Outside.retry_no_machine_s
+    return 0 if SlurmJob(job_id, folder, "", placed=True).park(until, why) else Exit.NOT_HELD
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--needs-lease", action="store_true", help="a GPU or urgent job: wait for slurm's lease")
@@ -727,6 +765,8 @@ def main() -> int:
     parser.add_argument("--repo", default=None, help="the project checkout the manifest describes")
     parser.add_argument("--require", default=None, metavar="JSON",
                         help="[[role, path, where], ...] that must still hold on a part-time machine (portability.decide)")
+    parser.add_argument("--placed", type=Path, default=None, metavar="DIR",
+                        help="this job may run on another machine: its folder (`placement/record.py`)")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     arguments = parser.parse_args()
     command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
@@ -735,6 +775,13 @@ def main() -> int:
         return Exit.NO_COMMAND
     job_id = os.environ.get("SLURM_JOB_ID", "nojob")
     restart = int(os.environ.get("SLURM_RESTART_COUNT", "0") or 0)
+    elsewhere = ""  # the machine this start drives
+    if arguments.placed and not holds_gpu(os.environ):
+        if (found := machine_elsewhere(job_id)) is None:
+            return hold_for_a_machine(job_id, arguments.placed)
+        elsewhere, command = found
+        arguments.needs_lease = arguments.needs_card = False
+        arguments.manifest = None
     print(f"[job] {job_id} leg {restart}: {' '.join(command)}", flush=True)
     if arguments.max_jobs > 1:
         print(f"[job] DECLARED SHARING: up to {arguments.max_jobs} GPU jobs on the card", flush=True)
@@ -816,12 +863,15 @@ def main() -> int:
     speeds = received.get("cores_by_max_mhz") if received else None
     # the local record only: legs copied back from a part-time machine must never be written into a user's own sidecar
     record = gpu_jobs.read_json(gpu_jobs.sidecar_path(job_id), gpu_jobs.current_user()) or {}
-    # none for a job that drives an outside machine: what it used here says nothing about the work, which ran there
-    report = [] if gpu_jobs.OUTSIDE in record else usage_lines(
+    if not arguments.placed and isinstance(record.get(gpu_jobs.OUTSIDE), dict):
+        elsewhere = str(record[gpu_jobs.OUTSIDE].get("site"))
+    # none for a run that drove an outside machine: what it used here says nothing about the work, which ran there
+    report = [] if elsewhere else usage_lines(
         usage, gpu_job=gpu_job, cores_cap=cores_cap, most_mb=max((n.jobs_mb for n in site.nodes), default=None),
         by_speed=speeds if isinstance(speeds, dict) else None)
     outcome.update(leg=restart, started_at=started, ended_at=ended, **({"killed_by": killed} if killed else {}),
-                   **({"cores": received} if received else {}), usage=usage_record(usage, report))
+                   **({"cores": received} if received else {}), **({gpu_jobs.OUTSIDE: elsewhere} if elsewhere else {}),
+                   usage=usage_record(usage, report))
     earlier = record.get("legs")
     legs = [*(earlier if isinstance(earlier, list) else []), outcome]
     best_effort("sidecar", lambda: gpu_jobs.update_sidecar(job_id, legs=legs, last_leg=outcome))

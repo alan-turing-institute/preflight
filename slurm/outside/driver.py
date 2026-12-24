@@ -125,6 +125,8 @@ class Spell:
     ended: End = End.OPEN
     exit: int | None = None  # the command's own code, once it ended by itself
     stopping: End = End.OPEN  # why the command was told to stop, written before it was: its code is then not the job's
+    begun: float = 0.0  # when the command was started there: what came before, the copy and the set-up, is what a move costs
+    queued: bool = False  # at the last look it still waited in the service's own queue
 
 
 def reading(work: Work, job: str, spell: Spell, at: float, site: Outside) -> book.Entry:
@@ -138,8 +140,8 @@ def with_times(spell: Spell, status: Status, now: float) -> Spell:
     """The record with the times of the run itself: where a service starts it later than it was sent, all counts from that start."""
     began = now if status.phase is Phase.QUEUED else status.began
     if began is not None and began > spell.opened_at:
-        spell = dataclasses.replace(spell, opened_at=began, until=spell.until and spell.until + began - spell.opened_at)
-    return dataclasses.replace(spell, over=status.over or spell.over)
+        spell = dataclasses.replace(spell, opened_at=began, begun=max(spell.begun, began), until=spell.until and spell.until + began - spell.opened_at)
+    return dataclasses.replace(spell, over=status.over or spell.over, queued=status.phase is Phase.QUEUED)
 
 
 def with_end(spell: Spell, status: Status, now: float) -> Spell:
@@ -492,7 +494,7 @@ class Driver:
             spell = self._update(dataclasses.replace(spell, until=until))
         self.out(f"{PREFIX} starting on {spell.name}, for at most {(until - self.clock()) / book.HOUR_S:.1f} h")
         machine.start(self.work, check=listed.check if listed else "", until=until)
-        return spell
+        return self._update(dataclasses.replace(spell, begun=self.clock()))
 
     def _bring_home(self, machine: Machine, spell: Spell, *, ended: bool, limit_s: float | None = None) -> Spell:
         failed: NotCopied | None = None
