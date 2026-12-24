@@ -115,6 +115,15 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
     assert not service.open_now and files.spells(folder)[1][0].ended is End.GUARD  # it was at work: the job goes on from its last copy
 
 
+def test_what_is_open_elsewhere_is_kept_with_the_time_it_was_first_seen(folder: Path) -> None:
+    service = Service("gj-7-0", "", "mine")
+    assert guard.elsewhere("c") is None
+    guard.note_elsewhere("c", service, 100.0)
+    service.open_now = ["gj-7-0", "mine"]
+    guard.note_elsewhere("c", service, 400.0)
+    assert guard.elsewhere("c") == guard.Elsewhere(400.0, {"mine": 100.0})  # the job's own machine is no stranger; the closed one is gone
+
+
 def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(
     folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -144,7 +153,7 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     now = credit.time.time()
     book.write(book.path_of("c"), book.Entry("gj-7-0", "w", "7", "p", "T4", now - 3600, now, rate=1.5, measured=True))
     text = "\n".join(credit.report("c", site, 30))
-    assert "9.00 units left; 3.50 promised to jobs already queued; 2 of 2 machines open" in text
+    assert "9.00 units left; 3.50 promised to jobs already queued; 2 machine(s) open on the account" in text
     assert "1 of them opened outside this pool: no name (a browser)" in text
     assert "T4: cuda" in text and "1.5 units an hour, measured" in text and "4 units an hour, listed" in text
     assert "used in 30 days by p: 1.50 units" in text
@@ -152,6 +161,7 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     asked: list[str | int] = []
     monkeypatch.setattr(credit.guard, "step", lambda name, *_a, **_k: asked.append(name))
     monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
+    monkeypatch.setattr(credit.guard, "note_elsewhere", lambda name, *_: asked.append(f"note {name}"))
     monkeypatch.setattr(credit.guard, "prune", lambda name, *_a, keep_days, **_k: asked.append(keep_days))
-    assert credit.main(["guard"]) == 0 and asked == ["c", 30]  # nothing was ever opened at d
+    assert credit.main(["guard"]) == 0 and asked == ["c", 30, "note c"]  # nothing was ever opened at d
     assert credit.main(["nowhere"]) == 1

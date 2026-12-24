@@ -38,6 +38,7 @@ import levels
 import node_check
 import pauses
 import site_config
+from outside import guard
 from gpu_jobs import QueuedJob
 
 APP_DIR = Path(__file__).resolve().parent
@@ -191,6 +192,11 @@ def _site() -> site_config.Site | None:
         return None
 
 
+def _elsewhere() -> dict[str, guard.Elsewhere]:
+    site = _site()  # the app runs as the viewer, so these are the viewer's own accounts
+    return {name: seen for name in (site.outside if site else ()) if (seen := guard.elsewhere(name))}
+
+
 def _github_marker() -> Path:
     """The viewer's own file that says they have signed in with GitHub; the app runs as the viewer."""
     return fetch_record.user_state_home() / "gpujobs" / "signed-in-with-github"
@@ -245,6 +251,7 @@ class Backend:
     host: Callable[[], str] = _host
     keeper: Callable[[], Mapping[str, object]] = _keeper
     idle: Callable[[], list[dict[str, object]]] = lambda: agent.read_idle()  # the agent's idle-resource findings
+    elsewhere: Callable[[], Mapping[str, guard.Elsewhere]] = lambda: _elsewhere()  # by outside site: the viewer's machines there this pool did not open
     live_memory: Callable[[str], Mapping[str, int]] = lambda job_id: _live_memory(job_id)
     finished: Callable[[str], jobs_view.HistoryRow | None] = jobs_view.finished_job
     now: Callable[[], datetime] = datetime.now
@@ -819,15 +826,28 @@ def _now_card(rows: list[dict[str, object]], keeper: Mapping[str, object], backe
 def _idle_card(backend: Backend) -> str:
     """What the agent found idle while jobs wait (D23 C2, D40), under the now card: one line per group of waiting jobs
     with the same cause; nothing when there is no finding."""
-    texts = agent.idle_summary(backend.idle())
+    return _alert_card("Idle while jobs wait", agent.idle_summary(backend.idle()))
+
+
+def _elsewhere_card(backend: Backend) -> str:
+    """Machines of the viewer's own accounts that no job here looks after: they cost credit, and only the viewer can close them."""
+    lines = []
+    for site, seen in backend.elsewhere().items():
+        names = ", ".join(name or "one without a name (opened in a browser?)" for name in seen.since)
+        lines += [f"{site}: {names}, seen since {datetime.fromtimestamp(min(seen.since.values())):%d %b %H:%M}, "
+                  f"last looked at {datetime.fromtimestamp(seen.at):%H:%M}. Close what you do not use: it costs credit."] if seen.since else []
+    return _alert_card("Open on your account, outside this pool", lines)
+
+
+def _alert_card(label: str, texts: list[str]) -> str:
     if not texts:
         return ""
     lines = "".join(f'<div class="now-desc">{esc(t)}</div>' for t in texts)
     return (
-        '<section class="card now" aria-label="Idle resources">'
+        f'<section class="card now" aria-label="{esc(label)}">'
         '<div class="now-icon blocked"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">'
         '<path d="M12 8v5M12 16h.01"/><circle cx="12" cy="12" r="9"/></svg></div>'
-        f'<div><div class="now-label">Idle while jobs wait</div>{lines}</div></section>'
+        f'<div><div class="now-label">{esc(label)}</div>{lines}</div></section>'
     )
 
 
@@ -1209,7 +1229,7 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
     )
     body = _template("index.html").substitute(
         updated=now.strftime("%H:%M:%S"),
-        now=_now_card(rows, backend.keeper(), backend, root) + _idle_card(backend),
+        now=_now_card(rows, backend.keeper(), backend, root) + _elsewhere_card(backend) + _idle_card(backend),
         tiles=tiles,
         queue_head=_card_head("h-queue", "Queue", len(shown), len(rows)),
         queue_tools=QUEUE_VIEW.form(rows, query, root, "Queue search and filters"),

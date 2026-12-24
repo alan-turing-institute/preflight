@@ -2,11 +2,13 @@
 there, so a dropped connection costs nothing.
 
 What the machine keeps about the run is in `RUN_DIR` beside the project: `sent` (touched when all was sent), `pid` (of the `timeout` that limits the command and
-leads its process group), `log`, and `exit`, written when the command has ended.
+leads its process group), `log`, and `exit`, written when the command has ended. `warden.py` runs beside it: it touches nothing of the project, stops a command that
+leaves the accelerator unused (`idle`), and gives a paid machine back when nobody here does; `seen` is its sign of life from here.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -26,10 +28,25 @@ SSH_FAILED = 255
 SETTLED_MIN = 1
 #: The most of the log one call brings: the machine is not ours, and this side holds it in memory.
 LOG_BYTES = 4_000_000
+WARDEN = Path(__file__).resolve().parent / "warden.py"
+#: The machine gives itself back this long after the command's time there is over: later than the driver would (its
+#: `SESSION_MARGIN_S`), which brings the last results home first.
+SELF_END_AFTER_S = 900
 #: Seconds a command has to save and end once its time there is up.
 TIME_UP_GRACE_S = 60
 #: No links, devices or other special files are taken from a machine that is not ours: only plain files and folders.
 FROM_THERE = ("rsync", "-rt", "--partial-dir=.gpujobs-partial")
+
+
+@dataclass(frozen=True)
+class SelfEnd:
+    """How a machine is given back from inside, with this side gone. Shell lines."""
+
+    ready: str  # fails when it cannot be done there: then no work is started on a paid machine
+    go: str
+    unseen_s: float  # the command has ended, and nobody has looked in for this long
+    use: str = ""  # prints how busy each accelerator is, in percent; "": not known, so nothing is stopped for it
+    idle_s: float = 0.0  # an accelerator left unused this long stops the command; 0: never
 
 
 @dataclass(frozen=True)
@@ -40,6 +57,7 @@ class SshMachine:
     root: str  # absolute folder there for the project
     call_timeout_s: float
     copy_timeout_s: float
+    self_end: SelfEnd | None = None  # None: a machine that costs nothing
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
 
     def _call(self, line: str, *, timeout: float | None = None, stdin: bytes | None = None) -> bytes:
@@ -72,6 +90,8 @@ class SshMachine:
 
     def start(self, work: Work, *, check: str, until: float) -> None:
         inside = f"{self.root}/{work.workdir}"
+        if self.self_end:  # first of all: from here on the machine ends by itself, whatever becomes of this side
+            self._start_warden(self.self_end, until)
         try:
             remote.sync(self.there, self.root, work.code, list(work.files), [])
             remote.verify(self.there, self.root, work.code, list(work.files))
@@ -103,6 +123,17 @@ class SshMachine:
         self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent; setsid nohup sh -c {shlex.quote(body)} > {state}/log 2>&1 < /dev/null & "
                    f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {state}/pid ] && exit 0; sleep 0.2; done; exit 1")
 
+    def _start_warden(self, end: SelfEnd, until: float) -> None:
+        state = shlex.quote(self._state)
+        self._call(end.ready)
+        given = json.dumps({"dir": self._state, "ends_in_s": max(until - time.time(), 0) + SELF_END_AFTER_S, "unseen_s": end.unseen_s,
+                            "idle_s": end.idle_s if end.use else 0, "use": end.use, "give_back": end.go})
+        self._call(f"mkdir -p {state} && cat > {state}/warden.py", stdin=WARDEN.read_bytes())
+        # one at a time: a start that is tried again brings its own
+        self._call(f"[ ! -s {state}/warden.pid ] || kill $(cat {state}/warden.pid) 2>/dev/null; rm -f {state}/idle {state}/exit {state}/pid; "
+                   f"touch {state}/started; setsid nohup python3 {state}/warden.py {shlex.quote(given)} > {state}/warden.log 2>&1 < /dev/null & "
+                   f"echo $! > {state}/warden.pid; sleep 1; kill -0 $(cat {state}/warden.pid)")
+
     def _send_results(self, work: Work) -> None:
         for inside, here in work.fetch:
             if Path(here).is_dir():
@@ -112,12 +143,14 @@ class SshMachine:
 
     def poll(self) -> Status:
         state = shlex.quote(self._state)
-        said = self._call(f"if [ -f {state}/exit ]; then cat {state}/exit; elif [ ! -s {state}/pid ]; then echo {Phase.UNSTARTED}; "
+        said = self._call(f"[ ! -d {state} ] || touch {state}/seen; [ ! -f {state}/idle ] || echo idle; "
+                          f"if [ -f {state}/exit ]; then cat {state}/exit; elif [ ! -s {state}/pid ]; then echo {Phase.UNSTARTED}; "
                           f"elif kill -0 $(cat {state}/pid) 2>/dev/null; then echo {Phase.RUNNING}; "
                           f"else sleep 1; cat {state}/exit 2>/dev/null || echo {Phase.ENDED}; fi").decode().strip()
-        if said in (Phase.UNSTARTED, Phase.RUNNING):
-            return Status(Phase(said))
-        return Status(Phase.ENDED, int(said) if said.isdigit() else None)  # None: killed with the shell that writes the code
+        *idle, now = said.split()
+        if now in (Phase.UNSTARTED, Phase.RUNNING):
+            return Status(Phase(now))
+        return Status(Phase.ENDED, int(now) if now.isdigit() else None, idle=bool(idle))  # None: killed with the shell that writes the code
 
     def log(self, offset: int) -> bytes:
         return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null | head -c {LOG_BYTES}")

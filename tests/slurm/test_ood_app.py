@@ -66,6 +66,7 @@ class Fake:
             keeper=lambda: {"blockers": []},
             idle=lambda: [{"waiting": "596", "rule": "memory", "idle": "the GPU unreserved", "holders": [
                 {"job": "611", "project": "p<b>", "amount": "24.0 GB", "job_class": "restart", "movable": False}]}],
+            elsewhere=dict,  # never the machine's own
             live_memory=lambda _j: {"gpu": 3 * 1024**3},
             finished=lambda _j: None,
             now=lambda: datetime(2026, 10, 19, 12, 0),  # noqa: DTZ001 - local, like the times sacct prints
@@ -532,3 +533,13 @@ def test_a_password_sign_in_is_offered_github_until_that_person_has_used_it(tmp_
     assert "github-offer" not in call(Fake(), "/", headers=password)[1]  # a password session elsewhere, afterwards
     monkeypatch.setenv("XDG_STATE_HOME", "/proc/nowhere")  # a home that cannot be written breaks nothing
     assert call(Fake(), "/", headers={"HTTP_X_GPUJOBS_SIGN_IN": "github"})[0] == "200 OK"
+
+
+def test_a_machine_left_open_elsewhere_is_shown_until_it_is_closed() -> None:
+    fake = Fake()
+    assert "Open on your account" not in app.index_page(fake.backend)
+    seen = app.guard.Elsewhere(at=datetime(2026, 10, 19, 11, 58).timestamp(), since={"": datetime(2026, 10, 18, 9, 5).timestamp(), "a<b>": 1.8e9})  # noqa: DTZ001
+    closed = app.guard.Elsewhere(at=seen.at, since={})
+    page = app.index_page(app.replace(fake.backend, elsewhere=lambda: {"colab": seen, "other": closed}))
+    assert "Open on your account, outside this pool" in page and "one without a name (opened in a browser?)" in page
+    assert "seen since 18 Oct 09:05, last looked at 11:58" in page and "a&lt;b&gt;" in page and "other:" not in page

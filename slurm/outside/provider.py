@@ -56,6 +56,7 @@ class Phase(StrEnum):
 class Status:
     phase: Phase
     exit: int | None = None
+    idle: bool = False  # it was stopped there because it left the accelerator unused
 
 
 @dataclass(frozen=True)

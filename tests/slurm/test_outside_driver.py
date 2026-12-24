@@ -268,6 +268,7 @@ def test_a_machine_that_vanished_before_any_work_started_there_is_no_loss(drive:
     ({"ended": End.GUARD}, False, Exit.LOST, 0),  # never run again by itself
     ({"ended": End.GUARD}, True, 0, 1),
     ({"ended": End.TIME_UP}, False, Exit.LOST, 0),
+    ({"ended": End.IDLE}, True, Exit.IDLE, 0),  # another machine would stand idle as well
     ({"ended": End.NOT_HOME, "exit": 0}, True, Exit.NOT_HOME, 0),  # the results count before the code
     ({"ended": End.HELD}, False, 0, 1),  # a paused restart job starts over: whoever paused it was told
     ({"stopping": End.HELD}, True, 0, 1),  # we stopped it, and the machine could not be given back: its code is not the job's
@@ -282,6 +283,13 @@ def test_what_a_driver_that_starts_again_makes_of_the_last_machine(drive: Callab
         service.script.pop(0)
     assert drive(service, slurm, resumes=resumes).run() == code
     assert sum(s.startswith("open") for s in service.seen) == opened and service.open_now == {}
+
+
+def test_a_job_that_leaves_its_accelerator_unused_ends_with_the_reason(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(UNSTARTED, RUNNING, Status(Phase.ENDED, 143, idle=True)), Slurm()
+    driver = drive(service, slurm)
+    assert driver.run() == Exit.IDLE and service.open_now == {} and "fetch ended=True" in service.seen
+    assert any("unused for 15 minutes" in line for line in driver.said)
 
 
 def test_a_pause_that_comes_as_the_command_ends_keeps_its_code(drive: Callable[..., Driver]) -> None:

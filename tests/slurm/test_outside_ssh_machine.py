@@ -14,7 +14,7 @@ import pytest
 import remote
 from outside import ssh_machine
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
-from outside.ssh_machine import RUN_DIR, SshMachine
+from outside.ssh_machine import RUN_DIR, SelfEnd, SshMachine
 
 PLAIN = {"check": "", "until": time.time() + 600}
 
@@ -159,6 +159,27 @@ def test_the_wrong_machine_starts_nothing_and_a_command_is_ended_there_when_its_
     assert wait(machine) == Status(Phase.ENDED, 124)
     with pytest.raises(Refused, match="took all the time"):
         machine.start(work, check="", until=time.time())
+
+
+def test_a_paid_machine_is_ready_to_end_itself_before_any_work_and_stops_an_unused_one(
+    machine: SshMachine, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = tmp_path / "gone"
+    with pytest.raises(Refused, match="exit 1"):  # it could not end itself: nothing is started there
+        replace(machine, self_end=SelfEnd("false", f"touch {gone}", 60)).start(work, **PLAIN)
+    assert machine.poll() == Status(Phase.UNSTARTED)
+    quick = tmp_path / "warden.py"
+    quick.write_text(ssh_machine.WARDEN.read_text().replace("LOOK_EVERY_S = 20", "LOOK_EVERY_S = 0.1"))
+    monkeypatch.setattr(ssh_machine, "WARDEN", quick)
+    paid = replace(machine, self_end=SelfEnd("true", f"touch {gone}", 5, use="echo 0", idle_s=1))
+    paid.start(replace(work, command=("sleep", "60")), **PLAIN)
+    assert paid.poll() == Status(Phase.RUNNING)
+    assert wait(paid) == Status(Phase.ENDED, 143, idle=True) and not gone.exists()
+    until = time.monotonic() + 15
+    while not gone.exists() and time.monotonic() < until:  # nobody looks in any more
+        time.sleep(0.1)
+    os.kill(int(Path(paid.root, RUN_DIR, "warden.pid").read_text()), 9)
+    assert gone.exists()
 
 
 def test_a_machine_that_hangs_is_unreachable_within_the_limit(machine: SshMachine) -> None:

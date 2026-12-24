@@ -32,9 +32,10 @@ def report(name: str, site: site_config.Outside, days: float) -> list[str]:
         promised = f"{submission.promised(name):.2f} promised to jobs already queued"
     except Unreadable as error:
         promised = f"promised unknown ({error})"
-    lines = [f"{name}: {credit.left:.2f} {credit.unit} left{refresh}; {promised}; {credit.open_machines} of {site.max_open} machines open"]
-    if elsewhere := guard.strangers(name, provider):
-        lines.append(f"  {len(elsewhere)} of them opened outside this pool: {', '.join(n or 'no name (a browser)' for n in elsewhere)}")
+    lines = [f"{name}: {credit.left:.2f} {credit.unit} left{refresh}; {promised}; {credit.open_machines} machine(s) open on the account"]
+    if strangers := guard.strangers(name, provider):
+        lines.append(f"  {len(strangers)} of them opened outside this pool: {', '.join(n or 'no name (a browser)' for n in strangers)}; "
+                     "they use credit until they are closed there")
     for a in site.accelerators:
         rate = book.rate(entries, a.name)
         cost = f"{rate:g} {credit.unit} an hour, measured" if rate is not None else f"{a.rate:g} {credit.unit} an hour, listed" if a.rate else "no cost listed"
@@ -50,9 +51,11 @@ def run_guard(sites: dict[str, site_config.Outside]) -> int:
         if not book.path_of(name).exists():
             continue  # this user never opened a machine there
         try:
-            guard.step(name, site, lenders.lender(name, site), queue)
+            provider = lenders.lender(name, site)
+            guard.step(name, site, provider, queue)
             guard.prune(name, queue, keep_days=site.keep_work_days, now=time.time())
-        except Refused as error:
+            guard.note_elsewhere(name, provider, time.time())
+        except (Refused, Unreadable) as error:
             print(f"[guard] {name}: {error}", file=sys.stderr)
             failed = 1
     return failed

@@ -57,6 +57,13 @@ def test_a_machine_is_reached_by_a_route_that_never_opens_one(tmp_path: Path, mo
     assert words[:2] == ["env", "KEY=a b"] and words[-2:] == ["-s", "gj-1"]
     assert words[words.index("--colab-internal-mode") + 1] == "cmd"  # without it the tool opens a machine for an unknown name
     assert answering(tmp_path).attach("gj-1", "T4") is None
+    assert found.self_end.use and not answering(tmp_path, out='{"endpoint": "e"}').attach("gj-1", "NONE").self_end.use  # no GPU to be idle
+    environ = tmp_path / "environ"
+    environ.write_bytes(b"A=1\0TBE_RUNTIME_ADDR=10.0.0.1:80\0B=2\0")
+    asked = colab.UNASSIGN.replace("/proc/[0-9]*/environ", str(environ)).replace("curl", "echo")
+    assert subprocess.run(["sh", "-c", asked], capture_output=True, text=True, check=True).stdout.endswith("http://10.0.0.1:80/unassign\n")
+    environ.write_bytes(b"A=1\0")
+    assert subprocess.run(["sh", "-c", colab.ADDRESS.replace("/proc/[0-9]*/environ", str(environ))], check=False).returncode != 0
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     routes = {(m.there.host, *(w for w in m.there.ssh if w.startswith("ControlPath"))) for name in ("gj-1", "gj-2")
               for m in [answering(tmp_path, out='{"endpoint": "e"}').attach(name, "T4")]}

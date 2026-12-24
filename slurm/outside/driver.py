@@ -65,6 +65,7 @@ class Exit(IntEnum):
     LOST = 21  # its machine vanished, and it may not or no longer open another
     REFUSED = 22  # the service or the machine cannot run it
     NOT_PARKED = 23  # it had to wait, and slurm refused to hold it
+    IDLE = 25  # it left the accelerator unused, and was stopped for it
     NOT_HOME = 24  # the command ended, but its results could not be copied here
 
 
@@ -82,6 +83,7 @@ class End(StrEnum):
     OPEN = ""  # it may still be open
     DONE = "done"  # the command ended by itself, with `Spell.exit`
     TIME_UP = "time up"  # the spend was used, or the service was about to end the machine
+    IDLE = "left the accelerator unused"
     LOST = "lost"
     NOT_HOME = "results not home"
     NOT_OPENED = "not opened"
@@ -122,6 +124,8 @@ def with_end(spell: Spell, status: Status, now: float) -> Spell:
     """The record of a machine whose command has ended: with the command's own code, unless it was stopped."""
     if spell.stopping:
         return spell
+    if status.idle:
+        return dataclasses.replace(spell, stopping=End.IDLE)
     if status.exit in STOPPED_BY_TIME and now >= spell.until:
         return dataclasses.replace(spell, stopping=End.TIME_UP)
     return dataclasses.replace(spell, exit=1 if status.exit is None else status.exit)
@@ -415,6 +419,10 @@ class Driver:
         code, None when it goes on, on another machine."""
         if last.ended is End.NOT_HOME:
             return Exit.NOT_HOME
+        if last.ended is End.IDLE:
+            self.out(f"{PREFIX} the job left its accelerator unused for {self.site.idle_stop_s // 60} minutes, so it was stopped; its results so "
+                     "far are home. Do such work here, and send only what needs that machine")
+            return Exit.IDLE
         if last.exit is not None:
             self.out(f"{PREFIX} the command ended with {last.exit} on {last.name}")
             return last.exit

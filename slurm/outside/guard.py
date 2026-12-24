@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
@@ -30,7 +31,7 @@ from outside.driver import End, Spell, end_of, reading, rest_of_log, told_to_sto
 from outside.provider import Machine, NotCopied, Phase, Provider, Refused, Unreachable, Unreadable, Work
 from outside.slurm_job import submissions
 
-SEEN = "guard.json"
+SEEN, ELSEWHERE = "guard.json", "elsewhere.json"
 TIMER = "gpujobs-outside.timer"
 DAY_S = 86400
 
@@ -132,6 +133,29 @@ def _seen(base: Path) -> dict[str, float]:
         return {str(name): float(at) for name, at in raw.items()}
     except (OSError, ValueError, TypeError, AttributeError):
         return {}
+
+
+@dataclass(frozen=True)
+class Elsewhere:
+    """Machines of the account that nobody here looks after, as the last pass saw them: they cost credit until closed there."""
+
+    at: float
+    since: dict[str, float]  # name ("" for one opened in a browser) -> when a pass first saw it
+
+
+def note_elsewhere(site: str, provider: Provider, now: float) -> None:
+    """Write them down for the jobs page, which must not wait for the service."""
+    known = elsewhere(site)
+    before = known.since if known else {}
+    gpu_jobs.write_json(files.site_dir(site) / ELSEWHERE, {"at": now, "since": {name: before.get(name, now) for name in strangers(site, provider)}})
+
+
+def elsewhere(site: str) -> Elsewhere | None:
+    try:
+        raw = json.loads((files.site_dir(site) / ELSEWHERE).read_text(encoding="utf-8"))
+        return Elsewhere(float(raw["at"]), {str(name): float(at) for name, at in raw["since"].items()})
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def strangers(site: str, provider: Provider) -> list[str]:

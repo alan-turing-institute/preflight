@@ -332,6 +332,8 @@ class Outside:
     poll_every_s: int = 30  # the driver looks at the command this often
     sync_every_s: int = 300  # results are brought home this often
     unwatched_s: int = 900  # a machine whose job has had no running driver for this long is given back (`outside/guard.py`)
+    uncollected_s: int = 3600  # work there ended and nobody here collects its results (this machine is off): it ends itself after this long
+    idle_stop_s: int = 900  # a job that leaves its accelerator unused for this long is stopped, and its machine given back; 0 = never
     max_lost: int = 3  # machines a job may lose before it fails instead of opening another
     retry_no_machine_s: int = 1800  # no machine free there: the job is held this long, then tries again
     retry_no_credit_s: int = 21600  # too little credit, and the service names no refresh time: the same
@@ -746,8 +748,9 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
             raise SiteError(f"site file: {where}.accelerators: {', '.join(free)} without a rate, so --spend could not stop a job there; "
                             "give the units an hour, or spend_required = false for a site that costs nothing")
         whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
-                 for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s",
+                 for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "uncollected_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s",
                              "keep_work_days")}
+        whole["idle_stop_s"] = int(_number(t["idle_stop_s"], f"{where}.idle_stop_s", whole=True, zero=True))
         found[name] = Outside(
             kind=_enum(OutsideKind, t["kind"], f"{where}.kind"), accelerators=accelerators, projects_refused=tuple(t["projects_refused"]),
             repos_refused=tuple(t["repos_refused"]),

@@ -15,12 +15,19 @@ import remote
 
 from outside.colab_tool import Exit
 from outside.provider import Credit, NoMachine, NoPlace, Refused, Unreadable
-from outside.ssh_machine import SshMachine
+from outside.ssh_machine import SelfEnd, SshMachine
 
 HELPER = Path(__file__).resolve().parent / "colab_tool.py"
 #: Facts of a Colab machine: its login, and the folder with the room.
 LOGIN, ROOT = "root", "/content"
 UNIT = "units"
+#: What `google.colab.runtime.unassign()` does (google/colab/runtime.py): a POST to an address that Colab's own processes have
+#: in their environment, and an ssh session does not.
+ADDRESS = "a=$(cat /proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n' | sed -n 's/^TBE_RUNTIME_ADDR=//p' | head -n 1); [ -n \"$a\" ]"
+UNASSIGN = f'{ADDRESS} && curl -fsS -m 20 -X POST "http://$a/unassign"'
+GPU_USE = "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits"
+#: Google's name for a machine with a processor only.
+NO_ACCELERATOR = "NONE"
 FAILURES = {Exit.NO_PLACE: NoPlace, Exit.NO_MACHINE: NoMachine, Exit.REFUSED: Refused}
 
 
@@ -53,9 +60,11 @@ class Colab:
     copy_timeout_s: float = 3600.0
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
     results_while_running: bool = True
+    uncollected_s: float = 3600.0
+    idle_stop_s: float = 900.0
 
     @classmethod
-    def of(cls, tool: str, env_file: str) -> Colab:
+    def of(cls, tool: str, env_file: str, **limits: float) -> Colab:
         """From the site file's `tool` and `env_file`. The tool's first line names its interpreter."""
         path = Path(tool).expanduser()
         try:
@@ -66,7 +75,7 @@ class Colab:
         python = Path(first.removeprefix("#!").strip())
         if not first.startswith("#!") or not python.is_absolute():
             raise Refused(f"{tool} does not start with the path of its Python, so its library cannot be found")
-        return cls(path, python, read_env(env_file))
+        return cls(path, python, read_env(env_file), **limits)
 
     def _ask(self, *words: str, timeout: float | None = None) -> dict[str, object]:
         """The helper's answer. In a session of its own: a signal to the job must not cut an opening short."""
@@ -108,7 +117,8 @@ class Colab:
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",  # a new key each time; Google's TLS names the machine
                "-o", f"ProxyCommand={proxy}")
         there = remote.There(f"{LOGIN}@{name}", (*ssh, *_shared(name)), f"{ROOT}/data")
-        return SshMachine(name, accelerator, there, f"{ROOT}/work", self.call_timeout_s, self.copy_timeout_s)
+        return SshMachine(name, accelerator, there, f"{ROOT}/work", self.call_timeout_s, self.copy_timeout_s,
+                          SelfEnd(ADDRESS, UNASSIGN, self.uncollected_s, "" if accelerator == NO_ACCELERATOR else GPU_USE, self.idle_stop_s))
 
     def attach(self, name: str, accelerator: str) -> SshMachine | None:
         return self._machine(name, accelerator) if self._ask("find", name, accelerator) else None
