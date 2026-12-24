@@ -48,7 +48,7 @@ import site_config
 import specs
 import transfer
 from outside import borrowed, lenders
-from outside.provider import Credit, Refused, Unreadable
+from outside.provider import UNIT, Credit, Refused, Unreadable
 
 SENT, SITES, USED = Path("gpujobs") / "sent", Path("gpujobs") / "sites", Path("gpujobs") / "used"
 DAY_S = 86400
@@ -395,10 +395,6 @@ def _folder() -> Path:
 def identity(there: machines.Machine) -> str:
     """What a reading is kept under beside the name, which may be given to another machine or account later."""
     return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file, *filter(None, [borrowed.owner_of(there.access.file)])))
-
-
-#: The unit of an account that was never asked for its balance.
-UNIT = "units"
 
 
 def unit(name: str, there: machines.Machine) -> str:

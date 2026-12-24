@@ -351,8 +351,8 @@ def _places(name: str, there: Outside, loan: loans.Loan) -> int:
 
 
 def _terms(loan: loans.Loan, left: loans.Left, now: float, places: int = 0, unit: str = sites_view.UNIT) -> dict[str, object]:
-    terms = Terms(loan.machine, "", tuple(loan.limits(unit)), left.credit, left.hours, loan.at_once, loan.projects, loan.over(now), places, unit)
-    return {key: value for key, value in dataclasses.asdict(terms).items() if key != "owner"}
+    terms = Terms(loan.machine, "", tuple(loan.limits(unit)), left.credit, left.hours, loan.at_once, loan.projects, loan.over(now), places)
+    return {key: value for key, value in dataclasses.asdict(terms).items() if key not in {"owner", "unit"}}  # tools without a unit refuse the word here
 
 
 def _cannot_tell(borrower: str, name: str, own: machines.Mine) -> str:
@@ -381,7 +381,8 @@ def lent_to(borrower: str, own: machines.Mine, now: float) -> dict[str, object]:
         entries = list(book.read(book.path_of(loan.machine)).values())
         left = loans.left(loan, entries, now)
         theirs = [run for run in lent_runs.still_open(loan.machine) if run.user == borrower]
-        accounts.append({"terms": _terms(loan, left, now, _places(loan.machine, there, loan), sites_view.unit(loan.machine, there)), "table": table_of(there, entries, _longest_h(there, left, theirs))})
+        unit = sites_view.unit(loan.machine, there)
+        accounts.append({"unit": unit, "terms": _terms(loan, left, now, _places(loan.machine, there, loan), unit), "table": table_of(there, entries, _longest_h(there, left, theirs))})
     return {"machines": accounts, "nodes": nodes}
 
 

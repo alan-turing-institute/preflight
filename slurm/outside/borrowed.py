@@ -29,7 +29,7 @@ import fetch_record
 import gpu_jobs
 import site_config
 
-from outside.provider import NoMachine, NoPlace, Refused, Unreadable
+from outside.provider import UNIT, NoMachine, NoPlace, Refused, Unreadable
 
 #: One socket a lender, named after them. Made by the installer, for everyone to put theirs in; who listens there is checked at each call.
 SOCKETS = site_config.LEND_SOCKETS
@@ -156,7 +156,7 @@ class Terms:
     projects: tuple[str, ...] = ()
     closed: str = ""  # why nothing new may start under it
     places: int = 0  # of an account: machines this user could have open now, those they have included
-    unit: str = ""  # what its credit is counted in
+    unit: str = UNIT  # what its credit is counted in
 
     @property
     def name(self) -> str:
@@ -172,8 +172,10 @@ class Lent:
     problem: str = ""
 
 
-def _terms(raw: Mapping[str, object], owner: str) -> Terms:
-    return gpu_jobs.typed(Terms(**{**raw, "owner": owner, "limits": tuple(map(str, raw["limits"])), "projects": tuple(map(str, raw["projects"]))}))
+def _terms(raw: Mapping[str, object], owner: str, unit: object = UNIT) -> Terms:
+    """A key this version does not know is left out: the lender's tools may be newer, for as long as a program of the borrower's runs."""
+    known = {field.name: raw[field.name] for field in dataclasses.fields(Terms) if field.name in raw}
+    return gpu_jobs.typed(Terms(**{**known, "owner": owner, "unit": unit, "limits": tuple(map(str, raw["limits"])), "projects": tuple(map(str, raw["projects"]))}))
 
 
 def _machine(terms: Terms, table: Mapping[str, object]) -> site_config.Outside:
@@ -192,7 +194,7 @@ def _machine(terms: Terms, table: Mapping[str, object]) -> site_config.Outside:
 def _parsed(owner: str, said: Mapping[str, object]) -> Lent:
     machines = []
     for entry in said["machines"]:
-        terms = _terms(entry["terms"], owner)
+        terms = _terms(entry["terms"], owner, entry.get("unit", UNIT))
         machines.append((terms, _machine(terms, entry["table"])))
     if len({terms.name for terms, _ in machines}) < len(machines):
         raise ValueError("two accounts have one name")

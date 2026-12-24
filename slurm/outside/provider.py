@@ -14,6 +14,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
+#: What the credit of an account is counted in that was never asked for its balance.
+UNIT = "units"
+
 
 class Unreadable(Exception):
     """The service did not say what is left, or which machines are open: nothing is opened on a guess."""

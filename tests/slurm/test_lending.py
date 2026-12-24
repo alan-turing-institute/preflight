@@ -436,6 +436,10 @@ def test_two_accounts_of_one_name_are_not_used_and_no_text_reaches_the_terminal_
     monkeypatch.setattr(lending.sites_view, "unit", lambda *_: "points")
     lent = borrowed.lent_by(ME).machines[0][0]
     assert (lent.limits, lend.said(lent)) == (("at most 5 points",), "at most 5 points; 5.00 points left")  # in the account's own unit
+    (answer,) = real(world.who.name, machines.own(world.site), time.time())["machines"]
+    assert "unit" not in answer["terms"]  # a program that began before this word was there reads the terms still
+    newer = {**answer, "terms": answer["terms"] | {"a_word_of_tomorrow": 1}}
+    assert borrowed._parsed(ME, {"machines": [newer], "nodes": []}).machines[0][0] == lent
     monkeypatch.setattr(loans.Loan, "limits", lambda *_: ["\x1b[2J\nfake: a line"])
     assert borrowed.lent_by(ME).machines[0][0].limits == ("?[2J?fake: a line",)
 
