@@ -73,6 +73,18 @@ def test_refuse_jobs_defaults_to_none_and_is_read(tmp_path: Path) -> None:
     assert plain.pattern.search("A DEMO") and excused.allow.search("Ticket 3")
 
 
+HINT = "[gpu_check_hint]\npattern = 'settings require'\nmessage = 'does it load a model?'\n"
+
+
+def test_gpu_check_hint_defaults_to_none_and_is_read(tmp_path: Path) -> None:
+    assert gpujobs_site.load(write(tmp_path, MINIMAL)).gpu_check_hint is None
+    hint = gpujobs_site.load(write(tmp_path, MINIMAL + HINT)).gpu_check_hint
+    assert hint.message == "does it load a model?" and hint.pattern.search("tool Settings Require --model m")
+    for broken in (HINT.replace("'settings require'", "''"), HINT.replace("'does it load a model?'", "' '"), HINT + "extra = 1\n"):
+        with pytest.raises(gpujobs_site.SiteError, match="gpu_check_hint"):
+            gpujobs_site.load(write(tmp_path, MINIMAL + broken))
+
+
 def test_fixture_site_file_loads(tmp_path: Path) -> None:
     site = gpujobs_site.load(ROOT / "tests/slurm/fixtures/site.toml")
     assert (site.name, site.cluster_name, site.account) == ("gpu-node-1", "spark", "local") and site.unified_memory and site.hostguard and site.dgx_gate

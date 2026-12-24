@@ -30,7 +30,8 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               cpus_from_history: site_config.Policy = site_config.Policy.OFF,
               memory_from_size: site_config.Policy = site_config.Policy.RECOMMEND,
               require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "", part_time_group: str = "",
-              remotes: dict | None = None, fill_fast_cores: bool = False, refuse_jobs: tuple = ()) -> None:
+              remotes: dict | None = None, fill_fast_cores: bool = False, refuse_jobs: tuple = (),
+              gpu_check_hint: site_config.CheckHint | None = None) -> None:
     """`load` returns just the fields submit.py reads."""
     site = SimpleNamespace(lease=lease, dgx_gate=dgx_gate, nodes=nodes, cpu_job_cap=cpu_job_cap, service=service,
                            part_time_nodes=part_time_nodes, node_python=node_python,
@@ -38,7 +39,8 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            memory_from_size=memory_from_size, require_check=require_check,
                            idle_alternative=idle_alternative, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
-                           fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs)
+                           fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs,
+                           gpu_check_hint=gpu_check_hint)
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -880,6 +882,17 @@ def test_the_check_runs_before_queuing_hidden_from_the_gpu_bounded_and_reused(tm
         dry("--project", "p", "--what", "w", "--class", "restart", "--", "true")
     assert "--job-name=p:restart:true" in dry("--project", "p", "--what", "w", "--class", "restart", "--check", "true",
                                                "--", "true")  # a dry run names the check and runs nothing
+
+
+def test_a_gpu_job_whose_check_leaves_out_the_sites_test_gets_a_note_and_is_queued(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    hint = site_config.CheckHint(re.compile("settings require"), "does it load a model?")
+    fake_site(monkeypatch, lease=None, dgx_gate=False, gpu_check_hint=hint)
+    base = ["--project", "p", "--what", "w", "--class", "restart", "--mem", "1G"]
+    for extra, told in ((["--gpu", "--check", "true"], True), (["--gpu", "--no-check", "none"], True),
+                        (["--gpu", "--check", "tool settings require --model m"], False), (["--check", "true"], False)):
+        assert "--job-name=p:restart:true" in dry(*base, *extra, "--", "true")
+        assert ("note: does it load a model?" in capsys.readouterr().err) is told, extra
 
 
 # ---- Turing first: a local GPU job that would wait here is refused while the site's idle alternative is idle ----

@@ -47,7 +47,7 @@ from pathlib import Path
 from types import FrameType
 
 import gpu_jobs
-from site_config import Policy, RefusedJobs
+from site_config import CheckHint, Policy, RefusedJobs
 
 #: The owner's limit on any check (2026-11-07: "tests that take ... 10 minutes, it's just ridiculous"): seconds, never
 #: over about four minutes.
@@ -132,6 +132,12 @@ def refuse_by_site_rule(rules: Iterable[RefusedJobs], project: str, name: str | 
     if not mine:
         return None
     return f"refuse_jobs: {'; '.join(excuses) or f'no rule of {project} matches'}"
+
+
+def hint(hint: CheckHint | None, check: str | None, *, gpu: bool) -> str | None:
+    """The site's `[gpu_check_hint]` line for a GPU job whose check does not run the test it names; None when it does, for
+    a CPU-only job, or at a site without one. It informs: the job is queued either way."""
+    return hint.message if hint and gpu and not hint.pattern.search(check or "") else None
 
 
 def cache_dir() -> Path:

@@ -329,6 +329,14 @@ class RefusedJobs:
     allow: re.Pattern[str] | None = None  # a --what that matches this is queued all the same; None: no exception
 
 
+@dataclass(frozen=True)
+class CheckHint:
+    """`[gpu_check_hint]`: what a GPU job is told when its `--check` runs nothing that matches `pattern`. Never a refusal."""
+
+    pattern: re.Pattern[str]  # searched in the --check command
+    message: str  # the question to put to the submitter, and the command that answers it
+
+
 #: `[tuning]` keys that multiply a measured figure or bound one by a multiple of it: below 1 they would shrink or invert
 #: the rule they belong to, so they are refused there.
 TUNING_AT_LEAST_ONE = frozenset({"oom_bump_ratio", "cores_margin", "size_extrapolation_limit", "cores_over_ask"})
@@ -391,6 +399,7 @@ class Site:
     fill_fast_cores: bool = False
     priority_users: dict[str, levels.Level] = field(default_factory=dict)  # Unix user -> the lowest level their jobs count at
     refuse_jobs: tuple[RefusedJobs, ...] = ()  # kinds of job a site does not queue, by project and the job's own words
+    gpu_check_hint: CheckHint | None = None  # a line for a GPU job whose --check leaves out the site's own test; None = no line
 
     @property
     def cpu_job_cap(self) -> int | None:
@@ -783,6 +792,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "fill_fast_cores": False,
             "priority_users": {},
             "refuse_jobs": [],
+            "gpu_check_hint": None,
             "hostguard": False,
             "dgx_gate": False,
             "constrain_devices": True,
@@ -893,6 +903,7 @@ def parse(raw: dict[str, Any]) -> Site:
         fill_fast_cores=fill_fast,
         priority_users=floors,
         refuse_jobs=_parse_refuse_jobs(top["refuse_jobs"]),
+        gpu_check_hint=_parse_check_hint(top["gpu_check_hint"]),
     )
 
 
@@ -947,6 +958,12 @@ def _job_pattern(value: object, where: str) -> re.Pattern[str]:
         raise SiteError(f"site file: {where} = {value!r} is not a regular expression: {error}") from None
 
 
+def _shown_text(value: object, where: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SiteError(f"site file: {where} = {value!r}; expected the text the submitter is shown")
+    return value
+
+
 def _parse_refuse_jobs(raw: object) -> tuple[RefusedJobs, ...]:
     if not isinstance(raw, list):
         raise SiteError("site file: refuse_jobs must be [[refuse_jobs]] tables")
@@ -954,14 +971,20 @@ def _parse_refuse_jobs(raw: object) -> tuple[RefusedJobs, ...]:
     for index, entry in enumerate(raw):
         where = f"refuse_jobs[{index}]"
         rule = _table(entry, where, {"projects", "pattern", "message"}, {"allow": None})
-        projects, message = rule["projects"], rule["message"]
+        projects = rule["projects"]
         if not isinstance(projects, list) or not projects or not all(isinstance(p, str) and p.strip() for p in projects):
             raise SiteError(f"site file: {where}.projects = {projects!r}; expected a list of at least one project name")
-        if not isinstance(message, str) or not message.strip():
-            raise SiteError(f"site file: {where}.message = {message!r}; expected the text the submitter is shown")
+        message = _shown_text(rule["message"], f"{where}.message")
         allow = None if rule["allow"] is None else _job_pattern(rule["allow"], f"{where}.allow")
         rules.append(RefusedJobs(frozenset(projects), _job_pattern(rule["pattern"], f"{where}.pattern"), message, allow))
     return tuple(rules)
+
+
+def _parse_check_hint(raw: object) -> CheckHint | None:
+    if raw is None:
+        return None
+    hint = _table(raw, "gpu_check_hint", {"pattern", "message"}, {})
+    return CheckHint(_job_pattern(hint["pattern"], "gpu_check_hint.pattern"), _shown_text(hint["message"], "gpu_check_hint.message"))
 
 
 def _check_part_time_group(group: object, nodes: tuple[Node, ...]) -> None:

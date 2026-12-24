@@ -25,6 +25,7 @@ state_dir = "/var/lib/gpujobs"
 # A submission stating neither --check nor --no-check (README, 'Checks before queuing'): "off" (accept it),
 # "recommend" (accept it with a warning) or "enforce" (refuse it). Default: recommend
 # require_check = "recommend"
+# A GPU job whose --check does not run this site's own test is told so, and queued all the same: see [gpu_check_hint] below.
 # Turing first (README, 'Sending a job to another site'): the name of a [remote.NAME] below. A GPU job submitted here
 # that cannot start now on this box is refused while that site is idle (its node idle, its card free), with the command to
 # run there instead; `--local-reason 'why'` keeps a job here. A site that does not answer lets the job through.
@@ -157,6 +158,11 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # pattern = "benchmark"
 # message = "benchmarks run on the test machine; submit it there"
 # allow = "ticket [0-9]+"      # optional: a --what that matches this is queued all the same
+
+# Optional. A note for a GPU job whose --check does not match `pattern` (a regular expression). It never refuses the job.
+# [gpu_check_hint]
+# pattern = "check_settings"
+# message = "does this job load a model? Then add check_settings.py to its --check: it tells whether the settings were measured"
 
 # Optional. A `service` partition for background services' CPU stand-ins (submit.py --service): started at once by
 # suspending CPU-only jobs, never touching GPU jobs. Leave the table out when no service has one.

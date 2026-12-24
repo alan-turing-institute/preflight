@@ -304,6 +304,8 @@ def settle_check(arguments: argparse.Namespace, site: site_config.Site, *, dry_r
         raise Refused(str(refusal)) from None
     for line in outcome.lines:
         print(f"{said} check: {line}", file=sys.stderr if line.startswith("warning:") else sys.stdout)
+    if told := checks.hint(site.gpu_check_hint, arguments.check, gpu=arguments.gpu):
+        print(f"{said} check: note: {told}", file=sys.stderr)
     return outcome
 
 
