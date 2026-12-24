@@ -368,6 +368,17 @@ def test_a_job_that_finds_no_core_to_drive_with_takes_our_free_gpu(world: World)
     assert not (world.folder(job) / WISH).exists()  # it has its core
 
 
+def test_a_job_that_cannot_run_here_waits_for_its_core_in_its_turn(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    world.at_work(job, "T4", for_s=9000)
+    world.leaves(job)
+    (world.repo / "run.py").write_text("X = 2\n")
+    world.core_free = False
+    world.step()
+    assert world.where(job) == "free" and not world.jobs[job].held
+
+
 def test_what_a_user_does_not_ask_for_is_left_to_the_other_slurm(world: World) -> None:
     lend(world, gpus_free=1)
     for cpus in ((), ("--cpus", "7")):
@@ -393,6 +404,7 @@ def test_the_first_choice_is_waited_for_only_until_the_job_has_run(world: World)
 def test_a_high_level_does_not_go_home_to_a_gpu_that_a_waiting_job_gets(world: World) -> None:
     world.gpu_free = False
     job = world.hand_in("--level", "high")
+    world.change(job, level=gpu_jobs.Level.HIGH)
     world.at_work(job, "T4", for_s=9000)
     checkpoint(world, 10)
     world.gpu_free, waiting = True, world.other()
@@ -475,6 +487,17 @@ def test_a_change_that_slurm_refuses_leaves_the_record_as_slurm_shows_the_job(wo
     world.refuse_updates = False
     world.step()
     assert world.where(job) == "free" and world.folder(job).parent.name == "free"
+
+
+@pytest.mark.parametrize("record_says", ["paid", ""])
+def test_a_record_that_a_cut_left_behind_is_put_right_before_the_job_starts(world: World, record_says: str) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    right = world.folder(job)
+    gpu_jobs.update_sidecar(job, outside=placer.points_at(right.parents[1] / "paid" / right.name, files.load_work(right / "work.json")) if record_says else None)
+    SlurmJob(job, record.of_job(gpu_jobs.read_sidecar(job)), "", placed=True).park(time.time() + 1800, "x")
+    world.step()
+    assert world.where(job) == "free" and not world.jobs[job].held and world.folder(job) == right
 
 
 def test_a_restart_job_waits_for_its_first_choice_and_is_never_moved(world: World) -> None:
@@ -574,6 +597,9 @@ def test_a_run_in_a_services_queue_comes_back_when_home_is_free(world: World) ->
     world.gpu_free = True
     world.step()
     assert gpu_jobs.read_json(world.folder(job) / WISH) == {"to": ""} and not world.jobs[job].held  # its driver takes it back
+    SlurmJob(job, world.folder(job), "free", placed=True).park(time.time() + 1800, "its results do not come home")
+    world.step()
+    assert world.jobs[job].held  # it could not: not let go at every pass
 
 
 def test_the_time_on_a_machine_counts_its_starts_together(world: World) -> None:

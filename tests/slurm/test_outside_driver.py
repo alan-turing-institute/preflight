@@ -688,11 +688,20 @@ def test_when_the_older_of_two_machines_is_gone_the_job_goes_on_at_the_newer(dri
     assert [s.ended for s in slurm.saved] == [End.LOST, End.DONE]
 
 
+def test_the_code_of_a_command_that_ended_on_a_machine_now_gone_is_the_jobs(drive: Callable[..., Driver]) -> None:
+    slurm, service = Slurm(), Service(ENDED)
+    slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=9000.0, worked=True, exit=3), Spell("gj-50-1", "L4", 950.0)]
+    service.open_now = {"gj-50-1": "L4"}
+    assert drive(service, slurm, placed=True).run() == 3 and not service.open_now and not any(step.startswith(("start", "open")) for step in service.seen)
+
+
 def test_the_machine_to_go_to_goes_back_however_the_one_at_work_ends(drive: Callable[..., Driver]) -> None:
     slurm, service = Slurm(), Service(Status(Phase.UNSTARTED), RUNNING, Status(Phase.ENDED, 143, idle=True))
     slurm.wanted = "L4"
     assert drive(service, slurm, placed=True).run() == 0 and "unused" in slurm.left
     assert [s.ended for s in slurm.saved] == [End.IDLE, End.NOT_OPENED] and not service.open_now
+    opened = sum(step.startswith("open") for step in service.seen)
+    assert drive(service, slurm, placed=True).run() == 0 and opened == sum(step.startswith("open") for step in service.seen)  # started again too early
 
 
 def test_no_dearer_machine_is_opened_for_less_than_its_set_up_uses(drive: Callable[..., Driver]) -> None:
@@ -701,6 +710,18 @@ def test_no_dearer_machine_is_opened_for_less_than_its_set_up_uses(drive: Callab
         slurm.wanted = "L4"
         assert drive(service, slurm, placed=True, spend=spend, id=str(spend)).run() == 0
         assert any(step.startswith("open") and "L4" in step for step in service.seen) == opened
+
+
+def test_a_run_that_waits_for_a_machine_that_sleeps_can_be_taken_back(drive: Callable[..., Driver]) -> None:
+    slurm, service = Slurm(), Batch(UNSTARTED, Status(Phase.QUEUED, away="asleep"))
+    slurm.wanted = ""
+    assert drive(service, slurm, placed=True).run() == 0 and slurm.saved[-1].ended is End.MOVED and not service.open_now
+
+
+@pytest.mark.parametrize("end", [{"idle": True}, {"time_up": True}, {"why": "cut off"}])
+def test_a_restart_job_that_has_worked_never_starts_from_nothing(drive: Callable[..., Driver], end: dict[str, object]) -> None:
+    slurm, service = Slurm(), Batch(UNSTARTED, RUNNING, Status(Phase.ENDED, 143, unbegun=True, **end))  # these services say `unbegun` with every end
+    assert drive(service, slurm, placed=True, resumes=False).run() != 0 and not slurm.parked
 
 
 def test_a_run_that_worked_and_waits_again_comes_home_with_its_results(drive: Callable[..., Driver]) -> None:

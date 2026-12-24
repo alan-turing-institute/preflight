@@ -34,6 +34,7 @@ SSH = '#!/bin/bash\n[ -e "$HOME/down" ] && { echo refused >&2; exit 255; }\nwhil
 #: That slurm: `queue/N` holds a job's name and state. A job starts at once unless `full` is there, and leaves the queue when it ends.
 SUBMIT = """#!/bin/bash
 [ "$SITE_READY" = yes ] || { echo "no slurm on the path" >&2; exit 1; }
+[ -e "$HOME/refuses" ] && { echo "slurm does not answer" >&2; exit 1; }
 printf '%s\\n' "$*" >> "$HOME/asked"
 while [ "$1" != -- ]; do [ "$1" = --name ] && name=$2; shift; done; shift
 n=$(( $(ls "$HOME/queue" | wc -l) + 71 )); echo "p:resume:$name PENDING" > "$HOME/queue/$n"
@@ -133,6 +134,15 @@ def test_nothing_waits_in_somebody_elses_queue(lender: OtherSlurm, home: Path, w
     (home / "full").touch()
     monkeypatch.setattr(other_slurm, "LOOK_S", 0.01)
     monkeypatch.setattr(other_slurm, "START_WITHIN_S", 0.1)
+    looks = iter([Unreachable("one look without an answer")])
+    real = SlurmRun.poll
+
+    def poll(run: SlurmRun) -> Status:
+        if (run._state and Path(run._state, "job").exists()) and (missed := next(looks, None)):
+            raise missed
+        return real(run)
+
+    monkeypatch.setattr(SlurmRun, "poll", poll)
     with pytest.raises(NoMachine, match="taken back"):
         started(lender, work())
     assert lender.attach(NAME, "gpu").poll().phase is Phase.QUEUED
@@ -184,6 +194,15 @@ def test_a_job_that_is_gone_there_and_a_slurm_that_does_not_answer_are_told_apar
     for ask in (lender.names, lambda: lender.attach(NAME, "gpu"), lambda: lender.close(NAME, "gpu"), lender.credit):
         with pytest.raises(Unreadable):
             ask()
+
+
+def test_a_slurm_that_is_down_takes_no_run_and_keeps_none(lender: OtherSlurm, home: Path, work: Callable[..., Work], tmp_path: Path) -> None:
+    (home / "slurm-down").touch()
+    (home / "refuses").touch()
+    terms = replace(lenders.terms(lender.site), poll_every_s=1)
+    job, waits = Slurm(), []
+    assert Driver(replace(work(), placed=True), terms, lender, job, tmp_path / "book.jsonl", sleep=waits.append).run() == 0
+    assert job.parked and job.left and not waits and not lender.names()
 
 
 def test_a_run_goes_on_there_while_that_slurm_does_not_answer(lender: OtherSlurm, home: Path, work: Callable[..., Work], tmp_path: Path) -> None:

@@ -31,7 +31,7 @@ from outside.provider import (
     Unreadable,
     Work,
 )
-from outside.ssh_machine import SshMachine
+from outside.ssh_machine import SSH_FAILED, SshMachine
 
 #: Below the site's folder there: a folder for each installation and user, for several may share a login, with one for each run by its name.
 RUNS = ".placed"
@@ -86,18 +86,26 @@ class SlurmRun(SshMachine):
             state = shlex.quote(self._state)
             line = shlex.join([*work.asks, "--name", self._job_name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
             self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent")
-            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {line}) || exit; "
+            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {line}) || "
+                        f"{{ code=$?; [ $code = {SSH_FAILED} ] || rm -f {state}/sent; exit $code; }}; "  # refused: then nothing was handed in
                         f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)
         given = self.clock()
-        while self.poll().phase is Phase.QUEUED:
+        while self._waits():
             if self.clock() - given > START_WITHIN_S:
                 raise NoMachine(f"it did not start there within {START_WITHIN_S / 60:.0f} minutes, so it was taken back")
             self.sleep(LOOK_S)
 
+    def _waits(self) -> bool:
+        """Whether the run has not started, as far as is known: one look without an answer must not leave it in that queue."""
+        try:
+            return self.poll().phase is Phase.QUEUED
+        except Unreachable:
+            return True
+
     def _number(self) -> str:
         """The run's job there, "" when it was not handed in. By its name when the number was lost with the connection."""
         state = shlex.quote(self._state)
-        found = self._slurm(f"cat {state}/job 2>/dev/null || squeue -h -o '%i %j'").strip()
+        found = self._slurm(f"cat {state}/job 2>/dev/null || {{ [ ! -e {state}/sent ] || squeue -h -o '%i %j'; }}").strip()
         if gpu_jobs.JOB_ID.fullmatch(found):
             return found
         number = next((number for number, _, name in (line.partition(" ") for line in found.splitlines()) if name.rpartition(":")[2] == self._job_name), "")

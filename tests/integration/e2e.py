@@ -314,7 +314,8 @@ def stage_install() -> None:
     sh("systemctl reset-failed")
     post = sh(f"{INSTALL} --site {SITE} check")
     check("check after apply: the installed files match the rendered ones", post.rc == 0, post.text[:300])
-    wait_for(lambda: "idle" in sh("sinfo -h -N -o %T").out, 120)
+    # "idle*" is a node slurmctld has not heard from since it was started again: no job is accepted for it yet
+    wait_for(lambda: "idle" in sh("sinfo -h -N -o %T").out.split(), 120)
 
     found = sh("sacctmgr -n -P show assoc where account=gpujobs format=account").out.strip()
     check("apply made a slurm accounting record itself: account 'gpujobs' (the container's first-boot unit made only 'harness')",

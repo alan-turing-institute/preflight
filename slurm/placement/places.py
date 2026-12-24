@@ -121,7 +121,7 @@ class Now:
                 found.append(self._slurm(name, there, asked, left, job))
             else:
                 found += self._service(name, there, asked, work, job, left)
-        if not drives and (none := self._no_core(asked)):
+        if not (drives or found[0].place.out) and (none := self._no_core(asked)):  # one that cannot run here waits for its core in its turn
             found = [replace(option, busy=option.busy or none) if option.site else option for option in found]
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
         return sorted(found, key=lambda option: (bool(option.place.out), order[option.place.name]))

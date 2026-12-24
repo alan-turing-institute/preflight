@@ -143,7 +143,7 @@ def with_times(spell: Spell, status: Status, now: float) -> Spell:
     began = now if status.phase is Phase.QUEUED else status.began
     if began is not None and began > spell.opened_at:
         spell = dataclasses.replace(spell, opened_at=began, begun=max(spell.begun, began), until=spell.until and spell.until + began - spell.opened_at)
-    worked = not status.unbegun and (spell.worked or status.phase is Phase.RUNNING or (status.phase is Phase.ENDED and not status.refused))
+    worked = not (status.refused and status.unbegun) and (spell.worked or status.phase is Phase.RUNNING or (status.phase is Phase.ENDED and not status.refused))
     return dataclasses.replace(spell, over=status.over or spell.over, queued=status.phase is Phase.QUEUED, worked=worked)
 
 
@@ -540,7 +540,7 @@ class Driver:
                 if not spell.until and not self.provider.results_while_running:
                     spell = self._update(spell)  # first, for the sending cost nothing
                     spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
-                if status.away:
+                if status.away and not (status.phase is Phase.QUEUED and self.job.wish() == ""):
                     self._update(spell)
                     return self._wait(self.site.retry_no_machine_s, f"{spell.name}: {status.away}")
                 if status.phase is Phase.QUEUED and self.job.wish() == "":
@@ -716,10 +716,10 @@ class Driver:
                 self.out(f"{PREFIX} {spell.name} is still open: going on there")
                 return self._watch(machine, spell)
             # one that never got its work is no loss: its opening was cut short, or the driver was before it started
-            self._update(dataclasses.replace(spell, ended=end_of(spell, End.LOST if spell.until else End.NOT_OPENED)))
-            if self._spell():
+            gone = self._update(dataclasses.replace(spell, ended=end_of(spell, End.LOST if spell.until else End.NOT_OPENED)))
+            if gone.exit is None and self._spell():
                 return None  # the one it was to go to is still there
-        before = self.job.spells()
+        before = [s for s in self.job.spells() if s.ended and s.ended is not End.NOT_OPENED]  # one that did not open says nothing of the job
         if before and (code := self._settled(before[-1])) is not None:
             return code
         opened = self._open()

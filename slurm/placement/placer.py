@@ -286,6 +286,8 @@ class Pass:
     def _back_from_a_queue(self, one: Placed, works: Mapping[str, There], held: Path) -> None:
         """A run that waits in a service's own queue comes back when home is free: nothing of it is lost."""
         there = works[one.job.outside]
+        if (there.folder / WISH).exists():
+            return  # told already, and it could not: its driver tries again at its own time
         options = self._options(one, works)
         home = next((option for option in options if option.place.here), None)
         if home and home.free:
@@ -300,6 +302,8 @@ class Pass:
         waits = held is not None or in_line(job, one.state.behind)
         here = to is not None and not site
         if job.outside == site and job.uses_card == here and (here or job.partition == DRIVER.partition):
+            if site and files.of_job(one.record) != works[site].folder:  # a pass or a submission that was cut
+                self._point(one, works[site])
             if site and (held or kinds != works[site].work.accelerators):
                 self._ready(one, works[site], kinds)
         else:
