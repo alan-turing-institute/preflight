@@ -32,7 +32,7 @@ import site_config
 from outside.provider import NoMachine, NoPlace, Refused, Unreadable
 
 #: One socket a lender, named after them. Made by the installer, for everyone to put theirs in; who listens there is checked at each call.
-SOCKETS = Path("/run/gpujobs-lend")
+SOCKETS = site_config.LEND_SOCKETS
 #: The accounts that can be lent. Kaggle's cannot: each run there holds a token with which it can do all its account can (tried 24 December 2026).
 KINDS = frozenset({site_config.OutsideKind.COLAB})
 #: Keys of a table that name something of this user's to run or to read.

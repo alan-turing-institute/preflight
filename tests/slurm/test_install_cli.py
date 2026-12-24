@@ -1011,3 +1011,10 @@ def test_the_machines_are_timed_as_the_admin_and_never_as_root(monkeypatch, caps
     said = capsys.readouterr()
     assert "gpujobs-pool measure --due" in said.out and "slurm is silent" in said.err
     assert asked[0][asked[0].index("-u") + 1] == USER and any(word.startswith("HOME=") and "root" not in word for word in asked[0])  # root's HOME would hold its notes
+
+
+def test_the_installer_starts_on_a_machine_without_a_site_file(tmp_path: Path) -> None:
+    example = Path(cli.__file__).parents[1] / "site.example.toml"
+    done = subprocess.run([sys.executable, str(Path(cli.__file__)), "--site", str(example), "render", "--out", str(tmp_path / "out")], capture_output=True,
+                          text=True, check=False, env={**os.environ, "GPUJOBS_SITE": str(tmp_path / "none.toml")})
+    assert done.returncode == 0 and (tmp_path / "out" / "etc/tmpfiles.d/gpujobs-lend.conf").exists(), done.stderr
