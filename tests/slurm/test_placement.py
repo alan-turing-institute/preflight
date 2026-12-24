@@ -208,8 +208,8 @@ def test_a_paid_machine_is_used_after_an_hour_or_at_once_and_its_last_place_is_k
     assert world.where(second) == "here"  # one place is left, and that stays free
     third = world.hand_in("--paid", "now", "--paid-why", "the paper")
     assert world.where(third) == "paid"
-    world.step()
-    assert world.where(third) == "paid"  # its own place is not one that somebody else has
+    taken = slurm_job.places_taken("paid", world.queue())
+    assert slurm_job.places_taken("paid", world.queue(), third) == taken - 1  # its own place is not one that somebody else has
     assert world.where(world.hand_in("--paid", "no")) == "here"
 
 
