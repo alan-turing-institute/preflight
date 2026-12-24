@@ -126,7 +126,7 @@ and pass `--site` each time.
    slurm daemons would requeue or kill it; jobs that are only waiting are kept in slurmctld's saved state and do not
    count. Wait for the running jobs to end (`pause.py` sends a `resume` job back to its checkpoint), or install only other components with
    `apply --component NAME` (repeat the option for several; the choices are `slurm`, `tools`, `agent`, `lease`,
-   `metrics`, `portal`). The slurm refusal belongs to the `slurm` component, so `--component portal` does not
+   `fetch`, `outside`, `metrics`, `portal`). The slurm refusal belongs to the `slurm` component, so `--component portal` does not
    trigger it. On a site with part-time machines the `slurm` component ends with `scontrol reconfigure`: their slurmd
    takes the settings from the controller at its own start, and a controller restart alone does not make it fetch them
    again. It first waits up to a minute for them to register with the restarted controller; one still not answering
@@ -977,7 +977,8 @@ What happens to the job:
 - **A machine that is lost.** A `resume` job opens another and goes on from the results that came home; after
   `max_lost` machines it fails. A `restart` job fails at once and is never run again by itself.
 - **Paused or killed**, it stops the command, brings the last results home and gives the machine back. It gets two
-  minutes for that: results that take longer to copy than about a minute stay behind.
+  minutes for that: results that take longer to copy than about a minute stay behind, but a paused job's
+  machine is then kept until the job goes on or the leak guard comes by, and each tries once more.
 - **Results that cannot be copied here**, because the disk is full for example, are tried again until ten minutes after the
   job's time or `--spend` is over. The log names the reason.
 - **After a restart of this machine** the job finds its machine there, still working.

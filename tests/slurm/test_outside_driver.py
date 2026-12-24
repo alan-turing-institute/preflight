@@ -268,7 +268,7 @@ def test_a_machine_that_vanished_before_any_work_started_there_is_no_loss(drive:
     ({"ended": End.GUARD}, False, Exit.LOST, 0),  # never run again by itself
     ({"ended": End.GUARD}, True, 0, 1),
     ({"ended": End.TIME_UP}, False, Exit.LOST, 0),
-    ({"ended": End.NOT_HOME}, True, Exit.NOT_HOME, 0),
+    ({"ended": End.NOT_HOME, "exit": 0}, True, Exit.NOT_HOME, 0),  # the results count before the code
     ({"ended": End.HELD}, False, 0, 1),  # a paused restart job starts over: whoever paused it was told
     ({"stopping": End.HELD}, True, 0, 1),  # we stopped it, and the machine could not be given back: its code is not the job's
     ({"stopping": End.GUARD}, False, Exit.LOST, 0),
@@ -291,6 +291,36 @@ def test_a_pause_that_comes_as_the_command_ends_keeps_its_code(drive: Callable[.
     driver.sleep = lambda _: driver.on_signal(signal.SIGTERM)
     assert driver.run() == 143 and "stop" not in service.seen
     assert (slurm.saved[-1].ended, slurm.saved[-1].exit) == (End.DONE, 5) and drive(service, slurm).run() == 5
+
+
+def test_a_pause_whose_copy_fails_keeps_the_machine_for_another_try(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(RUNNING, ENDED), Slurm()
+    slurm.why, service.copies = Why.HELD, [NotCopied("disk full")]
+    driver = drive(service, slurm)
+    driver.sleep = lambda _: driver.on_signal(signal.SIGTERM)
+    assert driver.run() == 143 and service.open_now and slurm.saved[-1].ended is End.OPEN
+    service.copies.clear()
+    assert drive(service, slurm).run() == 0 and service.open_now == {} and service.seen[-2:] == ["fetch ended=True", "close gj-50-0"]
+    service, slurm = Service(RUNNING), Slurm()  # cancelled: nobody waits for them
+    service.copies = [NotCopied("disk full")]
+    driver = drive(service, slurm, id="cancelled")
+    driver.sleep = lambda _: driver.on_signal(signal.SIGTERM)
+    assert driver.run() == 143 and service.open_now == {}
+
+
+def test_a_machine_that_never_answers_is_given_back_after_a_while(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(Unreachable("no route")), Slurm()
+    driver = drive(service, slurm)
+    assert driver.run() == Exit.LOST and service.open_now == {}
+    assert [s.ended for s in slurm.saved] == [End.LOST] * SITE.max_lost and driver.time[0] - 1000 < SITE.max_lost * 720
+
+
+def test_a_stop_the_command_never_heard_of_does_not_take_its_code(drive: Callable[..., Driver]) -> None:
+    for polls, code in ((5, 7), (0, 0)):  # still at work minutes later, or ended at once: then the stop was heard
+        service, slurm = Service(*[RUNNING] * polls, Status(Phase.ENDED, 7), ENDED), Slurm()
+        service.open_now = {"gj-50-0": "T4"}
+        slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=9000.0, stopping=End.HELD)]
+        assert drive(service, slurm, id=str(polls)).run() == code
 
 
 def test_a_stop_that_breaks_off_leaves_word_that_the_command_was_told(drive: Callable[..., Driver]) -> None:

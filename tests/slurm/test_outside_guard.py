@@ -12,7 +12,7 @@ import pytest
 import site_config
 from outside import book, files, guard, submission
 from outside.driver import End, Spell
-from outside.provider import Credit, Phase, Status, Unreachable, Unreadable, Work
+from outside.provider import Credit, NotCopied, Phase, Status, Unreachable, Unreadable, Work
 
 
 SITE = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0),), unwatched_s=900)
@@ -47,7 +47,7 @@ class Service:
         self.seen += [here for _, here in work.fetch]
 
     def log(self, offset: int) -> bytes:
-        return b"tail"
+        return b"the tail"[offset:offset + 3]
 
 
 def job(number: str, state: str = "RUNNING") -> gpu_jobs.QueuedJob:
@@ -76,7 +76,7 @@ def test_a_machine_is_given_back_only_after_its_job_had_no_driver_for_the_grace(
     assert [step([job("7", "PENDING")]), step([])] == [0, 0]  # the wait starts anew; slurm's silence never counts as an absence
     assert step([job("8")]) == 1 and service.open_now == [""]  # the one opened in a browser stays
     assert service.seen == ["stop", str(tmp_path / "out.recovered-7")]  # beside the results: a newer run may be writing there
-    assert files.spells(folder)[1][0].ended is End.GUARD and (folder / "gj-7-0.log").read_bytes() == b"tail"
+    assert files.spells(folder)[1][0].ended is End.GUARD and (folder / "gj-7-0.log").read_bytes() == b"the tail"
     assert book.read(book.path_of("c"))["gj-7-0"].used == pytest.approx(1.5 * at[0] / 3600)
     assert step([]) == 0
 
@@ -88,6 +88,11 @@ def test_a_job_still_in_the_queue_gets_its_results_in_place_and_its_commands_own
     assert [guard.step("c", SITE, service, [job("7", "PENDING")], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
     assert service.seen == [str(tmp_path / "out")]  # not stopped, and nobody else writes there: the job itself waits
     assert (files.spells(folder)[1][0].ended, files.spells(folder)[1][0].exit) == (End.DONE, 5)
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, until=9e9)])
+    service = Service("gj-7-0")
+    service.status, service.fetch = Status(Phase.ENDED, 0), lambda *_, **__: (_ for _ in ()).throw(NotCopied("disk full"))
+    assert [guard.step("c", SITE, service, [job("7", "PENDING")], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
+    assert files.spells(folder)[1][0].ended is End.NOT_HOME  # never "done" without its results
     files.save_spells(folder, "7", [Spell("gj-7-1", "T4", 0.0)])  # its driver was gone before any work started there
     service = Service("gj-7-1")
     service.status = Status(Phase.UNSTARTED)
@@ -107,7 +112,7 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
     service.dead = False
     service.stop = lambda _: (_ for _ in ()).throw(Unreachable("x"))
     assert guard.step("c", SITE, service, [], clock=lambda: 3000.0, out=said.append) == 1  # given back all the same
-    assert not service.open_now
+    assert not service.open_now and files.spells(folder)[1][0].ended is End.GUARD  # it was at work: the job goes on from its last copy
 
 
 def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(

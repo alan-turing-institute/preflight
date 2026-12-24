@@ -26,7 +26,7 @@ import gpu_jobs
 from site_config import Outside
 
 from outside import book, files
-from outside.driver import End, Spell, end_of, reading, told_to_stop
+from outside.driver import End, Spell, end_of, reading, rest_of_log, told_to_stop
 from outside.provider import Machine, NotCopied, Phase, Provider, Refused, Unreachable, Unreadable, Work
 from outside.slurm_job import submissions
 
@@ -45,16 +45,19 @@ def recovered(work: Work, job: str) -> Work:
     return dataclasses.replace(work, fetch=tuple((inside, f"{here.rstrip('/')}.recovered-{job}") for inside, here in work.fetch))
 
 
-def _save_last(machine: Machine, target: Work, spell: Spell, now: float, keep: Callable[[Spell], None], out: Callable[[str], None]) -> Spell:
-    """Stop the command and bring home what it left; the machine's record, with the command's own code if it had ended."""
+def _save_last(machine: Machine, target: Work, spell: Spell, now: float, keep: Callable[[Spell], None], out: Callable[[str], None]) -> tuple[Spell, bool]:
+    """Stop the command and bring home what it left. The machine's record, with the command's own code if it had ended, and
+    whether the results came home."""
     try:
         spell = told_to_stop(machine, spell, End.GUARD, now, keep)
         machine.fetch(target, ended=True)
-        (files.folder_of(target) / f"{spell.name}.log").write_bytes(machine.log(spell.log_offset))
+        with (files.folder_of(target) / f"{spell.name}.log").open("wb") as log:
+            log.writelines(rest_of_log(machine, spell.log_offset))
         out(f"[guard] {spell.name}: its last results are in {', '.join(here for _, here in target.fetch)}")
     except (Unreachable, NotCopied, Refused, OSError) as error:
         out(f"[guard] {spell.name}: its last results did not come home ({error})")
-    return spell
+        return spell, False
+    return spell, True
 
 
 def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
@@ -75,20 +78,22 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
         alone[spell.name] = before.get(spell.name, now)
         if now - alone[spell.name] < site.unwatched_s:
             continue
+        home = True
         try:
             machine = provider.attach(spell.name, spell.accelerator)
             if machine:
                 if not provider.results_while_running and machine.poll().phase is Phase.RUNNING:
                     out(f"[guard] {spell.name}: its run ends by itself and its results come only then")
                     continue
-                spell = _save_last(machine, work if job in queued else recovered(work, job), spell, now,
+                spell, home = _save_last(machine, work if job in queued else recovered(work, job), spell, now,
                                    lambda s, folder=folder, job=job, earlier=spells[:-1]: files.save_spells(folder, job, [*earlier, s]), out)
             provider.close(spell.name, spell.accelerator)
         except (Unreachable, Unreadable, Refused) as error:
             out(f"[guard] {spell.name} could not be given back, tried again next time: {error}")
             continue
         why = End.NOT_OPENED if not spell.until else End.GUARD if machine else End.LOST  # without work there: no loss for the job
-        spell = dataclasses.replace(spell, ended=end_of(spell, why))
+        # an ended command is only done with its results at home
+        spell = dataclasses.replace(spell, ended=End.NOT_HOME if spell.exit is not None and not home else end_of(spell, why))
         files.save_spells(folder, job, [*spells[:-1], spell])
         book.write(book.path_of(name), reading(work, job, spell, now if machine else alone[spell.name], site))
         alone.pop(spell.name)

@@ -141,6 +141,15 @@ def told_to_stop(machine: Machine, spell: Spell, why: End, now: float, keep: Cal
     return spell
 
 
+def rest_of_log(machine: Machine, offset: int, pieces: int = LOG_PIECES) -> Iterator[bytes]:
+    """What the command printed from `offset` on, piece by piece, `pieces` of them at most."""
+    for _ in range(pieces):
+        if not (new := machine.log(offset)):
+            return
+        offset += len(new)
+        yield new
+
+
 def end_of(spell: Spell, why: End) -> End:
     """How a machine ended that goes for `why`: what its command came to counts first."""
     return End.DONE if spell.exit is not None else spell.stopping or why
@@ -351,9 +360,7 @@ class Driver:
             machine.fetch(self.work, ended=ended, limit_s=limit_s)
         except NotCopied as error:
             failed = error  # what the command said comes home all the same
-        for _ in range(LOG_PIECES if ended and limit_s is None else 1):
-            if not (new := machine.log(spell.log_offset)):
-                break
+        for new in rest_of_log(machine, spell.log_offset, LOG_PIECES if ended and limit_s is None else 1):
             self.out(new.decode(errors="replace").rstrip("\n"))
             spell = dataclasses.replace(spell, log_offset=spell.log_offset + len(new))
         spell = self._update(spell)
@@ -363,7 +370,8 @@ class Driver:
 
     def _watch(self, machine: Machine, spell: Spell) -> int | None:
         """Until the command ends, the machine is lost or its time is up. The exit code, None to open the next machine."""
-        synced, booked, trouble = self.clock(), self.clock(), ""
+        began, trouble = self.clock(), ""
+        synced = booked = began
         while True:
             ended = False
             try:
@@ -372,6 +380,8 @@ class Driver:
                     spell = self._start(machine, spell)
                     continue
                 ended = status.phase is Phase.ENDED
+                if spell.stopping and not ended and self.clock() - began > 2 * STOP_GRACE_S:
+                    spell = self._update(dataclasses.replace(spell, stopping=End.OPEN))  # it never heard of the stop: its code counts
                 if ended or self.clock() - synced >= self.site.sync_every_s:
                     synced = self.clock()  # one that fails is not tried again at once while the command runs
                     spell = self._bring_home(machine, spell, ended=ended)
@@ -387,7 +397,7 @@ class Driver:
                     self.out(f"{PREFIX} {spell.name}: {error}; it is tried again")
                 trouble = str(error)
                 spell = self._spell() or spell  # a start that failed on the way has already set its `until`
-            if spell.until and self.clock() > spell.until + SESSION_MARGIN_S:
+            if self.clock() > (spell.until or spell.opened_at) + SESSION_MARGIN_S:  # one that never answered never got an `until`
                 return self._overdue(spell, trouble, ended=ended)
             if self.clock() - booked >= self.site.sync_every_s:
                 spell, booked = self._update(spell), self.clock()  # what it uses counts for other jobs, whatever fails here
@@ -403,18 +413,19 @@ class Driver:
     def _settled(self, last: Spell) -> int | None:
         """What the end of its last machine means for the job, also for a driver that starts again after it: the job's exit
         code, None when it goes on, on another machine."""
+        if last.ended is End.NOT_HOME:
+            return Exit.NOT_HOME
         if last.exit is not None:
             self.out(f"{PREFIX} the command ended with {last.exit} on {last.name}")
             return last.exit
         if last.ended is End.TIME_UP:
             return self._after_time_up()
-        if last.ended is End.NOT_HOME:
-            return Exit.NOT_HOME
         return self._after_loss() if last.ended in (End.LOST, End.GUARD) else None
 
     def _overdue(self, spell: Spell, trouble: str, *, ended: bool) -> int | None:
-        """The command's time there is over, and still its results are not home or its machine does not answer."""
-        self.out(f"{PREFIX} {spell.name}: its time is over; the last results did not come home: {trouble or 'the command still runs'}")
+        """The command's time there is over, or it never got one, and its results are not home or its machine does not answer."""
+        self.out(f"{PREFIX} {spell.name}: " + ("its time is over; the last results did not come home" if spell.until else "its work could not be started")
+                 + f": {trouble or 'the command still runs'}")
         how = End.NOT_HOME if ended else End.LOST
         self._give_back(spell, how)
         return self._settled(dataclasses.replace(spell, ended=how))
@@ -491,7 +502,8 @@ class Driver:
             self.sleep(self.site.poll_every_s)
 
     def _stop(self) -> int:
-        """Slurm gives 120 s. Results that do not come home by STOP_COPY_UNTIL_S stay behind: the machine is given back."""
+        """Slurm gives 120 s, copying ends at STOP_COPY_UNTIL_S. A paused job whose results did not come home by then leaves
+        its machine to whoever is first, its own next start or the leak guard: both try once more."""
         began = self.clock()
         code = 128 + signal.SIGTERM
         spell = self._spell()
@@ -499,6 +511,7 @@ class Driver:
             return code
         why = self.job.why_stopped()
         final = why is Why.CANCELLED or (why is Why.HELD and self.provider.results_while_running)
+        home = True
         try:
             machine = self.provider.attach(spell.name, spell.accelerator)
             if machine and final:
@@ -507,7 +520,10 @@ class Driver:
                 spell = self._bring_home(machine, spell, ended=final, limit_s=max(STOP_COPY_UNTIL_S - (self.clock() - began), 1.0))
         except (Unreachable, Unreadable, NotCopied, Refused) as error:
             self.out(f"{PREFIX} the last results did not come home: {error}")
-        if final:
+            home = False
+        if final and not home and why is Why.HELD:
+            self.out(f"{PREFIX} {spell.name} is kept a while: this job, or the leak guard, tries once more to bring them home")
+        elif final:
             self._give_back(spell, end_of(spell, End(why)), tries=1)
         else:
             self.out(f"{PREFIX} {spell.name} goes on by itself: this job finds it when it starts again")
