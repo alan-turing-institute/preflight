@@ -169,9 +169,9 @@ def test_the_job_goes_the_way_of_its_kind_of_machine_and_submit_takes_it(mine: m
     sites_view._save("far", "far-host", sites_view.View(a_reading(host="far-host", gpus=4)))
     words = {key: measuring._words(target(mine, key), mine.site, "normal", tmp_path / "home") for key in ("big", "pc", "far", "colab@T4")}
     asked = {key: submit.parser().parse_args(one) for key, one in words.items()}
-    assert [(one.gpu, one.cpus, one.node, one.anywhere, one.site, one.accel, one.spend) for one in asked.values()] == [
-        (True, None, "big", False, None, None, None), (False, 8, "pc", True, None, None, None), (True, None, None, False, "far", None, None),
-        (False, None, None, False, "lent", "T4", 0.33)]
+    assert [(one.gpu, one.cpus, one.node, one.anywhere, one.site, one.accel, *one.spend) for one in asked.values()] == [
+        (True, None, "big", False, None, None), (False, 8, "pc", True, None, None), (True, None, None, False, "far", None),
+        (False, None, None, False, "lent", "T4", "0.33")]
     assert all(one.project == TOOLS_PROJECT and one.no_check and one.resume_ok for one in asked.values())
     assert asked["far"].command[1:] == ["python3", "slurm/measure.py", "--out", "measured", "--run", "home", "--gpu", "--torch-python", "~/env/bin/python"]
     assert asked["big"].local_reason and not asked["far"].local_reason  # a site that sends GPU jobs elsewhere while that is idle must not send this one
