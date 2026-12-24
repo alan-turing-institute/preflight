@@ -9,12 +9,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import render
+import site_config
 
 NAME = "tools"
 SLURM_DIR = Path(__file__).resolve().parents[2]
 REPO = SLURM_DIR.parent
 SHIM_DIR = "/usr/local/bin"
-TOOLS = ["submit", "status", "pause", "resume", "kill", "urgent", "wait", "footprint", "audit", "sharing", "fetch_back", "credit"]
+TOOLS = ["submit", "status", "pause", "resume", "kill", "urgent", "wait", "footprint", "audit", "sharing", "fetch_back", "credit", "pool"]
 NODE_CHECK_JSON = "/etc/gpujobs/node_check.json"
 SHIM = '#!/bin/sh\nexec /usr/bin/python3 {install_dir}/slurm/{tool}.py "$@"\n'
 
@@ -24,9 +25,9 @@ def enabled(site) -> bool:
 
 
 def _tree(site) -> list[Path]:
-    """Every .py directly in slurm/ and in its outside/ package, and everything under slurm/ood_app/; never tests or caches. hostguard when the
+    """Every .py directly in slurm/ and in its outside/ package, the catalogue beside those, and everything under slurm/ood_app/; never tests or caches. hostguard when the
     site uses it or the DGX gate (whose leg 4 reads it), and dgx/ with the gate."""
-    found = sorted([*SLURM_DIR.glob("*.py"), *(SLURM_DIR / "outside").glob("*.py")])
+    found = sorted([*SLURM_DIR.glob("*.py"), *(SLURM_DIR / "outside").glob("*.py"), site_config.CATALOGUE])
     ood = SLURM_DIR / "ood_app"
     if ood.is_dir():
         found += sorted(p for p in ood.rglob("*") if p.is_file() and "__pycache__" not in p.parts)

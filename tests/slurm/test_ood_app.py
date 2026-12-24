@@ -67,6 +67,7 @@ class Fake:
             idle=lambda: [{"waiting": "596", "rule": "memory", "idle": "the GPU unreserved", "holders": [
                 {"job": "611", "project": "p<b>", "amount": "24.0 GB", "job_class": "restart", "movable": False}]}],
             elsewhere=dict,  # never the machine's own
+            other_sites=list,
             live_memory=lambda _j: {"gpu": 3 * 1024**3},
             finished=lambda _j: None,
             now=lambda: datetime(2026, 10, 19, 12, 0),  # noqa: DTZ001 - local, like the times sacct prints
@@ -543,3 +544,37 @@ def test_a_machine_left_open_elsewhere_is_shown_until_it_is_closed() -> None:
     page = app.index_page(app.replace(fake.backend, elsewhere=lambda: {"colab": seen, "other": closed}))
     assert "Open on your account, outside this pool" in page and "one without a name (opened in a browser?)" in page
     assert "seen since 18 Oct 09:05, last looked at 19 Oct 11:58" in page and "a&lt;b&gt;" in page and "other:" not in page
+
+
+def test_our_jobs_at_other_sites_are_shown_running_then_waiting_then_ended() -> None:
+    fake = Fake()
+    assert 'id="h-sites"' not in app.index_page(fake.backend)  # a site that sends jobs nowhere
+    at = datetime(2026, 10, 19, 9, 0).timestamp()  # noqa: DTZ001
+    job = app.sites_view.Job
+    sites = [app.OtherSite("far", "1 of 4 GPUs free; no answer since 11:40: <no route>", (
+                 job("1", "p:resume:over", "FAILED", submitted=at, ended=at + 60), job("2", "p:resume:lost", app.sites_view.GONE, submitted=at + 5),
+                 job("3", "p:resume:next<script>", "PENDING", "Resources", what="a \"study\"", submitted=at))),
+             app.OtherSite("near", "not read yet", (job("4", "q:resume:busy", "RUNNING", node="n1", gpus=2, submitted=at, started=at + 30),))]
+    page = app.index_page(app.replace(fake.backend, other_sites=lambda: sites))
+    card = page[page.index('id="h-sites"'):page.index('id="h-recent"')]
+    places = [card.index(text) for text in ("busy", "next&lt;script&gt;", "over<", "lost")]
+    assert places == sorted(places) and "<script>" not in card and "a &quot;study&quot;" in card
+    for words in ("&lt;no route&gt;", "not read yet", "Running", "Waiting", "Failed", "Ended, how is not known", "on n1", "Today 09:01"):
+        assert words in card, words
+    assert "None of our jobs" in app.index_page(app.replace(fake.backend, other_sites=lambda: [app.OtherSite("far", "x")]))
+
+
+def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    site = app.replace(site_config.load(), remotes={"far": site_config.Remote("box", "sync"), "fetch": site_config.Remote("box", "s", submit_command="")})
+    monkeypatch.setattr(app, "_site", lambda: site)
+    monkeypatch.setattr(app.sites_view, "read", lambda *_a, **_k: pytest.fail("the page asked a site itself"))
+    started = []
+    monkeypatch.setattr(app.sites_view, "start_refresh", lambda s: started.append(s))
+    assert [s.name for s in app._other_sites()] == ["far"] and started == [site]
+
+    def full(_site: object) -> None:
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(app.sites_view, "start_refresh", full)
+    assert [s.line for s in app._other_sites()] == ["not read yet"]

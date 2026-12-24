@@ -337,7 +337,7 @@ def apt_install_commands(modules, site) -> list[list[str]]:
             groups.setdefault(tuple(getattr(m, "apt_flags", lambda _site: [])(site)), []).extend(packages)
     if package_manager(site) == "dnf":  # apt's flags mean nothing to it
         return [["dnf", "install", "-y", *dict.fromkeys(p for pkgs in groups.values() for p in pkgs)]] if groups else []
-    return [["apt-get", "install", "-y", *flags, *packages] for flags, packages in groups.items()]
+    return [["apt-get", "install", "-y", *flags, *dict.fromkeys(packages)] for flags, packages in groups.items()]
 
 
 def cmd_apply(site, args, modules, chown: Chown | None = _chown) -> int:

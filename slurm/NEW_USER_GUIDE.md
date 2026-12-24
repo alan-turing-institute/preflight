@@ -150,6 +150,17 @@ sign in once with your own account (README, section 7, "Running a job on an outs
 `--fetch-back` comes home, so write every result and checkpoint there. Your code and data leave the machine for the
 service: ask whoever owns them first.
 
+### Adding a machine of your own
+
+You can add another slurm machine you have an ssh login for, or your own Colab account, without asking an admin. It serves your
+jobs only.
+
+    gpujobs-pool add lab --kind slurm --host lab-login     # asks for what is missing, tries the machine, then asks before it saves
+    gpujobs-pool list                                      # every machine you may use, and how busy each is
+    gpujobs-pool remove lab                                # no new jobs; it goes once its last job has ended
+
+Then send a job there with `--site lab`. `gpujobs-pool test lab` says what is missing when that does not work.
+
 ## 6. The jobs page
 
 Your access sheet gives the page's address and how you reach it. Usually it is a web address on the site's private

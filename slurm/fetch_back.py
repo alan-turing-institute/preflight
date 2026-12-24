@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent
 import fetch_record as fr
 import gpu_jobs
+import leaving
 import machines
 import remote
 import site_config
@@ -644,6 +645,7 @@ def main(argv: list[str] | None = None, ctx: Context | None = None, sleep: Calla
                     continue
                 lines = run_site(name, settings, ctx, force=frozenset(arguments.force), then_again=arguments.then_again)
                 print("\n".join(lines)) if lines else None
+            leaving.settle(mine)
             return blind
         owner = next((n for n in names if fr.find(fr.store_dir(n, ctx.env), arguments.job)), None)
         if owner is None:

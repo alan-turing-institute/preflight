@@ -133,9 +133,18 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # host = "site-b"           # ssh destination
 # root = "gpujobs-sync"     # relative to the login home, or absolute
 # submit_command = "gpujobs-submit"   # optional; these are the defaults
-# status_command = "gpujobs-status"
+# status_command = "gpujobs-status"   # both are shell text: "~/bin/python3.12 ~/tools/slurm/submit.py" works
+# setup = "source ~/slurm.sh"         # a shell line run there before each command, for tools not on every shell's path
 # data_root = "/data/shared/datasets"   # optional, absolute: where --data folders from OUTSIDE the repo land there
 # status_timeout_s = 30               # how long a read of its queue may take (idle_alternative; status.py --site); above 0
+# link_max_mb = 0                     # the most one submission may send, or one fetched folder bring home; 0 = no limit
+# shared_account = false              # several people log in there as one user: only jobs sent from here are shown as ours ...
+# my_projects = []                    # ... and those of these projects
+# Who may use it; the same four keys go in [[nodes]] and [outside.NAME]. All optional, the defaults let everyone:
+# owner = "alice"                     # whose machine it is; the owner may always use it
+# users = ["bob"]                     # who else may
+# projects = ["proj-a", "~/dev/team"] # only jobs of these projects: a name, or a folder their code lies in
+# ends = 2027-01-31                   # the day it goes; shown with it
 # Fetch-back (submit.py --site --fetch-back, fetch_back.py add); every key optional, defaults shown:
 # fetch_exclude = []                  # rsync patterns never fetched from there, e.g. ["snapshot-*.ckpt"]
 # fetch_keep_free_gb = 10             # a fetch waits rather than leave less than this free here
@@ -150,11 +159,12 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # opens a machine there, runs the work, brings the results home and closes it. Keys and account names never go in this file.
 # [outside.colab]
 # kind = "colab"               # colab, kaggle or pull (a machine that fetches its own jobs)
-# max_open = 2                 # machines open at once, as a slurm licence
+# max_open = 2                 # machines the jobs of one user may have open at once
 # tool = "~/.local/bin/colab"
 # env_file = "~/.config/colab-pool/env"
 # projects_refused = ["private-project"]
 # repos_refused = ["github.com/my-employer", "/data/customers"]   # required ([] = none): matched against git remotes and real paths
+# Which kinds to offer; leave these tables out to offer those measured for the service (slurm/outside/catalogue.toml):
 # [[outside.colab.accelerators]]
 # name = "T4"
 # runs = "cuda"                # cuda, xla, mps or cpu
@@ -229,8 +239,8 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 
 # Optional. The numbers a site may tune; each line shows its default (today's value, ratified where a decision is named).
 # Leave the table out to keep them all. Every value is a finite number above 0 (the four multipliers: 1 or more);
-# oom_min_bump_mb, history_runs, unclean_min_s, outside_keep_days, ended_kept, fetch_every_s, fetch_then_timeout_s and
-# room_search_sets are whole numbers.
+# oom_min_bump_mb, history_runs, unclean_min_s, outside_keep_days, ended_kept, fetch_every_s, fetch_then_timeout_s,
+# sent_days and room_search_sets are whole numbers.
 # [tuning]
 # auto_margin = 0.10              # --mem auto: the measured peak plus this share (D28, D35)
 # unclean_margin = 0.25           # --mem auto with no clean run: the largest crashed or pre-empted peak plus this share
@@ -252,6 +262,9 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # memory_guard_min_excess_gb = 1.0  # a job counts as over its ask only beyond this (D44)
 # fetch_every_s = 300             # the per-user fetch-back timer runs this often (D52)
 # fetch_then_timeout_s = 3600     # a fetch-back's --fetch-then command is stopped after this long (D52)
+# sites_every_s = 120             # another slurm's queue is read at most this often, and only while someone looks (D68)
+# sites_metered_every_s = 600     # ... over a link with link_max_mb
+# sent_days = 14                  # a job sent to another site is shown this many days
 # pause_settle_s = 120            # a hand pause's work is done once none of it was queued this long (D62)
 # room_search_sets = 5000         # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 

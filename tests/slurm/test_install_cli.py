@@ -103,7 +103,7 @@ def test_apply_then_check_against_a_temp_root(env):
     assert stat.S_IMODE((root / "etc/slurm/slurmdbd.conf").stat().st_mode) == cli.render.SECRET_MODE
     assert stat.S_IMODE((root / "usr/local/bin/gpujobs-submit").stat().st_mode) == cli.render.EXEC_MODE
     assert "slurm/fetch_back.py" in (root / "usr/local/bin/gpujobs-fetch-back").read_text()  # the shim drops the '_'
-    assert not (root / "etc/systemd/user/gpujobs-fetch.timer").exists()  # no [remote.*]: nothing to fetch from
+    assert {"gpujobs-fetch.timer", "gpujobs-outside.timer"} <= {p.name for p in (root / "etc/systemd/user").iterdir()}  # a user may add machines
     assert stat.S_IMODE((root / "opt/gpujobs/slurm/ood_app/bin/python").stat().st_mode) == cli.render.EXEC_MODE  # OOD runs it
     # The installed wrapper runs a job with only what the install put there (this site leaves hostguard off).
     assert not (root / "opt/gpujobs/hostguard").exists()
@@ -129,7 +129,7 @@ def test_apply_then_check_against_a_temp_root(env):
     # the argv order: refusals' probes, packages, then post-install
     names = [a[0] if a[0] != "systemctl" else " ".join(a[:3]) for a in fake.calls]
     assert names.index("apt-get") < names.index("groupadd")
-    assert ["apt-get", "install", "-y", "slurm-wlm", "slurmdbd", "mariadb-server", "munge"] in fake.calls
+    assert ["apt-get", "install", "-y", "slurm-wlm", "slurmdbd", "mariadb-server", "munge", "rsync"] in fake.calls
     assert ["systemctl", "restart", "slurmctld", "slurmd"] in fake.calls
     # slurm's accounting gets the cluster and the account after slurmdbd is back and before slurmctld starts
     db, dbd, ctld = (fake.calls.index(["systemctl", "restart", *g]) for g in (["mariadb", "munge"], ["slurmdbd"], ["slurmctld", "slurmd"]))
@@ -346,7 +346,7 @@ def test_slurm_table_installs_the_built_packages_in_place_of_the_distros(env, mo
     assert run(site, root, "apply") == 0
     assert built == [("26.05.5", "ab" * 32)]
     installs = [c for c in fake.calls if c[:1] == ["apt-get"]]
-    assert installs == [["apt-get", "install", "-y", "mariadb-server", "munge"],
+    assert installs == [["apt-get", "install", "-y", "mariadb-server", "munge", "rsync"],
                         ["apt-get", "remove", "-y", "slurm-wlm", "slurmd"],  # only what is installed
                         # only the daemons, the client and the base package, not -dev, -doc, sview or debug symbols
                         ["apt-get", "install", "-y", str(debs[4]), str(debs[2])]]
@@ -841,7 +841,20 @@ def test_a_site_with_outside_machines_gets_the_guards_timer_and_the_package():
     assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/credit.py guard" in units["/etc/systemd/user/gpujobs-outside.service"].content
     tools = components.load(SimpleNamespace(outside={}), ["tools"])[0]
     shipped = {p.name for p in tools._tree(SimpleNamespace(hostguard=False, dgx_gate=False)) if p.parent.name == "outside"}
-    assert {"driver.py", "colab_tool.py", "__init__.py"} <= shipped  # submit.py imports the package: without it no tool starts
+    assert {"driver.py", "colab_tool.py", "__init__.py", "catalogue.toml"} <= shipped  # submit.py imports the package: without it no tool starts
+    assert "pool" in tools.TOOLS
+    assert "OnUnitActiveSec=300s" in outside.files(SimpleNamespace(outside={}, install_dir=Path("/x")))["/etc/systemd/user/gpujobs-outside.timer"].content
+
+
+@pytest.mark.parametrize(("shown", "tables", "refused"), [
+    ("SchedulerParameters     = bf_window=10,extra_constraints\n", {"c": 1}, True),
+    ("SchedulerParameters     = extra_constraints\n", {}, False),
+    ("SchedulerParameters     = reorder_count=20\nOther = extra_constraints\n", {"c": 1}, False),
+])
+def test_a_slurm_that_reads_the_drivers_mark_as_a_condition_is_refused(monkeypatch, shown: str, tables: dict, refused: bool) -> None:
+    (outside,) = components.load(SimpleNamespace(outside=tables), ["outside"])
+    monkeypatch.setattr(outside, "run", lambda argv: subprocess.CompletedProcess(argv, 0, shown, ""))
+    assert bool(outside.refusals(SimpleNamespace(outside=tables))) is refused
 
 
 def test_a_site_with_a_remote_gets_the_fetch_timer_at_its_pace():
@@ -851,7 +864,6 @@ def test_a_site_with_a_remote_gets_the_fetch_timer_at_its_pace():
     assert set(units) == {"/etc/systemd/user/gpujobs-fetch.service", "/etc/systemd/user/gpujobs-fetch.timer"}
     assert "OnUnitActiveSec=120s" in units["/etc/systemd/user/gpujobs-fetch.timer"].content
     assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/fetch_back.py run" in units["/etc/systemd/user/gpujobs-fetch.service"].content
-    assert components.load(SimpleNamespace(remotes={}), ["fetch"]) == []
 
 
 def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_cannot_use(env, monkeypatch, capsys):

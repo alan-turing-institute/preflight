@@ -8,6 +8,7 @@ a system app under `/pun/sys/<name>/`.
 
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import math
@@ -35,9 +36,11 @@ import fetch_record
 import gpu_jobs
 import jobs_view
 import levels
+import machines
 import node_check
 import pauses
 import site_config
+import sites_view
 from outside import guard
 from gpu_jobs import QueuedJob
 
@@ -192,9 +195,35 @@ def _site() -> site_config.Site | None:
         return None
 
 
+def _pool_site() -> site_config.Site | None:
+    """The site with the viewer's own machines in it: the app runs as the viewer."""
+    site = _site()
+    return machines.mine(site).site if site else None
+
+
 def _elsewhere() -> dict[str, guard.Elsewhere]:
-    site = _site()  # the app runs as the viewer, so these are the viewer's own accounts
+    site = _pool_site()  # so these are the viewer's own accounts
     return {name: seen for name in (site.outside if site else ()) if (seen := guard.elsewhere(name))}
+
+
+@dataclass(frozen=True)
+class OtherSite:
+    """Another slurm this one sends jobs to, as last read."""
+
+    name: str
+    line: str  # how busy it is, and when that was read
+    jobs: tuple[sites_view.Job, ...] = ()  # ours there
+
+
+def _other_sites() -> list[OtherSite]:
+    """What is kept about the other sites. No page waits for one: a reading that is old is renewed for the next look."""
+    site = _pool_site()
+    if site is None:
+        return []
+    with contextlib.suppress(OSError):  # the page is worth more than a fresh figure
+        sites_view.start_refresh(site)
+    views = [(name, there, sites_view.saved(name, there.host)) for name, there in sites_view.viewed(site).items()]
+    return [OtherSite(name, sites_view.describe(there, view), view.good.jobs if view.good else ()) for name, there, view in views]
 
 
 def _github_marker() -> Path:
@@ -252,6 +281,7 @@ class Backend:
     keeper: Callable[[], Mapping[str, object]] = _keeper
     idle: Callable[[], list[dict[str, object]]] = lambda: agent.read_idle()  # the agent's idle-resource findings
     elsewhere: Callable[[], Mapping[str, guard.Elsewhere]] = lambda: _elsewhere()  # by outside site: the viewer's machines there this pool did not open
+    other_sites: Callable[[], list[OtherSite]] = _other_sites
     live_memory: Callable[[str], Mapping[str, int]] = lambda job_id: _live_memory(job_id)
     finished: Callable[[str], jobs_view.HistoryRow | None] = jobs_view.finished_job
     now: Callable[[], datetime] = datetime.now
@@ -583,7 +613,7 @@ def _badge(kind: str, label: str) -> str:
     return f'<span class="badge {kind}">{esc(label)}</span>'
 
 
-def _queue_state(job: QueuedJob) -> tuple[str, str]:
+def _queue_state(job: QueuedJob | sites_view.Job) -> tuple[str, str]:
     """(css kind, words) for a queued job."""
     if job.state in {gpu_jobs.State.RUNNING, gpu_jobs.State.CONFIGURING, gpu_jobs.State.COMPLETING}:
         return Kind.RUNNING, "Running"
@@ -837,6 +867,46 @@ def _elsewhere_card(backend: Backend) -> str:
         lines += [f"{site}: {names}, seen since {datetime.fromtimestamp(min(seen.since.values())):%d %b %H:%M}, "
                   f"last looked at {datetime.fromtimestamp(seen.at):%d %b %H:%M}. Close what you do not use: it costs credit."] if seen.since else []
     return _alert_card("Open on your account, outside this pool", lines)
+
+
+OTHER_SITES_HEAD = "".join(f"<th{f' class={css!r}' if css else ''}>{label}</th>" for label, css in (
+    ("Job", ""), ("Machine", ""), ("Project", ""), ("State", ""), ("GPUs", "num hide-sm"), ("Queued at", "num hide-sm"), ("Started", "num"), ("Ended", "num")))
+
+
+def _other_sites_card(backend: Backend, now: datetime) -> str:
+    """How busy the other slurm sites are, and our jobs there: running, waiting, then ended. A job there has no page here."""
+    sites = backend.other_sites()
+    if not sites:
+        return ""
+
+    def clock(at: float) -> str:
+        return esc(_clock(datetime.fromtimestamp(at) if at else None, now))
+
+    def shown(job: sites_view.Job) -> tuple[str, str]:
+        if job.state == sites_view.GONE:
+            return Kind.OTHER, "Ended, how is not known"
+        return _result(job.state) if job.over else _queue_state(job)
+
+    order = [Kind.RUNNING, Kind.WAITING, Kind.PAUSED]
+    jobs = [(site.name, job, *shown(job)) for site in sites for job in site.jobs]
+    jobs.sort(key=lambda row: (len(order) if row[1].over else order.index(row[2]), -(row[1].ended or row[1].submitted)))
+    rows = "".join(
+        "<tr>"
+        f'<td class="lead"><span class="title" title="{esc(job.what)}">{esc(_short(job.name))}</span> <span class="jobid">#{esc(job.job)}</span></td>'
+        f'<td class="inline">{esc(site)}{_node_line(job.node)}</td>'
+        f'<td class="inline">{_project(jobs_view.project_of(job.name))}</td>'
+        f'<td class="inline state">{_badge(kind, label)}</td>'
+        f'<td class="num hide-sm">{esc(job.gpus)}</td>'
+        f'<td class="num hide-sm">{clock(job.submitted)}</td>'
+        f'<td class="num inline" data-k="started">{clock(job.started)}</td>'
+        f'<td class="num inline" data-k="ended">{clock(job.ended)}</td>'
+        "</tr>"
+        for site, job, kind, label in jobs)
+    table = (f'<div class="table-wrap"><table class="stack"><thead><tr>{OTHER_SITES_HEAD}</tr></thead><tbody>{rows}</tbody></table></div>' if jobs
+             else '<div class="empty">None of our jobs is there now.</div>')
+    lines = "".join(f"<p><strong>{esc(site.name)}</strong> {esc(site.line)}</p>" for site in sites)
+    return ('<section class="card" aria-labelledby="h-sites"><div class="card-head"><h2 id="h-sites">Our jobs on other machines</h2></div>'
+            f'<div class="sites">{lines}</div>{table}</section>')
 
 
 def _alert_card(label: str, texts: list[str]) -> str:
@@ -1243,6 +1313,7 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
         part_time=_part_time_card(backend),
         maintenance=_maintenance_card(backend),
         levels=_levels_note(backend),
+        sites=_other_sites_card(backend, now),
         offer=offer,
     )
     return _page(backend, "Queue", body, root=root, tab=Tab.QUEUE)

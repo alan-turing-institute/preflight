@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs
+import leaving
 import machines
 import site_config
 from outside import book, guard, lenders, submission
@@ -74,7 +75,9 @@ def main(argv: list[str] | None = None) -> int:
         return int(bool(why))
     mine = machines.mine(gpu_jobs.load_site())
     if arguments.what == "guard":
-        return run_guard(mine.site)
+        failed = run_guard(mine.site)
+        leaving.settle(mine)
+        return failed
     for problem in mine.problems:
         print(f"[credit] {problem}", file=sys.stderr)
     sites = mine.site.outside

@@ -42,9 +42,12 @@ class Access:
     ends: date | None = None  # the day it goes; shown with it, and blocks nothing
     file: str = ""  # the file of its user's own it stands in (`machines.py`), "" for the site file; no key of the table
 
+    def admits(self, user: str) -> bool:
+        return not self.users or user == self.owner or user in self.users
+
     def refusal(self, machine: str, user: str, project: str, place: Path) -> str:
         """Why this user's job may not go there, "" when it may. `place` is where the project's code is."""
-        if self.users and user != self.owner and user not in self.users:
+        if not self.admits(user):
             return f"{machine} is not open to {user}" + (f": ask {self.owner}, whose machine it is" if self.owner else ": ask an admin")
         if not self.projects or project in self.projects:
             return ""

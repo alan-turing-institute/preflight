@@ -48,6 +48,7 @@ What else the same command can do, each set out in section 7:
 | A small CPU stand-in for a background service | `--service` |
 | A job on another site's slurm | `--site NAME` (the site file's `[remote.NAME]`); `--fetch-back DIR` brings a folder of it home when it ends. A GPU job that would wait here is refused while the site's `idle_alternative` is idle (`--local-reason 'why'` keeps it here) |
 | A job on a machine a service lends, such as Google Colab | `--site NAME --accel KIND --spend N --fetch-back DIR` (the site file's `[outside.NAME]`); `gpujobs-credit` shows what is left |
+| Jobs on a machine or an account of your own | `gpujobs-pool add` once, then `--site NAME` as above (section 7, "Your own machines") |
 | Urgent work (administrators only) | use `gpujobs-urgent` instead |
 
 **If you are setting up a machine:** `python3 slurm/install/install.py detect > site.toml`, edit it against the commented
@@ -217,13 +218,13 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `memory_from_size` | `recommend` | Memory for a job given `--size COUNT UNIT` and no `--mem` (section 7, "Memory from a declared size"). `off`: nothing. `recommend`: `submit` prints the memory the project's earlier runs of that unit justify and asks as before. `enforce`: it asks for the larger of that figure and the name's own measured one, except a figure as large as the whole box, which is printed and never applied. |
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
-| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, the pause rule's search bound `room_search_sets`, and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
+| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`) and how many days a job sent to one is shown (`sent_days`), the pause rule's search bound `room_search_sets`, and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
 | `pause_lower_levels` | `false` | The pause rule (below): a waiting CPU job of a higher level gets room from running CPU jobs of a lower level, which the agent pauses (or, for memory, requeues). Must be `true` or `false`; `true` only with one full (not `part_time`) node. |
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
 | `priority_users` | `{}` | Table `[priority_users]`, `unix_user = "level"`: the lowest level (`low`, `normal` or `high`) that user's jobs count at for placing, for the pause rule and for resuming. A job counts at the higher of its own level and its user's. Delete the line to remove the exception. The key is a Unix login name (lower case letters, digits, `_` and `-`, at most 32 characters; the account is not checked), the value one of the three levels. |
 | `refuse_jobs` | none | `[[refuse_jobs]]` tables: kinds of job this site does not queue. `submit` (with `--site` too) and `urgent` refuse a job of one of `projects` whose `--name` or `--what` matches `pattern`, and show `message`. `pattern` is a regular expression, upper and lower case alike. The optional `allow` is another: a `--what` that matches it is queued all the same, and a line says so. A rule sees only the job's own words, so the same job described differently passes. Install the new tools before adding a table: an older copy refuses a key it does not know. |
-| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle` or `pull`), `max_open` (machines open at once: a slurm licence, 1), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `uncollected_s` (3600: how long a machine whose job has ended waits for its results to be collected before it ends itself), `idle_stop_s` (900: how long a job may leave its GPU unused before it is stopped; 0: never), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). Each needs at least one `[[outside.NAME.accelerators]]` table: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `rate` (units an hour; required with `spend_required`, since `--spend` is counted by it) and `check` (a shell line that must succeed there before the job starts). A new table or another `max_open` needs `apply --component slurm`, or the new `Licenses=` line and `scontrol reconfigure`. |
+| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle` or `pull`), `max_open` (machines the jobs of one user may have open at once, 1: each user has an account of their own), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `uncollected_s` (3600: how long a machine whose job has ended waits for its results to be collected before it ends itself), `idle_stop_s` (900: how long a job may leave its GPU unused before it is stopped; 0: never), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). The keys of who may use it: "Who may use a machine" below. `[[outside.NAME.accelerators]]` tables say which kinds of machine to offer; without one, those measured for its `kind` (`slurm/outside/catalogue.toml`). Each: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `rate` (units an hour; required with `spend_required`, since `--spend` is counted by it) and `check` (a shell line that must succeed there before the job starts). A new table or another value counts at once: slurm's own settings do not change. A user may add one of their own (section 7, "Your own machines"). |
 | `gpu_check_hint` | absent | Table with `pattern` (a regular expression, upper and lower case alike) and `message`. A GPU job whose `--check` command does not match `pattern`, or that has none, is shown `message` as a note by `submit` and `urgent`; it is queued all the same. For a site with its own test that GPU jobs should pass, such as one of a model's settings. Not shown for a `--site` job. |
 | `nodes` | required | One `[[nodes]]` table per compute node; at least one. |
 | `lease` | absent | Optional table; leave it out when no other service shares the GPU through the lease. Without it the `lease` component is not installed. |
@@ -273,6 +274,36 @@ Accepted costs: (a) cores freed beyond the helped job's need stay idle while it 
 own cores back, and fast-first can leave more idle than smallest-first; (b) a waiting GPU job is never held, so it can
 take a paused job's fast cores and the paused job then waits for it; (c) a helped job in `cpu_fill` on fast cores can
 still be requeued by a GPU job of any level (partition tiers ignore levels).
+
+### Who may use a machine
+
+Every `[[nodes]]`, `[remote.NAME]` and `[outside.NAME]` table takes the same four optional keys. They are a rule for jobs sent
+through these tools, not a lock on the machine: what slurm or an account there allows is theirs to say.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `owner` | `""` | The Unix user whose machine or account it is, named to whoever is refused. The owner may always use it. |
+| `users` | `[]` | Who may use it beside the owner. Empty: everyone. |
+| `projects` | `[]` | Whose jobs it takes: a project's name (`--project`), or a folder, which is an entry with a `/` or a leading `~` (the submitter's home). A folder takes every job whose `--repo`, else `--workdir`, really lies in it; a git worktree kept elsewhere counts as its main checkout. Empty: every project. |
+| `ends` | absent | A date (`2027-01-31`, without quotes): the day the machine goes. It is shown with the machine and blocks nothing. |
+
+A job for another site or a service is refused by these keys. For the nodes of this site, the ones that do not take the job are
+left out, a line each, and the job is refused only when none is left.
+
+### `[remote.NAME]`
+
+Another slurm that takes jobs from here (section 7, "Sending a job to another site"). `host` (as ssh reaches it) and `root` (the
+folder there for code and results) are required; the fetch-back keys are in `site.example.toml`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `submit_command`, `status_command` | `gpujobs-submit`, `gpujobs-status` | These tools' commands there, as shell text, so `~/bin/python3.12 ~/tools/slurm/submit.py` works. An empty `submit_command`: results are only fetched from there. |
+| `setup` | `""` | A shell line run there before each command, for tools that are not on every shell's path (`source ~/slurm.sh`). What it prints and how it ends do not count. |
+| `data_root` | `""` | Absolute folder there for `--data` folders from outside the repository. |
+| `status_timeout_s` | `30` | How long a read of its queue may take. |
+| `link_max_mb` | `0` | The most one submission may send there, or one fetched folder bring home, over a link that costs by the megabyte; 0: no limit. It is measured before anything is copied. |
+| `shared_account` | `false` | Whether several people log in there as one user. Then only the jobs sent from here, and those of `my_projects`, are shown as ours. |
+| `my_projects` | `[]` | On such an account: the projects whose jobs are ours, whoever sent them. |
 
 ### `[[nodes]]`
 
@@ -552,7 +583,7 @@ defaults, not set by this installer.
 to `install_dir/slurm/` (plus `hostguard/hostguard.py` to `install_dir/hostguard/` when `hostguard` or `dgx_gate` is
 on, and `dgx/` to `install_dir/dgx/` when `dgx_gate` is on), and installs one small shim per tool in `/usr/local/bin`: `gpujobs-submit`,
 `gpujobs-status`, `gpujobs-pause`, `gpujobs-resume`, `gpujobs-kill`, `gpujobs-urgent`, `gpujobs-wait`,
-`gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`, `gpujobs-fetch-back`, `gpujobs-credit`. Each runs the tool with `/usr/bin/python3`.
+`gpujobs-footprint`, `gpujobs-audit`, `gpujobs-sharing`, `gpujobs-fetch-back`, `gpujobs-credit`, `gpujobs-pool`. Each runs the tool with `/usr/bin/python3`.
 
 **`agent`** (always on). A system service `gpujobs-agent.service` run as slurm's `SlurmUser` (`slurm`), plus the
 site file copy `/etc/gpujobs/site.toml`, the group `admin_group`, and the state directories (section 8). Every
@@ -567,13 +598,14 @@ an `idle` event on both jobs: the job's page shows it in its timeline and `gpujo
 either job, so nobody has to be messaged. A site that also wants notices pushed sets `notify_command` (told once an
 hour per pair).
 
-**`fetch`** (only when the site file has a `[remote.*]` table). `gpujobs-fetch.service` and `gpujobs-fetch.timer`,
+**`fetch`** (on every site: a user may add another slurm of their own). `gpujobs-fetch.service` and `gpujobs-fetch.timer`,
 systemd **user** units in `/etc/systemd/user/`, running `fetch_back.py run` every `[tuning] fetch_every_s` seconds for
 each user who enabled it (`gpujobs-fetch-back enable`); package `rsync`.
 
-**`outside`** (only when the site file has an `[outside.*]` table). `gpujobs-outside.service` and `gpujobs-outside.timer`,
+**`outside`** (on every site: a user may add an account of their own). `gpujobs-outside.service` and `gpujobs-outside.timer`,
 systemd **user** units in `/etc/systemd/user/`, running `credit.py guard` (section 7, "The leak guard") at a third of the
-shortest `unwatched_s`, for each user who sends jobs there: their first submission starts the timer. Package `rsync`.
+shortest `unwatched_s`, for each user who sends jobs there: their first submission starts the timer. Package `rsync`. With
+`[outside.*]` tables, a slurm that runs with `SchedulerParameters=extra_constraints` is refused.
 
 **`lease`** (only when `[lease]` is present). `slurm-gpu-lease-keeper.service`, a systemd **user** unit of
 `keeper_user`, written to `/etc/systemd/user/` and enabled through that user's manager (nothing is written in the
@@ -906,8 +938,15 @@ job's record (`turing_first`). A remote that does not answer, or whose output is
 refused; allowed (starts now here, room figures unavailable, declared reason, remote not idle, remote unreadable); or
 not applicable (CPU-only job, `--site` given, `--after` a job here, no `idle_alternative`). Nothing is moved by itself.
 `--service`, `--anywhere`, `--suspend` and `--log` belong to the owning site and are refused. `--after` takes ids on
-the other site. The job is watched with that site's own tools; `status.py --site NAME` prints its queue. This site keeps
-no copy of the job, so the local page does not list it (D24).
+the other site. The queue is that site's own: `status.py --site NAME` prints it, and its tools act on the job.
+
+**Our jobs there.** Each job sent is noted here (`~/.local/state/gpujobs/sent/NAME.jsonl`), and the jobs page has a card, "Our jobs on
+other machines", with how busy each site is and our jobs there. A site is read with one ssh call, at most every `sites_every_s`
+(2 minutes; 10 for a site with `link_max_mb`) and only while somebody looks. The page never waits for a site: it shows the last
+reading, and since when there has been no answer. On an account that several people share, a job is ours when its number, name
+and host are those noted, or its project is in `my_projects`; the others are counted, never named. When the connection breaks
+while a job is being queued, `submit.py` says so, and the next reading looks for that job by its name and time; one it does not
+find stays unknown.
 
 ### Bringing a remote job's folders home
 
@@ -995,6 +1034,10 @@ A job is refused when `--spend` is more than what is left after the shares promi
 book, `~/.local/state/gpujobs/outside/NAME.jsonl`, says which job and project used what. `gpujobs-credit` also counts
 machines opened elsewhere, such as in a browser.
 
+**The bigger GPUs of Colab** are lent through Google's public API: put `GPUJOBS_COLAB_PROJECT=ID` in the `env_file`, where `ID` is a
+Google Cloud project of the same account with `colaboratory.googleapis.com` switched on. Without it Colab mostly gives a T4 or no
+GPU. A kind that Google does not offer the account is refused when the job is sent.
+
 **The leak guard.** A driver killed too soon cannot give its machine back. A timer of the user's own (`gpujobs-outside.timer`,
 started by the first submission) gives back every machine whose job has had no running driver for `unwatched_s` (15 minutes),
 and brings its last results home: into `DIR` while the job is still in the queue, else into `DIR.recovered-JOB` beside it. A `resume` job then goes on from
@@ -1029,6 +1072,29 @@ at every five minutes, ran for 100 minutes undisturbed; nothing longer was teste
 The tunnel uses `~/.ssh/id_ed25519` (or `id_ecdsa`), which must open without a passphrase: a job has no ssh agent. The
 lines of `env_file` are taken as they stand (no `$NAME` in them) and can be seen in the list of processes, so no key goes in
 it. When the sign-in runs out, a waiting job goes on waiting and names the command that renews it.
+
+### Your own machines (`gpujobs-pool`)
+
+Any user can add a machine or an account of their own, without root and without a restart: another slurm they reach over ssh,
+or their own Colab account. It serves their jobs only.
+
+    gpujobs-pool list                     # every machine you may use, how busy it is, and whose entry it is; --now reads afresh
+    gpujobs-pool add lab --kind slurm --host lab-login --shared-account no --project ~/myproj
+    gpujobs-pool add mycolab --kind colab --env-file ~/.config/colab-pool/env --refuse-none
+    gpujobs-pool test lab                 # is everything there that a job needs?
+    gpujobs-pool remove lab               # no new job from now on; it goes once its last job has ended
+
+`add` builds the table the site file would hold, checks it in the same way, tries the machine and shows both before it saves. On
+a terminal it asks for what is missing; a script gives every option and `--yes`. The common keys have options (`gpujobs-pool add
+--help`); `--set KEY=VALUE` gives any other, the value as TOML writes it. The entry is a file of yours,
+`~/.config/gpujobs/machines/NAME.toml`, and may be edited; one that somebody else owns or may write is not read. While a file
+cannot be read, jobs already sent there wait, and the leak guard names the machines it cannot judge.
+
+`remove` keeps the file while something needs it: a job there, a machine that may be open, or results still to come home. It
+then goes by itself: the timers of the leak guard and the fetch-back look, and so does every `gpujobs-pool` command. `--stop`
+cancels the jobs you sent there, after showing them. `--forget` drops the entry at once and names what is given up, for a site
+that is gone for good; it is refused while a machine that costs credit may be open. The use so far stays in the account book. A
+machine of the site file is an admin's to change.
 
 ## 8. Operations and caveats
 
