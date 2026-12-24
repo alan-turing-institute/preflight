@@ -6,7 +6,7 @@
 
 Runs on the host and drives the container through `run.sh shell`. Every check prints PASS or FAIL with its
 evidence as it happens; the exit status is 1 when any check failed. Stages: install, jobs, urgent, failure,
-recovery, portal, github, proxy, ssh, lease, host, part_time, sharing, sched_switch, shards_reconfigure, memory_guard, upgrade (in this order; `--only` takes a subset, later stages need `install` to have run once).
+recovery, portal, github, proxy, ssh, lease, host, part_time, sharing, sched_switch, shards_reconfigure, memory_guard, placement, upgrade (in this order; `--only` takes a subset, later stages need `install` to have run once).
 """
 
 from __future__ import annotations
@@ -2278,6 +2278,140 @@ def _memory_guard_scenarios() -> None:
     sh("cp -a /root/slurm.conf.before-reserve /etc/slurm/slurm.conf && scontrol reconfigure")
 
 
+# -- placement: one job, two shapes ------------------------------------------------------------------------------
+
+PLACE_HERE = ("normal", 1, 200, 1)  # partition, cores, MB, GPUs: what the job below asks for
+PLACE_MARK = "probe"  # a machine that exists nowhere: only the mark it leaves on a job is looked at
+PLACE_JOB_FLAGS = ("--partition=normal", "--gres=gpu:1", "--gres-flags=enforce-binding", "--ntasks=1", "--cpus-per-task=1", "--mem=200M")
+PLACE_PROBE = """\
+# A placed job written by hand, with the installed code: `save`, `point JOB`, `shape JOB here|driver [SITE]`, `go JOB`.
+import json, subprocess, sys
+sys.path.insert(0, "/opt/gpujobs/slurm")
+import gpu_jobs
+from outside import slurm_job
+from placement import placer, record
+
+HERE = record.Shape(*__HERE__)
+folder = record.folder_of("e2e-placed")
+what, rest = sys.argv[1], sys.argv[2:]
+if what == "save":
+    folder.mkdir(parents=True, exist_ok=True)
+    record.save_asked(folder, record.Asked("e2e-placed", "e2e", "placed", True, HERE, True, (), {}, {}, ("cuda",), None, None, "", (), (), ""))
+    record.save_state(folder, record.State())
+    print(folder)
+elif what == "point":
+    gpu_jobs.update_sidecar(rest[0], **{gpu_jobs.PLACED: {"folder": str(folder)}})
+elif what == "shape":
+    words = HERE.words() if rest[1] == "here" else placer.DRIVER.words(*rest[2:])
+    done = subprocess.run(["scontrol", "update", "JobId=" + rest[0], *words], capture_output=True, text=True)
+    print(json.dumps({"rc": done.returncode, "said": (done.stdout + done.stderr).strip(), "words": words}))
+elif what == "go":
+    found = slurm_job.own_pause(rest[0], folder)
+    print(json.dumps({"pause": str(found[0]) if found else "", "noted": found[1] if found else {}}))
+    if found:
+        slurm_job.end_pause(found[0])
+""".replace("__HERE__", repr(PLACE_HERE))
+
+
+def place_probe(*words: str) -> Out:
+    return cl("python3", "-I", "-B", "/tmp/place_probe.py", *words, user="alice")
+
+
+def reshape(job: str, kind: str, *site: str) -> dict:
+    """The change the placer makes, as the job's owner; what slurm answered."""
+    done = place_probe("shape", job, kind, *site)
+    try:
+        return json.loads(done.out)
+    except ValueError:
+        return {"rc": -1, "said": done.text}
+
+
+def shape_of(job: str) -> tuple[str, str, str, str, str]:
+    info = jobinfo(job)
+    return (info.get("Partition", ""), info.get("NumCPUs", ""), info.get("MinMemoryNode", ""), info.get("TresPerNode", ""), info.get("Extra", ""))
+
+
+def asks_gpu(job: str) -> bool:
+    """Whether slurm would give the job a GPU: what it requests, not the `TresPerNode` words it shows."""
+    return "gres/gpu" in (re.search(r"ReqTRES=(\S*)", cl("scontrol", "show", "job", "-o", job).out) or [""])[0]
+
+
+def held_job(*flags: str, command: str = "sleep 600") -> str:
+    done = cl("sbatch", "--parsable", "-H", *flags, "--wrap", command, user="alice")
+    return done.out.strip().split(";")[0] if done.rc == 0 else ""
+
+
+def stage_placement() -> None:
+    section("placement: a waiting job changes what it asks slurm for, and the same job runs in either shape")
+    clear_queue()
+    put("/tmp/place_probe.py", PLACE_PROBE)
+    saved = place_probe("save")
+    folder = saved.out.strip()
+    command = "python3 -c \"import os; print('command ran on gpu', os.environ.get('SLURM_JOB_GPUS'))\""
+    script = "\n".join(["#!/bin/sh", *(f"#SBATCH {flag}" for flag in (*PLACE_JOB_FLAGS, "--job-name=e2e:resume:placed", "--requeue",
+                        "--open-mode=append", "--output=/tmp/e2e-placed-%j.log")),
+                        f"exec /usr/bin/python3 /opt/gpujobs/slurm/job_wrapper.py --placed {folder} --needs-card --poll 1 --sample 1 -- {command}", ""])
+    put("/tmp/e2e_placed.sh", script)
+    done = cl("sbatch", "--parsable", "-H", "/tmp/e2e_placed.sh", user="alice")
+    job = done.out.strip().split(";")[0]
+    pointed = place_probe("point", job)
+    here, driver = shape_of(job), ("cpu", "1", "1G", "", f"outside={PLACE_MARK}")
+    check("a: an ordinary user hands in a waiting GPU job with enforce-binding", saved.rc == 0 and bool(folder) and done.rc == 0 and pointed.rc == 0
+          and here[0] == "normal" and "gpu" in here[3] and asks_gpu(job) and jobinfo(job).get("GresEnforceBind") == "Yes",
+          f"job {job} {here} enforce={jobinfo(job).get('GresEnforceBind')} {saved.text} {done.text} {pointed.text}")
+    away = reshape(job, "driver", PLACE_MARK)
+    changed = shape_of(job)
+    check("a: it takes the driver shape: partition cpu, no GPU, the mark", away["rc"] == 0 and changed == driver and not asks_gpu(job), f"{changed} asks a GPU: {asks_gpu(job)}; {away}")
+    back = reshape(job, "here")
+    check("a: and its shape here again", back["rc"] == 0 and shape_of(job) == here and asks_gpu(job), f"{shape_of(job)} was {here}; {back}")
+
+    bare = reshape(job, "driver")
+    released = cl("scontrol", "release", job, user="alice")
+    parked = wait_for(lambda: state(job) == "PENDING" and priority(job) == 0 and jobinfo(job).get("Restarts") == "1", 120, 2)
+    log = sh(f"cat /tmp/e2e-placed-{job}.log").out
+    note_file = sh(f"cat {folder}/parked.json").out
+    waiting = shape_of(job)
+    check("b: started without a GPU and with no machine in its record, it holds itself and runs no command",
+          bare["rc"] == 0 and released.rc == 0 and bool(parked) and "held until then" in log and "command ran" not in log
+          and '"placed": true' in note_file and waiting[0] == "cpu",
+          f"job {job} {state(job)} priority={priority(job)} {waiting} parked.json={note_file} log={log!r}")
+    here_again = reshape(job, "here")
+    ended = place_probe("go", job)
+    completed = wait_state(job, "COMPLETED", 150)
+    log = sh(f"cat /tmp/e2e-placed-{job}.log").out
+    check("b: given its shape here and its pause ended, the same job runs its command on the GPU and completes",
+          here_again["rc"] == 0 and completed and re.search(r"command ran on gpu \d", log) is not None and f"[job] {job} leg 1" in log,
+          f"job {job} {state(job)} {jobinfo(job).get('Reason')}; {ended.text}; log={log[-300:]!r}")
+    clear_queue()
+
+    running = held_job(*PLACE_JOB_FLAGS)
+    cl("scontrol", "release", running, user="alice")
+    started = wait_state(running, "RUNNING", 60)
+    before = shape_of(running)
+    refused = reshape(running, "driver", PLACE_MARK)
+    check("c: on a running job the change is refused as a whole", bool(started) and refused["rc"] != 0 and shape_of(running) == before
+          and state(running) == "RUNNING", f"{refused['said']!r}; {before} then {shape_of(running)}")
+    clear_queue()
+
+    first, second = held_job("--mem=50M"), held_job("--mem=50M")
+    put_behind = cl("scontrol", "update", f"JobId={second}", f"Dependency=after:{first}", user="alice")
+    cl("scontrol", "release", second, user="alice")
+    time.sleep(SCHEDULER_PASSES_S)
+    held_back = (state(second), jobinfo(second).get("Reason"))
+    check("d: Dependency=after:J holds a job although there is room", put_behind.rc == 0 and held_back == ("PENDING", "Dependency"),
+          f"{first} held, {second} {held_back} {put_behind.text}")
+    cl("scontrol", "release", first, user="alice")
+    check("d: until J starts", wait_state(first, "RUNNING", 60) and wait_state(second, "RUNNING", 60), f"{state(first)} {state(second)}")
+    clear_queue()
+    first, second = held_job("--mem=50M"), held_job("--mem=50M")
+    cl("scontrol", "update", f"JobId={second}", f"Dependency=after:{first}", user="alice")
+    cl("scontrol", "release", second, user="alice")
+    taken = cl("scontrol", "update", f"JobId={second}", "Dependency=", user="alice")
+    check("d: Dependency= takes it away", taken.rc == 0 and wait_state(second, "RUNNING", 60) and state(first) == "PENDING",
+          f"{second} {state(second)} {jobinfo(second).get('Reason')}; {first} {state(first)}; {taken.text}")
+    clear_queue()
+
+
 def stage_upgrade() -> None:
     section(f"upgrade: `install.py upgrade-slurm` from the image's slurm to {UPGRADE_TARGET[0]} (last: it replaces slurm)")
     clear_queue()
@@ -2327,6 +2461,7 @@ STAGES: dict[str, Callable[[], None]] = {
     "shards_reconfigure": stage_shards_reconfigure,
     "fast_cores": stage_fast_cores,
     "memory_guard": stage_memory_guard,
+    "placement": stage_placement,
     "upgrade": stage_upgrade,
 }
 
