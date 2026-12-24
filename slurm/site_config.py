@@ -746,6 +746,9 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
 _OUTSIDE_NAME = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)
 #: The kinds of machine each service offers, as measured: what a table without `accelerators` of its own offers.
 CATALOGUE = Path(__file__).resolve().parent / "outside" / "catalogue.toml"
+#: What others say of a GPU, each figure with its source (`specs.py` reads it). Named here because the installer ships it, and may
+#: import nothing that reads the site file: a fresh machine has none.
+PUBLISHED = Path(__file__).resolve().parent / "published.toml"
 
 
 def _catalogue() -> dict[str, Any]:

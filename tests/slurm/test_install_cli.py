@@ -93,6 +93,13 @@ def run(site, root, *args, chown=None):
     return cli.main([*args[:1], "--site", str(site), "--root", str(root), *args[1:]], chown=chown)
 
 
+def test_the_installer_starts_on_a_fresh_machine(tmp_path):
+    """`detect` writes a machine's first site file, so nothing the installer imports may read one."""
+    done = subprocess.run([sys.executable, str(ROOT / "slurm" / "install" / "install.py"), "--help"], capture_output=True, text=True, check=False,
+                          env={**os.environ, "GPUJOBS_SITE": str(tmp_path / "none.toml")})
+    assert done.returncode == 0, done.stderr
+
+
 def test_apply_then_check_against_a_temp_root(env):
     tmp, site, fake = env
     root = tmp / "root"

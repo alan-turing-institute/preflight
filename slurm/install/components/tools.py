@@ -11,7 +11,6 @@ from pathlib import Path
 import remote
 import render
 import site_config
-import specs
 
 NAME = "tools"
 SLURM_DIR = Path(__file__).resolve().parents[2]
@@ -29,7 +28,7 @@ def enabled(site) -> bool:
 def _tree(site) -> list[Path]:
     """Every .py directly in slurm/ and in its outside/ package, the catalogue beside those, the published figures, and everything under slurm/ood_app/; never tests or caches. hostguard when the
     site uses it or the DGX gate (whose leg 4 reads it), and the rest of dgx/ with the gate."""
-    found = sorted([*SLURM_DIR.glob("*.py"), *(SLURM_DIR / "outside").glob("*.py"), site_config.CATALOGUE, specs.PUBLISHED]) + [remote.PARITY]
+    found = sorted([*SLURM_DIR.glob("*.py"), *(SLURM_DIR / "outside").glob("*.py"), site_config.CATALOGUE, site_config.PUBLISHED]) + [remote.PARITY]
     ood = SLURM_DIR / "ood_app"
     if ood.is_dir():
         found += sorted(p for p in ood.rglob("*") if p.is_file() and "__pycache__" not in p.parts)

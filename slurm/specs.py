@@ -27,8 +27,6 @@ import measure
 import site_config
 
 MEASURED = "measured"  # the folder's name, in either place
-#: what others say of a GPU, each figure with its source
-PUBLISHED = Path(__file__).resolve().parent / "published.toml"
 KIB = 1024
 GB = 10**9
 MHZ_PER_GHZ = 1000
@@ -125,7 +123,7 @@ class Published:
 @functools.cache
 def published() -> Mapping[str, Published]:
     """By the name the GPU's own tool gives it."""
-    return {name: Published(**said) for name, said in tomllib.loads(PUBLISHED.read_text(encoding="utf-8")).items()}
+    return {name: Published(**said) for name, said in tomllib.loads(site_config.PUBLISHED.read_text(encoding="utf-8")).items()}
 
 
 # -- reading what the machine said --------------------------------------------------------------------------------------
