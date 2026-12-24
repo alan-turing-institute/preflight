@@ -1,0 +1,193 @@
+"""Another slurm (`[remote.NAME]`) as a lender of machines: a run there is one job in that site's own queue, handed in with its own
+`submit.py`, so its card, its cores and its people's turns are that slurm's to give.
+
+Nothing of ours waits in somebody else's queue: a machine is only taken while a GPU is free there and nobody waits, and a job that has
+not started soon after it was handed in is taken back. Each run has a folder of its own there; data from inside the project goes once to
+the project's folder and is linked from it. Over a link with a limit (`link_max_mb`) results come home at the end of a run only.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import shlex
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+import gpu_jobs
+import remote
+import site_config
+
+from outside.provider import (
+    Credit,
+    NoMachine,
+    NotCopied,
+    Phase,
+    Refused,
+    Status,
+    Unreachable,
+    Unreadable,
+    Work,
+)
+from outside.ssh_machine import SshMachine
+
+#: Below the site's folder there: a folder for each installation and user, for several may share a login, with one for each run by its name.
+RUNS = ".placed"
+#: The only names whose folder is ever deleted there: those the driver gives (`driver._new_spell`).
+OURS = re.compile(r"gj-\d+-\d+", re.ASCII)
+#: A run that has not started this long after it was handed in is taken back; looked at this often.
+START_WITHIN_S, LOOK_S = 180.0, 5.0
+CALL_TIMEOUT_S, COPY_TIMEOUT_S = 60.0, 3600.0
+UNIT = "hours"
+#: What the shell line of `poll` prints when the job is in the queue there no more and left no code.
+GONE = "gone"
+#: Beyond the command's own grace, for slurm there to end the job.
+STOP_TRAVEL_S = 10.0
+
+
+@dataclass(frozen=True)
+class SlurmRun(SshMachine):
+    site: site_config.Remote = None  # type: ignore[assignment]  # always given; a default must follow those of the parent
+    shared: str = ""  # absolute: the site's folder there, which holds one folder a project
+    clock: Callable[[], float] = time.time
+    sleep: Callable[[float], None] = time.sleep
+
+    def _slurm(self, line: str, *, timeout: float | None = None) -> str:
+        """A line that talks to slurm there, which may need the site's own setup first."""
+        return self._call(remote.there_line(self.site.setup, line), timeout=timeout).decode(errors="replace")
+
+    def _send_data(self, work: Work) -> None:
+        if not (work.data or work.data_outside):
+            return
+        project = f"{self.shared}/{work.project}"
+        remote.sync(self.there, project, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
+        for name in work.data:
+            target = shlex.quote(f"{self.root}/{name}")
+            self._call(f"mkdir -p {target} && cp -al {shlex.quote(f'{project}/{name}')}/. {target}/", timeout=self.copy_timeout_s)
+
+    def start(self, work: Work, *, check: str, until: float) -> None:
+        """`until` is for machines that cost credit: none does here."""
+        if not self._number(work):  # else handed in by a try whose answer was lost
+            self._prepare(work, check)
+            state = shlex.quote(self._state)
+            line = shlex.join([*work.asks, "--name", self.name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
+            self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent")
+            self._slurm(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {line}) || exit; "
+                        f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)
+        given = self.clock()
+        while self.poll().phase is Phase.QUEUED:
+            if self.clock() - given > START_WITHIN_S:
+                raise NoMachine(f"it did not start there within {START_WITHIN_S / 60:.0f} minutes, so it was taken back")
+            self.sleep(LOOK_S)
+
+    def _number(self, work: Work) -> str:
+        """The run's job there, "" when it was not handed in. By its name when the number was lost with the connection."""
+        state = shlex.quote(self._state)
+        found = self._slurm(f"cat {state}/job 2>/dev/null || squeue -h -o '%i %j'").strip()
+        if gpu_jobs.JOB_ID.fullmatch(found):
+            return found
+        number = next((number for number, _, name in (line.partition(" ") for line in found.splitlines()) if name.endswith(f":{self.name}")), "")
+        if number:
+            self._call(f"echo {number} > {state}/job")
+        return number
+
+    def poll(self) -> Status:
+        state = shlex.quote(self._state)
+        # the code is looked for again after the queue: the job may end between the two
+        said = self._slurm(f"code() {{ cat {state}/exit 2>/dev/null; }}; code && exit; n=$(cat {state}/job 2>/dev/null) || {{ echo {Phase.UNSTARTED}; exit; }}; "
+                           f"all=$(squeue -h -o '%i %T') || exit; at=$(printf '%s\\n' \"$all\" | awk -v n=\"$n\" '$1 == n {{ print $2 }}'); "
+                           f"[ -n \"$at\" ] && echo \"$at\" || code || echo {GONE}").strip()
+        if said == Phase.UNSTARTED:
+            return Status(Phase.UNSTARTED)
+        if said == GONE:
+            return Status(Phase.ENDED, why="its job there ended without a word of its own: it was cancelled there, or the machine went down")
+        if said in set(gpu_jobs.State):
+            return Status(Phase.QUEUED if said == gpu_jobs.State.PENDING else Phase.RUNNING)
+        return Status(Phase.ENDED, int(said) if said.isdigit() else None)
+
+    def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
+        if self.there.link_max_mb:
+            if not ended:
+                return
+            self._refuse_too_much(work)
+        super().fetch(work, ended=ended, limit_s=limit_s)
+
+    def _refuse_too_much(self, work: Work) -> None:
+        state = shlex.quote(self._state)
+        for inside, here in work.fetch:
+            sizes = self._call(f"cd {shlex.quote(f'{self.root}/{inside}')} 2>/dev/null && find . -type f -cnewer {state}/sent -printf '%s\\n' || true")
+            if over := remote.over_link(sum(map(int, sizes.split())), self.there.link_max_mb):
+                raise NotCopied(f"{over}. The results stay in {self.there.host}:{self.root}/{inside}: bring them to {here} another way, or raise the limit")
+
+    def stop(self, grace_s: float) -> None:
+        self._cancel()
+        until = self.clock() + grace_s + STOP_TRAVEL_S
+        while self.poll().phase in (Phase.QUEUED, Phase.RUNNING) and self.clock() < until:
+            self.sleep(1)
+
+    def _cancel(self) -> None:
+        state = shlex.quote(self._state)
+        self._slurm(f"n=$(cat {state}/job 2>/dev/null) || exit 0; scancel \"$n\" || ! squeue -h -o %i | grep -qx \"$n\"")
+
+    def remove(self) -> None:
+        """Take the job out of the queue there, and the run's folder with it."""
+        if not OURS.fullmatch(Path(self.root).name):
+            raise Refused(f"{self.root} on {self.there.host} is no folder of a run of ours: it is not deleted")
+        self.stop(0)
+        self._call(f"rm -rf {shlex.quote(self.root)}", timeout=self.copy_timeout_s)
+
+
+@dataclass(frozen=True)
+class OtherSlurm:
+    site: site_config.Remote
+    whose: str  # this installation and user: whose runs these are
+    busy: Callable[[], str] = lambda: ""  # why no GPU can be had there now, "" when one can (`sites_view`)
+    results_while_running: bool = True
+    goes_on_alone: bool = True
+    machine: Callable[..., SlurmRun] = SlurmRun
+
+    @property
+    def _runs(self) -> str:
+        return f"{RUNS}/{self.whose}"
+
+    def _run(self, name: str, folder: str) -> SlurmRun:
+        there = remote.there_of(self.site)
+        return self.machine(name, "", there, f"{folder}/{self._runs}/{name}", CALL_TIMEOUT_S, COPY_TIMEOUT_S, site=self.site, shared=folder)
+
+    def _ask(self, line: str) -> str:
+        try:
+            return self._run("", "")._call(line).decode(errors="replace").strip()
+        except (Unreachable, Refused) as error:
+            raise Unreadable(str(error)) from None
+
+    def _folder(self) -> str:
+        """The site's folder there, absolute: a command changes into folders of its own."""
+        return self._ask(f"mkdir -p {shlex.quote(f'{self.site.root}/{self._runs}')} && cd {shlex.quote(self.site.root)} && pwd")
+
+    def credit(self) -> Credit:
+        return Credit(math.inf, UNIT, len(self.names()), free=True)
+
+    def offered(self) -> None:
+        return None
+
+    def names(self, ours: Iterable[str] = ()) -> list[str]:
+        return [name for name in self._ask(f"ls {shlex.quote(f'{self.site.root}/{self._runs}')} 2>/dev/null || true").split() if OURS.fullmatch(name)]
+
+    def attach(self, name: str, accelerator: str) -> SlurmRun | None:
+        return self._run(name, self._folder()) if name in self.names() else None
+
+    def open(self, name: str, accelerator: str) -> SlurmRun:
+        if why := self.busy():
+            raise NoMachine(why)
+        run = self._run(name, self._folder())
+        self._ask(f"mkdir -p {shlex.quote(run.root)}")
+        return run
+
+    def close(self, name: str, accelerator: str) -> None:
+        if run := self.attach(name, accelerator):
+            try:
+                run.remove()
+            except Unreachable as error:
+                raise Unreadable(str(error)) from None

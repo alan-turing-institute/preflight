@@ -50,7 +50,8 @@ def plan_of(work: Work, *, check: str, limit_s: float, use: str = "", idle_s: fl
     to_root = os.path.relpath(".", work.workdir)
     shipped = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
     imports = f"{remote.import_check_line(shipped, list(work.python), to_root)} < {shlex.quote(str(root / kaggle_run.TOOLS / remote.IMPORT_CHECK.name))}"
-    steps = [("the set-up (--setup)", work.setup, "."), ("the check of the machine", check, "."), ("the import check", imports, work.workdir)]
+    steps = [("the set-up (--setup)", work.setup, "."), ("the check of the machine", check, "."), ("the import check", imports, work.workdir),
+             ("the job's own check (--check)", work.check, work.workdir)]
     env = ["env", f"{work.data_env}={root / kaggle_run.DATA}"] if work.data_env else []
     return {
         "limit_s": limit_s, "grace_s": TIME_UP_GRACE_S, "workdir": work.workdir, "steps": [step for step in steps if step[1]],

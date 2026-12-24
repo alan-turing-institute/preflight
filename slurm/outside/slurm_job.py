@@ -24,6 +24,10 @@ CANCELLED = "CANCELLED"
 PARKED = "parked.json"
 #: There once a driver has ended or parked itself: slurm shows its job as running for a while yet.
 OVER = "over.json"
+#: There once a machine cannot serve this job, with the reason: `placement` never sends it there again.
+LEFT = "left.json"
+#: Slurm's stop signal reaches every process of the job, a `squeue` just started too: then it is asked again, this often and this far apart.
+ASKS, ASK_AGAIN_S = 4, 0.5
 
 
 @dataclass(frozen=True)
@@ -76,7 +80,10 @@ class SlurmJob:
 
     def let_next(self, places: int) -> None:
         gpu_jobs.write_json(self.folder / OVER, {})  # slurm shows this job as running a while longer
-        let_next(self.site, places, _queue())
+        let_next(self.site, places, _queue(ASKS))
+
+    def leave(self, why: str) -> None:
+        gpu_jobs.write_json(self.folder / LEFT, {"why": why})
 
     def why_stopped(self) -> Why:
         """Measured on slurm 23.11.4 inside a job that had just been told to stop: cancelled gives CANCELLED; a requeue gives
@@ -95,8 +102,11 @@ def was_cancelled(job: str) -> bool:
     return (gpu_jobs.completion_records([job]) or {}).get(job, {}).get("JobState") == CANCELLED
 
 
-def _queue() -> list[gpu_jobs.QueuedJob]:
+def _queue(asks: int = 1) -> list[gpu_jobs.QueuedJob]:
     queue = gpu_jobs.read_queue()
+    while queue is None and (asks := asks - 1):
+        time.sleep(ASK_AGAIN_S)
+        queue = gpu_jobs.read_queue()
     if queue is None:
         raise Unreadable("slurm does not answer, so what other jobs have or may still use is unknown")
     return queue

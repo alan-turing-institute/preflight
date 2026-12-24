@@ -1,14 +1,33 @@
-"""Which class drives which kind of outside machine: the one place that maps `OutsideKind` to code."""
+"""Which class drives which kind of outside machine: the one place that maps `OutsideKind` to code, and makes a lender of another slurm."""
 
 from __future__ import annotations
 
-from site_config import Outside, OutsideKind
+import re
+
+import gpu_jobs
+from site_config import Accelerator, Outside, OutsideKind, Remote, Runs
 
 from outside import spool
 from outside.colab import Colab
 from outside.kaggle import Kaggle
+from outside.other_slurm import OtherSlurm
 from outside.provider import Provider, Refused
 from outside.pull import Pull
+
+#: Another slurm gives a job one of its GPUs, whichever kind it has.
+ANY_GPU = "GPU"
+#: That slurm's own business how many, and for how long.
+NO_LIMIT, YEARS_H = 10**6, 10**5
+
+
+def terms(there: Remote | Outside) -> Outside:
+    """The terms on which a machine is lent. Another slurm costs nothing here, lends one GPU a job, and is looked at as rarely as its link asks for."""
+    if isinstance(there, Outside):
+        return there
+    tuning = gpu_jobs.TUNING
+    pace = int(tuning.sites_metered_every_s if there.link_max_mb else tuning.sites_every_s)
+    return Outside(OutsideKind.SLURM, (Accelerator(ANY_GPU, Runs.CUDA, cores=0, ram_gb=0.0),), max_open=NO_LIMIT, session_max_h=YEARS_H, spend_required=False,
+                   poll_every_s=min(pace, Outside.sync_every_s), sync_every_s=max(pace, Outside.sync_every_s), access=there.access, slurm=there)
 
 
 def lender(name: str, site: Outside) -> Provider:
@@ -18,4 +37,13 @@ def lender(name: str, site: Outside) -> Provider:
         return Kaggle.of(site.tool, site.env_file, hours=Kaggle.hours_of(site.accelerators), idle_stop_s=site.idle_stop_s)
     if site.kind is OutsideKind.PULL:
         return Pull(spool.of(name), site.sync_every_s)
+    if site.kind is OutsideKind.SLURM and site.slurm:
+        whose = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{gpu_jobs.load_site().cluster_name}-{gpu_jobs.current_user()}")
+        return OtherSlurm(site.slurm, whose, lambda: _busy(name, site.slurm))
     raise Refused(f"[outside.{name}] kind = {site.kind.value!r}: this version of the tools cannot drive it yet")
+
+
+def _busy(name: str, there: Remote) -> str:
+    import sites_view  # noqa: PLC0415  it asks the lenders what an account holds, so it needs this module first
+
+    return sites_view.busy(name, there)

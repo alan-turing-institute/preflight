@@ -15,7 +15,7 @@ import pwd
 import re
 import tomllib
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime
 from enum import IntEnum, StrEnum
 from pathlib import Path
@@ -309,6 +309,7 @@ class OutsideKind(StrEnum):
     COLAB = "colab"  # Google Colab, over ssh through its own command line
     KAGGLE = "kaggle"  # Kaggle: a run is pushed whole and its files come back when it ends
     PULL = "pull"  # a machine that accepts no logins: its own worker fetches jobs and brings results
+    SLURM = "slurm"  # another slurm, as one of the machines a job may run on (`outside/lenders.py` makes it of a [remote.NAME])
 
 
 class Runs(StrEnum):
@@ -353,6 +354,9 @@ class Outside:
     retry_no_machine_s: int = 1800  # no machine free there: the job is held this long, then tries again
     retry_no_credit_s: int = 21600  # too little credit, and the service names no refresh time: the same
     keep_work_days: int = 30  # a finished submission's frozen code and record stay on this machine this long
+    # the kinds that cost credit and that a job may use without naming them, once it has waited `paid_after_s` (README, section 7)
+    cheap: tuple[str, ...] = ()
+    paid_after_s: int = 3600
     projects_refused: tuple[str, ...] = ()  # projects whose code and data may not go there
     # texts, upper and lower case alike: a repository whose git remote or real path, or a data folder whose real path, holds
     # one may not go there either, whatever --project says. Required, so that leaving it empty is a decision.
@@ -360,6 +364,7 @@ class Outside:
     tool: str = ""  # the service's own command line, each user's (`~` allowed)
     env_file: str = ""  # `NAME=value` lines set for it, each user's (`~` allowed); never a key or an account name in this file
     access: Access = Access()  # who may use it, and from which projects (`access.py`)
+    slurm: Remote | None = None  # the other slurm a table of `kind = "slurm"` stands for; no key of a table
 
     def accelerator(self, name: str) -> Accelerator | None:
         return next((a for a in self.accelerators if a.name == name), None)
@@ -399,6 +404,10 @@ class Tuning:
     stale_after: float = 3.0  # a reading older than this many times its pace above is shown as old, and as no news of what is free
     credit_use_days: float = 30.0  # the use of an account is counted over this many days
     ends_warn_days: float = 30.0  # a machine that goes on a known day is marked this many days before
+    move_cost_s: float = 360.0  # what moving a job to another machine takes, until it has made such a copy and set-up itself
+    credit_ask_share: float = 0.1  # the owner is asked before a project's queued jobs may use over this share of an account's credit
+    credit_ask_days: float = 30.0  # ... and when, at the rate of the last `credit_rate_days`, it would be gone within this many days
+    credit_rate_days: float = 7.0
     pause_settle_s: float = 120.0  # a hand pause's work is done once none of it was queued this long: a failed run is sent again (D62)
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
@@ -502,6 +511,11 @@ class Site:
     @property
     def full_nodes(self) -> tuple[Node, ...]:
         return tuple(n for n in self.nodes if not n.part_time)
+
+
+def with_remote(site: Site, name: str, there: Remote) -> Site:
+    """The site with that machine under that name: a user's own is not in the site file."""
+    return replace(site, remotes={**site.remotes, name: there})
 
 
 def gpu_node(site: Site) -> Node | None:
@@ -789,7 +803,7 @@ def _parse_accelerator(raw: Any, where: str) -> Accelerator:
 def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
     if not isinstance(raw, dict):
         raise SiteError(f"site file: [outside] must hold one [outside.NAME] table per site; {_HINT}")
-    defaults = {f.name: f.default for f in fields(Outside) if f.name not in {"kind", "accelerators", "access", "repos_refused"}} | ACCESS_KEYS
+    defaults = {f.name: f.default for f in fields(Outside) if f.name not in {"kind", "accelerators", "access", "repos_refused", "slurm"}} | ACCESS_KEYS
     found = {}
     for name, table in raw.items():
         where = f"outside.{name}"
@@ -799,6 +813,8 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         if name in remotes:
             raise SiteError(f"site file: [{where}] and [remote.{name}] share a name, so --site {name} would mean both")
         kind = _enum(OutsideKind, t["kind"], f"{where}.kind")
+        if kind is OutsideKind.SLURM:
+            raise SiteError(f"site file: {where}.kind = {kind.value!r}: another slurm is a [remote.{name}] table")
         if t["accelerators"] is None:
             t["accelerators"] = _catalogue().get(kind)
         if not isinstance(t["accelerators"], list) or not t["accelerators"]:
@@ -806,7 +822,10 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         accelerators = tuple(_parse_accelerator(a, f"{where}.accelerators[{i}]") for i, a in enumerate(t["accelerators"]))
         if len({a.name for a in accelerators}) < len(accelerators):
             raise SiteError(f"site file: {where}.accelerators: two share a name")
-        refused = {key: _names(t[key], f"{where}.{key}", what) for key, what in (("projects_refused", "project names"), ("repos_refused", "texts"))}
+        refused = {key: _names(t[key], f"{where}.{key}", what)
+                   for key, what in (("projects_refused", "project names"), ("repos_refused", "texts"), ("cheap", "accelerators"))}
+        if unknown := set(refused["cheap"]) - {a.name for a in accelerators}:
+            raise SiteError(f"site file: {where}.cheap: no accelerator of it is called {', '.join(sorted(unknown))}")
         if not isinstance(t["spend_required"], bool):
             raise SiteError(f"site file: {where}.spend_required = {t['spend_required']!r}; expected true or false")
         if t["spend_required"] and (free := [a.name for a in accelerators if not a.rate]):
@@ -814,7 +833,7 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
                             "give the units an hour, or spend_required = false for a site that costs nothing")
         whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
                  for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "uncollected_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s",
-                             "keep_work_days")}
+                             "keep_work_days", "paid_after_s")}
         whole["renews_day"] = int(_number(t["renews_day"], f"{where}.renews_day", whole=True, zero=True))
         if whole["renews_day"] > LONGEST_MONTH:
             raise SiteError(f"site file: {where}.renews_day = {t['renews_day']!r}; expected the day of the month, 1 to {LONGEST_MONTH}")

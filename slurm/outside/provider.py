@@ -99,6 +99,9 @@ class Work:
     spend: float | None = None  # the most it may use, in the service's unit; None: no cap
     resumes: bool = False  # running the command again goes on from the results brought home
     machine_file: str = ""  # the user's own file `site` stands in (`machines.py`); "": the site file
+    check: str = ""  # the job's own `--check`, run there in the command's folder before it starts; "": it was run here
+    asks: tuple[str, ...] = ()  # for a machine behind another slurm: the options of that site's own `submit.py`
+    placed: bool = False  # it may also run elsewhere (`placement`): what this machine cannot do sends the job back to the line, and does not end it
 
 
 class Machine(Protocol):

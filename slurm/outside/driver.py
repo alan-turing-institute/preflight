@@ -74,6 +74,12 @@ class Exit(IntEnum):
     NOT_HOME = 24  # the command ended, but its results could not be copied here
 
 
+#: The endings that speak of the machine, not of the work: a job that may also run elsewhere goes back to the line with them, unless
+#: its work would start from nothing after it had begun.
+GOES_BACK = {Exit.SPENT: "it has used the credit it may use", Exit.LOST: "its machines there were lost", Exit.REFUSED: "it cannot run there",
+             Exit.IDLE: "it left the accelerator there unused"}
+
+
 class Why(StrEnum):
     """Why slurm stops a job."""
 
@@ -205,6 +211,9 @@ class Job(Protocol):
 
     def let_next(self, places: int) -> None:
         """Start the jobs that wait for a place, as many as there are places free, now that this job may have left one."""
+
+    def leave(self, why: str) -> None:
+        """Write down that this job never goes to this machine again: `placement` takes it back to the line."""
 
     def why_stopped(self) -> Why: ...
 
@@ -571,16 +580,29 @@ class Driver:
             while True:
                 code = self._one_machine()
                 if code is not None:
-                    return code
+                    return self._ending(code)
         except Stopped:
             return self._stop()
         except Refused as error:
             self.out(f"{PREFIX} REFUSED: {error}")
             if spell := self._spell():
                 self._give_back(spell, End.REFUSED)
-            return Exit.REFUSED
+            return self._ending(Exit.REFUSED, str(error))
         finally:
             self._let_next()
+
+    def _ending(self, code: int, why: str = "") -> int:
+        """How the job ends, or goes on elsewhere. `code` is an `Exit` only where the driver ended it: a command may well end with the same number."""
+        if not (self.work.placed and isinstance(code, Exit) and code in GOES_BACK and (self.work.resumes or code is Exit.REFUSED)):
+            return code
+        self.job.leave(why or GOES_BACK[code])
+        return self._wait(self.site.retry_no_machine_s, f"{why or GOES_BACK[code]}; it goes back to the line and runs elsewhere")
+
+    def claim(self) -> Machine | None:
+        """Open a machine for this job and start nothing on it: the job's own driver finds it when it runs. None when there is none now
+        (the stand-in for the job was told why, by `park`)."""
+        opened = self._open()
+        return None if isinstance(opened, int) else opened[0]
 
     def _let_next(self) -> None:
         """Whatever ended this start, a place may be free now. Nothing here may change how the job ends: a job that is not

@@ -324,7 +324,7 @@ def read(name: str, there: site_config.Remote, before: Reading | None, tuning: s
         mem_mb=has["mem_mb"], mem_free_mb=has["mem_mb"] - has["mem_used_mb"] if usable else 0,
         **(_made_of(parts, nodes, now) if asks else {key: getattr(before, key) for key in ("cards", "facts", "torch_package", "facts_at")}),
         all_closed=not usable,
-        waiting_others=sum(job.state == gpu_jobs.State.PENDING for job in others), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
+        waiting_others=sum(job.waiting for job in others), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
         jobs=(*ours, *ended))
 
 
@@ -436,6 +436,21 @@ def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool
             return {}
         with ThreadPoolExecutor(len(wanted)) as pool:
             return dict(zip(wanted, pool.map(one, wanted), strict=True))
+
+
+def busy(name: str, there: site_config.Remote, *, run: Runner = subprocess.run) -> str:
+    """Why no GPU can be had at that slurm at once, "" when one can: one is free, and nobody waits there. Asked again when the last answer is old."""
+    tuning, now = gpu_jobs.TUNING, time.time()
+    view = saved(name, identity(there))
+    if now - view.at >= every_s(tuning, there):
+        view = refresh(site_config.with_remote(gpu_jobs.load_site(), name, there), [name], run=run)[name]
+    if view.failure or not isinstance(view.good, Reading):
+        return f"no answer: {view.failure.why}" if view.failure else "it was never read"
+    good = view.good
+    if not good.gpus_free:
+        return "closed" if good.all_closed else "all its GPUs are in use"
+    waiting = good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)
+    return f"{jobs_view.counted(waiting, 'job')} already waiting there" if waiting else ""
 
 
 def start_refresh(site: site_config.Site, python: str = sys.executable, *, accounts: bool = False) -> bool:

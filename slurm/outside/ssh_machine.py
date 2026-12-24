@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import gpu_jobs
 import remote
 
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
@@ -36,6 +37,8 @@ WARDEN, ASIDE = (Path(__file__).resolve().parent / name for name in ("warden.py"
 SELF_END_AFTER_S = 900
 #: Seconds a command has to save and end once its time there is up.
 TIME_UP_GRACE_S = 60
+#: The longest the job's own check may take there: the site's limit here (`check_timeout_s`) unless its file changes it.
+CHECK_S = round(gpu_jobs.TUNING.check_timeout_s)
 #: How busy each NVIDIA GPU is, in percent, a line each (`warden.py`).
 GPU_USE = "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits"
 #: No links, devices or other special files are taken from a machine that is not ours: only plain files and folders.
@@ -93,14 +96,36 @@ class SshMachine:
         return f"{self.root}/{RUN_DIR}"
 
     def start(self, work: Work, *, check: str, until: float) -> None:
-        inside = f"{self.root}/{work.workdir}"
         if self.self_end:  # first of all: from here on the machine ends by itself, whatever becomes of this side
             self._start_warden(self.self_end, until)
+        self._prepare(work, check)
+        limit_s = until - time.time()  # by the clock here, after the copy and the set-up, which use the machine too
+        if limit_s < 1:
+            raise Refused(f"the copy and set-up on {self.name} took all the time this job had there")
+        state = shlex.quote(self._state)
+        body = self._body(work, ("timeout", f"--kill-after={TIME_UP_GRACE_S}", f"{limit_s:.0f}"))
+        self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent; setsid nohup sh -c {shlex.quote(body)} > {state}/log 2>&1 < /dev/null & "
+                   f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {state}/pid ] && exit 0; sleep 0.2; done; exit 1")
+
+    def _inside(self, work: Work) -> str:
+        """The folder there the command runs in."""
+        return f"{self.root}/{work.workdir}"
+
+    def _body(self, work: Work, under: tuple[str, ...] = ()) -> str:
+        """The shell line that runs the command, `under` another when given, and keeps its process and its code."""
+        env = ["env", f"{work.data_env}={self.there.data_root}"] if work.data_env else []
+        state = shlex.quote(self._state)
+        # `exit` appears whole (written beside, then renamed), by a shell that no stop reaches: `timeout` makes a group of its own
+        return (f"cd {shlex.quote(self._inside(work))} && {{ {shlex.join([*under, *env, *work.command])} & echo $! > {state}/pid; wait $!; }}; "
+                f"echo $? > {state}/exit.new; mv {state}/exit.new {state}/exit")
+
+    def _prepare(self, work: Work, check: str) -> None:
+        """Everything before the command: the code, the data, what earlier machines produced, the set-up, and the checks."""
+        inside = self._inside(work)
         try:
             remote.sync(self.there, self.root, work.code, list(work.files), [])
             remote.verify(self.there, self.root, work.code, list(work.files))
-            if work.data or work.data_outside:
-                remote.sync(self.there, self.root, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
+            self._send_data(work)
             self._call(f"mkdir -p {shlex.quote(inside)} {shlex.quote(self._state)}")
             if work.resumes:
                 self._send_results(work)
@@ -111,21 +136,17 @@ class SshMachine:
                 self._call(check)
             plan = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
             remote.check_imports(self.there, inside, plan, list(work.python), os.path.relpath(self.root, inside))
+            if work.check:
+                limited = shlex.join(["timeout", f"{CHECK_S}", "sh", "-c", work.check])
+                self._call(f"cd {shlex.quote(inside)} && {limited}", timeout=CHECK_S + self.call_timeout_s)
         except remote.RemoteUnreachable as error:
             raise Unreachable(str(error)) from None
         except (remote.RemoteRefused, NotCopied) as error:
             raise Refused(str(error)) from None
-        limit_s = until - time.time()  # by the clock here, after the copy and the set-up, which use the machine too
-        if limit_s < 1:
-            raise Refused(f"the copy and set-up on {self.name} took all the time this job had there")
-        env = ["env", f"{work.data_env}={self.there.data_root}"] if work.data_env else []
-        command = shlex.join(["timeout", f"--kill-after={TIME_UP_GRACE_S}", f"{limit_s:.0f}", *env, *work.command])
-        state = shlex.quote(self._state)
-        # `exit` appears whole (written beside, then renamed), by a shell that no stop reaches: `timeout` makes a group of its own
-        body = (f"cd {shlex.quote(inside)} && {{ {command} & echo $! > {state}/pid; wait $!; }}; "
-                f"echo $? > {state}/exit.new; mv {state}/exit.new {state}/exit")
-        self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent; setsid nohup sh -c {shlex.quote(body)} > {state}/log 2>&1 < /dev/null & "
-                   f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {state}/pid ] && exit 0; sleep 0.2; done; exit 1")
+
+    def _send_data(self, work: Work) -> None:
+        if work.data or work.data_outside:
+            remote.sync(self.there, self.root, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
 
     def _start_warden(self, end: SelfEnd, until: float) -> None:
         state = shlex.quote(self._state)
