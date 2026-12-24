@@ -135,15 +135,16 @@ def _state(entry: UnderWay, machine: Machine | None, queue: Sequence[gpu_jobs.Qu
     return row.state if row else "", True
 
 
-def said(entry: UnderWay, machine: Machine | None, queue: Sequence[gpu_jobs.QueuedJob] | None) -> str:
-    """How far a timing is, for a reader."""
+def said(entry: UnderWay, machine: Machine | None, queue: Sequence[gpu_jobs.QueuedJob] | None, *, again: bool = False) -> str:
+    """How far a timing is, for a reader. `again`: the machine has figures already."""
     if entry.failed:
         return f"timing it failed: {entry.failed}. `gpujobs-pool measure {entry.machine}{f' --accel {entry.accelerator}' if entry.accelerator else ''}` tries again"
     state, over = _state(entry, machine, queue)
     where = f"job {entry.job}{' there' if isinstance(machine, Remote) else ''}"
     if over:
         return f"timed by {where}; its result is on the way"
-    return f"being timed now by {where}" if state == gpu_jobs.State.RUNNING else f"waits in the queue to be timed ({where})"
+    timed = "timed again" if again else "timed"
+    return f"being {timed} now by {where}" if state == gpu_jobs.State.RUNNING else f"waits in the queue to be {timed} ({where})"
 
 
 def _result(entry: UnderWay) -> dict[str, object] | None:

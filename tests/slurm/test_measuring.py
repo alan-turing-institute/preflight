@@ -222,6 +222,7 @@ def test_a_job_that_brings_nothing_is_said_so_and_not_sent_again(mine: machines.
     sites_view._save("far", "far-host", sites_view.View(a_reading(at=NOW + 1, host="far-host")))  # a site without accounting: it just is not there any more
     assert measuring._state(away, FAR, []) == ("", True) and measuring._state(dataclasses.replace(away, at=NOW + 2), FAR, []) == ("", False)
     assert measuring.said(dataclasses.replace(failed, failed="", job="9"), GPU_NODE, None) == "waits in the queue to be timed (job 9)"
+    assert measuring.said(dataclasses.replace(failed, failed="", job="9"), GPU_NODE, None, again=True) == "waits in the queue to be timed again (job 9)"
 
 
 def test_settling_queues_what_is_due_once_and_notes_what_could_not_be_queued(mine: machines.Mine) -> None:

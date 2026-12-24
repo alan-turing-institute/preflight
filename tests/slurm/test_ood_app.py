@@ -660,7 +660,7 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     rows = {part.partition('"')[0]: part for part in page.split('<tr id="')[1:]}
     assert list(rows) == ["box", "twin", "far", "pc", "lent-T4", "lent-A100"]
     box, twin, far, laptop = rows["box"], rows["twin"], rows["far"], rows["pc"]
-    assert "<div>Fast</div>" in box and "4 cores, up to 3.0 GHz; one core alone: 40 ms a step" in box and "8 threads sharing the work: 20 ms a step" in box and "jobs may have 20 threads, two to a core" in box
+    assert "<div>Fast</div>" in box and "4 cores, up to 3.0 GHz; one core alone, small networks: 40 ms a step" in box and "8 threads sharing the small networks: 20 ms a step" in box and "jobs may have 20 threads, two to a core" in box
     assert "100 GB" in box and "jobs may have 87 GB" in box and "speed: 90 GB/s" in box and "GB10, shares the machine&#x27;s memory" in box and "200 GB/s" in box
     assert "9 Sep 2001" in box and "PyTorch 2.15.0+cu132" in box and "driver 580.1" in box and "unsteady: its rounds differed by up to 40%" in box
     assert "The other GPUs are compared with it. Room for 87 GB of model and data." in box
@@ -674,11 +674,15 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     charts = page.split('<section class="measure">')[1:]
     assert [len(chart.split("<svg")) - 1 for chart in charts] == [3, 3, 4, 5, 3, 4]  # one bar for each figure, and none for a missing one
     assert "not timed yet: Far, Colab T4<" in page and charts[0].index("Colab A100") < charts[0].index("Our &lt;box&gt;</div>") and "2.9×" in charts[0]
-    assert "as Our &lt;box&gt;" in charts[0] and charts[0].count("borrowed") == 1 and "borrowed" not in charts[3] and "12 at once, 820,000 weights each" in charts[0] and "240 at once, 5,300 weights each" in charts[1]
+    assert "as Our &lt;box&gt;" in charts[0] and charts[0].count("borrowed") == 1 and "borrowed" not in charts[3] and "series c1" in charts[0] and "series c1" not in "".join(charts[3:]) and "12 at once, 820,000 weights each" in charts[0] and "240 at once, 5,300 weights each" in charts[1]
     best = page[page.index("Best for"):page.index("h-compare")]
-    assert "<strong>Large networks:</strong> Our &lt;box&gt;, Twin; faster, for credit: Colab A100 (2.9 times as fast)." in best
+    assert "<strong>Large networks:</strong> Our &lt;box&gt;, Twin; faster, for credit: Colab A100 (2.9 times as fast as Our &lt;box&gt;, 10 Colab units an hour)." in best
     assert "<strong>The largest model on one GPU:</strong> Twin." in best and "<strong>Work without a GPU:</strong> Our &lt;box&gt;, Twin, Laptop." in best
-    assert "40 ms, 2 threads" in charts[2] and "Laptop" not in charts[0]
+    fast, few = charts[2].split("On fewer than 8")  # what was timed on fewer threads is not drawn among the others
+    assert "Colab A100" not in fast and "40 ms, 2 threads" in few and "Our &lt;box&gt;" in fast and "Our &lt;box&gt;" not in few and 'width="17.5"' in few  # half as fast as the first, where a full bar is 2.9 times
+    assert "Speed, Our &lt;box&gt; = 1; beside it, ms a training step" in charts[0] and "maker&#x27;s stated maximum is higher" in charts[4] and "On fewer than" not in charts[4]
+    assert "Memory speed 8 processor cores reach" in charts[5] and "On fewer than 8" in charts[5]
+    assert "Laptop" not in charts[0]
     nothing = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool(machines[2:3])))
     assert "<svg" not in nothing.split('class="card-body measures"')[1].split("Memory for model")[0] and "not timed yet: Far<" in nothing and "No figures yet" in nothing
     unread = view.Machine("new", view.Terms("new", "alice"), view.State.UNREAD, "Not read yet", host="n")
