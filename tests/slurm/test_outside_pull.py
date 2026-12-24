@@ -387,6 +387,29 @@ def test_lsof_names_the_files_being_written(tmp_path: Path) -> None:
     assert found == {aside.stamp((tmp_path / "written").stat())[:2]}
 
 
+def test_the_search_for_an_environment_passes_over_what_does_not_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seen on the first Mac: a cloud drive that was offline ended the installer with "Operation timed out"."""
+    for place in ("", "dev/one", "dev/a/b", "dev/a/b/too-deep", "drive", "Documents", ".hidden"):
+        python = tmp_path / "home" / place / pull_worker.ENVIRONMENT
+        python.parent.mkdir(parents=True)
+        python.touch()
+    (tmp_path / "home/a-link").symlink_to(tmp_path / "home/dev")
+    listed = os.scandir
+
+    def scandir(folder: Path) -> object:
+        if folder.name in {"drive", "one"}:
+            raise TimeoutError(60, "Operation timed out")
+        return listed(folder)
+
+    monkeypatch.setattr(pull_worker.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(pull_worker, "APART", frozenset({"Documents"}))
+    monkeypatch.setattr(pull_worker.os, "scandir", scandir)
+    found = [str(Path(python).relative_to(tmp_path / "home")) for python in pull_worker.environments()]
+    assert found == [".venv/bin/python", "drive/.venv/bin/python", "dev/one/.venv/bin/python", "dev/a/b/.venv/bin/python"]
+    monkeypatch.setattr(pull_worker, "SEARCH_S", -1)
+    assert pull_worker.environments() == []
+
+
 def test_what_runs_there_needs_only_pythons_own_library() -> None:
     old = Path.home() / ".local/share/uv/python/cpython-3.9-linux-aarch64-gnu/bin/python3.9"
     python = str(old) if old.exists() else sys.executable

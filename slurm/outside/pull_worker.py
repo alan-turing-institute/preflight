@@ -42,8 +42,12 @@ START_S = 30
 UNLOAD_TRIES = 10
 #: The installer waits this long for the worker to reach the pool: macOS may refuse it what a program in a terminal may do (Apple TN3179).
 FIRST_CALL_S = 75
-#: Where a Python with PyTorch usually is, below the home folder.
-ENVIRONMENTS = (".venv/bin/python", "*/.venv/bin/python", "*/*/.venv/bin/python", "*/*/*/.venv/bin/python")
+#: Where a Python with PyTorch usually is: here, in the home folder or up to so many folders below it.
+ENVIRONMENT, BELOW = ".venv/bin/python", 3
+#: Folders of the home folder that macOS lets a program see only once the user agrees, for each, and those of its own programs.
+APART = frozenset({"Library", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures"}) if platform.system() == "Darwin" else frozenset()
+#: No folder is opened after so long a search: one of a cloud drive that is offline can take a minute to answer.
+SEARCH_S = 60
 #: One connection for many calls, where its socket's path is short enough: 104 bytes on macOS, with 41 for `%C` and 17 that ssh adds.
 SHARED = ("-o", "ControlMaster=auto", "-o", f"ControlPath={HOME}/ssh-%C", "-o", "ControlPersist=600") if len(os.fsencode(HOME)) < 40 else \
     ("-o", "ControlMaster=no", "-o", "ControlPath=none")  # nor a connection the user has open with their own key
@@ -277,10 +281,31 @@ def write(path: Path, content: bytes, mode: int = 0o600) -> None:
     beside.replace(path)
 
 
+def environments() -> list[str]:
+    """The Pythons in the usual places, the nearest first. Hidden folders and links are left out (macOS shows a cloud drive as a link),
+    and a folder that cannot be read is passed over."""
+    found, folders, until = [], [Path.home()], time.monotonic() + SEARCH_S
+    for _ in range(BELOW + 1):
+        below = []
+        for folder in folders:
+            if time.monotonic() > until:
+                return found
+            try:
+                if (folder / ENVIRONMENT).exists():
+                    found.append(str(folder / ENVIRONMENT))
+                with os.scandir(folder) as inside:
+                    names = sorted(one.name for one in inside if one.is_dir(follow_symlinks=False) and not one.name.startswith("."))
+            except OSError:
+                continue
+            below += [folder / name for name in names if folder != Path.home() or name not in APART]
+        folders = below
+    return found
+
+
 def torch_python() -> str:
     """The Python of this user with the newest PyTorch, of the usual places; "" for none."""
     found = []
-    for python in ["python3", *(str(path) for place in ENVIRONMENTS for path in Path.home().glob(place))]:
+    for python in ["python3", *environments()]:
         version = told(python, "-c", 'import importlib.metadata as m; print(m.version("torch"))').strip()
         if version:
             found.append(([int(word) for word in version.partition("+")[0].split(".") if word.isdigit()], python))
