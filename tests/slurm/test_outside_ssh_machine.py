@@ -79,8 +79,8 @@ def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(
     assert (work.repo / "out" / "state").read_text() == "snapshot57!snapshot57!"
 
 
-def test_a_running_command_is_seen_stopped_with_its_children_and_only_settled_files_come_home(machine: SshMachine, work: Work) -> None:
-    line = ("trap 'echo x > out/saved' TERM; mkdir -p out/d; echo old > out/old; echo half > out/d/new; "
+def test_a_running_command_is_seen_stopped_with_its_children_and_only_whole_files_come_home(machine: SshMachine, work: Work) -> None:
+    line = ("trap 'echo x > out/saved' TERM; mkdir -p out/d; echo old > out/old; exec 3> out/d/new; echo half >&3; echo a > out/d/closed; "
             "touch -d '-5 minutes' out/old out/d; touch out/ready; sleep 60 & sleep 60")  # an old folder may hold a new file
     work = replace(work, command=("bash", "-c", line))
     machine.start(work, **PLAIN)
@@ -89,14 +89,17 @@ def test_a_running_command_is_seen_stopped_with_its_children_and_only_settled_fi
     while not Path(machine.root, "out", "ready").exists() and time.monotonic() < until:
         time.sleep(0.05)
     machine.fetch(work, ended=False)
-    assert [p.name for p in (work.repo / "out").iterdir()] == ["old"]
+    home = {p.name: p.stat().st_mtime for p in (work.repo / "out").rglob("*") if p.is_file()}
+    assert set(home) == {"old", "ready", "closed"}  # not the one it still has open
+    assert home["closed"] == pytest.approx(Path(machine.root, "out", "d", "closed").stat().st_mtime, abs=1)
+    assert not [p for p in Path(machine.root, RUN_DIR, "aside").rglob("*") if p.is_file()]  # nothing piles up there
     group = int(Path(machine.root, RUN_DIR, "pid").read_text())
     machine.stop(5)
     with pytest.raises(ProcessLookupError):
         os.killpg(group, 0)
     assert machine.poll().phase is Phase.ENDED
     machine.fetch(work, ended=True)
-    assert {p.name for p in (work.repo / "out").rglob("*")} == {"old", "d", "new", "ready", "saved"}  # told to stop, it saved
+    assert {p.name for p in (work.repo / "out").rglob("*")} == {"old", "d", "new", "closed", "ready", "saved"}  # told to stop, it saved
     machine.start(replace(work, command=("bash", "-c", "trap '' TERM; echo ready; sleep 60")), **PLAIN)
     while machine.log(0) != b"ready\n" and time.monotonic() < until + 10:
         time.sleep(0.05)
@@ -170,7 +173,8 @@ def test_a_paid_machine_is_ready_to_end_itself_before_any_work_and_stops_an_unus
         replace(machine, self_end=SelfEnd("false", f"touch {gone}", 60)).start(work, **PLAIN)
     assert machine.poll() == Status(Phase.UNSTARTED)
     quick = tmp_path / "warden.py"
-    quick.write_text(ssh_machine.WARDEN.read_text().replace("LOOK_EVERY_S = 20", "LOOK_EVERY_S = 0.1"))
+    quick.write_text(ssh_machine.WARDEN.read_text().replace("LOOK_EVERY_S = 20", "LOOK_EVERY_S = 0.1")
+                     .replace('== "rsync"', '== "none of ours"'))  # this machine has copies of other people's
     monkeypatch.setattr(ssh_machine, "WARDEN", quick)
     paid = replace(machine, self_end=SelfEnd("true", f"touch {gone}", 5, use="echo 0", idle_s=1))
     paid.start(replace(work, command=("sleep", "60")), **PLAIN)

@@ -95,8 +95,8 @@ class Machine(Protocol):
     def poll(self) -> Status: ...
 
     def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
-        """Bring home what the command wrote, never what was sent there; safe to repeat. While the command still runs, a file it wrote a moment ago is left for
-        the next time, so a half-written checkpoint never replaces a whole one."""
+        """Bring home what the command wrote, never what was sent there; safe to repeat. While the command still runs, a file it is writing is left for the
+        next time, so a half-written checkpoint never replaces a whole one."""
 
     def log(self, offset: int) -> bytes:
         """What the command printed from this byte on, a few MB at most; the caller asks again for the rest."""

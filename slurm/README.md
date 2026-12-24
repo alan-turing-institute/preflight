@@ -968,7 +968,7 @@ it is listed as `NAME@SITE`, `train1@colab` below.
 | `--repo`, `--entry`, `--search` | the project and its entry script. The script's import closure is copied when the job is queued, so later edits do not reach it |
 | `--data DIR`, `--data-base`, `--data-env` | data folders, as for another site (above); read when a machine opens, not when the job is queued |
 | `--setup 'CMD'` | a shell line run once on each fresh machine, in the project folder, before the command: install what the machine lacks |
-| `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes and at the end; a file written within the last minute waits for the next time, so one that is written to all the time comes only at the end (`--fetch-to` puts it elsewhere). It may not hold source files. A `resume` job's folder is also sent there, so that the job can go on; what the command does not write there never comes back |
+| `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes and at the end, always as whole files: one the job is writing at that moment waits for the next time, and one it keeps open, such as a log it adds to, until nothing was added for two minutes or the job ends (`--fetch-to` puts it elsewhere). It may not hold source files. A `resume` job's folder is also sent there, so that the job can go on; what the command does not write there never comes back |
 
 What happens to the job:
 

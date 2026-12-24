@@ -25,11 +25,12 @@ from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Wor
 RUN_DIR = ".gpujobs-run"
 #: ssh's own exit code when it could not reach the machine or lost it (ssh(1)); any other is the command's there.
 SSH_FAILED = 255
-#: While the command runs, only files unchanged for this many minutes come home (find's -mmin counts whole minutes).
+#: While the command runs, a file unchanged for this many minutes comes home as it is (find's -mmin counts whole minutes); of a newer one
+#: comes a copy that `aside.py` proved whole.
 SETTLED_MIN = 1
 #: The most of the log one call brings: the machine is not ours, and this side holds it in memory.
 LOG_BYTES = 4_000_000
-WARDEN = Path(__file__).resolve().parent / "warden.py"
+WARDEN, ASIDE = (Path(__file__).resolve().parent / name for name in ("warden.py", "aside.py"))
 #: The machine gives itself back this long after the command's time there is over: later than the driver would (its
 #: `SESSION_MARGIN_S`), which brings the last results home first.
 SELF_END_AFTER_S = 900
@@ -165,17 +166,27 @@ class SshMachine:
         return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null | head -c {LOG_BYTES}")
 
     def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
+        state = shlex.quote(self._state)
         for inside, here in work.fetch:
             folder = f"{self.root}/{inside}"
-            settled = "" if ended else f" -mmin +{SETTLED_MIN}"
             # by the change time, which no program can set: a file sent there may have changed here since
-            names = self._call(f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f -cnewer {shlex.quote(self._state)}/sent{settled} -print0 || true")
-            if names:
-                try:
-                    Path(here).mkdir(parents=True, exist_ok=True)
-                except OSError as error:
-                    raise NotCopied(f"{here} cannot be made: {error.strerror}") from None
-                self._rsync([*FROM_THERE, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{here}/"], stdin=names, limit_s=limit_s)
+            written = f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f -cnewer {state}/sent"
+            settled = "" if ended else f" -mmin +{SETTLED_MIN}"
+            self._bring(folder, here, self._call(f"{written}{settled} -print0 || true"), limit_s)
+            if not ended:
+                newer = self._call(f"{written} ! -mmin +{SETTLED_MIN} -print0 > {state}/newer || exit 0; python3 - {state}/newer {state}/aside",
+                                   stdin=ASIDE.read_bytes(), timeout=limit_s or self.copy_timeout_s)
+                self._bring(f"{self._state}/aside", here, newer, limit_s, "--remove-source-files")
+
+    def _bring(self, folder: str, here: str, names: bytes, limit_s: float | None, *how: str) -> None:
+        """The files `names` (each ended by a zero byte) of a folder there, into `here`."""
+        if not names:
+            return
+        try:
+            Path(here).mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise NotCopied(f"{here} cannot be made: {error.strerror}") from None
+        self._rsync([*FROM_THERE, *how, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{here}/"], stdin=names, limit_s=limit_s)
 
     def stop(self, grace_s: float) -> None:
         # `timeout` hands SIGTERM on to its whole group (timeout(1)); a child may still be saving when the command has ended
