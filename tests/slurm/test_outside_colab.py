@@ -1,0 +1,69 @@
+"""outside/colab.py with a stand-in for Google's tool: what each of its answers means here."""
+
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from outside import colab
+from outside.colab_tool import Exit
+from outside.provider import Credit, NoMachine, NoPlace, Refused, Unreadable
+
+
+def answering(tmp_path: Path, *, code: int = 0, out: str = "{}", seen: list | None = None) -> colab.Colab:
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        if seen is not None:
+            seen.append((argv, kwargs))
+        return SimpleNamespace(returncode=code, stdout=out, stderr="why")
+
+    return colab.Colab(tmp_path / "colab", tmp_path / "python", {"KEY": "a b"}, run=run)
+
+
+def test_each_answer_of_the_service_is_its_own_case(tmp_path: Path) -> None:
+    seen: list = []
+    good = answering(tmp_path, out='a warning\n{"left": 5.5, "rate": 1.3, "open": 1}\n', seen=seen)
+    assert good.credit() == Credit(5.5, "units", 1)
+    argv, kwargs = seen[0]
+    assert argv[0] == str(tmp_path / "python") and kwargs["env"]["KEY"] == "a b" and kwargs["start_new_session"] is True
+    for code, kind in ((Exit.NO_PLACE, NoPlace), (Exit.NO_MACHINE, NoMachine), (Exit.REFUSED, Refused), (1, Unreadable)):
+        with pytest.raises(kind, match="why"):
+            answering(tmp_path, code=code).open("gj-1", "T4")
+    for out in ("", "not json", '{"left": null, "open": 0}', "{}"):  # never read as a balance of 0, nor as plenty
+        with pytest.raises(Unreadable):
+            answering(tmp_path, out=out).credit()
+
+
+def test_a_machine_is_reached_by_a_route_that_never_opens_one(tmp_path: Path) -> None:
+    found = answering(tmp_path, out=json.dumps({"endpoint": "e"})).attach("gj-1", "T4")
+    proxy = next(word for word in found.there.ssh if word.startswith("ProxyCommand=")).removeprefix("ProxyCommand=")
+    words = shlex.split(proxy)
+    assert words[:2] == ["env", "KEY=a b"] and words[-2:] == ["-s", "gj-1"]
+    assert words[words.index("--colab-internal-mode") + 1] == "cmd"  # without it the tool opens a machine for an unknown name
+    assert answering(tmp_path).attach("gj-1", "T4") is None
+
+
+def test_the_tool_and_its_settings_are_each_users_own(tmp_path: Path) -> None:
+    tool, env = tmp_path / "colab", tmp_path / "env"
+    with pytest.raises(Refused, match="install Google's"):
+        colab.Colab.of(str(tool), "")
+    tool.write_text("#!/opt/tool/bin/python\nimport sys\n")
+    with pytest.raises(Refused, match="own sign-in"):
+        colab.Colab.of(str(tool), str(env))
+    env.write_text("# settings\nexport A=1\nB='x y'\n")
+    made = colab.Colab.of(str(tool), str(env))
+    assert (made.python, made.env) == (Path("/opt/tool/bin/python"), {"A": "1", "B": "x y"})
+    tool.write_text("binary")
+    with pytest.raises(Refused, match="path of its Python"):
+        colab.Colab.of(str(tool), "")
+
+
+def test_a_call_that_hangs_is_unreadable(tmp_path: Path) -> None:
+    def hang(argv: list[str], **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    with pytest.raises(Unreadable, match="in time"):
+        colab.Colab(tmp_path, tmp_path, run=hang).names()

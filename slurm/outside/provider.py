@@ -1,0 +1,110 @@
+"""What the driver needs from a service that lends machines: one class per `OutsideKind`, no branch on a service's name.
+
+A service lends a machine (`open`), the driver starts the work on it (`Machine.start`), looks at it now and then (`poll`,
+`fetch`) and gives it back (`close`). A service that runs work as one batch fits as well: its `start` pushes the run and
+its `fetch` brings nothing until the run has ended.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Protocol
+
+
+class Unreadable(Exception):
+    """The service did not say what is left, or which machines are open: nothing is opened on a guess."""
+
+
+class NoMachine(Exception):
+    """No such machine is free there now; asking again at once does not help."""
+
+
+class NoPlace(Exception):
+    """The account has as many machines open as the service allows."""
+
+
+class Refused(Exception):
+    """The service or the machine cannot run this work, now or later; the message names the remedy."""
+
+
+@dataclass(frozen=True)
+class Credit:
+    left: float
+    unit: str  # "units", "hours"
+    open_machines: int
+    refreshes_at: float | None = None  # when the service fills it up again, if it says so
+
+
+class Phase(StrEnum):
+    UNSTARTED = "unstarted"  # the machine is there, but no command was started on it (a start cut short)
+    RUNNING = "running"
+    ENDED = "ended"  # the command ended; `Status.exit` is its own code
+    LOST = "lost"  # the machine is gone
+
+
+@dataclass(frozen=True)
+class Status:
+    phase: Phase
+    exit: int | None = None
+
+
+@dataclass(frozen=True)
+class Work:
+    """One submission, frozen when it was queued (saved as JSON beside its batch script)."""
+
+    id: str  # unique for ever, unlike a job number: the account book's name for it
+    project: str
+    site: str
+    command: tuple[str, ...]
+    accelerators: tuple[str, ...]  # acceptable ones, the preferred first
+    code: Path  # the snapshot of the import closure, taken at submission
+    files: tuple[str, ...]  # its files, relative to `code`
+    roots: tuple[str, ...]  # its import roots, relative to `code`, in the order Python meets them
+    names: tuple[str, ...]  # the top-level names it must load from there, not from the machine's own packages
+    python: tuple[str, ...]  # the words that start the command's Python, for the import check
+    repo: Path  # the checkout: `data` inside it, and where `fetch` lands
+    workdir: str  # relative to `repo`: where the command runs
+    data: tuple[str, ...] = ()  # folders inside `repo`
+    data_outside: tuple[tuple[str, str], ...] = ()  # (parent here, name) of folders outside it
+    data_env: str = ""  # variable that tells the command where `data_outside` landed
+    fetch: tuple[tuple[str, str], ...] = ()  # (folder relative to `repo`, absolute folder here)
+    setup: str = ""  # a shell line run once on a fresh machine, in the project folder
+    spend: float | None = None  # the most it may use, in the service's unit; None: no cap
+    resumes: bool = False  # running the command again goes on from the results brought home
+
+
+class Machine(Protocol):
+    name: str
+    accelerator: str
+
+    def start(self, work: Work) -> None:
+        """Send the code, the data and what earlier machines produced, set it up, and start the command detached."""
+
+    def poll(self) -> Status: ...
+
+    def fetch(self, work: Work, *, ended: bool) -> None:
+        """Bring the results home; safe to repeat. While the command still runs, a file it wrote a moment ago is left for
+        the next time, so a half-written checkpoint never replaces a whole one."""
+
+    def log(self, offset: int) -> bytes:
+        """What the command printed from this byte on."""
+
+    def stop(self, grace_s: float) -> None:
+        """Ask the command to end (SIGTERM), and end it after `grace_s`."""
+
+
+class Provider(Protocol):
+    def credit(self) -> Credit: ...
+
+    def names(self) -> list[str]:
+        """The open machines this layer knows by name (any prefix: the caller picks its own)."""
+
+    def attach(self, name: str, accelerator: str) -> Machine | None:
+        """The machine opened earlier under this name, None when it is gone."""
+
+    def open(self, name: str, accelerator: str) -> Machine: ...
+
+    def close(self, name: str) -> None:
+        """Give the machine back; one already gone is no error."""

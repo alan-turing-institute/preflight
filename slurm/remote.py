@@ -42,6 +42,15 @@ class RemoteRefused(Exception):
     """A step before the job was queued failed; nothing was queued."""
 
 
+class RemoteUnreachable(RemoteRefused):
+    """The other machine could not be reached, or the connection to it broke: nothing is wrong with what was asked."""
+
+
+#: Exit codes that speak of the connection, not of the work: ssh's own (ssh(1)), and rsync's for a broken stream, a socket
+#: error and the two timeouts (rsync(1)). rsync hands on ssh's.
+CONNECTION_FAILED = frozenset({255, 10, 12, 30, 35})
+
+
 def sharing(control: Path) -> list[str]:
     """The ssh options with which every call that names the same socket goes through one connection."""
     return ["-o", "ControlMaster=auto", "-o", f"ControlPath={control}", "-o", f"ControlPersist={CONTROL_PERSIST_S}"]
@@ -82,9 +91,10 @@ def _run(argv: list[str], what: str, stdin: str | None = None, timeout: float | 
     try:
         done = subprocess.run(argv, capture_output=True, text=True, check=False, input=stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise RemoteRefused(f"{what} did not answer within {timeout:g} s") from None
+        raise RemoteUnreachable(f"{what} did not answer within {timeout:g} s") from None
     if done.returncode != 0:
-        raise RemoteRefused(f"{what} failed (exit {done.returncode}): {(done.stderr or done.stdout).strip()[:800]}")
+        kind = RemoteUnreachable if done.returncode in CONNECTION_FAILED else RemoteRefused
+        raise kind(f"{what} failed (exit {done.returncode}): {(done.stderr or done.stdout).strip()[:800]}")
     return done.stdout
 
 
@@ -196,11 +206,13 @@ def sync(
     """Copy the files and data folders under `root` there by checksum; returns how many items rsync changed."""
     _run([*there.ssh, there.host, f"mkdir -p {shlex.quote(root)}"], f"creating {root} on {there.host}")
     sources = [f"{repo}/./{name}" for name in files] + [f"{repo}/./{name}/" for name in data]
-    out = _run(
-        ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(there.ssh), *sources, f"{there.host}:{root}/"],
-        "rsync",
-    )
-    changed = _changed_items(out)
+    changed = 0
+    if sources:  # rsync given only a destination would list it
+        out = _run(
+            ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(there.ssh), *sources, f"{there.host}:{root}/"],
+            "rsync",
+        )
+        changed = _changed_items(out)
     if outside:
         _run([*there.ssh, there.host, f"mkdir -p {shlex.quote(there.data_root)}"], f"creating {there.data_root} on {there.host}")
         for parent, name in outside:  # a folder already there, byte for byte, costs a read on each side and no transfer
@@ -218,7 +230,10 @@ def sync(
 
 def verify(there: There, root: str, repo: Path, files: list[str]) -> None:
     parity = _parity()
-    found = parity.remote_digests(there.host, root, files, ssh=there.ssh)
+    try:
+        found = parity.remote_digests(there.host, root, files, ssh=there.ssh)
+    except (RuntimeError, subprocess.TimeoutExpired) as error:  # how the parity tool says that ssh itself failed
+        raise RemoteUnreachable(str(error)) from None
     bad = [name for name in files if found.get(name) != parity.digest(repo / name)]
     if bad:
         raise RemoteRefused(f"after the copy, {there.host} still differs on: {', '.join(bad)}")

@@ -1,0 +1,119 @@
+"""outside/ssh_machine.py on this machine: real rsync and real processes, through a stand-in for ssh that runs the line here."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import remote
+from outside.provider import Phase, Refused, Status, Work
+from outside.ssh_machine import RUN_DIR, SshMachine, Unreachable
+
+#: `ssh HOST words...`: the last words run in a shell, as sshd does. A file `down` beside it is a machine that is gone.
+FAKE_SSH = '#!/bin/bash\n[ -e "$(dirname "$0")/down" ] && { echo "Connection refused" >&2; exit 255; }\nshift\nexec bash -c "$*"\n'
+
+
+@pytest.fixture
+def machine(tmp_path: Path) -> SshMachine:
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.parent.mkdir()
+    ssh.write_text(FAKE_SSH)
+    ssh.chmod(0o755)
+    there = remote.There("m", (str(ssh),), str(tmp_path / "there" / "data"))
+    return SshMachine("gj-1", "T4", there, str(tmp_path / "there" / "p"), call_timeout_s=20, copy_timeout_s=20)
+
+
+@pytest.fixture
+def work(tmp_path: Path) -> Work:
+    code, repo, store = tmp_path / "code", tmp_path / "repo", tmp_path / "store"
+    (code / "src").mkdir(parents=True)
+    (code / "src" / "lib.py").write_text("NAME = 'snapshot'\n")
+    (repo / "in").mkdir(parents=True)
+    (repo / "in" / "x").write_text("5")
+    (store / "set").mkdir(parents=True)
+    (store / "set" / "y").write_text("7")
+    (code / "run.py").write_text(
+        "import os, pathlib, sys\nsys.path.insert(0, 'src')\nimport lib\n"
+        "out = pathlib.Path('out'); out.mkdir(exist_ok=True)\n"
+        "before = (out / 'state').read_text() if (out / 'state').exists() else ''\n"
+        "(out / 'state').write_text(before + lib.NAME + pathlib.Path('in/x').read_text()"
+        " + pathlib.Path(os.environ['DATA'], 'set/y').read_text() + pathlib.Path('made').read_text())\n"
+        "print('said', sys.argv[1]); sys.exit(int(sys.argv[2]))\n")
+    return Work(id="n-1", project="p", site="c", command=(sys.executable, "run.py", "a b", "3"), accelerators=("T4",), code=code,
+                files=("run.py", "src/lib.py"), roots=("src",), names=("lib",), python=("env", "PYTHONPATH=src", sys.executable),
+                repo=repo, workdir=".", data=("in",), data_outside=((str(store), "set"),), data_env="DATA",
+                fetch=(("out", str(repo / "out")),), setup="printf !\n> made printf '!'", resumes=True)
+
+
+def wait(machine: SshMachine, *, seconds: float = 10) -> Status:
+    until = time.monotonic() + seconds
+    while (status := machine.poll()).phase is Phase.RUNNING and time.monotonic() < until:
+        time.sleep(0.05)
+    return status
+
+
+def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(machine: SshMachine, work: Work) -> None:
+    machine.start(work)
+    assert wait(machine) == Status(Phase.ENDED, 3)
+    machine.fetch(work, ended=True)
+    assert (work.repo / "out" / "state").read_text() == "snapshot57!"
+    assert machine.log(0) == b"said a b\n" and machine.log(5) == b"a b\n"
+    machine.start(work)  # a second machine, or a second start: it goes on from what came home
+    wait(machine)
+    machine.fetch(work, ended=True)
+    assert (work.repo / "out" / "state").read_text() == "snapshot57!snapshot57!"
+
+
+def test_a_running_command_is_seen_stopped_with_its_children_and_only_settled_files_come_home(machine: SshMachine, work: Work) -> None:
+    line = "mkdir -p out; echo old > out/old; touch -d '-5 minutes' out/old; echo half > out/new; sleep 60 & sleep 60"
+    work = replace(work, command=("bash", "-c", line))
+    machine.start(work)
+    assert machine.poll() == Status(Phase.RUNNING)
+    until = time.monotonic() + 5
+    while not Path(machine.root, "out", "new").exists() and time.monotonic() < until:
+        time.sleep(0.05)
+    machine.fetch(work, ended=False)
+    assert [p.name for p in (work.repo / "out").iterdir()] == ["old"]
+    group = int(Path(machine.root, RUN_DIR, "pid").read_text())
+    machine.stop(5)
+    with pytest.raises(ProcessLookupError):
+        os.killpg(group, 0)
+    assert machine.poll().phase is Phase.ENDED
+    machine.fetch(work, ended=True)
+    assert {p.name for p in (work.repo / "out").iterdir()} == {"old", "new"}
+
+
+def test_a_machine_cannot_plant_links_or_leave_the_result_folder(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    secret = tmp_path / "secret"
+    secret.write_text("mine")
+    line = f"mkdir -p out/d; ln -s {secret} out/link; ln -s {tmp_path} out/dir; mkfifo out/pipe; echo x > out/d/ok; echo x > ../evil"
+    machine.start(replace(work, command=("bash", "-c", line)))
+    wait(machine)
+    machine.fetch(work, ended=True)
+    assert sorted(str(p.relative_to(work.repo / "out")) for p in (work.repo / "out").rglob("*")) == ["d", "d/ok"]
+
+
+def test_a_failed_setup_a_wrong_import_and_a_dead_machine_are_told_apart(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    assert machine.poll() == Status(Phase.UNSTARTED)
+    with pytest.raises(Refused, match="no-such-tool"):
+        machine.start(replace(work, setup="no-such-tool"))
+    with pytest.raises(Refused, match="json -> "):  # a name of the project that the machine has a package for
+        machine.start(replace(work, names=("lib", "json")))
+    assert machine.poll() == Status(Phase.UNSTARTED)  # neither started the command
+    (tmp_path / "bin" / "down").touch()
+    for ask in (machine.poll, lambda: machine.start(work), lambda: machine.fetch(work, ended=True)):
+        with pytest.raises(Unreachable):
+            ask()
+
+
+def test_a_machine_that_hangs_is_unreachable_within_the_limit(machine: SshMachine) -> None:
+    def hang(argv: list[str], **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    with pytest.raises(Unreachable, match="did not answer in 20 s"):
+        replace(machine, run=hang).poll()

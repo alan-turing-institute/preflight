@@ -1,0 +1,127 @@
+"""A machine reached over ssh, whatever lends it: files go up and come down with rsync, and the command runs detached
+there, so a dropped connection costs nothing.
+
+What the machine keeps about the run is in `RUN_DIR` beside the project: `pid` (the command's process group), `log`, and
+`exit`, written when the command has ended.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import remote
+
+from outside.provider import Phase, Refused, Status, Work
+
+RUN_DIR = ".gpujobs-run"
+#: ssh's own exit code when it could not reach the machine or lost it (ssh(1)); any other is the command's there.
+SSH_FAILED = 255
+#: While the command runs, only files unchanged for this many minutes come home (find's -mmin counts whole minutes).
+SETTLED_MIN = 1
+#: No links, devices or other special files are taken from a machine that is not ours: only plain files and folders.
+FROM_THERE = ("rsync", "-rt", "--partial-dir=.gpujobs-partial")
+
+
+class Unreachable(Exception):
+    """The machine did not answer; whether it still exists is for its provider to say."""
+
+
+@dataclass(frozen=True)
+class SshMachine:
+    name: str
+    accelerator: str
+    there: remote.There
+    root: str  # absolute folder there for the project
+    call_timeout_s: float
+    copy_timeout_s: float
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+
+    def _call(self, line: str, *, timeout: float | None = None, stdin: bytes | None = None) -> bytes:
+        """The output of one shell line there; `Unreachable` when ssh failed or hung, `Refused` when the line did."""
+        try:
+            done = self.run([*self.there.ssh, self.there.host, line], input=stdin, capture_output=True, check=False,
+                            timeout=timeout or self.call_timeout_s)
+        except subprocess.TimeoutExpired:
+            raise Unreachable(f"{self.name} did not answer in {timeout or self.call_timeout_s:g} s") from None
+        if done.returncode == SSH_FAILED:
+            raise Unreachable(f"ssh to {self.name} failed: {done.stderr.decode(errors='replace').strip()[-300:]}")
+        if done.returncode:
+            raise Refused(f"on {self.name}, `{line[:120]}` failed (exit {done.returncode}): "
+                          f"{(done.stderr or done.stdout).decode(errors='replace').strip()[-800:]}")
+        return done.stdout
+
+    def _rsync(self, argv: list[str], *, stdin: bytes | None = None) -> None:
+        done = self.run([*argv[:1], "-e", shlex.join(self.there.ssh), *argv[1:]], input=stdin, capture_output=True, check=False,
+                        timeout=self.copy_timeout_s)
+        if done.returncode:
+            raise Unreachable(f"rsync with {self.name} failed (exit {done.returncode}): {done.stderr.decode(errors='replace').strip()[-300:]}")
+
+    @property
+    def _state(self) -> str:
+        return f"{self.root}/{RUN_DIR}"
+
+    def start(self, work: Work) -> None:
+        inside = f"{self.root}/{work.workdir}"
+        try:
+            remote.sync(self.there, self.root, work.code, list(work.files), [])
+            remote.verify(self.there, self.root, work.code, list(work.files))
+            if work.data or work.data_outside:
+                remote.sync(self.there, self.root, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
+            self._call(f"mkdir -p {shlex.quote(inside)} {shlex.quote(self._state)}")
+            if work.resumes:
+                self._send_results(work)
+            if work.setup:
+                self._call(f"cd {shlex.quote(self.root)} && {{ {work.setup}\n}}", timeout=self.copy_timeout_s)
+            plan = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
+            remote.check_imports(self.there, inside, plan, list(work.python), os.path.relpath(self.root, inside))
+        except remote.RemoteUnreachable as error:
+            raise Unreachable(str(error)) from None
+        except remote.RemoteRefused as error:
+            raise Refused(str(error)) from None
+        env = ["env", f"{work.data_env}={self.there.data_root}"] if work.data_env else []
+        command = shlex.join([*env, *work.command])
+        state = shlex.quote(self._state)
+        # `exit` appears whole (written beside, then renamed); the group's leader is the shell that writes it
+        body = (f"echo $$ > {state}/pid; cd {shlex.quote(inside)} && {command}; "
+                f"echo $? > {state}/exit.new; mv {state}/exit.new {state}/exit")
+        self._call(f"rm -f {state}/exit {state}/pid; setsid nohup sh -c {shlex.quote(body)} > {state}/log 2>&1 < /dev/null & "
+                   f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {state}/pid ] && exit 0; sleep 0.2; done; exit 1")
+
+    def _send_results(self, work: Work) -> None:
+        for inside, here in work.fetch:
+            if Path(here).is_dir():
+                target = f"{self.root}/{inside}"
+                self._call(f"mkdir -p {shlex.quote(target)}")
+                self._rsync(["rsync", "-a", f"{here}/", f"{self.there.host}:{target}/"])
+
+    def poll(self) -> Status:
+        state = shlex.quote(self._state)
+        said = self._call(f"if [ -f {state}/exit ]; then cat {state}/exit; elif [ ! -s {state}/pid ]; then echo {Phase.UNSTARTED}; "
+                          f"elif kill -0 -- -$(cat {state}/pid) 2>/dev/null; then echo {Phase.RUNNING}; "
+                          f"else sleep 1; cat {state}/exit 2>/dev/null || echo {Phase.ENDED}; fi").decode().strip()
+        if said in (Phase.UNSTARTED, Phase.RUNNING):
+            return Status(Phase(said))
+        return Status(Phase.ENDED, int(said) if said.isdigit() else None)  # None: killed with the shell that writes the code
+
+    def log(self, offset: int) -> bytes:
+        return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null || true")
+
+    def fetch(self, work: Work, *, ended: bool) -> None:
+        for inside, here in work.fetch:
+            folder = f"{self.root}/{inside}"
+            settled = "" if ended else f" -mmin +{SETTLED_MIN}"
+            names = self._call(f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f{settled} -print0 || true")
+            if names:
+                Path(here).mkdir(parents=True, exist_ok=True)
+                self._rsync([*FROM_THERE, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{here}/"], stdin=names)
+
+    def stop(self, grace_s: float) -> None:
+        state = shlex.quote(self._state)
+        self._call(f"p=$(cat {state}/pid 2>/dev/null) || exit 0; kill -TERM -- -$p 2>/dev/null; "
+                   f"for i in $(seq {int(grace_s * 2)}); do kill -0 -- -$p 2>/dev/null || exit 0; sleep 0.5; done; "
+                   f"kill -KILL -- -$p 2>/dev/null; true", timeout=grace_s + self.call_timeout_s)
