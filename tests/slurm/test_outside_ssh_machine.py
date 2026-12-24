@@ -166,7 +166,7 @@ def test_the_wrong_machine_starts_nothing_and_a_command_is_ended_there_when_its_
 
 
 def test_a_paid_machine_is_ready_to_end_itself_before_any_work_and_stops_an_unused_one(
-    machine: SshMachine, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    machine: SshMachine, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     gone = tmp_path / "gone"
     with pytest.raises(Refused, match="exit 1"):  # it could not end itself: nothing is started there
@@ -177,6 +177,8 @@ def test_a_paid_machine_is_ready_to_end_itself_before_any_work_and_stops_an_unus
                      .replace('== "rsync"', '== "none of ours"'))  # this machine has copies of other people's
     monkeypatch.setattr(ssh_machine, "WARDEN", quick)
     paid = replace(machine, self_end=SelfEnd("true", f"touch {gone}", 5, use="echo 0", idle_s=1))
+    # every look starts one that is missing, the last look below too: without this each run left one behind for good
+    request.addfinalizer(lambda: os.kill(int((Path(paid.root, RUN_DIR) / "warden.pid").read_text()), 9))
     paid.start(replace(work, command=("sleep", "60")), **PLAIN)
     first = int((there := Path(paid.root, RUN_DIR) / "warden.pid").read_text())
     os.kill(first, 9)  # as a `pkill python` of the command would
