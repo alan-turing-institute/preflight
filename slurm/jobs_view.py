@@ -596,10 +596,14 @@ def _row(job: Mapping[str, object]) -> HistoryRow:
     )
 
 
-def spent_s(job: Mapping[str, object]) -> float | None:
-    """The processor time a run used, None while it goes on: slurm fills it in at the end."""
+def suspended(job: Mapping[str, object]) -> bool:
     states = _field(job, "state", "current")
-    return None if isinstance(states, list) and State.RUNNING in states else _cpu_seconds(job)
+    return isinstance(states, list) and State.SUSPENDED in states
+
+
+def spent_s(job: Mapping[str, object]) -> float | None:
+    """The processor time a run used, None while it goes on or is suspended: slurm fills it in at the end."""
+    return _cpu_seconds(job) if _time(_field(job, "time", "end")) else None
 
 
 def _cpu_seconds(job: Mapping[str, object]) -> float | None:

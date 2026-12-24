@@ -206,8 +206,7 @@ def test_where_a_job_ran_is_its_last_runs_and_what_it_used_is_known_once_it_ende
     asked = {gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}}
     assert [jobs_view.ran_outside(r) for r in ({}, asked, {"legs": [{"outside": "mac"}, {}]}, {"legs": [{}, {"outside": "mac"}]})] == ["", "", "", "mac"]
     assert (jobs_view.accelerators(asked), jobs_view.accelerators({gpu_jobs.OUTSIDE: None}), jobs_view.accelerators({})) == (["M2"], [], [])
-    leg = {"time": {"total": {"seconds": 7, "microseconds": 500_000}}}
-    assert [jobs_view.spent_s({**leg, "state": {"current": [state]}}) for state in ("COMPLETED", "RUNNING")] == [7.5, None]
+    assert [jobs_view.spent_s({"time": {"end": end, "total": {"seconds": 7, "microseconds": 500_000}}}) for end in (1_792_105_200, 0)] == [7.5, None]
 
 
 def test_history_filters_and_efficiency_on_recorded_json() -> None:

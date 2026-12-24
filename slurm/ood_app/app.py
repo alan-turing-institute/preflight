@@ -49,7 +49,7 @@ import site_config
 import sites_view
 import specs
 import usage
-from outside import guard
+from outside import borrowed, guard
 from gpu_jobs import QueuedJob
 
 APP_DIR = Path(__file__).resolve().parent
@@ -371,6 +371,19 @@ def _titles(site: site_config.Site | None) -> dict[str, str]:
     return {name: machine.access.title or name for name, machine in named.items()}
 
 
+def _seen_as(backend: Backend) -> Callable[[str, str], str]:
+    """What this viewer is told of the machine outside this slurm that a user's job drives: its name when the site file has it, or when
+    the job or the machine is the viewer's; another user's own machine is private to them."""
+    viewer, site = backend.viewer(), backend.site()
+    public = {*site.remotes, *site.outside} if site else set()
+
+    def seen(user: str, outside: str) -> str:
+        known = not outside or user == viewer or outside in public or outside.endswith(f"{borrowed.AT}{viewer}")
+        return outside if known else f"a machine only {user} may use"
+
+    return seen
+
+
 def _records(backend: Backend, queue: list[QueuedJob]) -> dict[str, Mapping[str, object]]:
     return {j.job_id: rec for j in queue if (rec := backend.record(j.job_id, user=j.user))}
 
@@ -383,11 +396,12 @@ def job_rows(backend: Backend) -> list[dict[str, object]]:
     events = backend.events(None)
     elapsed = backend.elapsed()
     site = backend.site()
-    titles = _titles(backend.pool_site() or site)
+    titles, seen_as = _titles(backend.pool_site() or site), _seen_as(backend)
     rows = []
     for job in _ordered(queue):
         record = records.get(job.job_id, {})
         kind, label = _queue_state(job)
+        outside = seen_as(job.user, job.outside)
         live = backend.live_memory(job.job_id) if kind == Kind.RUNNING else {}
         rows.append(
             {
@@ -419,8 +433,8 @@ def job_rows(backend: Backend) -> list[dict[str, object]]:
                 "cores_now": live["cores_now_milli"] / 1000 if "cores_now_milli" in live else None,
                 "cores_used": live["cpu_ms"] / 1000 / max(_seconds(elapsed.get(job.job_id, "")) or 0, 1) if "cpu_ms" in live else None,
                 "node": job.node,
-                "outside": job.outside,  # the machine it drives, when that is not of this slurm
-                "place": _place(job.node, job.outside, titles) if job.node else "",
+                "outside": outside,  # the machine it drives, when that is not of this slurm
+                "place": _place(job.node, outside, titles) if job.node else "",
                 "accelerator": ", ".join(jobs_view.accelerators(record)) if job.outside else "",
             }
         )
@@ -1092,13 +1106,14 @@ def _offered(offer: pool_view.Offer) -> str:
     return f"{f'{offer.count} × ' if offer.count > 1 else ''}{pool_view.gpu_name(offer.spec.gpu.name) if offer.spec.gpu else offer.name}"
 
 
-def _pool_card(pool: pool_view.Pool, rows: list[dict[str, object]], in_use: Mapping[str, Mapping[str, float]], root: str) -> str:
+def _pool_card(pool: pool_view.Pool, rows: list[dict[str, object]], in_use: Mapping[str, Mapping[str, float]], viewer: str, root: str) -> str:
     """Every machine the viewer's jobs can go to, a line each: whether it is free, and what runs there."""
     running = [r for r in rows if r["kind"] == Kind.RUNNING]
 
     def on(name: str) -> list[tuple[str, str, str]]:
-        """Everybody's jobs that run there, those on a GPU first."""
-        there = [r for r in running if (r["outside"] == name if r["outside"] else name in str(r["node"]).split(","))]
+        """Everybody's jobs that run there, those on a GPU first. An account or a machine outside this slurm is each user's own, whatever its
+        name: on the viewer's work their jobs and those of people they lend it to."""
+        there = [r for r in running if ((r["outside"], r["user"]) == (name, viewer) or r["outside"] == f"{name}{borrowed.AT}{viewer}" if r["outside"] else name in str(r["node"]).split(","))]
         return [(str(r["id"]), str(r["short"]), str(r["description"])) for r in sorted(there, key=lambda r: not (r["gpus"] or r["shards"]))]
 
     def machine(m: pool_view.Machine) -> str:
@@ -1131,7 +1146,7 @@ def _machines_now(backend: Backend, rows: list[dict[str, object]], root: str) ->
     pool, per_node = backend.pool(), backend.node_capacity() or []
     if pool is None or len(pool.machines) + len(pool.accounts) <= 1:
         return _this_machine(backend.capacity(), rows, backend.card(), backend.machine(), per_node)
-    return _pool_card(pool, rows, _in_use(per_node, backend.card(), backend.machine()), root)
+    return _pool_card(pool, rows, _in_use(per_node, backend.card(), backend.machine()), backend.viewer(), root)
 
 
 def _of(part: float, whole: float) -> str:
@@ -1325,9 +1340,11 @@ def _finished_rows(rows: list[jobs_view.HistoryRow], root: str, now: datetime, t
 
 def _told(backend: Backend) -> Callable[[jobs_view.HistoryRow], Told]:
     """From a finished job's record, as the user slurm says ran it; nothing without one."""
+    seen_as = _seen_as(backend)
+
     def told(row: jobs_view.HistoryRow) -> Told:
         record = backend.record(row.job_id, user=row.user) or {}
-        return Told(str(record.get("what") or ""), jobs_view.ran_outside(record))
+        return Told(str(record.get("what") or ""), seen_as(row.user, jobs_view.ran_outside(record)))
 
     return told
 
@@ -1673,7 +1690,7 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         ("Memory asked", esc(_size(row.req_mem_bytes) if job is None and row and row.req_mem_bytes
                              else _asked_memory(asked_mb) if asked_mb is not None else _size(row.req_mem_bytes) if row else "—")),
     ]
-    outside = job.outside if job is not None else jobs_view.ran_outside(record)
+    outside = _seen_as(backend)(user, job.outside if job is not None else jobs_view.ran_outside(record))
     if job is not None and (line := _placement_line(backend, job, record)):
         facts.insert(1, ("Runs on", line))
     elif node := (job.node if job is not None else row.node if row else ""):
@@ -1726,12 +1743,22 @@ def _past(until: str | None) -> str | None:
     return until if until is None or "T" in until else (date.fromisoformat(until) + timedelta(days=1)).isoformat()
 
 
+#: No job is older than slurm (2002), and a day beyond these cannot be counted from.
+YEARS = range(2000, 3000)
+
+
 def _window(query: Mapping[str, list[str]], default_days: int = DEFAULT_WINDOW_DAYS) -> tuple[str, str | None]:
     """The first day and the last, None for a period that goes on."""
     def one(key: str) -> str:
         value = (query.get(key) or [""])[0]
         if value and not WHEN.fullmatch(value):
             raise Refused("400 Bad Request", f"{key} must look like YYYY-MM-DD")
+        try:
+            real = not value or datetime.fromisoformat(value).year in YEARS
+        except ValueError:
+            real = False
+        if not real:
+            raise Refused("400 Bad Request", f"{key}: there is no such day in the records")
         return value
 
     since = one("since") or _days_back(default_days)

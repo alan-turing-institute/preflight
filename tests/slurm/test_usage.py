@@ -41,7 +41,7 @@ def leg(start: float, hours: float, allocated: list[dict], *, user: str = "ann",
         requested: list[dict] | None = None, state: str = "COMPLETED", spent_h: float = 0.0) -> dict:
     """One record of `sacct --json -D`; `running` is its elapsed time in hours when slurm had suspended it for the rest."""
     return {"job_id": 1, "name": f"{project}:resume:x", "user": user, "nodes": nodes, "state": {"current": [state]},
-            "time": {"start": int(start), "end": int(start + hours * HOUR), "elapsed": int((hours if running is None else running) * HOUR),
+            "time": {"start": int(start), "end": 0 if state in {"RUNNING", "SUSPENDED"} else int(start + hours * HOUR), "elapsed": int((hours if running is None else running) * HOUR),
                      "total": {"seconds": int(spent_h * HOUR), "microseconds": 0}},
             "tres": {"allocated": allocated, "requested": requested or allocated}}
 
@@ -69,7 +69,12 @@ def test_every_leg_counts_what_it_held_of_the_window() -> None:
 
 def test_a_use_counts_in_each_day_for_the_hours_it_had_there() -> None:
     evening = T0 + 22 * HOUR  # Sunday 1 March, 22:00: two hours of it, two of Monday
+    def read(*legs: dict) -> list[usage.Use]:
+        return usage.here(gpu_jobs.load_site(), SINCE, UNTIL, evening + 4 * HOUR, lambda _argv: json.dumps({"jobs": list(legs)}))
+
     uses = read(leg(evening, 4, tres(4, 1), spent_h=8), leg(evening, 4, tres(2), project="q", state="RUNNING", spent_h=3))
+    still = usage.by_period(read(leg(T0, 1, tres(4, 1), state="SUSPENDED")), usage.Bucket.DAY)
+    assert [(str(r.first), r.gpu_hours, r.ended_core_hours) for r in still] == [("2026-03-01", 1.0, 0.0)]  # its hours stay on the day it ran
     rows = usage.by_period(uses, usage.Bucket.DAY)
     assert [(str(r.first), r.project, r.gpu_hours, r.core_hours, r.ended_core_hours, r.spent_core_hours) for r in rows] == [
         ("2026-03-01", "p", 2.0, 8.0, 8.0, 4.0), ("2026-03-01", "q", 0.0, 4.0, 0.0, 0.0),  # what a running job used is not known yet

@@ -186,7 +186,7 @@ def test_every_get_route_answers(path: str) -> None:
                "mem_used_mb": 61440, "gpus": 1, "gpus_used": 1, "shards": 0, "shards_used": 0}
         fake.application = app.make_application(dataclasses.replace(
             backend, queue=lambda: [queued("7", "alice"), waiting_job], node_capacity=lambda: [row],
-            site=lambda: SimpleNamespace(nodes=[], cpu_job_cap=None, service=None,
+            site=lambda: SimpleNamespace(nodes=[], remotes={}, outside={}, cpu_job_cap=None, service=None,
                                          portal=SimpleNamespace(mode=site_config.PortalMode.OFF))))
         assert "it lacks 12.0 GB memory and 1 GPU, held by #7 proj 64.4 GB" in call(fake, "/job/13")[1]
         fake.application = app.make_application(backend)
@@ -240,6 +240,7 @@ def test_unknown_things_are_not_found_or_bad() -> None:
     assert call(fake, "/job/abc")[0].startswith("404")
     assert call(fake, "/projects?bucket=year")[0].startswith("400")
     assert call(fake, "/history?since=x;rm")[0].startswith("400")
+    assert {call(fake, path)[0][:3] for path in ("/history?until=2026-02-30", "/history?until=9999-12-31", "/projects?since=0001-01-01")} == {"400"}
     assert call(fake, "/api/job/7/pause")[0].startswith("403")  # GET on an action
     assert call(fake, "/", method="POST")[0].startswith("405")
     assert call(fake, "/api/job/7/pause", "POST", [1])[0].startswith("400")  # a JSON body that is not an object
@@ -663,7 +664,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
 
 def test_the_queue_page_has_every_machine_and_says_where_each_job_runs() -> None:
     """Seen by the owner: the page still had this slurm's machines alone, and a job on a machine that calls here read "on" the node it waits at."""
-    fake, view = Fake("alice"), app.pool_view
+    fake, view = Fake("bob"), app.pool_view
     mac = site_config.Outside(site_config.OutsideKind.PULL, (), access=site_config.Access(title="Mac <b>"))
     site = app.replace(gpu_jobs.load_site(), outside={"mac": mac})
     jobs = [queued("7", "alice"), app.replace(queued("8", "bob"), name="p:resume:lid", gpus=0, outside="mac"), app.replace(queued("9", "bob"), name="p:resume:cores", gpus=0)]
@@ -696,6 +697,16 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs() -> None
     app.history_page(app.replace(done, history=lambda *a: asked.append(a[:2]) or []), {"since": ["2026-10-18"], "until": ["2026-10-19"]})
     assert asked == [("2026-10-18", "2026-10-20")]  # the last day named counts whole
     assert "on Mac &lt;b&gt;" in app.history_page(done, {}) and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
+    other = app.replace(backend, viewer=lambda: "alice", site=lambda: gpu_jobs.load_site())  # her own machine has the same name; his is private to him
+    page = app.index_page(other, "/r/")
+    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and "on a machine only bob may use" in page
+    told = app.history_page(app.replace(done, viewer=other.viewer, site=other.site), {}) + app.job_page(app.replace(done, viewer=other.viewer, site=other.site), "8")
+    assert "Mac &lt;" not in told and told.count("a machine only bob may use") == 2 and "mac" not in {r["outside"] for r in app.job_rows(other)}
+    page = app.index_page(app.replace(other, site=lambda: site), "/r/")  # the site file names it, and each user has an account of their own there
+    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and "on Mac &lt;b&gt;" in page
+    lent = app.replace(other, queue=lambda: [app.replace(jobs[1], outside=f"mac{app.borrowed.AT}alice")])
+    page = app.index_page(lent, "/r/")
+    assert "/job/8" in page[page.index('id="h-pool"'):page.index('id="h-queue"')]  # the owner sees who works on what she lends
     alone = app.index_page(app.replace(backend, queue=lambda: jobs[1:2]))
     assert "Running on Mac &lt;b&gt;" in alone and "beside it" not in alone and "none on the GPU, 1 on other machines" in alone
 

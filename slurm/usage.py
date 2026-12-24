@@ -119,6 +119,8 @@ def here(site: site_config.Site, since: datetime, until: datetime, now: float, r
         where = str(job.get("nodes") or "")
         if not (start and elapsed) or where == jobs_view.NO_NODE:
             continue
+        if jobs_view.suspended(job):  # it ran first and stands still since, as far as slurm says
+            end = start + elapsed
         share, first, last = _inside(start, end, since, until)
         hours = elapsed * share / jobs_view.SECONDS_PER_HOUR  # elapsed leaves out the time it was suspended
         if not hours:
