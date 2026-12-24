@@ -4,7 +4,7 @@
 
     borrowed.py way OWNER MACHINE RUN KEY        # an ssh ProxyCommand with ProxyUseFdpass: the way into a machine opened there for this user
 
-A request is one line of JSON, `{"machine", "words", ...}`, then `size` bytes of a file; so is the answer. `loans` lists what is lent to this
+A request is one line of JSON, `{"machine", "words", ...}`; so is the answer. `loans` lists what is lent to this
 user; its last answer is kept for a while, so a page or a command need not wait for the other side each time.
 """
 
@@ -18,7 +18,7 @@ import socket
 import struct
 import sys
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -32,13 +32,18 @@ import site_config
 from outside.provider import NoMachine, NoPlace, Refused, Unreadable
 
 #: One socket a lender, named after them. Made by the installer, for everyone to put theirs in; who listens there is checked at each call.
-SOCKETS = Path("/run/gpujobs-lend")
+SOCKETS = site_config.LEND_SOCKETS
+#: The accounts that can be lent. Kaggle's cannot: each run there holds a token with which it can do all its account can (tried 24 December 2026).
+KINDS = frozenset({site_config.OutsideKind.COLAB})
+#: Keys of a table that name something of this user's to run or to read.
+COMMANDS = frozenset({"tool", "env_file", "torch_python"})
 #: Between a machine's name and its owner's, in what the borrower calls it.
 AT = "@"
 LINE_BYTES = 256 * 1024
-CHUNK = 1 << 20
 #: How long a list may be used again, how long its asking may take, and how old the last one may be when nobody answers.
 FRESH_S, LIST_S, KEPT_S = 60.0, 3.0, 86400.0
+#: How long the way into a machine may take to be opened.
+WAY_S = 60.0
 #: Below the user's state folder: the last list of each lender.
 KEPT = Path("gpujobs") / "borrowed"
 
@@ -85,10 +90,14 @@ def connect(owner: str, timeout: float) -> socket.socket:
     return connection
 
 
-def line_of(connection: socket.socket, limit: int = LINE_BYTES) -> bytes:
-    """One line, byte by byte: what follows it belongs to somebody else (a file, or ssh)."""
-    found = bytearray()
+def line_of(connection: socket.socket, limit: int = LINE_BYTES, within_s: float | None = None) -> bytes:
+    """One line, byte by byte: what follows it belongs to ssh. All of it within that time, when one is given."""
+    found, until = bytearray(), None if within_s is None else time.monotonic() + within_s
     while not found.endswith(b"\n"):
+        if until is not None:
+            if (left := until - time.monotonic()) <= 0:
+                raise Unreadable("the line did not come in time")
+            connection.settimeout(left)
         piece = connection.recv(1)
         if not piece or len(found) >= limit:
             raise Unreadable("the other side broke off" if not piece else "too long a line")
@@ -96,45 +105,38 @@ def line_of(connection: socket.socket, limit: int = LINE_BYTES) -> bytes:
     return bytes(found)
 
 
-def send(connection: socket.socket, head: Mapping[str, object], file: Path | None = None) -> None:
-    connection.sendall(json.dumps({**head, "size": file.stat().st_size if file else 0}).encode() + b"\n")
-    if file:
-        with file.open("rb") as source:
-            connection.sendfile(source)
+def send(connection: socket.socket, line: Mapping[str, object]) -> None:
+    connection.sendall(json.dumps(line).encode() + b"\n")
 
 
-def pieces(connection: socket.socket, size: int) -> Iterator[bytes]:
-    while size:
-        piece = connection.recv(min(CHUNK, size))
-        if not piece:
-            raise Unreadable("the other side broke off in the middle of a file")
-        size -= len(piece)
-        yield piece
+def _clean(said: object) -> object:
+    """With every text safe for a terminal: whoever lends writes what they like."""
+    if isinstance(said, str):
+        return gpu_jobs.printable(said)
+    if isinstance(said, dict):
+        return {gpu_jobs.printable(key): _clean(value) for key, value in said.items()}
+    return [_clean(value) for value in said] if isinstance(said, list) else said
 
 
-def answer(connection: socket.socket) -> dict[str, object]:
-    """The answer's line; raises what the other side says went wrong."""
+def answer(connection: socket.socket, within_s: float) -> dict[str, object]:
+    """The answer's line, all of it within that time; raises what the other side says went wrong."""
     try:
-        said = json.loads(line_of(connection))
+        said = _clean(json.loads(line_of(connection, within_s=within_s)))
         if "failed" in said:
             raise RAISES[Failed(said["failed"])](str(said.get("why", "")))
-        return {"answer": dict(said["answer"]), "size": int(said["size"])}
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        return dict(said["answer"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise Unreadable(f"the lending service gave no answer ({type(error).__name__}: {error})") from None
 
 
-def ask(owner: str, machine: str, *words: str, timeout: float, file: Path | None = None, into: Path | None = None, **more: object) -> dict[str, object]:
-    """What `owner`'s side answers about its `machine`. `file` goes with the request; a file that comes back is written to `into`."""
+def ask(owner: str, machine: str, *words: str, timeout: float, **more: object) -> dict[str, object]:
+    """What `owner`'s side answers about its `machine`."""
     with connect(owner, timeout) as connection:
         try:
-            send(connection, {"machine": machine, "words": words, **more}, file)
-            said = answer(connection)
-            if said["size"] and into:
-                with into.open("wb") as target:
-                    target.writelines(pieces(connection, said["size"]))
+            send(connection, {"machine": machine, "words": words, **more})
+            return answer(connection, timeout)
         except OSError as error:
             raise Unreadable(f"the lending service of {owner} did not answer `{words[0]}` in time ({error})") from None
-    return said["answer"]
 
 
 # -- what is lent to this user ------------------------------------------------------------------------------------------
@@ -152,6 +154,7 @@ class Terms:
     at_once: int = 0
     projects: tuple[str, ...] = ()
     closed: str = ""  # why nothing new may start under it
+    places: int = 0  # of an account: machines this user could have open now, those they have included
 
     @property
     def name(self) -> str:
@@ -162,7 +165,7 @@ class Terms:
 class Lent:
     """What one person lends this user."""
 
-    machines: tuple[tuple[Terms, site_config.Remote | site_config.Outside], ...] = ()
+    machines: tuple[tuple[Terms, site_config.Outside], ...] = ()
     nodes: tuple[Terms, ...] = ()  # of this slurm
     problem: str = ""
 
@@ -171,30 +174,36 @@ def _terms(raw: Mapping[str, object], owner: str) -> Terms:
     return gpu_jobs.typed(Terms(**{**raw, "owner": owner, "limits": tuple(map(str, raw["limits"])), "projects": tuple(map(str, raw["projects"]))}))
 
 
-def _machine(terms: Terms, kind: str, table: Mapping[str, object]) -> site_config.Remote | site_config.Outside:
-    """Read by the site file's own parser: what comes from the other side is trusted no more than a typed file."""
-    remotes, outside = site_config.machine_tables({kind: {terms.machine: dict(table)}})
-    found = {**remotes, **outside}[terms.machine]
+def _machine(terms: Terms, table: Mapping[str, object]) -> site_config.Outside:
+    """Read by the site file's own parser, name and all: what comes from the other side is trusted no more than a typed file. Nothing of it
+    names a command to run here."""
+    if commands := COMMANDS & table.keys():
+        raise ValueError(f"{terms.machine}: a lent account names no {', '.join(sorted(commands))}")
+    found = site_config.machine_tables({"outside": {terms.machine: dict(table)}})[1][terms.machine]
+    if found.kind not in KINDS:
+        raise ValueError(f"{terms.machine}: nothing of kind {found.kind} can be lent")
     access = dataclasses.replace(found.access, owner=terms.owner, users=(gpu_jobs.current_user(),), projects=terms.projects or found.access.projects,
                                  file=str(SOCKETS / terms.owner))
-    return dataclasses.replace(found, access=access)
+    return dataclasses.replace(found, access=access, max_open=terms.places)
 
 
 def _parsed(owner: str, said: Mapping[str, object]) -> Lent:
     machines = []
     for entry in said["machines"]:
         terms = _terms(entry["terms"], owner)
-        machines.append((terms, _machine(terms, str(entry["kind"]), entry["table"])))
+        machines.append((terms, _machine(terms, entry["table"])))
+    if len({terms.name for terms, _ in machines}) < len(machines):
+        raise ValueError("two accounts have one name")
     return Lent(tuple(machines), tuple(_terms(entry, owner) for entry in said["nodes"]))
 
 
-def lent_by(owner: str, *, now: float | None = None) -> Lent:
-    """What `owner` lends this user: asked now, or a minute ago; an older answer when nobody answers."""
+def lent_by(owner: str, *, now: float | None = None, afresh: bool = False) -> Lent:
+    """What `owner` lends this user: asked now, or, unless `afresh`, a minute ago; an older answer when nobody answers."""
     now = time.time() if now is None else now
     path = fetch_record.user_state_home() / KEPT / f"{owner}.json"
     kept = gpu_jobs.read_json(path) or {}
     age, problem = now - float(kept.get("at", 0.0)), ""
-    if not 0 <= age < FRESH_S:
+    if afresh or not 0 <= age < FRESH_S:
         try:
             said = ask(owner, "", "loans", timeout=LIST_S)
             _parsed(owner, said)  # an answer that cannot be read is not kept
@@ -203,14 +212,14 @@ def lent_by(owner: str, *, now: float | None = None) -> Lent:
             gpu_jobs.write_json(path, kept)
         except (Unreadable, Refused) as error:
             problem = str(error)
-        except (site_config.SiteError, ValueError, KeyError, TypeError) as error:
-            problem = f"what {owner} lends you cannot be read: {error}"
+        except Exception as error:  # noqa: BLE001  whatever they send, it stops nothing of this user's
+            problem = f"what {owner} lends you cannot be read ({type(error).__name__}: {error})"
     if not kept or age > KEPT_S:
         return Lent(problem=problem)
     try:
         return dataclasses.replace(_parsed(owner, kept["said"]), problem=problem)
-    except (site_config.SiteError, ValueError, KeyError, TypeError) as error:
-        return Lent(problem=f"what {owner} lends you cannot be read: {error}")
+    except Exception as error:  # noqa: BLE001  whatever they send, it stops nothing of this user's
+        return Lent(problem=f"what {owner} lends you cannot be read ({type(error).__name__}: {error})")
 
 
 def lenders() -> list[str]:
@@ -228,9 +237,8 @@ def lenders() -> list[str]:
 def way(owner: str, machine: str, run: str, key: str) -> None:
     """Hand ssh the connection itself (ssh_config(5), ProxyUseFdpass): from then on this side is out of the way."""
     connection = connect(owner, LIST_S)
-    connection.settimeout(60)
     send(connection, {"machine": machine, "words": ["way", run], "key": Path(key).read_text(encoding="utf-8").strip()})
-    answer(connection)
+    answer(connection, WAY_S)
     connection.setblocking(True)  # the setting belongs to the connection, not to this process
     with socket.socket(fileno=os.dup(sys.stdout.fileno())) as ssh:
         socket.send_fds(ssh, [b"\0"], [connection.fileno()])

@@ -25,7 +25,7 @@ from outside.provider import (
 from site_config import Accelerator, Outside, OutsideKind, Runs
 
 RUNNING, ENDED = Status(Phase.RUNNING), Status(Phase.ENDED, 0)
-SITE = Outside(OutsideKind.COLAB, (Accelerator("L4", Runs.CUDA, 12, 52.0, rate=4.0), Accelerator("T4", Runs.CUDA, 2, 12.0, rate=1.0, check="is-t4")),
+SITE = Outside(OutsideKind.COLAB, (Accelerator("L4", Runs.CUDA, 12, 52.0, rate=4.0), Accelerator("T4", Runs.CUDA, 2, 12.0, rate=1.25, check="is-t4")),
                poll_every_s=60, sync_every_s=300, session_max_h=12, max_open=2)
 
 
@@ -458,7 +458,7 @@ def test_the_time_in_a_services_own_queue_costs_nothing_and_is_not_the_runs(driv
     driver = drive(service, slurm, spend=1.0)
     assert driver.run() == 0
     spell, (entry,) = slurm.saved[0], book.read(tmp_path / "book.jsonl").values()
-    assert (spell.opened_at, spell.over, spell.ended) == (1100.0, 1160.0, End.DONE) and entry.used == pytest.approx(60 / 3600)
+    assert (spell.opened_at, spell.over, spell.ended) == (1100.0, 1160.0, End.DONE) and entry.used == pytest.approx(1.25 * 60 / 3600)
     assert spell.until == pytest.approx(1100 + 3600, abs=SITE.poll_every_s)  # the whole hour it may use, from its own start
     assert service.seen[-2:] == ["fetch ended=True", "close gj-50-0"]
 
@@ -472,7 +472,7 @@ def test_a_long_wait_in_that_queue_keeps_no_core_and_the_run_is_found_again(driv
     later = drive(service, slurm)
     later.time[0] = 90000.0
     assert later.run() == 7 and sum(s.startswith("start") for s in service.seen) == 1
-    assert next(iter(book.read(tmp_path / "book.jsonl").values())).used == pytest.approx(600 / 3600)  # not until it was found
+    assert next(iter(book.read(tmp_path / "book.jsonl").values())).used == pytest.approx(1.25 * 600 / 3600)  # not until it was found
 
 
 def test_a_run_stopped_at_its_time_is_told_from_a_command_that_ends_like_that(drive: Callable[..., Driver]) -> None:
@@ -739,6 +739,8 @@ def test_a_run_that_worked_and_waits_again_comes_home_with_its_results(drive: Ca
 def test_a_machine_that_is_not_lent_once_the_work_is_sent_counts_as_refused(drive: Callable[..., Driver], error: Exception, placed: bool, noted: bool) -> None:
     slurm = Slurm()
     assert drive(Service(error), slurm, placed=placed).run() == 0 and ("T4" in slurm.refusals()) == noted
+    slurm = Slurm()  # the same at the opening
+    assert drive(Service(refuse={"T4": error}), slurm, placed=placed).run() == 0 and ("T4" in slurm.refusals()) == noted
 
 
 @pytest.mark.parametrize(("worked", "code"), [(False, 0), (True, Exit.LOST)])

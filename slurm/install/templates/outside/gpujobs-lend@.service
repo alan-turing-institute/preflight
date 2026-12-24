@@ -1,0 +1,9 @@
+# Answers one connection of somebody this user lends an account to. Rendered by slurm/install/components/outside.py.
+[Unit]
+Description=lifecycle=service lending service, one request ($install_dir/slurm/lending.py)
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 $install_dir/slurm/lending.py
+# it runs outside slurm: nothing a borrower sends may fill the machine's memory
+MemoryMax=1G

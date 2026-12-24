@@ -846,6 +846,9 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
     return found
 
 
+#: The folder of the lending services' sockets, one named after each lender: made by the installer, which runs before there is a site file.
+LEND_SOCKETS = Path("/run/gpujobs-lend")
+
 #: What `--extra` of a job that drives a machine of `[outside.NAME]` begins with; the name follows. Slurm keeps that text with
 #: the job and shows it in its queue; it only acts on it at a site with `SchedulerParameters=extra_constraints`.
 OUTSIDE_MARK = "outside="

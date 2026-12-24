@@ -74,13 +74,14 @@ def test_only_a_copy_that_moves_holds_it_and_not_for_ever(there: Callable[..., W
 
 
 def test_the_copies_of_this_machine_are_seen_to_move(tmp_path: Path) -> None:
-    (tmp_path / "big").write_bytes(os.urandom(2_000_000))
+    (tmp_path / "big").write_bytes(os.urandom(20_000_000))
     copy = subprocess.Popen([shutil.which("rsync") or "rsync", "--bwlimit=500", str(tmp_path / "big"), str(tmp_path / "there")])
     try:
-        until = time.monotonic() + 5
-        while (str(copy.pid) not in (first := copies()) or copies()[str(copy.pid)] == first[str(copy.pid)]) and time.monotonic() < until:
+        until, seen = time.monotonic() + 5, set()
+        while len(seen) < 2:
+            assert time.monotonic() < until
+            seen |= {moved} if (moved := copies().get(str(copy.pid))) else set()
             time.sleep(0.05)
-        assert time.monotonic() < until
     finally:
         copy.kill()
         copy.wait()

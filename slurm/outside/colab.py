@@ -38,6 +38,7 @@ def _shared(name: str) -> list[str]:
 class Colab(OwnTool):
     SERVICE, HELPER, INSTALL, SIGN_IN = "Colab", HELPER, "Google's google-colab-cli", ("usage",)
 
+    site: str = ""  # what this user calls the account: two of theirs may have machines of one name
     open_timeout_s: float = 120.0
     copy_timeout_s: float = 3600.0
     results_while_running: bool = True
@@ -72,7 +73,7 @@ class Colab(OwnTool):
         ssh = ("ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=15",
                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",  # a new key each time; Google's TLS names the machine
                *self._way(name))
-        there = remote.There(f"{LOGIN}@{name}", (*ssh, *_shared(name)), f"{ROOT}/data")
+        there = remote.There(f"{LOGIN}@{name}", (*ssh, *_shared(f"{name}-{self.site}")), f"{ROOT}/data")
         return SshMachine(name, accelerator, there, f"{ROOT}/work", self.call_timeout_s, self.copy_timeout_s,
                           SelfEnd(ADDRESS, UNASSIGN, self.uncollected_s, "" if accelerator == NO_ACCELERATOR else GPU_USE, self.idle_stop_s))
 

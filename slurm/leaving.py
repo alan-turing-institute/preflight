@@ -64,7 +64,7 @@ def gone(name: str) -> None:
 
 def settle(mine: machines.Mine, out: Callable[[str], None] = print) -> None:
     """Delete the files of the machines that are leaving and that nothing needs any more."""
-    leaving = [name for name in mine.leaving if name in mine.site.outside or name in mine.site.remotes]
+    leaving = [name for name in mine.leaving & mine.own if name in mine.site.outside or name in mine.site.remotes]
     if stale := [name for name in sites_view.due(mine.site, time.time()) if name in leaving]:
         sites_view.refresh(mine.site, stale)
     for name in leaving:

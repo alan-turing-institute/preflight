@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from outside import colab, own_tool
 from outside.colab_tool import Exit
-from outside.provider import Credit, NoMachine, NoPlace, Refused, Unreadable
+from outside.provider import Credit, NoMachine, NoPlace, Refused, SignedOut, Unreadable
 
 
 def answering(tmp_path: Path, *, code: int = 0, out: str = "{}", seen: list | None = None) -> colab.Colab:
@@ -46,9 +46,10 @@ def test_a_missing_sign_in_is_told_with_the_command_that_ends_it(tmp_path: Path)
     (package / "__init__.py").touch()
     (package / "common.py").write_text("class State:\n    @property\n    def client(self):\n        print('open this page')\n        input('code: ')\n"
                                        "state = State()\n")
-    signed_out = colab.Colab(tmp_path / "colab", Path(sys.executable), {"PYTHONPATH": str(package.parent)})
-    with pytest.raises(Unreadable, match=f"run `env PYTHONPATH={package.parent} {tmp_path}/colab usage`"):
+    signed_out = colab.Colab(tmp_path / "colab", Path(sys.executable), {"PYTHONPATH": str(package.parent)}, "~/own/env")
+    with pytest.raises(SignedOut) as told:
         signed_out.credit()
+    assert f"run `env $(cat ~/own/env) {tmp_path}/colab usage`" in str(told.value) and "PYTHONPATH" not in str(told.value)  # it may hold a key
 
 
 def test_a_machine_is_reached_by_a_route_that_never_opens_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

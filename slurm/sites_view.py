@@ -141,6 +141,7 @@ class Reading:
     closed: tuple[str, ...]  # nodes that take no job now
     all_closed: bool
     jobs: tuple[Job, ...]
+    accounts: tuple[str, ...] = ()  # those this login may use through that site (`--site NAME/ACCOUNT`), a line each, as its own tools say it
 
 
 @dataclass(frozen=True)
@@ -242,6 +243,8 @@ def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, facts:
     parts = ["part who id -un", "part queue squeue --json", "part nodes scontrol show nodes -o"]
     if asked:  # never with an empty list: `sacct -j ''` is not "nothing"
         parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -D -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,Start,End,AllocCPUS,ElapsedRaw,JobName")
+    if there.submit_command and not there.shared_account:  # tools there that are too old say nothing, which is no fault
+        parts.append(f"part accounts timeout {gpu_jobs.CARDS_WAIT_S} gpujobs-pool list --accounts 2>/dev/null")
     if facts:
         asks = {**{name: shlex.join(argv) for name, argv in measure.FACTS.items()},
                 "torch": python_line(there.access.torch_python or "python3", measure.TORCH_PACKAGE)}
@@ -378,7 +381,8 @@ def read(name: str, there: site_config.Remote, before: Reading | None, tuning: s
         **(_made_of(parts, nodes, now) if asks else {key: getattr(before, key) for key in ("cards", "facts", "torch_package", "facts_at")}),
         all_closed=not usable,
         waiting_others=sum(job.waiting for job in others), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
-        jobs=(*ours, *ended))
+        jobs=(*ours, *ended),
+        accounts=tuple(parts["accounts"][1].splitlines()) if "accounts" in parts and not parts["accounts"][0] else ())
 
 
 # -- what is kept -------------------------------------------------------------------------------------------------------
@@ -406,6 +410,7 @@ def _good(raw: Mapping[str, Any]) -> Reading | Balance:
     if "credit" in raw:
         return gpu_jobs.typed(Balance(raw["at"], gpu_jobs.typed(Credit(**raw["credit"]))))
     return gpu_jobs.typed(Reading(**{**raw, "closed": tuple(map(str, raw["closed"])), "cards": _cards(raw["cards"]), "facts": _facts(raw["facts"]),
+                                     "accounts": tuple(map(str, raw.get("accounts", ()))),
                                      "jobs": tuple(gpu_jobs.typed(Job(**job)) for job in raw["jobs"])}))
 
 

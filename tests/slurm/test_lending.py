@@ -4,44 +4,50 @@ whoever runs the tests; the service takes the caller for `who.name`, since one p
 from __future__ import annotations
 
 import argparse
-import base64
+import contextlib
 import dataclasses
 import json
+import os
+import shlex
 import socket
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import credit
 import gpu_jobs
 import lend
 import lending
 import loans
 import machines
+import outside_run
+import pool
+import pool_view
+import private_machines
 import pytest
 import site_config
-from outside import book, borrowed, guard, kaggle_run, lenders, lent_runs, slurm_job
+from outside import book, borrowed, files, guard, lenders, lent_runs, slurm_job
 from outside.colab import Colab
-from outside.driver import End, Spell
-from outside.kaggle import SAVE_S, Kaggle
+from outside.driver import End, Exit, Spell
 from outside.provider import (
     Credit,
     NoMachine,
     NoPlace,
     Provider,
     Refused,
+    SignedOut,
     Unreadable,
     Work,
 )
 from site_config import Accelerator, Outside, OutsideKind, Runs
 
 ME = gpu_jobs.current_user()
-LAB = Outside(OutsideKind.COLAB, (Accelerator("T4", Runs.CUDA, 2, 12.0, 15.0, rate=1.0), Accelerator("L4", Runs.CUDA, 8, 50.0, 22.0, rate=3.0)), max_open=2,
+LAB = Outside(OutsideKind.COLAB, (Accelerator("T4", Runs.CUDA, 2, 12.0, 15.0, rate=1.25), Accelerator("L4", Runs.CUDA, 8, 50.0, 22.0, rate=3.0)), max_open=2,
               tool="~/secret-tool", env_file="~/secret-env")
-BATCH = dataclasses.replace(LAB, kind=OutsideKind.KAGGLE)
 
 
 class Service:
@@ -49,7 +55,7 @@ class Service:
 
     def __init__(self) -> None:
         self.open: dict[str, str] = {}
-        self.left, self.asked, self.fails = 100.0, [], None
+        self.left, self.asked, self.fails, self.slow = 100.0, [], None, None
 
     def ask(self, *words: str, timeout: float | None = None) -> dict[str, object]:
         self.asked.append(words)
@@ -57,40 +63,24 @@ class Service:
             case ["credit", *_]:
                 rate = {"T4": 1.5, "L4": 2.7}
                 return {"left": self.left, "open": len(self.open), "rate": sum(rate[kind] for kind in self.open.values()), "refreshes_at": None}
+            case ["offered"]:
+                return {"offered": None}
             case ["open", name, kind]:
+                if self.slow:
+                    self.slow.wait(5)
                 if self.fails:
                     raise self.fails
                 self.open[name] = kind
                 return {"endpoint": "e"}
-            case ["push", name, kind, *_]:
-                self.open[name] = kind
-                return {}
             case ["find", name, *_]:
-                return ({"endpoint": "e"} if len(words) > 2 else {"run": True, "data": True}) if name in self.open else {}
+                return {"endpoint": "e"} if name in self.open else {}
             case ["close", name, *_]:
                 self.open.pop(name, None)
                 return {}
-            case ["upload", _, folder]:
-                self.asked.append(("pack", Path(folder, kaggle_run.PACK).read_bytes()))
-                return {}
-            case ["state", name]:
-                return {"phase": "runs" if name in self.open else "none"}
-            case ["log", *_]:
-                return {"log": base64.b64encode(b"said").decode()}
-            case ["bring", _, file, folder]:
-                Path(folder, file).write_bytes(b"results" * 1000)
-                return {"there": True}
         raise AssertionError(words)
 
 
 class Lab(Colab):
-    service: Service
-
-    def _ask(self, *words: str, timeout: float | None = None) -> dict[str, object]:
-        return self.service.ask(*words, timeout=timeout)
-
-
-class Batch(Kaggle):
     service: Service
 
     def _ask(self, *words: str, timeout: float | None = None) -> dict[str, object]:
@@ -104,18 +94,18 @@ def work(spend: float | None = 2.0) -> Work:
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
-    """The lender's account `lab` (and `batch`), lent to bob, whose jobs 7 and 8 run for it; carol has a job too, and no loan."""
+    """The lender's account `lab`, lent to bob, whose jobs 7 and 8 run for it; carol has a job too, and no loan."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     service, who = Service(), SimpleNamespace(name="bob")
-    Lab.service = Batch.service = service
-    site = dataclasses.replace(gpu_jobs.load_site(), outside={"lab": LAB, "batch": BATCH}, remotes={})
+    Lab.service = service
+    site = dataclasses.replace(gpu_jobs.load_site(), outside={"lab": LAB}, remotes={})
     monkeypatch.setattr(gpu_jobs, "load_site", lambda: site)
 
     def job(number: str, user: str = "bob", state: str = "RUNNING", at: str = "lab", project: str = "p") -> gpu_jobs.QueuedJob:
         return gpu_jobs.QueuedJob(number, "cpu", state, "", f"{project}:resume:x", outside=f"{at}@{ME}", user=user)
 
-    queue = [job("7"), job("8"), job("9", "carol"), job("10", state="PENDING"), job("11", at="other"), job("12", at="batch"), job("13", project="q")]
+    queue = [job("7"), job("8"), job("9", "carol"), job("10", state="PENDING"), job("11", at="other"), job("13", project="q")]
     monkeypatch.setattr(gpu_jobs, "read_queue", lambda *_: queue)
     monkeypatch.setattr(slurm_job, "submissions", lambda *_: iter(()))
     real = lenders.lender
@@ -123,7 +113,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNam
     def lender(name: str, there: Outside, for_work: Work | None = None) -> Provider:
         if borrowed.owner_of(there.access.file):
             return real(name, there, for_work)
-        return Batch(Path(), Path()) if there.kind is OutsideKind.KAGGLE else Lab(Path(), Path())
+        return Lab(Path(), Path())
 
     monkeypatch.setattr(lenders, "lender", lender)
     sockets = Path("/tmp") / f"lend-{tmp_path.name[-40:]}-{time.time_ns() % 10**9}"  # a socket's path may have 107 characters
@@ -151,12 +141,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNam
 
     threading.Thread(target=serve, daemon=True).start()
     loans.save(loans.Loan("lab", "bob", 0.0, loans.Limit(5.0)))
-    loans.save(loans.Loan("batch", "bob", 0.0, hours=loans.Limit(3.0)))
 
-    def at(name: str = "lab", spend: float | None = 2.0) -> Provider:
+    def at(spend: float | None = 2.0) -> Provider:
         found = borrowed.lent_by(ME)
         assert not found.problem, found.problem
-        terms, there = next(one for one in found.machines if one[0].machine == name)
+        ((terms, there),) = found.machines
         return lenders.lender(terms.name, there, work(spend))
 
     yield SimpleNamespace(service=service, who=who, queue=queue, job=job, at=at, log=log, site=site, tmp=tmp_path)
@@ -202,14 +191,14 @@ def test_a_loan_that_cannot_be_read_is_no_loan_without_limits(world: SimpleNames
 def test_a_borrower_opens_uses_and_gives_back_a_machine_on_the_lenders_account(world: SimpleNamespace) -> None:
     lab = world.at()
     assert lab.credit().left == 5.0 and lab.credit().note == f"lent by {ME}; at most 5 of credit"
-    assert lab.attach("gj-7-0", "T4") is None and lab.offered is not None
+    assert lab.attach("gj-7-0", "T4") is None and lab.offered() is None
     lab.open("gj-7-0", "T4")
     assert world.service.open == {"gj-7-0": "T4"} and lab.names() == ["gj-7-0"] and lab.attach("gj-7-0", "T4")
     entry = book.read(book.path_of("lab"))["gj-7-0"]
     assert (entry.user, entry.job, entry.project, entry.rate, entry.measured) == ("bob", "7", "p", 1.5, True)
     lab.close("gj-7-0", "T4")
     assert world.service.open == {} and lent_runs.load("lab", "gj-7-0").spell.ended is End.DONE
-    assert any("bob: lab open gj-7-0 T4: yes" in line for line in world.log)
+    _until(lambda: any("bob: lab ['open', 'gj-7-0', 'T4']: yes" in line for line in world.log))
 
 
 def test_nothing_of_the_lenders_reach_to_the_account_is_told(world: SimpleNamespace) -> None:
@@ -258,8 +247,54 @@ def test_use_is_not_forgotten_by_opening_again_under_the_same_name(world: Simple
     world.service.fails = None
     lab.open("gj-7-0", "L4")  # the driver asks for the next kind under the same name
     lab.close("gj-7-0", "L4")
-    with pytest.raises(Refused, match="was given back"):
+    with pytest.raises(Refused, match="was opened before"):
         lab.open("gj-7-0", "T4")
+
+
+def test_an_opening_the_service_refused_keeps_no_place_and_no_credit(world: SimpleNamespace) -> None:
+    world.service.fails = NoMachine("none")
+    with pytest.raises(NoMachine):
+        world.at().open("gj-7-0", "T4")
+    assert not lent_runs.still_open("lab") and slurm_job.places_taken("lab", []) == 0
+
+
+def test_a_price_that_cannot_be_the_kinds_own_is_not_believed(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = Service.ask
+
+    def ask(self: Service, *words: str, timeout: float | None = None) -> dict[str, object]:
+        said = real(self, *words, timeout=timeout)
+        return said | {"rate": said["rate"] / 2} if words[0] == "credit" else said  # something else went meanwhile
+
+    monkeypatch.setattr(Service, "ask", ask)
+    world.at().open("gj-7-0", "L4")
+    entry = book.read(book.path_of("lab"))["gj-7-0"]
+    assert (entry.rate, entry.measured) == (3.0, False)
+
+
+def test_hours_and_credit_bound_each_other_and_the_borrowers_tools_know(world: SimpleNamespace) -> None:
+    loans.save(loans.Loan("lab", "bob", 0.0, hours=loans.Limit(2.0)))
+    assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0
+    world.at(spend=50.0).open("gj-7-0", "T4")
+    run = lent_runs.load("lab", "gj-7-0")
+    assert (run.hours, run.cap) == (2.0, 2.5)  # at 1.25 an hour, not 50
+    assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0  # a start of its driver later does not end it early
+
+
+def test_what_an_open_machine_used_since_the_last_reading_is_not_given_twice(world: SimpleNamespace) -> None:
+    world.at(spend=5.0).open("gj-7-0", "T4")
+    later = time.time() + 2 * 3600
+    desk = lending.Desk(ME, "bob", "lab", LAB, Lab(Path(), Path()), clock=lambda: later)
+    assert desk._left(loans.load("lab", "bob"), desk._entries()).credit == pytest.approx(0.0, abs=0.01)
+
+
+def test_a_name_whose_use_is_in_the_book_is_never_opened_again(world: SimpleNamespace) -> None:
+    book.write(book.path_of("lab"), book.Entry("gj-7-0", "bob/gj-7-0", "7", "p", "T4", 0.0, 3600.0, rate=1.0, user="bob"))
+    with pytest.raises(Refused, match="was opened before"):
+        world.at().open("gj-7-0", "T4")
+
+
+def test_a_whole_loan_is_not_refused_for_a_last_digit(world: SimpleNamespace) -> None:
+    world.at(spend=5.000000001).open("gj-7-0", "T4")
 
 
 def test_the_account_and_the_lenders_places_come_before_the_loan(world: SimpleNamespace) -> None:
@@ -296,7 +331,7 @@ def test_nobody_reaches_a_machine_of_somebody_else(world: SimpleNamespace) -> No
     loans.save(loans.Loan("lab", "carol", 0.0))
     assert lab.names() == [] and lab.attach("gj-7-0", "T4") is None
     lab.close("gj-7-0", "T4")
-    with pytest.raises(Refused, match="no job 7 of carol|was given back"):
+    with pytest.raises(Refused, match="was opened before"):
         lab.open("gj-7-0", "T4")
     assert world.service.open == {"gj-7-0": "T4"}
 
@@ -306,8 +341,38 @@ def test_only_the_known_words_are_answered(world: SimpleNamespace, words: object
     with borrowed.connect(ME, 5) as connection:
         borrowed.send(connection, {"machine": "lab", "words": words})
         with pytest.raises(Refused, match="does not know|no words"):
-            borrowed.answer(connection)
+            borrowed.answer(connection, 5)
     assert not world.service.asked
+
+
+@pytest.mark.parametrize("said", [b"[" * 100_000 + b"\n", b'{"answer": {"machines": [{"terms": 1, "table": []}], "nodes": []}}\n', b'{"answer": []}\n', b"\xff\n"])
+def test_whatever_a_lender_answers_stops_nothing_here(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, said: bytes) -> None:
+    monkeypatch.setattr(lending, "handle", lambda connection, _: connection.recv(1000) and connection.sendall(said))
+    found = borrowed.lent_by(ME)
+    assert not found.machines and found.problem
+
+
+def test_an_answer_that_never_ends_is_given_up(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    def drip(connection: socket.socket, _: object) -> None:
+        with contextlib.suppress(OSError):
+            for _ in range(40):
+                connection.sendall(b"x")
+                time.sleep(0.1)
+
+    monkeypatch.setattr(lending, "handle", drip)
+    began = time.monotonic()
+    with pytest.raises(Unreadable):
+        borrowed.ask(ME, "", "loans", timeout=0.5)
+    assert time.monotonic() - began < 2
+
+
+def test_two_accounts_of_one_name_are_not_used_and_no_text_reaches_the_terminal_raw(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = lending.lent_to
+    monkeypatch.setattr(lending, "lent_to", lambda *of: real(*of) | {"machines": real(*of)["machines"] * 2})
+    assert "one name" in borrowed.lent_by(ME).problem
+    monkeypatch.setattr(lending, "lent_to", real)
+    monkeypatch.setattr(loans.Loan, "limits", property(lambda _: ["\x1b[2J\nfake: a line"]))
+    assert borrowed.lent_by(ME).machines[0][0].limits == ("?[2J?fake: a line",)
 
 
 def test_a_socket_of_somebody_else_is_not_believed(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,7 +392,7 @@ def test_a_way_is_the_lenders_bridge_with_the_borrowers_key(world: SimpleNamespa
     key = Path(f"{lab.loan.key()}.pub").read_text().strip()
     with borrowed.connect(ME, 5) as connection:
         borrowed.send(connection, {"machine": "lab", "words": ["way", "gj-7-0"], "key": key})
-        assert borrowed.answer(connection)["answer"] == {}
+        assert borrowed.answer(connection, 5) == {}
         assert borrowed.line_of(connection).decode().split()[:2] == ["gj-7-0", "--identity"]
         connection.sendall(b"SSH-2.0\n")
         assert borrowed.line_of(connection) == b"SSH-2.0\n"
@@ -336,24 +401,90 @@ def test_a_way_is_the_lenders_bridge_with_the_borrowers_key(world: SimpleNamespa
         with borrowed.connect(ME, 5) as connection:
             borrowed.send(connection, {"machine": "lab", "words": ["way", run], "key": bad})
             with pytest.raises(Refused):
-                borrowed.answer(connection)
+                borrowed.answer(connection, 5)
 
 
-def test_a_run_sent_whole_goes_through_with_its_files_and_ends_with_the_loan(world: SimpleNamespace) -> None:
-    batch, pack, home = world.at("batch", spend=None if not BATCH.spend_required else 50.0), world.tmp / "pack", world.tmp / "home"
-    pack.mkdir()
-    home.mkdir()
-    (pack / kaggle_run.PACK).write_bytes(b"code" * 5000)
-    (pack / "run.py").write_text("print()")
-    assert batch._ask("find", "gj-12-0") == {"run": False, "data": False}
-    batch._ask("upload", "gj-12-0", str(pack), timeout=5)
-    assert ("pack", b"code" * 5000) in world.service.asked
-    batch._ask("push", "gj-12-0", "T4", "99999", str(pack / "run.py"))
-    pushed = next(words for words in world.service.asked if words[0] == "push")
-    assert int(pushed[3]) == pytest.approx(3 * 3600 + SAVE_S, abs=2)  # three hours were lent
-    assert batch.attach("gj-12-0", "T4").log(0) == b"said"
-    assert batch._ask("bring", "gj-12-0", "results-0.tar", str(home), timeout=5)["there"]
-    assert (home / "results-0.tar").read_bytes() == b"results" * 1000
+@pytest.mark.parametrize(("fails", "kind", "told"), [
+    (NoPlace("KEY=s3cret"), NoPlace, "no place"), (NoMachine("KEY=s3cret"), NoMachine, "none of this kind"), (Refused("KEY=s3cret"), Refused, "does not give"),
+    (SignedOut("KEY=s3cret"), Unreadable, f"{ME} has to sign in"), (Unreadable("KEY=s3cret"), Unreadable, "no answer"), (ValueError("KEY=s3cret"), Unreadable, "journal")])
+def test_what_the_service_said_stays_with_the_lender(world: SimpleNamespace, fails: Exception, kind: type[Exception], told: str) -> None:
+    world.service.fails = fails
+    with pytest.raises(kind, match=told) as heard:
+        world.at().open("gj-7-0", "T4")
+    assert "s3cret" not in str(heard.value) and any("s3cret" in line for line in world.log)
+
+
+def _until(there: Callable[[], bool]) -> None:
+    end = time.monotonic() + 5
+    while not there():
+        assert time.monotonic() < end
+        time.sleep(0.01)
+
+
+def test_a_closing_waits_for_the_opening_of_that_machine(world: SimpleNamespace) -> None:
+    world.service.slow = threading.Event()
+    lab = world.at()
+    opening = threading.Thread(target=lab.open, args=("gj-7-0", "T4"))
+    opening.start()
+    _until(lambda: any(words[0] == "open" for words in world.service.asked))
+    closing = threading.Thread(target=lab.close, args=("gj-7-0", "T4"))
+    closing.start()
+    closing.join(0.3)
+    assert closing.is_alive()
+    world.service.slow.set()
+    opening.join(5)
+    closing.join(5)
+    assert world.service.open == {} and not lent_runs.still_open("lab")
+
+
+def test_a_machine_nobody_waits_for_any_more_is_given_back(world: SimpleNamespace) -> None:
+    world.service.slow = threading.Event()
+    connection = borrowed.connect(ME, 5)
+    borrowed.send(connection, {"machine": "lab", "words": ["open", "gj-7-0", "T4"], "cap": 2.0})
+    _until(lambda: any(words[0] == "open" for words in world.service.asked))
+    connection.close()
+    world.service.slow.set()
+    _until(lambda: any("nobody waited" in line for line in world.log))
+    assert world.service.open == {} and ("close", "gj-7-0", "T4") in world.service.asked and not lent_runs.still_open("lab")
+
+
+def test_one_person_has_so_many_connections_and_another_has_theirs(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lending, "MOST_AT_ONCE", 2)
+    with lending.place(5) as one, lending.place(5) as two, lending.place(5) as three, lending.place(6) as other:
+        assert (one, two, three, other) == (True, True, False, True)
+    with lending.place(5) as again:
+        assert again
+
+
+def test_a_request_that_comes_byte_by_byte_is_given_up(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lending, "READ_S", 0.3)
+    with borrowed.connect(ME, 5) as connection:
+        with contextlib.suppress(OSError):
+            for _ in range(10):
+                connection.sendall(b"x")
+                time.sleep(0.1)
+        _until(lambda: any("NO: " in line for line in world.log))
+
+
+def test_the_borrower_is_told_the_places_they_could_have_and_the_measured_rate(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    def seen() -> Outside:
+        return borrowed.lent_by(ME).machines[0][1]
+
+    assert (seen().max_open, seen().accelerator("T4").rate) == (2, 1.25)
+    world.at().open("gj-7-0", "T4")
+    assert (seen().max_open, seen().accelerator("T4").rate) == (2, 1.5)
+    monkeypatch.setattr(slurm_job, "places_taken", lambda *_: 2)  # the lender's own job has the other
+    assert seen().max_open == 1
+    world.at().close("gj-7-0", "T4")
+    assert seen().max_open == 0
+
+
+@pytest.mark.parametrize("change", [{"tool": "/bin/x"}, {"env_file": "/x"}, {"torch_python": "x"}, {"kind": "kaggle"}, {"kind": "pull"}, {"nonsense": 1}])
+def test_a_table_that_names_a_command_or_another_kind_is_not_used(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, change: dict[str, object]) -> None:
+    real = lending.table_of
+    monkeypatch.setattr(lending, "table_of", lambda *of: real(*of) | change)
+    found = borrowed.lent_by(ME)
+    assert not found.machines and found.problem
 
 
 # -- the guard ----------------------------------------------------------------------------------------------------------
@@ -365,13 +496,13 @@ def test_the_guard_gives_back_a_borrowers_machine_nobody_looks_after_or_that_use
     now = time.time()
 
     def step(later: float, queue: list | None) -> int:
-        return guard.lent("lab", LAB, Lab(Path(), Path()), queue, clock=lambda: now + later, out=lambda _: None, cancelled=lambda _: False)
+        return guard.lent("lab", LAB, Lab(Path(), Path()), queue, clock=lambda: now + later, out=lambda _: None)
 
     assert [step(600, world.queue), step(700, None), step(800, []), step(2500, [])] == [0, 0, 0, 0]  # slurm's silence is no absence
     assert book.read(book.path_of("lab"))["gj-7-0"].used == pytest.approx(1.5 * 2500 / 3600, rel=0.01)
     assert step(2700, [world.queue[0]]) == 1 and world.service.open == {"gj-7-0": "T4"}  # 8 without its job for over 30 minutes
     assert step(2 / 1.5 * 3600 + 800, world.queue) == 0  # its cap is used, and its driver has a while to end it
-    assert step(2 / 1.5 * 3600 + 1000, world.queue) == 1 and world.service.open == {}
+    assert step(2 / 1.5 * 3600 + 1000, None) == 1 and world.service.open == {}  # that needs no slurm
     assert lent_runs.load("lab", "gj-7-0").spell.ended is End.GUARD
 
 
@@ -408,7 +539,10 @@ def test_what_is_lent_is_in_the_borrowers_pool_and_goes_when_taken_back(world: S
     name, own = f"lab@{ME}", machines.own(world.site)
     monkeypatch.setattr(site_config, "is_admin", lambda *_: False)
     seen = machines.mine(world.site)
-    assert seen.site.outside[name].access.owner == ME and name in seen.unasked and name not in seen.leaving
+    assert name not in seen.site.outside and [terms.name for terms in machines.offers(seen)] == [name]  # a stranger's: only an offer
+    assert not machines.choose(f"other@{ME}") and machines.choose(name)
+    seen = machines.mine(world.site)
+    assert seen.site.outside[name].access.owner == ME and name not in seen.leaving and not machines.offers(seen)
     world.at().open("gj-7-0", "T4")
     lend.take_back(commands("take-back", "lab", "--from", "bob"), own, ME, ok)
     assert "1 machine(s) open for them stay" in capsys.readouterr().out
@@ -418,16 +552,98 @@ def test_what_is_lent_is_in_the_borrowers_pool_and_goes_when_taken_back(world: S
         world.at().open("gj-8-0", "T4")
     lend.take_back(commands("take-back", "lab", "--from", "bob", "--stop"), own, ME, ok)
     assert world.service.open == {} and loans.load("lab", "bob") is None and name not in machines.mine(world.site).site.outside
-    with pytest.raises(site_config.SiteError, match="no more"):
-        machines.table_for(world.site, Outside, name, seen.site.outside[name].access.file)
+    file = seen.site.outside[name].access.file
+    with pytest.raises(machines.NotLent, match="no more"):
+        machines.table_for(world.site, Outside, name, file)
+    assert machines.gone(name, file)
+
+    def silent(*_: object) -> None:
+        raise Unreadable("silent")
+
+    monkeypatch.setattr(borrowed, "connect", silent)
+    assert not machines.gone(name, file)  # silence is no answer
+
+
+def test_an_admins_account_is_in_the_pool_unasked_with_the_sites_own_refusals(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(borrowed, "lenders", lambda: [ME])
+    monkeypatch.setattr(site_config, "is_admin", lambda _, user: user == ME)
+    site = dataclasses.replace(world.site, outside={"lab": dataclasses.replace(LAB, repos_refused=("github.com/x",))})
+    found = machines.mine(site).site.outside[f"lab@{ME}"]
+    assert found.repos_refused == ("github.com/x",) and found.max_open == 2
+
+
+def test_the_limits_of_a_lent_node_count_unasked_but_only_from_its_owner(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(borrowed, "lenders", lambda: [ME])
+    monkeypatch.setattr(site_config, "is_admin", lambda *_: False)
+    loans.save(loans.Loan("lap", "bob", 0.0, at_once=1))
+
+    def seen(owner: str) -> machines.Mine:
+        node = dataclasses.replace(world.site.nodes[0], name="lap", part_time=True, access=site_config.Access(owner))
+        site = dataclasses.replace(world.site, nodes=(node,))
+        monkeypatch.setattr(gpu_jobs, "load_site", lambda: site)
+        return machines.mine(site)
+
+    mine = seen(ME)
+    assert [terms.at_once for terms in mine.nodes["lap"]] == [1] and not mine.lent  # their account stays an offer
+    assert not seen("carol").nodes
+
+
+def test_a_job_whose_account_was_taken_back_ends_instead_of_waiting() -> None:
+    calls: list[str] = []
+    job = SimpleNamespace(spells=list, leave=calls.append, park=lambda *_: calls.append("parked") or True)
+    assert outside_run.refused(job, work(), "no more") == Exit.REFUSED and not calls
+    assert outside_run.refused(job, dataclasses.replace(work(), placed=True), "no more") == 0 and calls == ["no more", "parked"]
+
+
+def test_a_borrowers_machine_is_named_when_the_accounts_file_is_gone_or_wrong(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    world.at().open("gj-7-0", "T4")
+    assert credit.run_guard(dataclasses.replace(world.site, outside={})) == 1 and "gj-7-0, lent to bob" in capsys.readouterr().err
+    (lent_runs.folder("lab") / "gj-8-0.json").write_text("{}")  # damaged: it is named, and stops no other account's turn
+    seen: list[str] = []
+    monkeypatch.setattr(guard, "accounts", lambda _: [("lab", ""), ("other", "/gone")])
+    monkeypatch.setattr(guard, "prune", lambda name, *_, **__: seen.append(name))
+    assert credit.run_guard(world.site) == 1 and seen == ["other"] and "cannot be read (KeyError" in capsys.readouterr().err
+
+
+def test_a_borrowers_records_end_once_the_owner_says_it_is_lent_no_more(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    file, name = str(borrowed.SOCKETS / ME), f"lab@{ME}"
+    mine = dataclasses.replace(work(), site=name, machine_file=file)
+    folder = files.save_work(mine).parent
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 1.0)])
+    loans.forget(loans.load("lab", "bob"))
+    monkeypatch.setattr(slurm_job, "submissions", lambda *_: iter(()))
+    assert credit.run_guard(world.site) == 0 and files.spells(folder)[1][0].ended is End.LOST
 
 
 def test_only_ones_own_can_be_lent_and_not_a_computer_jobs_run_on_as_its_owner(world: SimpleNamespace) -> None:
-    pull, other = dataclasses.replace(LAB, kind=OutsideKind.PULL), site_config.Remote("h", "r", access=site_config.Access("carol"))
-    mine = machines.Mine(dataclasses.replace(world.site, outside={"mac": pull}, remotes={"far": other}))
-    for name, why in (("mac", "could read everything"), ("far", "ask carol"), ("none", "no machine"), ("x@carol", "only its owner")):
+    node = dataclasses.replace(world.site.nodes[0], name="lap", part_time=True, access=site_config.Access("carol"))
+    outside = {"mac": dataclasses.replace(LAB, kind=OutsideKind.PULL), "batch": dataclasses.replace(LAB, kind=OutsideKind.KAGGLE)}
+    mine = machines.Mine(dataclasses.replace(world.site, outside=outside, nodes=(node,)))
+    for name, why in (("mac", "could read everything"), ("batch", "holds a token"), ("lap", "ask carol"), ("none", "no machine"), ("x@carol", "only its owner")):
         with pytest.raises(Refused, match=why):
             lend.lend(commands("lend", name, "--to", "root"), mine, ME, ok)
+
+
+def test_another_slurm_is_not_lent_but_told_of(world: SimpleNamespace, capsys: pytest.CaptureFixture) -> None:
+    far = site_config.Remote("h", "r", setup="module load x", submit_command="s")
+    mine = machines.Mine(dataclasses.replace(world.site, remotes={"far": far}))
+    assert lend.lend(commands("lend", "far", "--to", "root"), mine, ME, ok) == 0 and loans.load("far", "root") is None
+    line = capsys.readouterr().out.splitlines()[-1].strip()
+    asked = pool.parser().parse_args(shlex.split(line)[1:])
+    assert (asked.host, asked.root, asked.setup, asked.submit_command) == ("h", "r", "module load x", "s")
+
+
+def test_an_account_is_lent_only_once_its_owners_service_answers(world: SimpleNamespace) -> None:
+    mine = machines.own(world.site)
+    lend.lend(commands("lend", "lab", "--to", "root", "--credit", "3"), mine, ME, ok)
+    assert loans.load("lab", "root").credit == loans.Limit(3.0)
+    os.rename(borrowed.SOCKETS / ME, borrowed.SOCKETS / "aside")
+    try:
+        with pytest.raises(Refused, match="an admin deletes it"):
+            lend.lend(commands("lend", "lab", "--to", "daemon"), mine, ME, ok)
+    finally:
+        os.rename(borrowed.SOCKETS / "aside", borrowed.SOCKETS / ME)
+    assert loans.load("lab", "daemon") is None
 
 
 def test_a_node_is_lent_by_its_group_and_nothing_is_kept_when_that_fails(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -441,6 +657,9 @@ def test_a_node_is_lent_by_its_group_and_nothing_is_kept_when_that_fails(world: 
         ran.append(argv)
         return subprocess.CompletedProcess(argv, int("gpasswd" in argv), "", "")
 
+    two = dataclasses.replace(mine.site, nodes=(node, dataclasses.replace(node, name="top", access=site_config.Access("carol"))))
+    with pytest.raises(Refused, match="would lend them all"):
+        lend.lend(commands("lend", "lap", "--to", "root"), machines.Mine(two), ME, ok)
     with pytest.raises(Refused, match="sudo gpasswd -a root g"):
         lend.lend(commands("lend", "lap", "--to", "root", "--hours", "5/week"), mine, ME, no)
     assert loans.load("lap", "root") is None
@@ -449,6 +668,29 @@ def test_a_node_is_lent_by_its_group_and_nothing_is_kept_when_that_fails(world: 
     members.add("root")
     lend.take_back(commands("take-back", "lap", "--from", "root"), mine, ME, lambda argv, **_: ran.append(argv) or ok(argv))
     assert ["gpasswd", "-d", "root", "g"] in ran and loans.load("lap", "root") is None
+
+
+def test_the_page_says_to_whom_a_machine_is_lent_and_what_is_left(world: SimpleNamespace) -> None:
+    world.at().open("gj-7-0", "T4")
+    (line,) = pool_view.pool(machines.own(world.site), ME, [], now=time.time()).accounts[0].terms.loans
+    assert line.startswith("lent to bob; at most 5 of credit; ") and line.endswith("1 open now")
+
+
+def test_an_admin_is_told_the_name_and_kind_of_others_machines_and_no_forged_ones(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = world.tmp / "told"
+    folder.mkdir()
+    monkeypatch.setattr(private_machines, "_folder", lambda: folder)
+    mine = dataclasses.replace(machines.own(world.site), own=frozenset({"lab", "far"}))
+    private_machines.tell(mine)
+    told = folder / f"{ME}.json"
+    assert told.stat().st_mode & 0o777 == 0o640 and not list(private_machines.everybodys())  # one's own stand on the page already
+    (folder / "root.json").write_text('{"fake": "colab"}')  # not root's
+    (folder / "daemon.json").symlink_to(told)
+    pipe = folder / "carol.json"
+    os.mkfifo(pipe)
+    monkeypatch.setattr(gpu_jobs, "current_user", lambda: "carol")
+    private_machines.tell(mine)  # somebody put it there so that this waits for ever
+    assert [(one.owner, one.name, one.kind) for one in private_machines.everybodys()] == [(ME, "far", "slurm"), (ME, "lab", "colab")]
 
 
 def test_a_nodes_limits_leave_it_out_for_the_borrower() -> None:
@@ -462,6 +704,6 @@ def test_a_nodes_limits_leave_it_out_for_the_borrower() -> None:
 
 def test_a_spell_keeps_its_place_in_the_record(world: SimpleNamespace) -> None:
     run = lent_runs.LentRun("bob", "7", "p", Spell("gj-7-0", "T4", 1.0, rate=1.0), 2.0, None, True)
-    lent_runs.keep("lab", LAB, run, 3601.0)
+    lent_runs.keep("lab", run, 3601.0)
     assert lent_runs.load("lab", "gj-7-0") == run and run.promised(3601.0) == (1.0, 0.0)
     assert Credit(1.0, "units", 0).left == 1.0

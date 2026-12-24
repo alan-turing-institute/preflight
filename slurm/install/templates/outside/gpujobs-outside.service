@@ -7,3 +7,5 @@ Description=lifecycle=service give back unwatched outside machines ($install_dir
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 $install_dir/slurm/credit.py guard
+# a pass that hangs must not stop the ones after it; one that brings results home may take an hour for each machine
+TimeoutStartSec=14400

@@ -193,6 +193,15 @@ It works on mains power only, one job at a time, and a closed lid only pauses a 
 Then send a job there with `--site lab`. `gpujobs-pool test lab` says what is missing when that does not work. The tools also read what
 the machine is made of and time it with a job of about a minute; the page "Specifications" shows both.
 
+To let a colleague use your Colab account, or a machine of yours that is part of this pool part of the time:
+
+    gpujobs-pool lend mycolab --to alice --credit 20/month     # they send jobs with --site mycolab@YOU; your sign-in stays yours
+    gpujobs-pool who                                           # what is lent, and what is left
+    gpujobs-pool take-back mycolab --from alice
+
+What others lend you stands in `gpujobs-pool list`. Whoever lends you an account can read what your jobs send there. The README, section 7, has
+the limits and what cannot be lent.
+
 ## 6. The jobs page
 
 Your access sheet gives the page's address and how you reach it. Usually it is a web address on the site's private

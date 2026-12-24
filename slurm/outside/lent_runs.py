@@ -4,20 +4,24 @@ a part of its credit, like a machine of the lender's own jobs."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import fetch_record
 import gpu_jobs
-from site_config import Outside
 
 from outside import book, files
 from outside.driver import End, Spell
 
 FOLDER = "lent"
+#: What reading a record that is damaged, or of another version of these tools, may raise.
+DAMAGED = (OSError, ValueError, TypeError, KeyError)
+#: Beside a record: the key its user goes there with.
+WAY = ".pub"
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,13 @@ def load(site: str, run: str) -> LentRun | None:
     return LentRun(**{**raw, "spell": files.spell_of(raw["spell"])})
 
 
+@contextlib.contextmanager
+def turn(site: str, run: str) -> Iterator[None]:
+    """One opening or closing of that machine at a time. Taken before the lock of the account's book, never after."""
+    with book.locked(folder(site) / f"{run}.json"):
+        yield
+
+
 def every(site: str) -> list[LentRun]:
     """Raises `ValueError`, `KeyError` or `TypeError` for a record that cannot be read: a machine may be open under it."""
     return [run for path in sorted(folder(site).glob("*.json")) if (run := load(site, path.stem))]
@@ -80,14 +91,14 @@ def still_open(site: str) -> list[LentRun]:
     return [run for run in every(site) if run.open]
 
 
-def keep(site: str, there: Outside, run: LentRun, at: float) -> LentRun:
-    """Save its newest state, here and in the account book."""
+def keep(site: str, run: LentRun, at: float) -> LentRun:
+    """Save its newest state, here and in the account book: all of its time, for nobody makes a borrower stop when the service's own limit is near."""
     folder(site).mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
     path = folder(site) / f"{run.spell.name}.json"
     gpu_jobs.write_json(path, dataclasses.asdict(run))
     path.chmod(fetch_record.PRIVATE_FILE)
     spell = run.spell
-    until = min(at, spell.over or at, spell.opened_at + there.session_max_h * book.HOUR_S) if run.opened else spell.opened_at
+    until = min(at, spell.over or at) if run.opened else spell.opened_at
     book.write(book.path_of(site), book.Entry(spell.name, run.work, run.job, run.project, spell.accelerator, spell.opened_at, until, spell.rate, spell.measured,
                                               str(spell.ended), run.user))
     return run
@@ -98,21 +109,10 @@ def ended(run: LentRun, how: End, at: float) -> LentRun:
     return dataclasses.replace(run, spell=dataclasses.replace(run.spell, ended=how if run.opened else End.NOT_OPENED, over=run.spell.over or at))
 
 
-def after_state(run: LentRun, said: Mapping[str, object], now: float) -> LentRun:
-    """With the times a service that takes a run whole gives for it (`kaggle_tool.py state`): the wait in its queue is no use."""
-    phase, outcome = said.get("phase"), said.get("outcome")
-    spell = run.spell
-    if phase == "waits":
-        spell = dataclasses.replace(spell, opened_at=now)
-    elif phase == "over" and not spell.over:
-        began, over = (outcome or {}).get("began"), (outcome or {}).get("over")
-        spell = dataclasses.replace(spell, opened_at=began or spell.opened_at, over=over or now)
-    return dataclasses.replace(run, spell=spell)
-
-
-def prune(site: str, keep_days: float, now: float, gone: Callable[[Path], None] = Path.unlink) -> None:
+def prune(site: str, keep_days: float, now: float) -> None:
     """Delete the records of machines given back over `keep_days` ago; the account book keeps their use."""
     for path in folder(site).glob("*.json"):
         run = load(site, path.stem)
         if run and not run.open and now - path.stat().st_mtime > keep_days * 24 * book.HOUR_S:
-            gone(path)
+            for file in (path, path.with_suffix(WAY), path.with_suffix(".lock")):
+                file.unlink(missing_ok=True)

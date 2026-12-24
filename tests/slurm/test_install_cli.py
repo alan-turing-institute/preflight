@@ -166,6 +166,7 @@ def test_apply_then_check_against_a_temp_root(env):
         f"{state}/metrics": ("0755", "slurm"),  # only the agent writes the per-job textfiles
         f"{state}/remote": ("0755", "slurm"),  # and the copied-back job state of the part-time machines
         f"{state}/keeper": ("0755", USER),  # its heartbeat's home
+        f"{state}/private": ("3773", "root"),  # anybody puts their own file in, and only the admins list them
         f"{state}/measured": ("2775", "root"),  # every page believes it: its group, the admins, writes there and nobody else
         f"{state}/requests": ("1777", "slurm"),
         **{f"{state}/{name}": ("1777", None) for name in sticky},
@@ -1010,3 +1011,10 @@ def test_the_machines_are_timed_as_the_admin_and_never_as_root(monkeypatch, caps
     said = capsys.readouterr()
     assert "gpujobs-pool measure --due" in said.out and "slurm is silent" in said.err
     assert asked[0][asked[0].index("-u") + 1] == USER and any(word.startswith("HOME=") and "root" not in word for word in asked[0])  # root's HOME would hold its notes
+
+
+def test_the_installer_starts_on_a_machine_without_a_site_file(tmp_path: Path) -> None:
+    example = Path(cli.__file__).parents[1] / "site.example.toml"
+    done = subprocess.run([sys.executable, str(Path(cli.__file__)), "--site", str(example), "render", "--out", str(tmp_path / "out")], capture_output=True,
+                          text=True, check=False, env={**os.environ, "GPUJOBS_SITE": str(tmp_path / "none.toml")})
+    assert done.returncode == 0 and (tmp_path / "out" / "etc/tmpfiles.d/gpujobs-lend.conf").exists(), done.stderr

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
+import machines
 from site_config import Outside
 
 from outside import book, files, lent_runs
@@ -33,7 +34,6 @@ from outside.driver import (
     reading,
     rest_of_log,
     told_to_stop,
-    with_times,
 )
 from outside.provider import (
     Machine,
@@ -82,7 +82,33 @@ def accounts(sites: Mapping[str, Outside]) -> list[tuple[str, str]]:
     """What a pass has to look at: each site whose account book shows that this user opened a machine there, and each submission's
     own, which may no longer be among `sites`; with the user's file it stands in ("": the site file)."""
     known = {(name, site.access.file) for name, site in sites.items() if book.path_of(name).exists()}
-    return sorted(known | {(name, work.machine_file) for name in files.sites() for _, work in files.works(name)})
+    known |= {(name, work.machine_file) for name in files.sites() for _, work in files.works(name)}
+    named = {name for name, _ in known}
+    return sorted(known | {(name, str(machines.path_of(name))) for name in files.sites() if name not in named and _may_be_lent_out(name)})
+
+
+def _may_be_lent_out(name: str) -> bool:
+    """Whether a machine may be open there for a borrower: also of an account whose settings are gone or have a mistake."""
+    try:
+        return bool(lent_runs.still_open(name))
+    except lent_runs.DAMAGED:
+        return True
+
+
+def forget_lost(name: str, machine_file: str, queue: Sequence[gpu_jobs.QueuedJob] | None) -> None:
+    """The owner of a lent account has said that it is lent to this user no more, which they say only once no machine of theirs is open there:
+    their records say so too, but those of a job whose driver still runs."""
+    if queue is None:
+        return
+    driven = {folder for job, folder in submissions(queue, name) if job.active}
+    for folder, work in files.works(name):
+        if folder in driven or work.machine_file != machine_file:
+            continue
+        job, spells = files.spells(folder)
+        for spell in (spell for spell in spells if not spell.ended):
+            files.save_spell(folder, job, dataclasses.replace(spell, ended=end_of(spell, End.LOST)))
+            if entry := book.read(book.path_of(name)).get(spell.name):
+                book.write(book.path_of(name), dataclasses.replace(entry, ended=str(End.LOST)))
 
 
 def left_open(name: str, machine_file: str) -> list[str]:
@@ -149,13 +175,21 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
 # -- machines opened for somebody the account is lent to ----------------------------------------------------------------
 
 
-def end_lent(name: str, site: Outside, provider: Provider, run: lent_runs.LentRun, how: End, now: float) -> None:
-    """Give it back, write its use down, and let the lender's own jobs that wait for a place know."""
+def give_back(name: str, site: Outside, provider: Provider, run: lent_runs.LentRun, how: End, now: float) -> None:
+    """Close it, write its use down, and let the lender's own jobs that wait for a place know. Whoever calls has its `lent_runs.turn`."""
     provider.close(run.spell.name, run.spell.accelerator)
     with book.locked(book.path_of(name)):
-        lent_runs.keep(name, site, lent_runs.ended(run, how, now), now)
+        lent_runs.keep(name, lent_runs.ended(run, how, now), now)
         if (queue := gpu_jobs.read_queue()) is not None:
             let_next(name, site.max_open, queue)
+
+
+def end_lent(name: str, site: Outside, provider: Provider, run: lent_runs.LentRun, how: End, clock: Callable[[], float] = time.time) -> None:
+    """Give it back, after an opening of it that is under way."""
+    with lent_runs.turn(name, run.spell.name):
+        now = lent_runs.load(name, run.spell.name)
+        if now and now.open:
+            give_back(name, site, provider, now, how, clock())
 
 
 def _with_job(run: lent_runs.LentRun, queue: Sequence[gpu_jobs.QueuedJob]) -> bool:
@@ -163,42 +197,35 @@ def _with_job(run: lent_runs.LentRun, queue: Sequence[gpu_jobs.QueuedJob]) -> bo
 
 
 def lent(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
-         out: Callable[[str], None] = print, cancelled: Callable[[str], bool] = was_cancelled) -> int:
-    """One pass over the machines open for borrowers: note what they use, and give back those nobody looks after any more, or that have used all
-    they may. The borrower's own guard comes first, at `unwatched_s`, and brings their results home. How many were given back."""
-    if queue is None:
-        return 0
-    now, closed, alone = clock(), 0, {}
+         out: Callable[[str], None] = print) -> int:
+    """One pass over the machines open for borrowers: note what they use, and give back those that have used all they may, or that nobody looks
+    after any more (while slurm is silent, none counts as that). The borrower's own guard comes first, at `unwatched_s`, and brings their results
+    home. How many were given back."""
+    now, closed = clock(), 0
     seen = files.site_dir(name) / LENT_SEEN
     before = _times(seen)
+    alone = dict(before) if queue is None else {}
     for run in lent_runs.still_open(name):
         machine_name = run.spell.name
         try:
-            machine = provider.attach(machine_name, run.spell.accelerator)
-            if machine is None:
+            if provider.attach(machine_name, run.spell.accelerator) is None:
                 if run.opened or now - run.spell.opened_at > site.unwatched_s:
-                    end_lent(name, site, provider, run, End.LOST, now)
+                    end_lent(name, site, provider, run, End.LOST, clock)
                 continue
-            at_work = False
-            if provider.goes_on_alone:  # what it uses is its own time, not the wait before it or after
-                status = machine.poll()
-                run = dataclasses.replace(run, spell=with_times(run.spell, status, now))
-                at_work = status.phase in (Phase.QUEUED, Phase.RUNNING)
             with book.locked(book.path_of(name)):
                 if (known := lent_runs.load(name, machine_name)) is None or not known.open:
                     continue
-                run = lent_runs.keep(name, site, dataclasses.replace(run, opened=run.opened or not provider.goes_on_alone or at_work), now)
+                run = lent_runs.keep(name, dataclasses.replace(known, opened=True), now)
             if run.over_by_s(now) > LENT_LATE_S:
                 why = "it has used all it was lent for"
-            elif _with_job(run, queue):
+            elif queue is None or _with_job(run, queue):
                 continue
             else:
                 alone[machine_name] = before.get(machine_name, now)
-                kept = provider.goes_on_alone and not cancelled(run.job)
-                if now - alone[machine_name] < (site.keep_work_days * DAY_S if kept else 2 * site.unwatched_s):
-                    continue  # a run sent whole ends by itself, and its owner may still want its results
+                if now - alone[machine_name] < 2 * site.unwatched_s:
+                    continue
                 why = "no job of theirs looks after it"
-            end_lent(name, site, provider, run, End.GUARD, now)
+            end_lent(name, site, provider, run, End.GUARD, clock)
         except (Unreachable, Unreadable, Refused) as error:
             out(f"[guard] {machine_name}, lent to {run.user}, could not be looked at, tried again next time: {error}")
             continue

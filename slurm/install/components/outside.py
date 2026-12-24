@@ -12,14 +12,13 @@ from string import Template
 
 import render
 import site_config
-from outside import borrowed
 
 from . import run
 
 NAME = "outside"
 UNITS = ("gpujobs-outside.service", "gpujobs-outside.timer",  # the guard
          "gpujobs-place.service", "gpujobs-place.timer",  # `placement/placer.py`
-         "gpujobs-lend.service", "gpujobs-lend.socket")  # `lending.py`
+         "gpujobs-lend@.service", "gpujobs-lend.socket")  # `lending.py`
 TMPFILES = Path("/etc/tmpfiles.d/gpujobs-lend.conf")
 UNIT_DIR = Path("/etc/systemd/user")
 
@@ -30,7 +29,7 @@ def enabled(site) -> bool:
 
 def files(site) -> dict[str, render.FileSpec]:
     # looked at three times within the shortest time a machine may stay unwatched
-    values = {"install_dir": site.install_dir, "lend_dir": borrowed.SOCKETS, "every_s": max(60, min((o.unwatched_s for o in site.outside.values()), default=site_config.Outside.unwatched_s) // 3)}
+    values = {"install_dir": site.install_dir, "lend_dir": site_config.LEND_SOCKETS, "every_s": max(60, min((o.unwatched_s for o in site.outside.values()), default=site_config.Outside.unwatched_s) // 3)}
     return {
         str(TMPFILES if unit == TMPFILES.name else UNIT_DIR / unit): render.FileSpec(
             Template((render.TEMPLATES / NAME / unit).read_text()).substitute(values), render.FILE_MODE, "root"

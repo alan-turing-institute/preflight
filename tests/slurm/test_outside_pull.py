@@ -186,7 +186,7 @@ def test_a_command_that_stands_still_hears_the_stop(mac: Mac, lender: pull.Pull,
 
 
 def test_a_run_deleted_there_is_lost_here(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
-    run = begin(mac, lender, work("true"))
+    run = begin(mac, lender, work("sleep 1"))  # still at work at the look, however busy this machine is
     mac.look()
     until(lambda: (mac.runs / RUN / "outcome.json").exists())
     pull_worker.shutil.rmtree(mac.runs / RUN)

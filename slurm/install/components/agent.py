@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pwd
 import socket
 from pathlib import Path
 from string import Template
@@ -22,6 +23,8 @@ STICKY = ("jobs", "events", "footprints", "requests", "logs", "scripts", "manife
 AGENT_ONLY = ("agent", "metrics", "remote")
 # what each machine of the site file is made of and how fast it is (specs.py): every page believes it, so only admins write there
 ADMINS_ONLY = "measured"
+#: What each person tells the admins of their own machines (`private_machines.py`): anybody puts a file in, and only the admins list them.
+TOLD_ADMINS = "private"
 
 
 def enabled(site) -> bool:
@@ -52,13 +55,22 @@ def packages(site) -> list[str]:
     return ["rsync"] if site.part_time_nodes and not site.shared_state else []  # the copy-back of job state
 
 
+def _is_user(name: str) -> bool:
+    try:
+        return bool(pwd.getpwnam(name))
+    except KeyError:
+        return False
+
+
 def refusals(site, hostname: str | None = None) -> list[str]:
     """On a unified-memory site the agent's memory guard watches only the agent's own node (D44), so a GPU node
     elsewhere would run unguarded: refused at install rather than installed half-watched."""
+    unknown = [f"node {node.name}: its owner {node.access.owner} has no account on this machine" for node in site.part_time_nodes
+               if node.access.owner and not _is_user(node.access.owner)]
     if not site.unified_memory:
-        return []
+        return unknown
     here = (hostname or socket.gethostname()).split(".")[0]
-    return [f"node {node.name} has GPUs on a unified-memory site but is not this machine: the memory guard watches only "
+    return unknown + [f"node {node.name} has GPUs on a unified-memory site but is not this machine: the memory guard watches only "
             "the agent's own node (several GPU nodes are a later change)" for node in site.nodes if node.gpus and node.name != here]
 
 
@@ -73,7 +85,8 @@ def state_dir_commands(site) -> list[list[str]]:
     dirs += [["install", "-d", "-m", "1777", *(["-o", user, "-g", user] if name == "requests" else []), str(state / name)]
              for name in STICKY]
     dirs += [["install", "-d", "-m", "0755", "-o", user, "-g", user, str(state / name)] for name in AGENT_ONLY]
-    return [*dirs, ["install", "-d", "-m", "2775", "-o", "root", "-g", site.admin_group, str(state / ADMINS_ONLY)]]
+    return [*dirs, ["install", "-d", "-m", "2775", "-o", "root", "-g", site.admin_group, str(state / ADMINS_ONLY)],
+            ["install", "-d", "-m", "3773", "-o", "root", "-g", site.admin_group, str(state / TOLD_ADMINS)]]
 
 
 def post_install(site) -> list[list[str]]:
@@ -82,7 +95,7 @@ def post_install(site) -> list[list[str]]:
         ["groupadd", "-f", site.admin_group],
         *([["groupadd", "-f", site.service.group]] if site.service else []),
         *([["groupadd", "-f", site.part_time_group]] if site.part_time_group else []),
-        *([["gpasswd", "-A", ",".join(owners), site.part_time_group]] if site.part_time_group and owners else []),
+        *([["gpasswd", "-A", ",".join(owners), site.part_time_group]] if site.part_time_group else []),
         *state_dir_commands(site),
         ["systemctl", "daemon-reload"],
         ["systemctl", "enable", UNIT],

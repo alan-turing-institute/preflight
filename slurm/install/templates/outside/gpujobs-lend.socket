@@ -1,12 +1,15 @@
-# Where the people a user lends machines to ask for them. A user unit: `gpujobs-pool lend` switches it on. Rendered by
+# Where the people a user lends accounts to ask for them. A user unit: `gpujobs-pool lend` switches it on. Rendered by
 # slurm/install/components/outside.py; do not edit by hand.
 [Unit]
-Description=lending service of this user's machines (gpujobs-pool lend)
+Description=lending service of this user's accounts (gpujobs-pool lend)
 
 [Socket]
 ListenStream=$lend_dir/%u
 # anyone may ask: who asks is what the kernel says, and what they get is what they were lent
 SocketMode=0666
+# one process a connection, so an install or a crash touches one request; how many one person may have is counted there
+Accept=yes
+MaxConnections=256
 
 [Install]
 WantedBy=sockets.target
