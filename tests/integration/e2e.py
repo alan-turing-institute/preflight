@@ -206,7 +206,8 @@ def placed(level: Level, job: str) -> int:
 def can_submit(user: str) -> tuple[bool, str]:
     """Whether slurmctld would accept a job from `user` (nothing is queued)."""
     done = cl("sbatch", "--test-only", "--wrap", "true", "--mem", "100M", user=user)
-    return done.rc == 0, done.text[-140:]
+    node = "" if done.rc == 0 else f" (node: {sh('sinfo -h -N -o %T,%E,%H').text.strip()})"  # seen once in two runs: "node configuration is not available"
+    return done.rc == 0, done.text[-140:] + node
 
 
 def status_text(user: str) -> str:
