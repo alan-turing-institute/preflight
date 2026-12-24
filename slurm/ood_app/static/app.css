@@ -330,7 +330,8 @@ tr.stale > td:not(.state, .lead), tr.stale > td.state .why + .why + .why, .card.
 
 /* Specifications page */
 table.specs td { vertical-align: top; }
-table.specs td.speed { min-width: 130px; }
+table.side td.speed { min-width: 120px; }
+@media (min-width: 641px) { table.side th:nth-child(n+2):nth-child(-n+4) { width: 14%; } }  /* alike, so that bars compare across them */
 td.speed svg { display: block; width: 100%; height: 8px; margin-top: 6px; border-radius: 4px; }
 td.speed .track { fill: none; }
 td.speed.borrowed .series { opacity: 0.45; }
