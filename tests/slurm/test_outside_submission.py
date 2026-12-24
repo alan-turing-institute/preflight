@@ -29,8 +29,10 @@ def repo(tmp_path: Path) -> Path:
     (repo / "src" / "lib.py").write_text("X = 1\n")
     (repo / "run.py").write_text("import lib\n")
     (repo / "results").mkdir()
+    (repo / "docs").mkdir()
+    (repo / "docs" / "notes.md").write_text("kept by git, imported by nothing\n")
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "add", "src", "run.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "src", "run.py", "docs"], check=True)
     return repo
 
 
@@ -96,6 +98,7 @@ def test_it_becomes_a_small_local_job_with_a_licence_and_a_frozen_copy(
     ({"--spend": "11"}, [], "too little credit: 10.00 units left"),
     ({"--fetch-back": None}, [], "--fetch-back is required"),
     ({"--fetch-back": "src"}, [], "it holds source files"),
+    ({"--fetch-back": "docs"}, [], "it holds source files"),
     ({"--project": "secret"}, [], "project secret may not go to c"),
     ({}, ["--gpu"], "--gpu does not go with c"),
     ({}, ["--mem", "8G"], "--mem does not go with c"),
@@ -142,7 +145,7 @@ def test_other_jobs_claims_are_read_from_their_own_files_and_a_missing_answer_is
 ) -> None:
     monkeypatch.setattr(gpu_jobs, "current_user", lambda: "me")
     folders = {}
-    for job, spend in (("60", 4.0), ("61", 3.0)):
+    for job, spend in (("60", 4.0), ("61", 3.0), ("62", 50.0), ("63", 50.0)):  # 62 is hers, 63 is of another site
         base = submission.Work(id=f"w{job}", project="p", site="c", command=("x",), accelerators=("T4",), code=tmp_path, files=(), roots=(),
                                names=(), python=(), repo=repo, workdir=".", spend=spend)
         folders[job] = files.save_work(base).parent

@@ -233,6 +233,9 @@ def test_the_spend_cap_and_the_services_own_limit_end_a_machine(drive: Callable[
     service = ends_after(4)
     driver = drive(service)
     assert driver.run() == Exit.SPENT and service.open_now == {}  # 6 units at 1.5 an hour are 4 hours
+    service = ends_after(4)
+    driver = drive(service, id="once", resumes=False)
+    assert driver.run() == Exit.SPENT  # its allowance ended it, not a lost machine
     service = ends_after(12)
     driver = drive(service, id="long", spend=1000.0, resumes=False)
     service.left = 5000.0
@@ -274,7 +277,7 @@ def test_a_signal_while_a_machine_opens_waits_for_the_answer_and_closes_it(drive
 
     service.open = told_while_opening
     assert driver.run() == 143
-    assert service.open_now == {} and slurm.saved[-1].ended == "cancelled"
+    assert "open gj-50-0 T4" in service.seen and service.open_now == {} and slurm.saved[-1].ended == "cancelled"
     with pytest.raises(Stopped):
         drive(service).on_signal(signal.SIGTERM)
 

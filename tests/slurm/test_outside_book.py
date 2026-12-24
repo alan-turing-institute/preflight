@@ -5,6 +5,7 @@ from __future__ import annotations
 import multiprocessing
 import time
 from dataclasses import replace
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
 
 import pytest
@@ -42,7 +43,8 @@ def test_a_rate_is_the_services_newest_figure_never_the_listed_one() -> None:
     assert (book.rate(entries, "T4"), book.rate(entries, "A100")) == (1.3, None)
 
 
-def _claim(path: Path, balance: float, cap: float) -> None:
+def _claim(path: Path, balance: float, cap: float, together: Barrier) -> None:
+    together.wait(10)
     with book.locked(path):
         left = balance - sum(entry.used for entry in book.read(path).values())
         time.sleep(0.05)
@@ -52,7 +54,8 @@ def _claim(path: Path, balance: float, cap: float) -> None:
 
 def test_two_that_start_together_cannot_both_claim_the_last_credit(tmp_path: Path) -> None:
     path = tmp_path / "c.jsonl"
-    both = [multiprocessing.Process(target=_claim, args=(path, 5.0, 4.0)) for _ in range(2)]
+    together = multiprocessing.Barrier(2)
+    both = [multiprocessing.Process(target=_claim, args=(path, 5.0, 4.0, together)) for _ in range(2)]
     for one in both:
         one.start()
     for one in both:

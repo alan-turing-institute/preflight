@@ -1,8 +1,8 @@
 """A machine reached over ssh, whatever lends it: files go up and come down with rsync, and the command runs detached
 there, so a dropped connection costs nothing.
 
-What the machine keeps about the run is in `RUN_DIR` beside the project: `pid` (the command's process group), `log`, and
-`exit`, written when the command has ended.
+What the machine keeps about the run is in `RUN_DIR` beside the project: `pid` (of the `timeout` that limits the command and
+leads its process group), `log`, and `exit`, written when the command has ended.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ SSH_FAILED = 255
 #: While the command runs, only files unchanged for this many minutes come home (find's -mmin counts whole minutes).
 SETTLED_MIN = 1
 #: Seconds a command has to save and end once its time there is up.
-STOP_GRACE_S = 60
+TIME_UP_GRACE_S = 60
 #: No links, devices or other special files are taken from a machine that is not ours: only plain files and folders.
 FROM_THERE = ("rsync", "-rt", "--partial-dir=.gpujobs-partial")
 
@@ -91,10 +91,10 @@ class SshMachine:
         if limit_s < 1:
             raise Refused(f"the copy and set-up on {self.name} took all the time this job had there")
         env = ["env", f"{work.data_env}={self.there.data_root}"] if work.data_env else []
-        command = shlex.join(["timeout", f"--kill-after={STOP_GRACE_S}", f"{limit_s:.0f}", *env, *work.command])
+        command = shlex.join(["timeout", f"--kill-after={TIME_UP_GRACE_S}", f"{limit_s:.0f}", *env, *work.command])
         state = shlex.quote(self._state)
-        # `exit` appears whole (written beside, then renamed); the group's leader is the shell that writes it
-        body = (f"echo $$ > {state}/pid; cd {shlex.quote(inside)} && {command}; "
+        # `exit` appears whole (written beside, then renamed), by a shell that no stop reaches: `timeout` makes a group of its own
+        body = (f"cd {shlex.quote(inside)} && {{ {command} & echo $! > {state}/pid; wait $!; }}; "
                 f"echo $? > {state}/exit.new; mv {state}/exit.new {state}/exit")
         self._call(f"rm -f {state}/exit {state}/pid; setsid nohup sh -c {shlex.quote(body)} > {state}/log 2>&1 < /dev/null & "
                    f"for i in 1 2 3 4 5 6 7 8 9 10; do [ -s {state}/pid ] && exit 0; sleep 0.2; done; exit 1")
@@ -109,7 +109,7 @@ class SshMachine:
     def poll(self) -> Status:
         state = shlex.quote(self._state)
         said = self._call(f"if [ -f {state}/exit ]; then cat {state}/exit; elif [ ! -s {state}/pid ]; then echo {Phase.UNSTARTED}; "
-                          f"elif kill -0 -- -$(cat {state}/pid) 2>/dev/null; then echo {Phase.RUNNING}; "
+                          f"elif kill -0 $(cat {state}/pid) 2>/dev/null; then echo {Phase.RUNNING}; "
                           f"else sleep 1; cat {state}/exit 2>/dev/null || echo {Phase.ENDED}; fi").decode().strip()
         if said in (Phase.UNSTARTED, Phase.RUNNING):
             return Status(Phase(said))
@@ -128,7 +128,8 @@ class SshMachine:
                 self._rsync([*FROM_THERE, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{here}/"], stdin=names, limit_s=limit_s)
 
     def stop(self, grace_s: float) -> None:
+        # `timeout` hands SIGTERM on to its whole group (timeout(1)); a child may still be saving when the command has ended
         state = shlex.quote(self._state)
-        self._call(f"p=$(cat {state}/pid 2>/dev/null) || exit 0; kill -TERM -- -$p 2>/dev/null; "
+        self._call(f"p=$(cat {state}/pid 2>/dev/null) || exit 0; kill -TERM $p 2>/dev/null; "
                    f"for i in $(seq {int(grace_s * 2)}); do kill -0 -- -$p 2>/dev/null || exit 0; sleep 0.5; done; "
                    f"kill -KILL -- -$p 2>/dev/null; true", timeout=grace_s + self.call_timeout_s)

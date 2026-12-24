@@ -41,7 +41,6 @@ from outside.provider import (
 )
 
 PREFIX = "[outside]"
-HOUR_S = 3600.0
 #: Shares of the time slurm gives a stopped job (KillWait, 120 s here): the command's grace, and when copying must end so
 #: that the machine is still given back in time.
 STOP_GRACE_S, STOP_COPY_UNTIL_S = 30.0, 90.0
@@ -276,15 +275,15 @@ class Driver:
 
     def _until(self, spell: Spell) -> float:
         """When the command on this machine must end: its spend is used, or the service is about to end the machine."""
-        ends = spell.opened_at + self.site.session_max_h * HOUR_S - SESSION_MARGIN_S
+        ends = spell.opened_at + self.site.session_max_h * book.HOUR_S - SESSION_MARGIN_S
         mine = self._left_to_spend()
-        return ends if mine is None or not spell.rate else min(ends, self.clock() + mine / spell.rate * HOUR_S)
+        return ends if mine is None or not spell.rate else min(ends, self.clock() + mine / spell.rate * book.HOUR_S)
 
     def _start(self, machine: Machine, spell: Spell) -> Spell:
         listed = self.site.accelerator(spell.accelerator)
         spell = self._update(spell)  # what the machine has used so far counts against the spend
         spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
-        self.out(f"{PREFIX} starting on {spell.name}, for at most {(spell.until - self.clock()) / HOUR_S:.1f} h")
+        self.out(f"{PREFIX} starting on {spell.name}, for at most {(spell.until - self.clock()) / book.HOUR_S:.1f} h")
         machine.start(self.work, check=listed.check if listed else "", until=spell.until)
         return spell
 
@@ -328,7 +327,7 @@ class Driver:
         try:
             return self.provider.attach(spell.name, spell.accelerator) is None
         except Unreadable:
-            return self.clock() > spell.opened_at + self.site.session_max_h * HOUR_S
+            return self.clock() > spell.opened_at + self.site.session_max_h * book.HOUR_S
 
     def _after_loss(self) -> int | None:
         lost = sum(s.ended == "lost" for s in self.job.spells())

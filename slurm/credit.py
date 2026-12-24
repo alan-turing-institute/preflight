@@ -22,8 +22,6 @@ import site_config
 from outside import book, guard, lenders, submission
 from outside.provider import Refused, Unreadable
 
-DAY_S = 86400
-
 
 def report(name: str, site: site_config.Outside, days: float) -> list[str]:
     provider = lenders.lender(name, site)
@@ -41,7 +39,7 @@ def report(name: str, site: site_config.Outside, days: float) -> list[str]:
         rate = book.rate(entries, a.name)
         cost = f"{rate:g} {credit.unit} an hour, measured" if rate is not None else f"{a.rate:g} {credit.unit} an hour, listed" if a.rate else "no cost listed"
         lines.append(f"  {a.name}: {a.runs}, {a.memory_gb:g} GB, {a.cores} cores, {a.ram_gb:g} GB beside it; {cost}")
-    used = book.by_project(entries, time.time() - days * DAY_S)
+    used = book.by_project(entries, time.time() - days * guard.DAY_S)
     lines += [f"  used in {days:g} days by {project}: {amount:.2f} {credit.unit}" for project, amount in used.items()]
     return lines
 

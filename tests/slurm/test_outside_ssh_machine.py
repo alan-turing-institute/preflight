@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -65,19 +66,21 @@ def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(m
     machine.fetch(work, ended=True)
     assert (work.repo / "out" / "state").read_text() == "snapshot57!"
     assert machine.log(0) == b"said a b\n" and machine.log(5) == b"a b\n"
-    machine.start(work, **PLAIN)  # a second machine, or a second start: it goes on from what came home
+    shutil.rmtree(machine.root)  # a second machine: it goes on from what came home
+    machine.start(work, **PLAIN)
     wait(machine)
     machine.fetch(work, ended=True)
     assert (work.repo / "out" / "state").read_text() == "snapshot57!snapshot57!"
 
 
 def test_a_running_command_is_seen_stopped_with_its_children_and_only_settled_files_come_home(machine: SshMachine, work: Work) -> None:
-    line = "mkdir -p out; echo old > out/old; touch -d '-5 minutes' out/old; echo half > out/new; sleep 60 & sleep 60"
+    line = ("trap 'echo x > out/saved' TERM; mkdir -p out/d; echo old > out/old; echo half > out/d/new; "
+            "touch -d '-5 minutes' out/old out/d; touch out/ready; sleep 60 & sleep 60")  # an old folder may hold a new file
     work = replace(work, command=("bash", "-c", line))
     machine.start(work, **PLAIN)
     assert machine.poll() == Status(Phase.RUNNING)
     until = time.monotonic() + 5
-    while not Path(machine.root, "out", "new").exists() and time.monotonic() < until:
+    while not Path(machine.root, "out", "ready").exists() and time.monotonic() < until:
         time.sleep(0.05)
     machine.fetch(work, ended=False)
     assert [p.name for p in (work.repo / "out").iterdir()] == ["old"]
@@ -87,7 +90,12 @@ def test_a_running_command_is_seen_stopped_with_its_children_and_only_settled_fi
         os.killpg(group, 0)
     assert machine.poll().phase is Phase.ENDED
     machine.fetch(work, ended=True)
-    assert {p.name for p in (work.repo / "out").iterdir()} == {"old", "new"}
+    assert {p.name for p in (work.repo / "out").rglob("*")} == {"old", "d", "new", "ready", "saved"}  # told to stop, it saved
+    machine.start(replace(work, command=("bash", "-c", "trap '' TERM; echo ready; sleep 60")), **PLAIN)
+    while machine.log(0) != b"ready\n" and time.monotonic() < until + 10:
+        time.sleep(0.05)
+    machine.stop(1)
+    assert machine.poll().phase is Phase.ENDED  # it would not listen, so it was ended
 
 
 def test_a_machine_cannot_plant_links_or_leave_the_result_folder(machine: SshMachine, work: Work, tmp_path: Path) -> None:
