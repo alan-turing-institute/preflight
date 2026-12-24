@@ -49,6 +49,9 @@ def run_guard(site: site_config.Site) -> int:
     """`site`: with this user's own machines. A machine whose settings cannot be read is named: nobody can judge it then."""
     queue, failed = gpu_jobs.read_queue(), 0
     for name, file in guard.accounts(site.outside):
+        if file and not Path(file).exists() and not guard.left_open(name, file):  # taken out of the pool, with nothing open: only its old folders are left
+            guard.prune(name, queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
+            continue
         try:
             there = machines.table_for(site, site_config.Outside, name, file)
             provider = lenders.lender(name, there)

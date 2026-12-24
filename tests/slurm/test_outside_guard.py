@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from pathlib import Path
 
 import credit
@@ -268,3 +269,15 @@ def test_the_balance_is_written_down_once_an_hour_and_a_rise_keeps_its_day(folde
     assert len(balances.read("c", "")) == 6  # after a cut line the next one is lost with it, and the one after that is not
     note(200.0, 8.0)
     assert balances.read("c", "")[-1].left == 8.0
+
+
+def test_a_machine_taken_out_of_the_pool_leaves_only_folders_that_go_in_time(folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), machine_file=str(tmp_path / "gone.toml")))
+    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(site_config.load(), outside={}))
+    monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
+    assert credit.main(["guard"]) == 1  # one may still be open there, and nobody can look
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended=End.DONE)])
+    assert credit.main(["guard"]) == 0 and folder.exists()
+    for file in folder.glob("*.json"):
+        os.utime(file, (1, 1))
+    assert credit.main(["guard"]) == 0 and not folder.exists()
