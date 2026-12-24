@@ -22,6 +22,8 @@ STICKY = ("jobs", "events", "footprints", "requests", "logs", "scripts", "manife
 AGENT_ONLY = ("agent", "metrics", "remote")
 # what each machine of the site file is made of and how fast it is (specs.py): every page believes it, so only admins write there
 ADMINS_ONLY = "measured"
+#: What each person tells the admins of their own machines (`private_machines.py`): anybody puts a file in, and only the admins list them.
+TOLD_ADMINS = "private"
 
 
 def enabled(site) -> bool:
@@ -73,7 +75,8 @@ def state_dir_commands(site) -> list[list[str]]:
     dirs += [["install", "-d", "-m", "1777", *(["-o", user, "-g", user] if name == "requests" else []), str(state / name)]
              for name in STICKY]
     dirs += [["install", "-d", "-m", "0755", "-o", user, "-g", user, str(state / name)] for name in AGENT_ONLY]
-    return [*dirs, ["install", "-d", "-m", "2775", "-o", "root", "-g", site.admin_group, str(state / ADMINS_ONLY)]]
+    return [*dirs, ["install", "-d", "-m", "2775", "-o", "root", "-g", site.admin_group, str(state / ADMINS_ONLY)],
+            ["install", "-d", "-m", "3773", "-o", "root", "-g", site.admin_group, str(state / TOLD_ADMINS)]]
 
 
 def post_install(site) -> list[list[str]]:

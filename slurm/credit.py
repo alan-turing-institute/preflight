@@ -22,6 +22,7 @@ import leaving
 import lend
 import machines
 import pool_view
+import private_machines
 import site_config
 import sites_view
 from outside import balances, guard, lenders, lent_runs
@@ -86,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
         failed = run_guard(mine.site)
         leaving.settle(mine)
         lend.settle(mine)
+        private_machines.tell(machines.own(gpu_jobs.load_site()))
         return failed
     for problem in mine.problems:
         print(f"[credit] {problem}", file=sys.stderr)

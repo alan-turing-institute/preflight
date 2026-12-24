@@ -10,7 +10,8 @@
 </section>
 <div class="accounts" data-live="accounts">$accounts</div>
 $speeds
+$private
 <section class="card" aria-labelledby="h-add">
 <div class="card-head"><h2 id="h-add">Add a machine of your own</h2></div>
-<div class="card-body"><p>Another slurm you reach over ssh, or your own account at a service: <code>gpujobs-pool add NAME</code> tries it, shows you the entry and asks before it saves. It serves only your jobs, and needs no admin. <code>gpujobs-pool remove NAME</code> takes it out again.</p></div>
+<div class="card-body"><p>Another slurm you reach over ssh, or your own account at a service: <code>gpujobs-pool add NAME</code> tries it, shows you the entry and asks before it saves. It serves only your jobs, and needs no admin. <code>gpujobs-pool remove NAME</code> takes it out again. The site's admins see its name and kind.</p><p>To let somebody else use a Colab account or a part-time machine of yours, within limits: <code>gpujobs-pool lend NAME --to USER</code>; <code>gpujobs-pool who</code> shows what is lent, and <code>gpujobs-pool take-back NAME --from USER</code> ends it.</p></div>
 </section>

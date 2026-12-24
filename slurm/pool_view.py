@@ -10,6 +10,7 @@ from __future__ import annotations
 import calendar
 import math
 import re
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from enum import StrEnum
 
 import gpu_jobs
 import jobs_view
+import lend
 import machines
 import measuring
 import node_check
@@ -50,6 +52,7 @@ class Terms:
     projects: tuple[str, ...] = ()  # empty: every project
     ends: date | None = None
     leaving: bool = False  # its owner is removing it: no new jobs
+    loans: tuple[str, ...] = ()  # to whom the viewer lends it and what is left of that, or who lends it to them
 
 
 @dataclass(frozen=True)
@@ -203,7 +206,8 @@ def people(site: site_config.Site, machine: site_config.Node | machines.Machine)
 
 
 def _terms(mine: machines.Mine, machine: site_config.Node | machines.Machine, name: str) -> Terms:
-    return Terms(machine.access.title or name, people(mine.site, machine), machine.access.projects, machine.access.ends, name in mine.leaving)
+    return Terms(machine.access.title or name, people(mine.site, machine), machine.access.projects, machine.access.ends, name in mine.leaving,
+                 tuple(lend.of(mine, name, time.time())))
 
 
 # -- how fast -----------------------------------------------------------------------------------------------------------

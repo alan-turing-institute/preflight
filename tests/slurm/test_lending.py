@@ -26,6 +26,8 @@ import loans
 import machines
 import outside_run
 import pool
+import pool_view
+import private_machines
 import pytest
 import site_config
 from outside import book, borrowed, guard, lenders, lent_runs, slurm_job
@@ -578,6 +580,26 @@ def test_a_node_is_lent_by_its_group_and_nothing_is_kept_when_that_fails(world: 
     members.add("root")
     lend.take_back(commands("take-back", "lap", "--from", "root"), mine, ME, lambda argv, **_: ran.append(argv) or ok(argv))
     assert ["gpasswd", "-d", "root", "g"] in ran and loans.load("lap", "root") is None
+
+
+def test_the_page_says_to_whom_a_machine_is_lent_and_what_is_left(world: SimpleNamespace) -> None:
+    world.at().open("gj-7-0", "T4")
+    (line,) = pool_view.pool(machines.own(world.site), ME, [], now=time.time()).accounts[0].terms.loans
+    assert line.startswith("lent to bob; at most 5 of credit; ") and line.endswith("1 open now")
+
+
+def test_an_admin_is_told_the_name_and_kind_of_others_machines_and_no_forged_ones(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = world.tmp / "told"
+    folder.mkdir()
+    monkeypatch.setattr(private_machines, "_folder", lambda: folder)
+    mine = dataclasses.replace(machines.own(world.site), own=frozenset({"lab", "far"}))
+    private_machines.tell(mine)
+    told = folder / f"{ME}.json"
+    assert told.stat().st_mode & 0o777 == 0o640 and not list(private_machines.everybodys())  # one's own stand on the page already
+    (folder / "root.json").write_text('{"fake": "colab"}')  # not root's
+    (folder / "daemon.json").symlink_to(told)
+    monkeypatch.setattr(gpu_jobs, "current_user", lambda: "carol")
+    assert [(one.owner, one.name, one.kind) for one in private_machines.everybodys()] == [(ME, "far", "slurm"), (ME, "lab", "colab")]
 
 
 def test_a_nodes_limits_leave_it_out_for_the_borrower() -> None:

@@ -609,7 +609,9 @@ each user who enabled it (`gpujobs-fetch-back enable`); package `rsync`.
 **`outside`** (on every site: a user may add an account of their own). `gpujobs-outside.service` and `gpujobs-outside.timer`,
 systemd **user** units in `/etc/systemd/user/`, running `credit.py guard` (section 7, "The leak guard") at a third of the
 shortest `unwatched_s`, for each user who sends jobs there: their first submission starts the timer. Package `rsync`. With
-`[outside.*]` tables, a slurm that runs with `SchedulerParameters=extra_constraints` is refused.
+`[outside.*]` tables, a slurm that runs with `SchedulerParameters=extra_constraints` is refused. Also `gpujobs-lend.socket` and
+`gpujobs-lend@.service`, user units that `gpujobs-pool lend` switches on for a user who lends an account (section 7), and the folder of
+those sockets, `/run/gpujobs-lend` (`/etc/tmpfiles.d/gpujobs-lend.conf`).
 
 **`lease`** (only when `[lease]` is present). `slurm-gpu-lease-keeper.service`, a systemd **user** unit of
 `keeper_user`, written to `/etc/systemd/user/` and enabled through that user's manager (nothing is written in the
@@ -1279,6 +1281,44 @@ then goes by itself: the timers of the leak guard and the fetch-back look, and s
 cancels the jobs you sent there, after showing them. `--forget` drops the entry at once and names what is given up, for a site
 that is gone for good; it is refused while a machine that costs credit may be open. The use so far stays in the account book. A
 machine of the site file is an admin's to change.
+
+### Lending a machine or an account
+
+Let somebody else with an account on this machine use your Colab account or your part-time machine, within limits you set:
+
+    gpujobs-pool lend mycolab --to alice --credit 20/month --at-once 1 --until 2027-03-31
+    gpujobs-pool who                          # what is lent, by you and to you, the limits, what is used and what is left
+    gpujobs-pool take-back mycolab --from alice    # nothing new from this moment; what runs may finish
+    gpujobs-pool take-back mycolab --from alice --stop    # also closes their open machines now; what is on those is lost
+
+| Limit | Meaning |
+|---|---|
+| `--credit N`, `N/week`, `N/month` | the most credit, in the account's own unit: in all, from Monday, or from the 1st |
+| `--hours N`, `N/week`, `N/month` | the most hours of machine time |
+| `--at-once N` | machines or jobs at the same time |
+| `--until DATE` | the last day |
+| `--project P` | only jobs of this project, by its name (repeatable) |
+
+`lend` again changes the limits; what was used stays counted. They then send a job with `--site mycolab@bob` (`bob` lent it).
+
+| What | Can it be lent |
+|---|---|
+| a Colab account | yes. Their jobs open machines on your account, through a service that runs as you (`lending.py`). Your sign-in never leaves you: they get a way into the one machine opened for their job, and none into the others. The service judges every opening again: the loan, the job, the places and the credit left. Every request is a line in your journal: `journalctl --user -u 'gpujobs-lend@*'` |
+| a part-time machine | yes, by its owner, or by an admin where it has none. Slurm keeps who may run there (`part_time_group`) and sees a change within 10 minutes; they need an account there with the same user id. The limits are kept by `gpujobs-submit` |
+| a full machine | it is open to everybody with an account at this slurm: section 6 |
+| a Kaggle account | no. A run there holds a token of the account: the other person's code could read your private data with it and start runs in your name |
+| a machine that fetches its jobs | no. A job there runs as you, on your own computer |
+| another slurm | no. They go there with their own login; `lend` prints the `gpujobs-pool add` line for them |
+
+What somebody lends you is an offer until you use it: `gpujobs-pool list` shows it, and no job goes there by itself before you have named it once in a
+`--site`. What an admin lends is in your pool at once. Whoever lends you an account can read what your jobs send there.
+Your own jobs go first: a borrower's job waits while yours wait for a place. The leak guard gives back a borrower's machine
+that no job of theirs looks after for half an hour, and one that has used its part. `gpujobs-pool remove` ends the loans of that machine first.
+
+**Through another pool.** Somebody whose own pool has this one as `[remote.NAME]` sees below it, in their `gpujobs-pool list`, the accounts they may use here, and
+sends a job on with `--site NAME/mycolab@bob` and the options of an outside machine (`--accel`, `--spend`, `--fetch-back`). It is checked here again, as their user here.
+
+**Admins** see on the Machines page the name, the kind and the owner of the machines people have added for themselves, nothing else of them.
 
 ## 8. Operations and caveats
 

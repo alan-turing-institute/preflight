@@ -42,6 +42,7 @@ import measuring
 import node_check
 import pauses
 import pool_view
+import private_machines
 import site_config
 import sites_view
 import specs
@@ -296,6 +297,7 @@ class Backend:
     log_tail: Callable[..., str] = jobs_view.log_tail
     viewer: Callable[[], str] = _viewer
     is_admin: Callable[[str], bool] = _is_admin
+    private: Callable[[], list[private_machines.Private]] = lambda: list(private_machines.everybodys())
     metrics_on: Callable[[], bool] = _metrics_on
     host: Callable[[], str] = _host
     keeper: Callable[[], Mapping[str, object]] = _keeper
@@ -1125,14 +1127,14 @@ def _queue_memory(r: dict[str, object]) -> str:
     """Memory in the order every cell uses: now, avg, peak, asked. A waiting job has only what it asked for."""
     asked = _asked_memory(r["mem_mb"])  # type: ignore[arg-type]
     used, mean, peak = r.get("mem_used"), r.get("mem_avg"), r.get("mem_peak")
-    figure = lambda v: _size(v) if isinstance(v, int) else ""  # noqa: E731
+    figure = lambda v: _size(v) if isinstance(v, int) else ""
     return _lines(("now", figure(used)), ("avg", figure(mean)), ("peak", figure(peak)), ("asked", asked))
 
 
 def _queue_cores(r: dict[str, object]) -> str:
     """Cores in the same order: now, avg, peak, asked. A waiting job has only what it asked for."""
     used, now, peak = r.get("cores_used"), r.get("cores_now"), r.get("cores_peak")
-    figure = lambda v: f"{v:.1f}" if isinstance(v, float) else ""  # noqa: E731
+    figure = lambda v: f"{v:.1f}" if isinstance(v, float) else ""
     return _lines(("now", figure(now)), ("avg", figure(used)), ("peak", figure(peak)), ("asked", str(r["cpus"])))
 
 
@@ -1906,7 +1908,7 @@ def _ticks(text: str) -> str:
 def _who(terms: pool_view.Terms, viewer: str) -> str:
     """Who may use it, and from which projects, as HTML."""
     people = "Only you" if terms.people == viewer else terms.people[:1].upper() + terms.people[1:]
-    return esc(people) + _under(f"only projects {esc(', '.join(terms.projects))}" if terms.projects else "")
+    return esc(people) + _under(f"only projects {esc(', '.join(terms.projects))}" if terms.projects else "", *map(esc, terms.loans))
 
 
 def _going(terms: pool_view.Terms, warn_days: float, today: date) -> str:
@@ -2065,6 +2067,18 @@ def _speeds_note(root: str, unit: SpecRow | None) -> str:
             f'The first figure is for large networks, the second for many small ones. More on the page <a href="{root}{Tab.SPECIFICATIONS}">Specifications</a>.</p>')
 
 
+def _private_card(backend: Backend) -> str:
+    """For an admin: which machines others have added for themselves; "" for anyone else, and when there are none."""
+    found = backend.private() if backend.is_admin(backend.viewer()) else []
+    if not found:
+        return ""
+    rows = "".join(f'<tr><td class="lead">{esc(one.name)}</td><td class="inline" data-k="kind">{esc(one.kind)}</td><td class="inline" data-k="whose">{esc(one.owner)}</td></tr>'
+                   for one in found)
+    table = f'<table class="stack">{_head(("Machine", ""), ("Kind", ""), ("Whose", ""))}<tbody>{rows}</tbody></table>'
+    return ('<section class="card" aria-labelledby="h-private"><div class="card-head"><h2 id="h-private">Machines people have added for themselves</h2>'
+            f'<span class="meta">admins only; each serves its owner, and those they lend it to</span></div>{_scrolling("Machines people have added for themselves", table)}</section>')
+
+
 def machines_page(backend: Backend, root: str = "") -> str:
     """Every machine the viewer may use (D68)."""
     pool, now, viewer = backend.pool() or pool_view.Pool(problems=("the site file cannot be read, so no machine is known",)), backend.now(), backend.viewer()
@@ -2075,7 +2089,7 @@ def machines_page(backend: Backend, root: str = "") -> str:
         free=_free_now(pool) if pool.machines or pool.accounts else "",
         machines=_machines_table(pool, first, viewer, root, now),
         accounts="".join(_account_card(a, first, viewer, pool.ends_warn_days, root, now) for a in pool.accounts),
-        speeds=_speeds_note(root, first),
+        speeds=_speeds_note(root, first), private=_private_card(backend),
     )
     return _page(backend, "Machines", body, root=root, tab=Tab.MACHINES)
 

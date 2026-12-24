@@ -166,6 +166,7 @@ def test_apply_then_check_against_a_temp_root(env):
         f"{state}/metrics": ("0755", "slurm"),  # only the agent writes the per-job textfiles
         f"{state}/remote": ("0755", "slurm"),  # and the copied-back job state of the part-time machines
         f"{state}/keeper": ("0755", USER),  # its heartbeat's home
+        f"{state}/private": ("3773", "root"),  # anybody puts their own file in, and only the admins list them
         f"{state}/measured": ("2775", "root"),  # every page believes it: its group, the admins, writes there and nobody else
         f"{state}/requests": ("1777", "slurm"),
         **{f"{state}/{name}": ("1777", None) for name in sticky},

@@ -600,6 +600,12 @@ def test_the_job_page_says_where_a_placed_job_runs_and_why(tmp_path: Path) -> No
     assert ">Runs on<" not in page({gpu_jobs.PLACED: {"folder": str(tmp_path / "unreadable")}}) and ">Runs on<" not in page({})
 
 
+def test_only_an_admin_sees_which_machines_others_have_added() -> None:
+    told = [app.private_machines.Private("bob", "lab7<b>", "colab")]
+    shown = {admin: app.machines_page(app.replace(Fake("alice").backend, private=lambda: told, is_admin=lambda _, admin=admin: admin)) for admin in (True, False)}
+    assert "lab7&lt;b&gt;" in shown[True] and "bob" in shown[True] and "lab7" not in shown[False]
+
+
 def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> None:
     fake, view = Fake("alice"), app.pool_view
     assert "No machine is open to you" in app.machines_page(fake.backend)

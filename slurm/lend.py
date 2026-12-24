@@ -213,20 +213,26 @@ def _left(loan: loans.Loan, site: site_config.Site, now: float) -> str:
     return "; ".join([loan.over(now) or ", ".join(loan.limits) or "no limits", *parts])
 
 
+def of(mine: machines.Mine, name: str, now: float) -> Iterator[str]:
+    """What is lent of one machine, a line each: by this user, or to them."""
+    for loan in loans.every(name):
+        still = len([run for run in lent_runs.still_open(name) if run.user == loan.to])
+        yield f"lent to {loan.to}; {_left(loan, mine.site, now)}" + (f"; {still} open now" if still else "")
+    if name in mine.lent:
+        yield f"lent to you by {mine.lent[name].owner}; {said(mine.lent[name])}"
+    yield from (f"lent to you by {terms.owner}; {said(terms)}" for terms in mine.nodes.get(name, ()))
+
+
 def who(mine: machines.Mine) -> Iterator[str]:
-    """A line for each loan, given and received."""
-    now, any_loan = time.time(), False
-    for loan in loans.every():
-        any_loan = True
-        still = len([run for run in lent_runs.still_open(loan.machine) if run.user == loan.to])
-        yield f"{loan.machine}: lent to {loan.to}; {_left(loan, mine.site, now)}" + (f"; {still} open now" if still else "")
-    for name, terms in mine.lent.items():
-        yield f"{name}: lent to you; {said(terms)}"
-    for name, theirs in mine.nodes.items():
-        yield from (f"{name}: lent to you by {terms.owner}; {said(terms)}" for terms in theirs)
+    """A line for each loan, given and received, and each that is offered."""
+    now, any_line = time.time(), False
+    for name in dict.fromkeys([*(loan.machine for loan in loans.every()), *mine.lent, *mine.nodes]):
+        for line in of(mine, name, now):
+            any_line = True
+            yield f"{name}: {line}"
     offered = machines.offers(mine)
     yield from map(offer, offered)
-    if not (any_loan or mine.lent or mine.nodes or offered):
+    if not (any_line or offered):
         yield "nothing is lent, by you or to you (`gpujobs-pool lend NAME --to USER`)"
 
 

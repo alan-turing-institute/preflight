@@ -47,6 +47,7 @@ import measure
 import measuring
 import outside_door
 import pool_view
+import private_machines
 import remote
 import site_config
 import sites_view
@@ -591,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
         done = actions[arguments.action]()
         if arguments.action not in {"remove", "worker"}:  # the first looks itself
             leaving.settle(mine)
+        private_machines.tell(machines.own(gpu_jobs.load_site()))
         return done
     except (Refused, ServiceRefused, Unreadable, SiteError, ValueError) as error:
         print(f"[pool] REFUSED: {error}", file=sys.stderr)
