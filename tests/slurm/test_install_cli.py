@@ -110,7 +110,7 @@ def test_apply_then_check_against_a_temp_root(env):
     assert stat.S_IMODE((root / "etc/slurm/slurmdbd.conf").stat().st_mode) == cli.render.SECRET_MODE
     assert stat.S_IMODE((root / "usr/local/bin/gpujobs-submit").stat().st_mode) == cli.render.EXEC_MODE
     assert "slurm/fetch_back.py" in (root / "usr/local/bin/gpujobs-fetch-back").read_text()  # the shim drops the '_'
-    assert {"gpujobs-fetch.timer", "gpujobs-outside.timer"} <= {p.name for p in (root / "etc/systemd/user").iterdir()}  # a user may add machines
+    assert {"gpujobs-fetch.timer", "gpujobs-outside.timer", "gpujobs-place.timer"} <= {p.name for p in (root / "etc/systemd/user").iterdir()}  # a user may add machines
     assert stat.S_IMODE((root / "opt/gpujobs/slurm/ood_app/bin/python").stat().st_mode) == cli.render.EXEC_MODE  # OOD runs it
     # The installed wrapper runs a job with only what the install put there (this site leaves hostguard off).
     assert not (root / "opt/gpujobs/hostguard").exists()
@@ -851,11 +851,15 @@ def test_a_site_with_outside_machines_gets_the_guards_timer_and_the_package():
     units = outside.files(site)
     assert "OnUnitActiveSec=200s" in units["/etc/systemd/user/gpujobs-outside.timer"].content
     assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/credit.py guard" in units["/etc/systemd/user/gpujobs-outside.service"].content
+    placing = units["/etc/systemd/user/gpujobs-place.service"].content
+    assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/placement/placer.py" in placing and "TimeoutStartSec=300" in placing
+    assert "OnUnitActiveSec=60s" in units["/etc/systemd/user/gpujobs-place.timer"].content
     tools = components.load(SimpleNamespace(outside={}), ["tools"])[0]
     tree = tools._tree(SimpleNamespace(hostguard=False, dgx_gate=False))
     shipped = {p.name for p in tree if p.parent.name == "outside"}
     assert {"measure.py", "specs.py", "published.toml", "specifications.html"} <= {p.name for p in tree}  # the pages and `gpujobs-pool measure` need them
     assert {"driver.py", "colab_tool.py", "__init__.py", "catalogue.toml"} <= shipped  # submit.py imports the package: without it no tool starts
+    assert {"placer.py", "record.py", "__init__.py"} <= {p.name for p in tree if p.parent.name == "placement"}  # the unit above runs it
     assert "pool" in tools.TOOLS
     assert "OnUnitActiveSec=300s" in outside.files(SimpleNamespace(outside={}, install_dir=Path("/x")))["/etc/systemd/user/gpujobs-outside.timer"].content
 

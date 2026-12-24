@@ -1,0 +1,10 @@
+# Gives each placed job of this user its machine (`placement/placer.py`: one pass, and nothing when the user has none).
+# A user unit. Rendered by slurm/install/components/outside.py; do not edit by hand.
+[Unit]
+Description=lifecycle=service give placed jobs their machine ($install_dir/slurm/placement/placer.py)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $install_dir/slurm/placement/placer.py
+# a pass that hangs must not stop the ones after it
+TimeoutStartSec=300
