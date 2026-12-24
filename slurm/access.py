@@ -1,7 +1,7 @@
-"""Who may send jobs to a machine through the pool, and from which projects: one rule for every kind of machine.
+"""What a machine is called, who may send jobs to it through the pool, and from which projects: one rule for every kind of machine.
 
-The same four keys stand in every machine's table of the site file (`[[nodes]]`, `[remote.NAME]`, `[outside.NAME]`):
-`owner`, `users`, `projects`, `ends`. It is a rule for jobs sent through these tools, not a lock on the machine: what
+The same five keys stand in every machine's table of the site file (`[[nodes]]`, `[remote.NAME]`, `[outside.NAME]`):
+`title`, `owner`, `users`, `projects`, `ends`. It is a rule for jobs sent through these tools, not a lock on the machine: what
 slurm or an account there allows is theirs to say.
 """
 
@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 
 #: The keys an `Access` is read from, with what each means when it is left out.
-KEYS = {"owner": "", "users": (), "projects": (), "ends": None}
+KEYS = {"title": "", "owner": "", "users": (), "projects": (), "ends": None}
 
 
 def git(repo: Path, *words: str) -> str:
@@ -40,6 +40,7 @@ class Access:
     users: tuple[str, ...] = ()  # who may use it beside its owner; empty: everyone
     projects: tuple[str, ...] = ()  # project names, or folders ("~/dev/x"): what lies inside counts; empty: every project
     ends: date | None = None  # the day it goes; shown with it, and blocks nothing
+    title: str = ""  # what the pages call it; "": its name, which the commands always use
     file: str = ""  # the file of its user's own it stands in (`machines.py`), "" for the site file; no key of the table
 
     @property

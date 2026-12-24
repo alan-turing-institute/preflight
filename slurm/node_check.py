@@ -475,9 +475,9 @@ def check(
     mains_only = battery if settings.mains_only is None else settings.mains_only
     why = ""
     if free < settings.close_below_mb:
-        why = f"{free / GB_MB:.1f} GB free"
+        why = f"{free / GB_MB:.1f} GB of memory free"
     elif mains_only and not on_mains:
-        why = f"on battery, {free / GB_MB:.1f} GB free"
+        why = f"on battery, {free / GB_MB:.1f} GB of memory free"
     state["passes"] = 0 if why else state["passes"] + 1
 
     if urgent:

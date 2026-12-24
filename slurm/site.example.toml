@@ -140,7 +140,8 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # link_max_mb = 0                     # the most one submission may send, or one fetched folder bring home; 0 = no limit
 # shared_account = false              # several people log in there as one user: only jobs sent from here are shown as ours ...
 # my_projects = []                    # ... and those of these projects
-# Who may use it; the same four keys go in [[nodes]] and [outside.NAME]. All optional, the defaults let everyone:
+# What it is called and who may use it; the same five keys go in [[nodes]] and [outside.NAME]. All optional, the defaults let everyone:
+# title = "Team A100 server"         # what the pages call it; commands always use the name in the table's head. Default: that name
 # owner = "alice"                     # whose machine it is; the owner may always use it
 # users = ["bob"]                     # who else may
 # projects = ["proj-a", "~/dev/team"] # only jobs of these projects: a name, or a folder their code lies in
@@ -159,6 +160,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # opens a machine there, runs the work, brings the results home and closes it. Keys and account names never go in this file.
 # [outside.colab]
 # kind = "colab"               # colab, kaggle or pull (a machine that fetches its own jobs)
+# renews_day = 14              # the day of the month its credit renews (31: the last day), where the service does not say; shown, decides nothing
 # max_open = 2                 # machines the jobs of one user may have open at once
 # tool = "~/.local/bin/colab"
 # env_file = "~/.config/colab-pool/env"

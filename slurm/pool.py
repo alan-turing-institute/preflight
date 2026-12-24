@@ -98,7 +98,7 @@ def listing(mine: machines.Mine, user: str, *, now: bool) -> Iterator[str]:
                 what = f"a service, {machine.kind}"
                 use = (f"{len(guard.left_open(name, machine.access.file))} of {counted(machine.max_open, 'machine')} open for your jobs; "
                        f"kinds: {', '.join(a.name for a in machine.accelerators)}; {use}")
-        yield f"{name}: {what} ({_owns(machine.access)}); {_who(site, machine)}{_leaves(mine, name)}\n    {use}"
+        yield f"{name}{f' ({machine.access.title})' if machine.access.title else ''}: {what} ({_owns(machine.access)}); {_who(site, machine)}{_leaves(mine, name)}\n    {use}"
     yield from mine.problems
 
 
@@ -222,8 +222,11 @@ def values_of(arguments: argparse.Namespace) -> dict[str, object]:
                           "separated by commas, or `none`")
             a.refuse_repo = [] if said == "none" else [text.strip() for text in said.split(",") if text.strip()]
         table = {"kind": a.kind, "repos_refused": a.refuse_repo, "tool": _asked(a.tool, "--tool", "the service's own command", "~/.local/bin/colab")}
-        given = {"env_file": a.env_file, "max_open": a.max_open}
-    given |= {"projects": a.project, "ends": a.ends}
+        renews = _asked(a.renews_day, "--renews-day", "on which day of the month does its credit renew? 1 to 31; just Enter when you do not know, or it does not", "0")
+        if not renews.isdecimal():
+            raise Refused(f"--renews-day {renews}: the day of the month, 1 to 31, or 0 for not known")
+        given = {"env_file": a.env_file, "max_open": a.max_open, "renews_day": int(renews)}
+    given |= {"title": a.title, "projects": a.project, "ends": a.ends}
     return table | {key: value for key, value in given.items() if value} | _set(a.set)
 
 
@@ -338,6 +341,7 @@ def parser() -> argparse.ArgumentParser:
     new = sub.add_parser("add", help="add a machine or an account of your own")
     new.add_argument("name", metavar="NAME")
     new.add_argument("--kind", required=True, choices=[SLURM, *OutsideKind], help="slurm: another slurm over ssh; else the service")
+    new.add_argument("--title", default="", metavar="TEXT", help="what the pages call it (default: NAME)")
     new.add_argument("--host", default=None, help="slurm: how ssh reaches it")
     new.add_argument("--root", default=None, metavar="DIR", help="slurm: the folder there for code and results (default gpujobs-sync)")
     new.add_argument("--shared-account", default=None, metavar="yes|no", help="slurm: whether several people log in there as one user")
@@ -350,6 +354,7 @@ def parser() -> argparse.ArgumentParser:
     new.add_argument("--tool", default=None, metavar="PATH", help="a service: its own command")
     new.add_argument("--env-file", default="", metavar="PATH", help="a service: your settings for that command")
     new.add_argument("--max-open", type=int, default=0, metavar="N", help="a service: machines your jobs may have open at once (default 1)")
+    new.add_argument("--renews-day", default=None, metavar="N", help="a service: the day of the month its credit renews; shown with it (0: not known)")
     new.add_argument("--refuse-repo", action="append", default=[], metavar="TEXT", help="a service: code or data whose git remote or path holds this never goes there")
     new.add_argument("--refuse-none", action="store_true", help="a service: any code may go there")
     new.add_argument("--project", action="append", default=[], metavar="P", help="only jobs of this project, a name or a folder, may use it (repeatable)")

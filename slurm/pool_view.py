@@ -6,6 +6,7 @@ here waits for another machine or a service: what they said last is kept by `sit
 
 from __future__ import annotations
 
+import calendar
 import re
 import tomllib
 from collections import Counter
@@ -40,8 +41,9 @@ class State(StrEnum):
 
 @dataclass(frozen=True)
 class Terms:
-    """Who may send jobs there, and until when."""
+    """What it is called, who may send jobs there, and until when."""
 
+    title: str
     people: str
     projects: tuple[str, ...] = ()  # empty: every project
     ends: date | None = None
@@ -74,6 +76,7 @@ class Machine:
     state: State
     label: str
     host: str = ""  # "": of this slurm
+    lent: bool = False  # somebody's own computer, which lends jobs a part of itself
     gpus: int = 0
     gpu: str = ""
     gpu_gb: float | None = None  # each GPU's own memory; None: not known, or it has none of its own
@@ -119,6 +122,7 @@ class Account:
     used: Mapping[str, float] = field(default_factory=dict)  # by project
     days: float = 0.0  # over which `used` counts
     credit: Credit | None = None
+    renews: date | None = None  # the next day the credit renews; None: nobody has said
     promised: float | None = None  # to jobs already queued; None: not known, `promised_why`
     promised_why: str = ""
     read_at: float | None = None
@@ -156,7 +160,7 @@ def people(site: site_config.Site, machine: site_config.Node | machines.Machine)
 
 
 def _terms(mine: machines.Mine, machine: site_config.Node | machines.Machine, name: str) -> Terms:
-    return Terms(people(mine.site, machine), machine.access.projects, machine.access.ends, name in mine.leaving)
+    return Terms(machine.access.title or name, people(mine.site, machine), machine.access.projects, machine.access.ends, name in mine.leaving)
 
 
 # -- machines with a slurm ----------------------------------------------------------------------------------------------
@@ -205,7 +209,7 @@ def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Se
           timed: Mapping[str, Speed]) -> Machine:
     terms = _terms(mine, node, node.name)
     if row is None:
-        return Machine(node.name, terms, State.SILENT, "No answer", note="slurm does not answer for this machine", gpus=len(node.gpus),
+        return Machine(node.name, terms, State.SILENT, "No answer", note="slurm does not answer for this machine", lent=node.part_time, gpus=len(node.gpus),
                        gpu=_types(node))
     gpus, cores_free = int(row["gpus"]), int(row["cpus"]) - int(row["cpus_used"])
     here = gpu_jobs.cards() if row["here"] and gpus else ()
@@ -221,7 +225,7 @@ def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Se
     state, label = _busy(gpus, free, cores_free) if gpu_jobs.takes_jobs(row) else (State.CLOSED, "Closed")
     partitions = set(str(row["partitions"]).split(","))
     return Machine(
-        node.name, terms, state, label, gpus=gpus, cores=int(row["cpus"]), cores_free=cores_free, memory_gb=_gb(int(row["mem_mb"])),
+        node.name, terms, state, label, lent=node.part_time, gpus=gpus, cores=int(row["cpus"]), cores_free=cores_free, memory_gb=_gb(int(row["mem_mb"])),
         memory_free_gb=_gb(int(row["mem_mb"]) - int(row["mem_used_mb"])), ours=tuple(Holder(job.job_id, _label(job.name), True) for job in holders),
         waiting=sum(job.state == gpu_jobs.State.PENDING and bool(partitions & set(job.partition.split(","))) for job in queue),
         note=note or (str(row["reason"]).removeprefix(node_check.REASON_PREFIX).strip() or "slurm gives no reason") if state is State.CLOSED else note, **kind)
@@ -269,6 +273,18 @@ def _promised(name: str) -> tuple[float | None, str]:
         return None, str(error)
 
 
+def renews(there: site_config.Outside, credit: Credit | None, now: float) -> date | None:
+    """The next day the credit renews: as the service says, else from the day of the month its owner gave (`renews_day`)."""
+    if credit and credit.refreshes_at:
+        return date.fromtimestamp(credit.refreshes_at)
+    if not there.renews_day:
+        return None
+    today = date.fromtimestamp(now)
+    following = date(today.year + today.month // 12, today.month % 12 + 1, 1)
+    found = (month.replace(day=min(there.renews_day, calendar.monthrange(month.year, month.month)[1])) for month in (today, following))
+    return next(day for day in found if day >= today)
+
+
 def account(mine: machines.Mine, name: str, there: site_config.Outside, view: sites_view.View, *, days: float, now: float) -> Account:
     """The account as `view` (what the service last said) and this user's own book show it."""
     entries, timed = list(book.read(book.path_of(name)).values()), speeds()
@@ -284,7 +300,7 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
     good, failure = view.good, view.failure
     return Account(
         name, there.kind, _terms(mine, there, name), tuple(map(offer, there.accelerators)), there.max_open, len(opened), there.spend_required,
-        book.by_project(entries, now - days * guard.DAY_S), days, good.credit if good else None, promised, why,
+        book.by_project(entries, now - days * guard.DAY_S), days, good.credit if good else None, renews(there, good.credit if good else None, now), promised, why,
         good.at if good else None, _silence(failure),
         bool(good) and _old(mine.site, there, good.at, now))
 

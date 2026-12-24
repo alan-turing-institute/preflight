@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from datetime import date, datetime
 from pathlib import Path
 
 import gpu_jobs
@@ -74,6 +75,10 @@ def test_a_machine_is_shown_only_to_those_who_may_use_it(seen, monkeypatch: pyte
     assert names == {"ann": ["gpu-node-1", "lab"], "bob": ["gpu-node-1", "fedora"]}
     lent = seen(row("gpu-node-1"), user="bob", **more).machines[1]
     assert lent.terms.people == "the group lent and the admins"
+    open_now = seen(row("gpu-node-1"), row("fedora", gpus=0, shards=0), user="bob", **more).machines[1]
+    assert open_now.lent and lent.lent and lent.terms.title == "fedora" and not seen(row("gpu-node-1")).machines[0].lent
+    named = dataclasses.replace(hers, access=dataclasses.replace(hers.access, title="Her lab"))
+    assert seen(row("gpu-node-1"), remotes={"lab": named}).machines[-1].terms.title == "Her lab"
     mine = machines.Mine(dataclasses.replace(site_config.load(), **more))
     assert any("fedora" in line and "open to the group lent and the admins" in line for line in pool.listing(mine, "bob", now=False))
 
@@ -126,3 +131,14 @@ def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen,
     sites_view._save("gpu", sites_view.identity(lent), sites_view.View(sites_view.Balance(NOW - 86400, Credit(7.0, "units", 1))))
     assert seen(outside={"gpu": lent}).accounts[0].old
     assert (seen(outside={"gpu": lent}).accounts[0].promised, seen(outside={"gpu": lent}).accounts[0].promised_why) == (None, "slurm is silent")
+
+
+def test_the_day_credit_renews_is_the_services_word_else_the_owners_and_never_a_guess() -> None:
+    def said(day: int, today: date, credit: Credit | None = None) -> date | None:
+        there = site_config.Outside(site_config.OutsideKind.COLAB, (), renews_day=day)
+        return pool_view.renews(there, credit, datetime(today.year, today.month, today.day, 12).timestamp())  # noqa: DTZ001 - local, as the page shows it
+
+    assert said(30, date(2026, 12, 24)) == said(30, date(2026, 12, 30)) == date(2026, 12, 30)  # the day itself counts
+    assert said(30, date(2026, 12, 31)) == date(2027, 1, 30) and said(31, date(2027, 2, 3)) == date(2027, 2, 28) == said(30, date(2027, 1, 31))
+    assert said(0, date(2026, 12, 24)) is None
+    assert said(30, date(2026, 12, 24), Credit(1.0, "h", 0, refreshes_at=datetime(2026, 12, 26, 1).timestamp())) == date(2026, 12, 26)

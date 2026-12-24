@@ -569,39 +569,44 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     fake, view = Fake("alice"), app.pool_view
     assert "No machine is open to you" in app.machines_page(fake.backend)
     at = datetime(2026, 10, 19, 9, 6).timestamp()  # noqa: DTZ001
-    unit, terms = view.Speed(2.0, 50.0), view.Terms("everyone")
-    far = view.Terms("alice", ("~/dev/<x>",), date(2026, 11, 1))
+    unit, terms = view.Speed(2.0, 50.0), view.Terms("box", "everyone")
+    far = view.Terms("The <far> one", "alice", ("~/dev/<x>",), date(2026, 11, 1))
     machines = (
         view.Machine("box", terms, view.State.BUSY, "GPU in use", gpus=1, gpu="GB10", unified=True, cores=20, cores_free=13, memory_gb=87.0, memory_free_gb=56.9,
                      speed=unit, ours=tuple(view.Holder(str(n), f"p: <job {n}>", True) for n in range(4)), waiting=16),
         view.Machine("far", far, view.State.SILENT, "No answer", host="lab", gpus=4, gpu="A100", gpu_gb=85.9, cores=96, cores_free=72, others=3,
                      ours=(view.Holder("9", "p: there", False),), note="No answer since 09:20: run `x <y>`", read_at=at))
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, view.Speed(1.0, 20.0)), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
-    account = view.Account("lent", "colab", terms, offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), 10.0, "", at)
+    account = view.Account("lent", "colab", view.Terms("Lent <it>", "everyone"), offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), date(2026, 10, 30), 10.0, "", at)
     pool = view.Pool(machines, (account,), ("/x/old.toml is not used: <why>",), ends_warn_days=30)
     page = app.machines_page(app.replace(fake.backend, pool=lambda: pool), "/r/")
-    box, silent, lent = page[page.index(">box<"):page.index(">far<")], page[page.index(">far<"):page.index("h-account")], page[page.index("h-account"):]
+    box, silent, lent = page[page.index(">box<"):page.index("&lt;far&gt; one<")], page[page.index("&lt;far&gt; one<"):page.index("h-account")], page[page.index("h-account"):]
     assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs waiting" in box and "<code>gpujobs-submit</code>" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
     assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
-    assert '<tr class="stale"><td class="lead"><span class="title">far' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
+    assert '<tr class="stale"><td class="lead"><span class="title">The &lt;far&gt; one</span><div class="why">far, another cluster (lab)' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
     assert "Only you" in silent and "only projects ~/dev/&lt;x&gt;" in silent and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
     assert "110.0 units" in lent and "as of today 09:06" in lent and "p&lt;b&gt; 1.2" in lent and lent.index("--accel T4 --spend N") < lent.index("--accel A100")
-    assert "10.0 of it promised to queued jobs, 100.0 free" in lent and "Speed, box = 1" in lent
+    assert "10.0 of it promised to queued jobs, 100.0 free" in lent and "30 Oct 2026" in lent and "in 11 days" in lent and "Paid with credit: Lent &lt;it&gt;" in lent and "from our price list" in lent and "Speed, box = 1" in lent
     first = page[page.index("Free now"):page.index("h-machines")]
-    assert "none on the machines at no cost; lent opens a machine (T4, A100)" in first and "13 on box. Jobs already waiting" in first and "far: what to do" in first and "72" not in first
+    assert "none on the machines at no cost; Lent &lt;it&gt; opens a machine (T4, A100)" in first and "13 on box. Jobs already waiting" in first and "The &lt;far&gt; one: what to do" in first and "72" not in first
     assert "50 h" in lent and "10 h" in lent and "2.5×" in lent  # what is promised to queued jobs is not left
     assert "/x/old.toml is not used: &lt;why&gt;" in page
     broken = app.replace(account, failure="No answer since 09:20: sign in", promised=None, promised_why="slurm is silent")
     page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(broken, app.replace(broken, name="new", credit=None, read_at=None, failure="")))))
     broken, new = page[page.index("h-account-lent"):page.index("h-account-new")], page[page.index("h-account-new"):]
     assert "sign in" in broken and "110.0 units" in broken and "slurm is silent" in broken and " h</td>" not in broken  # no hours to buy while it does not answer
-    assert "lent opens" not in page and "far, lent: what to do" in page and "being asked now" in new and "not known" in new
+    assert "opens a machine (" not in page and "The &lt;far&gt; one, Lent &lt;it&gt;: what to do" in page and "being asked now" in new and "not known" in new
     free = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, machines=(app.replace(machines[0], state=view.State.FREE, label="GPU free"),))))
-    assert "a GB10 on box; lent opens" in free
-    unread = view.Machine("new", terms, view.State.UNREAD, "Not read yet", host="n")
+    assert "a GB10 on box; Lent &lt;it&gt; opens" in free
+    unread = view.Machine("new", view.Terms("new", "everyone"), view.State.UNREAD, "Not read yet", host="n")
     page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,))))
     assert "no GPU" not in page and "Being asked now:</strong> new." in page and " data-soon" in page  # what it has is not known
+    for lent, shown in ((True, "none for jobs"), (False, ">none<")):  # a lent computer's own GPU is not ours to deny
+        page = app.machines_page(app.replace(fake.backend, pool=lambda b=lent: view.Pool((view.Machine("pc", terms, view.State.FREE, "Free", lent=b, cores=8),))))
+        assert shown in page and ("no GPU" in page) is not lent
+    page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((), (app.replace(account, renews=None),))))
+    assert "nobody has told us" in page
     old = app.replace(machines[0], state=view.State.OLD, label="Being asked", host="n", read_at=at - 864000)
     for credit, more, shown in ((account, {"old": True}, "not known"), (account, {"promised": None, "promised_why": "slurm is silent"}, "not known"), (account, {"promised": 110.0}, "none free")):
         page = app.machines_page(app.replace(fake.backend, pool=lambda c=credit, m=more: view.Pool((old,), (app.replace(c, **m),))))

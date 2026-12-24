@@ -299,6 +299,10 @@ class Remote:
 REMOTE_MAY_BE_EMPTY = frozenset({"submit_command", "data_root", "auth_expired_text", "renew_hint", "setup"})
 
 
+#: Days in the longest month.
+LONGEST_MONTH = 31
+
+
 class OutsideKind(StrEnum):
     """How an outside machine is driven: one class each in the `outside` package."""
 
@@ -335,6 +339,7 @@ class Outside:
 
     kind: OutsideKind
     accelerators: tuple[Accelerator, ...]
+    renews_day: int = 0  # the day of the month the account's credit renews (31: the last day); 0 = not told. Shown, and decides nothing
     max_open: int = 1  # machines the account may have open at once; each user counts their own (`outside/driver.py`)
     session_max_h: float = 12.0  # the service ends a machine after this long
     spend_required: bool = True  # a job must say the most it may use (`--spend`)
@@ -549,7 +554,8 @@ def _access(table: dict[str, Any], where: str) -> Access:
     if owner and not _UNIX_USER.fullmatch(owner):
         raise SiteError(f"site file: {where}.owner = {owner!r}; expected a Unix user's name")
     return Access(owner, _names(table["users"], f"{where}.users", "Unix users"),
-                  _names(table["projects"], f"{where}.projects", "project names or folders"), ends)
+                  _names(table["projects"], f"{where}.projects", "project names or folders"), ends,
+                  _text(table["title"], f"{where}.title").strip())
 
 
 def _networks(value: Any, where: str) -> tuple[str, ...]:
@@ -802,6 +808,9 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         whole = {key: int(_number(t[key], f"{where}.{key}", whole=True))
                  for key in ("max_open", "poll_every_s", "sync_every_s", "unwatched_s", "uncollected_s", "max_lost", "retry_no_machine_s", "retry_no_credit_s",
                              "keep_work_days")}
+        whole["renews_day"] = int(_number(t["renews_day"], f"{where}.renews_day", whole=True, zero=True))
+        if whole["renews_day"] > LONGEST_MONTH:
+            raise SiteError(f"site file: {where}.renews_day = {t['renews_day']!r}; expected the day of the month, 1 to {LONGEST_MONTH}")
         whole["idle_stop_s"] = int(_number(t["idle_stop_s"], f"{where}.idle_stop_s", whole=True, zero=True))
         found[name] = Outside(
             kind=kind, accelerators=accelerators, access=_access(t, where), **refused,

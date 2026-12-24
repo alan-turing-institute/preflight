@@ -85,6 +85,14 @@ def test_a_missing_answer_is_asked_for_only_on_a_terminal(monkeypatch: pytest.Mo
     assert pool.main(short) == 1 and not machines.folder().exists()  # the last answer was no
     answers = iter(["", "yes", "y"])
     assert pool.main(short) == 0 and machines.mine(gpu_jobs.load_site()).site.remotes["far"].shared_account
+    monkeypatch.setattr(pool, "test", lambda *_: True)
+    for name, said, day in (("one", "30", 30), ("two", "", 0)):  # the day may be left open: Enter
+        answers = iter([said, "y"])
+        assert pool.main(["add", name, "--kind", "colab", "--refuse-none", "--tool", "x", "--title", "Her account"]) == 0
+        saved = machines.mine(gpu_jobs.load_site()).site.outside[name]
+        assert (saved.renews_day, saved.access.title) == (day, "Her account")
+    assert pool.main(["list"]) == 0 and "one (Her account): a service" in capsys.readouterr().out
+    assert pool.main(["add", "six", "--kind", "colab", "--refuse-none", "--tool", "x", "--renews-day", "soon"]) == 1 and "--renews-day soon" in capsys.readouterr().err
 
 
 def test_names_already_taken_and_machines_of_the_site_file_are_left_alone(capsys: pytest.CaptureFixture[str]) -> None:

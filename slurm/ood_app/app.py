@@ -1909,31 +1909,32 @@ def _machine_row(m: pool_view.Machine, unit: pool_view.Speed | None, viewer: str
     waiting = f"{jobs_view.counted(m.waiting, 'job')} waiting" if m.waiting else ""
     count = f"{m.gpus} × " if m.gpus > 1 else ""
     memory = f"{m.gpu_gb:.0f} GB{' each' if m.gpus > 1 else ''}" if m.gpu_gb else "shares the machine's memory" if m.unified else ""
-    gpu = f"{count}{esc(m.gpu or 'GPU')}{', ' + memory if memory else ''}" if m.gpus else '<span class="muted">none</span>' if known else "—"
-    place = f"another cluster ({esc(m.host)})" if m.host else "in this cluster"
+    gpu = (f"{count}{esc(m.gpu or 'GPU')}{', ' + memory if memory else ''}" if m.gpus else "—" if not known
+           else f'<span class="muted">{"none for jobs: only processor cores are lent" if m.lent else "none"}</span>')
+    place = (f"{esc(m.name)}, " if m.terms.title != m.name else "") + (f"another cluster ({esc(m.host)})" if m.host else "in this cluster")
     send = f"send a job: <code>gpujobs-submit{f' --site {esc(m.name)}' if m.host else ''}</code>"
     return (
-        f'<tr{old}><td class="lead"><span class="title">{esc(m.name)}</span>{_under(place, send)}{_going(m.terms, warn_days, now.date())}</td>'
+        f'<tr{old}><td class="lead"><span class="title">{esc(m.terms.title)}</span>{_under(place, send)}{_going(m.terms, warn_days, now.date())}</td>'
         f'<td class="state">{_badge(STATE_BADGES[m.state], m.label)}{_under(_ticks(m.note), todo, asked if silent else "", _held_by(m.ours, root), others, waiting, "" if silent else asked)}</td>'
         f'<td class="inline" data-k="GPU">{gpu}</td>'
         f'<td class="num inline" data-k="cores free">{f"{m.cores_free} of {m.cores}" if known else "—"}</td>'
         f'<td class="num inline" data-k="memory free">{f"{m.memory_free_gb:.0f} of {m.memory_gb:.0f} GB" if known else "—"}</td>'
-        f'{_speed_cell(m.speed, unit, "not timed" if m.gpus else "no GPU" if known else "—")}'
+        f'{_speed_cell(m.speed, unit, "not timed" if m.gpus else "—" if m.lent or not known else "no GPU")}'
         f'<td data-k="who may use it">{_who(m.terms, viewer)}</td></tr>')
 
 
 def _free_now(pool: pool_view.Pool) -> str:
     """The first thing a visitor wants to know: where a job could start now."""
     able = [m for m in pool.machines if m.state in {pool_view.State.FREE, pool_view.State.BUSY}]
-    gpus = [m.label.replace("GPU free", f"a {m.gpu or 'GPU'}") + f" on {m.name}" for m in able if m.gpus and m.state is pool_view.State.FREE]
-    lent = [f"{a.name} opens a machine ({', '.join(o.name for o in sorted(a.offers, key=lambda o: o.rate))}) when a job asks for one, and uses credit"
+    gpus = [m.label.replace("GPU free", f"a {m.gpu or 'GPU'}") + f" on {m.terms.title}" for m in able if m.gpus and m.state is pool_view.State.FREE]
+    lent = [f"{a.terms.title} opens a machine ({', '.join(o.name for o in sorted(a.offers, key=lambda o: o.rate))}) when a job asks for one, and uses credit"
             for a in pool.accounts if a.credit and not a.failure and not a.old and a.promised is not None and a.credit.left > a.promised and a.open_here < a.places]
-    cores = [f"{m.cores_free} on {m.name}" for m in sorted(able, key=lambda m: -m.cores_free) if m.cores_free]
+    cores = [f"{m.cores_free} on {m.terms.title}" for m in sorted(able, key=lambda m: -m.cores_free) if m.cores_free]
     lines = [("GPUs", "; ".join([", ".join(gpus) or "none on the machines at no cost", *lent])),
              ("Cores", (", ".join(cores) or "none") + (". Jobs already waiting there may go first" if any(m.waiting for m in able) else ""))]
-    if silent := [m.name for m in pool.machines if m.state is pool_view.State.SILENT] + [a.name for a in pool.accounts if a.failure]:
+    if silent := [m.terms.title for m in pool.machines if m.state is pool_view.State.SILENT] + [a.terms.title for a in pool.accounts if a.failure]:
         lines.append(("No answer", f"{', '.join(silent)}: what to do is said below"))
-    if asked := [m.name for m in pool.machines if m.state in BEING_ASKED] + [a.name for a in pool.accounts if a.old or not (a.read_at or a.failure)]:
+    if asked := [m.terms.title for m in pool.machines if m.state in BEING_ASKED] + [a.terms.title for a in pool.accounts if a.old or not (a.read_at or a.failure)]:
         lines.append(("Being asked now", ", ".join(asked)))
     return _notice_card("Free now", [f"<strong>{what}:</strong> {esc(where)}." for what, where in lines], icon="" if silent else "busy" if gpus else "plain")
 
@@ -1945,7 +1946,7 @@ def _scrolling(label: str, table: str) -> str:
 
 def _speed_title(first: pool_view.Machine | None) -> str:
     """`first`: the machine whose GPU counts as 1."""
-    return f"Speed, {first.name} = 1" if first else "Speed"
+    return f"Speed, {first.terms.title} = 1" if first else "Speed"
 
 
 def _machines_table(pool: pool_view.Pool, first: pool_view.Machine | None, viewer: str, root: str, now: datetime) -> str:
@@ -1963,7 +1964,7 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
     free = max(credit.left - a.promised, 0.0) if credit and a.promised is not None and not stale else None
 
     def offer(o: pool_view.Offer) -> str:
-        cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'as listed'})</span>" if o.rate else "free of charge"
+        cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'from our price list, not measured yet'})</span>" if o.rate else "free of charge"
         lasts = _hours_left(free / o.rate) if free is not None and o.rate else "not known" if o.rate else "no limit"
         return (
             f'<tr><td class="lead"><span class="title">{esc(o.name)}</span>{_under(f"send a job: <code>gpujobs-submit --site {esc(a.name)} --accel {esc(o.name)}{' --spend N' if a.capped else ''}</code>", f'{_badge(Kind.RUNNING, f"{len(o.ours)} open")} {_held_by(o.ours, root)}' if o.ours else "")}</td>'
@@ -1976,9 +1977,11 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
     promised = (f"how much of it is promised to queued jobs is not known: {a.promised_why}" if a.promised is None
                 else f"{a.promised:.1f} of it promised to queued jobs, {max(credit.left - a.promised, 0.0):.1f} free" if a.promised and credit
                 else "none of it promised to queued jobs") if credit else ""
-    refill = f"filled up again {_clock(datetime.fromtimestamp(credit.refreshes_at), now).lower()}" if credit and credit.refreshes_at else ""  # noqa: DTZ006
+    renews = f"{a.renews:%-d %b %Y}" if a.renews else "not known"
+    left = (a.renews - now.date()).days if a.renews else None
     facts = [
-        ("Credit left", f"{credit.left:.1f} {unit_name}" if credit else "not known", "; ".join(filter(None, (promised, refill)))),
+        ("Credit left", f"{credit.left:.1f} {unit_name}" if credit else "not known", promised),
+        ("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us"),
         ("Machines open now", str(a.open_here), f"at most {a.places} at once"),
         (f"Used in the last {a.days:g} days", f"{sum(a.used.values()):.1f} {unit_name}", used),
     ]
@@ -1987,7 +1990,7 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
     asked = "; ".join(filter(None, (_asked(a.read_at, now, stale), "being asked now" if a.old or not (a.read_at or a.failure) else "")))
     heading = f"h-account-{esc(a.name)}"
     return (
-        f'<section class="card{" stale" if stale else ""}"{SOON if a.old or not (a.read_at or a.failure) else ""} aria-labelledby="{heading}"><div class="card-head"><h2 id="{heading}">Paid with credit: {esc(a.name)}</h2>'
+        f'<section class="card{" stale" if stale else ""}"{SOON if a.old or not (a.read_at or a.failure) else ""} aria-labelledby="{heading}"><div class="card-head"><h2 id="{heading}">Paid with credit: {esc(a.terms.title)}</h2>'
         f'<span class="meta">a machine opens when a job asks for one{" · " + asked if asked else ""}</span></div>'
         + (f'<p class="notice err">{_ticks(a.failure)}</p>' if a.failure else "")
         + f'<div class="card-body account"><div class="pt-facts">{shown}<div class="pt-fact"><span class="meta">Who may use it</span>'
@@ -1995,7 +1998,7 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
         '<p class="muted small">The service may have no machine of a kind free. The job then waits and asks again by itself. '
         f'Credit is counted in the service\'s own {esc(unit_name)}; <code>--spend N</code> is the most of them the job may use. '
         'Credit lasts: what is left and not promised to queued jobs, divided by the cost an hour, if spent on that kind alone.</p></div>'
-        + _scrolling(f"Kinds of machine at {a.name}", f'<table class="stack">{head}<tbody>{"".join(map(offer, sorted(a.offers, key=lambda o: o.rate)))}</tbody></table>') + "</section>")
+        + _scrolling(f"Kinds of machine at {a.terms.title}", f'<table class="stack">{head}<tbody>{"".join(map(offer, sorted(a.offers, key=lambda o: o.rate)))}</tbody></table>') + "</section>")
 
 
 def _hours_left(hours: float) -> str:
@@ -2005,7 +2008,7 @@ def _hours_left(hours: float) -> str:
 def _speeds_note(pool: pool_view.Pool, unit: pool_view.Machine | None) -> str:
     if unit is None:
         return ""
-    return (f'<p class="muted small">Speed: one PyTorch benchmark, timed once on each kind of GPU; {esc(unit.gpu)} in {esc(unit.name)} is 1.0×, higher is faster. '
+    return (f'<p class="muted small">Speed: one PyTorch benchmark, timed once on each kind of GPU; {esc(unit.gpu)} in {esc(unit.terms.title)} is 1.0×, higher is faster. '
             "The first figure is for large networks, the second for many small ones. Your own job may differ.</p>")
 
 

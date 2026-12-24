@@ -32,7 +32,7 @@ def report(mine: machines.Mine, name: str, days: float) -> list[str]:
     provider = lenders.lender(name, site)
     credit = provider.credit()
     seen = pool_view.account(mine, name, site, sites_view.View(sites_view.Balance(now, credit)), days=days, now=now)
-    refresh = f", filled up again {time.strftime('%d %b %H:%M %Z', time.localtime(credit.refreshes_at))}" if credit.refreshes_at else ""
+    refresh = f", renews {seen.renews:%d %b %Y}" if seen.renews else ""
     promised = f"promised unknown ({seen.promised_why})" if seen.promised is None else f"{seen.promised:.2f} promised to jobs already queued"
     lines = [f"{name}: {credit.left:.2f} {credit.unit} left{refresh}; {promised}; {credit.open_machines} machine(s) open on the account"]
     if strangers := guard.strangers(name, provider):

@@ -169,7 +169,7 @@ def test_close_for_memory_or_battery_and_only_when_asked(box):
     box.free(5000)
     slurm = FakeSlurm()
     box.run(slurm)
-    drain = ["scontrol", "update", f"NodeName={NODE}", "State=DRAIN", "Reason=gpujobs-check: 5.0 GB free"]
+    drain = ["scontrol", "update", f"NodeName={NODE}", "State=DRAIN", "Reason=gpujobs-check: 5.0 GB of memory free"]
     assert slurm.updates() == [drain]
     box.free(20000)  # plenty of memory but a battery and no mains: closed by default
     box.supply("BAT0", "Battery")
