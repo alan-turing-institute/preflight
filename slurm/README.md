@@ -1043,6 +1043,9 @@ price. The job's owner is asked first when the project's queued jobs could use o
 
     gpujobs-pool paid JOB|PROJECT now|no|default      # now needs --why TEXT
 
+**Urgent work.** `gpujobs-urgent --gpu --fetch-back RESULTS` (with `--repo`, `--entry` and, for a machine that costs credit, `--spend`)
+that cannot start here is handed in as such a job with `--paid now`, instead of being refused. It is a `restart` job there.
+
 **What `gpujobs-submit` prints** is one line for each machine, `->` on the chosen one: its name, its speed as times as fast
 as this machine (`not timed`), its price an hour (`no cost`), and `free` or why it cannot have the job now. `--dry-run`
 prints it and queues nothing. The job's log gets a `[place]` line for every change, and its page says where it is and why.
