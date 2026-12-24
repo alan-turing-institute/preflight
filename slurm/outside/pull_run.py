@@ -172,6 +172,8 @@ class Run:
 
     def _newest(self, number: int, folder: Path, names: list[Path]) -> list[Path]:
         """Pack those of the newest files that are whole; which."""
+        if not names:  # the command may not have made the folder yet
+            return []
         beside = self.folder / "aside"
         self.round += 1
         there = os.getcwd()

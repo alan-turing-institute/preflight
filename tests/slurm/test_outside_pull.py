@@ -202,14 +202,16 @@ def test_a_call_that_hung_and_comes_late_changes_nothing(mac: Mac, lender: pull.
 
 
 def test_a_worker_that_starts_again_goes_on_and_a_run_that_vanished_is_lost(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
-    run = begin(mac, lender, work("echo one; sleep 100"))
+    nap = f"100.{os.getpid()}"  # another run of the tests has its own
+    run = begin(mac, lender, work(f"echo one; sleep {nap}"))
     until(lambda: run.log(0), mac.look)
     mac.restarted()
-    assert mac.look() and run.poll().phase is Phase.RUNNING and run.log(0) == b"one\n"  # not a second time
+    time.sleep(1.5)  # a round for results passes, and the command has made no folder for them yet: that is no trouble
+    assert mac.look() and run.poll().phase is Phase.RUNNING and run.log(0) == b"one\n", run.log(0)  # not a second time
     until((mac.runs / RUN / "alive").exists)
     found = subprocess.run(["pkill", "-KILL", "-f", f"pull_run.py {mac.runs / RUN}"], check=False)  # as a restart of the machine does
     assert found.returncode == 0
-    left = lambda: subprocess.run(["pgrep", "-f", "echo one; [s]leep 100"], check=False, capture_output=True).stdout
+    left = lambda: subprocess.run(["pgrep", "-f", f"echo one; [s]leep {nap}"], check=False, capture_output=True).stdout
     assert left()
     until(lambda: run.poll().phase is Phase.ENDED, mac.look)
     assert "restarted" in run.poll().why
