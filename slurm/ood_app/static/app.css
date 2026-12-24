@@ -113,6 +113,7 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 
 /* GPU now */
 .now { display: grid; grid-template-columns: auto 1fr auto; gap: 18px; align-items: center; padding: 18px; }
+.now + .now { margin-top: 20px; }
 .now-icon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; background: var(--surface-2); color: var(--ink-2); }
 .now-icon.busy { background: var(--good-bg); color: var(--good); }
 .now-icon.blocked { background: var(--warn-bg); color: var(--warn); }
