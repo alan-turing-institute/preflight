@@ -72,6 +72,10 @@ job here (data that exists only on this box, a job that must run here): the reas
 record. A remote that does not answer, or whose output is not understood, allows the job (fail open) and says so. Every
 decision, a `--dry-run` too, prints one `[submit] turing-first: ...` line. Nothing is moved by itself.
 
+THE BEST MACHINE (`placement/`): a job with one GPU that names its results folder (`--fetch-back`) and no `--site` runs on the best
+machine that can take it, here or elsewhere, and may move while it runs. It stays one job of this slurm: what it asks for changes. The
+places are printed as a table, with what each costs and why one is left out (README, section 7).
+
 CHECK IN A DRY RUN: `--dry-run` only prints the job's `--check`. With `--run-check` (valid only with `--dry-run`, and not
 with `--site`) the dry run runs it as a real submission does, in `checks.settle`: the same time limit, folder, hidden GPU
 and pass cache, so the real submission right after reuses the pass. A failing check is refused as it is at the queue, so
@@ -124,6 +128,9 @@ from gpu_jobs import (  # shared with the job wrapper's advice (D37)
 )
 from outside import guard, submission
 from outside import provider as outside_provider
+from placement import hand_in
+from placement import record as placement_record
+from placement.placer import TIMER as PLACE_TIMER
 
 HERE = Path(__file__).resolve().parent
 GATE = HERE.parent / "dgx" / "dgx_submit.sh"
@@ -471,12 +478,15 @@ def sbatch_script(
     node_python: str | None = None,
     requirements: tuple[tuple[str, str, str], ...] = (),
     shards: int = 0,
+    placed: Path | None = None,
+    asks: placement_record.Shape | None = None,
 ) -> str:
     """The job script: directives, then one line running the wrapper. `shards` > 0 asks for that many shards of a
     shared card instead of the GPU (the wrapper then tells it is a shard job from slurm's environment). `urgent.py` passes its own partition and no
     level (its partition goes first whatever the level). A job that may land in `part_time` runs the wrapper with
     `node_python` (the site's interpreter there), never the submitter's own, whose venv path that machine lacks; it is also handed `requirements` (what
-    `portability.decide` checked) to check again when it starts there."""
+    `portability.decide` checked) to check again when it starts there. A job that may run on several machines has its folder in `placed`,
+    and `asks` for what its first one needs; the wrapper's own line is the same wherever it runs."""
     label = arguments.job_class
     level = getattr(arguments, "level", None) or gpu_jobs.Level.NORMAL
     partition = partition or gpu_jobs.partition_for(
@@ -486,16 +496,18 @@ def sbatch_script(
         "#!/bin/bash",
         f"#SBATCH --partition={partition}",
         f"#SBATCH --job-name={arguments.project}:{label}:{arguments.name}",
-        f"#SBATCH --cpus-per-task={arguments.cpus}",
+        f"#SBATCH --cpus-per-task={asks.cpus if asks else arguments.cpus}",
         f"#SBATCH --qos={level}",
         "#SBATCH --requeue",
         "#SBATCH --open-mode=append",
         f"#SBATCH --output={log}",
         f"#SBATCH --chdir={arguments.workdir}",
     ]
-    if mem:
+    if asks:
+        lines.append(f"#SBATCH --mem={asks.mem_mb}")
+    elif mem:
         lines.append(f"#SBATCH --mem={mem}")
-    gpus = arguments.gpus or int(arguments.gpu)
+    gpus = asks.gpus if asks else arguments.gpus or int(arguments.gpu)
     if shards:
         lines.append(f"#SBATCH --gres=shard:{shards}")
     elif gpus:
@@ -517,6 +529,8 @@ def sbatch_script(
         wrapper += ["--require", json.dumps(requirements)]
     if manifest:
         wrapper += ["--manifest", str(manifest), "--repo", str(arguments.repo)]
+    if placed:
+        wrapper += ["--placed", str(placed)]
     lines.append(f"exec {shlex.join([*wrapper, '--', *arguments.command])}")
     return "\n".join(lines) + "\n"
 
@@ -835,14 +849,17 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--data-env", default=None, metavar="NAME",
                    help="with --site: run the command with NAME set to the site's data_root (e.g. AUTOCAST_DATASETS)")
     p.add_argument("--fetch-back", action="append", default=[], metavar="PATH",
-                   help="with --site: a folder inside --repo to bring home when the job ends (repeatable; D52)")
+                   help="with --site: a folder inside --repo to bring home when the job ends (repeatable; D52). Without --site, for a "
+                        "job with one GPU: it runs on the best machine that can take it, and this folder comes home while it runs")
     p.add_argument("--fetch-to", action="append", default=[], metavar="DIR",
                    help="with --fetch-back: where that folder lands here instead (absolute; one per --fetch-back, in order)")
     fetch_back.add_fetch_arguments(p)
     submission.add_arguments(p)
-    p.add_argument("--remote-python", default=None, metavar="PATH",
+    hand_in.add_arguments(p)
+    p.add_argument("--remote-python", action="append", default=[], metavar="PATH|NAME=PATH",
                    help="with --site: the Python the job runs there (relative to --workdir), used to check that its imports "
-                        "load from the synced folder; default: the command's first word when it is a Python")
+                        "load from the synced folder; default: the command's first word when it is a Python. For a job that may run on "
+                        "several machines: NAME=PATH, the Python it runs with on that one (repeatable)")
     p.add_argument("--size", nargs=2, default=None, metavar=("COUNT", "UNIT"),
                    help="the job's size in a unit of the project's choosing (e.g. 30 detectors): memory is then sized from "
                         "earlier runs of this project that declared the same unit (D48, site field memory_from_size)")
@@ -879,7 +896,17 @@ def submit(argv: list[str]) -> str:
         raise Refused(msg)
     arguments.gpus = 1 if arguments.gpu else arguments.gpus or 0
     arguments.gpu = arguments.gpus > 0
-    if (arguments.data or arguments.data_base or arguments.data_env or arguments.remote_python) and not arguments.site:
+    placing = bool(arguments.fetch_back) and not arguments.site
+    if arguments.site:
+        arguments.remote_python = arguments.remote_python[-1] if arguments.remote_python else None
+    if placing:
+        try:
+            hand_in.refuse(arguments)
+        except outside_provider.Refused as refusal:
+            raise Refused(str(refusal)) from None
+    elif only := hand_in.given_only_here(arguments):
+        raise Refused(f"{', '.join(only)}: for a job that may run on several machines (--gpu and --fetch-back, no --site)")
+    if (arguments.data or arguments.data_base or arguments.data_env or arguments.remote_python) and not (arguments.site or placing):
         msg = "--data, --data-base, --data-env and --remote-python go with --site (they say what to sync to that site and how to check it)"
         raise Refused(msg)
     if arguments.local_reason is not None and (arguments.site or not arguments.local_reason.strip()):
@@ -889,8 +916,8 @@ def submit(argv: list[str]) -> str:
     fetching = (arguments.fetch_to or arguments.fetch_filters or arguments.fetch_then or arguments.fetch_max_size
                 or arguments.fetch_on or arguments.fetch_existing
                 or arguments.fetch_keep_free is not None or arguments.fetch_wait is not None)
-    if (arguments.fetch_back and not arguments.site) or (fetching and not arguments.fetch_back):
-        msg = "--fetch-back goes with --site, and the other --fetch-* options go with --fetch-back"
+    if fetching and not arguments.fetch_back:
+        msg = "the other --fetch-* options go with --fetch-back"
         raise Refused(msg)
     site = gpu_jobs.load_site()
     try:
@@ -903,7 +930,7 @@ def submit(argv: list[str]) -> str:
         site = own_machine(site, arguments.site)
     closed = refuse_by_access(arguments, site)
     outside = drive_outside(arguments, site) if arguments.site in site.outside else None
-    if arguments.accel or arguments.spend is not None or arguments.setup:
+    if (arguments.accel or arguments.spend or arguments.setup) and not placing:
         msg = f"--accel, --spend and --setup go with --site and an outside machine (this site has: {', '.join(sorted(site.outside)) or 'none'})"
         raise Refused(msg)
     if arguments.site and arguments.run_check:  # an outside machine's job is checked here, like any local one
@@ -944,7 +971,7 @@ def submit(argv: list[str]) -> str:
     if size is not None:
         mem, sized = memory_from_size(arguments.project, size, arguments.mem, mem, arguments.gpu, site, named)
     named_cpus = arguments.cpus
-    packing = resolve_packing(arguments, named, site)
+    packing = gpu_jobs.Packing() if placing else resolve_packing(arguments, named, site)
     arguments.max_jobs = arguments.max_jobs or 1  # from here on: the level asked for, 1 when none
     arguments.cpus = resolve_cpus(arguments.cpus, arguments.gpus, site, packing.cores, cores.CoreSpeeds.read())
     if arguments.anywhere:
@@ -1005,6 +1032,9 @@ def submit(argv: list[str]) -> str:
     partition = gpu_jobs.partition_for(
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )
+    queue = gpu_jobs.read_queue()  # once: the places, room, device and chain lines all describe the same moment
+    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX), arguments.gpus), named=named,
+                   bound=bool(bound), excluded=excluded, log=log, mem=mem, queue=queue) if placing else None
     if outside:  # never requeued to make room: the machine there goes on meanwhile
         partition = gpu_jobs.Partition.CPU
     told = None if arguments.service else priority_line(site, pwd.getpwuid(os.getuid()).pw_name, cpu_only=not arguments.gpus)
@@ -1012,19 +1042,23 @@ def submit(argv: list[str]) -> str:
         print(told)
     barred = (f"--exclude={','.join(sorted(excluded))}",) if excluded else ()
     barred += bound + fill_request(partition, site)
-    if outside:
-        barred += (f"--extra={site_config.outside_mark(outside.work.site)}",)
+    if driven := outside.work.site if outside else handed.site if handed else "":
+        barred += (f"--extra={site_config.outside_mark(driven)}",)
     script = sbatch_script(
-        arguments, mem=mem, log=log, manifest=manifest, node_python=site.node_python, partition=partition, extra=barred,
-        requirements=placed.requirements if included else (), shards=packing.shards,
+        arguments, mem=mem, log=log, manifest=manifest, node_python=site.node_python, partition=handed.shape.partition if handed else partition,
+        extra=barred, requirements=placed.requirements if included else (), shards=packing.shards,
+        placed=handed.folder if handed else None, asks=handed.shape if handed else None,
     )
     card_gpus = 0 if packing.shards else arguments.gpus  # a shard job holds shards of a card, no whole GPU
-    queue = gpu_jobs.read_queue()  # once: the room, device and chain lines all describe the same moment
     need = jobs_view.Need(gpu_jobs.mem_mb_or_none(mem), arguments.cpus, card_gpus, packing.shards, bool(bound),
                           partition, frozenset(excluded))
     rooms = room_for(need, site, queue)
     print_room(need, rooms)
-    first = settle_turing_first(argv, arguments, site, rooms)
+    if handed:  # it goes to the idle one by itself
+        first = turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "it may run on any machine")
+    else:
+        first = settle_turing_first(argv, arguments, site, rooms)
+        say_where_else(arguments, site, rooms)
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
     if arguments.dry_run:
@@ -1047,6 +1081,11 @@ def submit(argv: list[str]) -> str:
         path = gpu_jobs.write_new(path, script)
     except FileExistsError as error:
         raise Refused(f"the batch script {error.strerror}") from None
+    if handed:
+        handed.freeze()  # before the job is queued: it may start at once
+        for timer in (guard.TIMER, PLACE_TIMER):
+            if why := guard.switch_on(timer=timer):
+                warn(f"{timer} did not start ({why}): the job stays where it is until it does. Start it with `systemctl --user enable --now {timer}`")
     done = subprocess.run(["sbatch", "--parsable", str(path)], capture_output=True, text=True, check=False)
     if done.returncode != 0:
         msg = f"sbatch refused: {done.stderr.strip()}"
@@ -1077,6 +1116,7 @@ def submit(argv: list[str]) -> str:
         check=checked.record,
         **({gpu_jobs.OUTSIDE: {"site": outside.work.site, "folder": str(outside.folder), "work": outside.work.id,
                         "accelerators": outside.work.accelerators, "spend": outside.work.spend}} if outside else {}),
+        **(handed.fields() if handed else {}),
         **({"turing_first": {"verdict": str(first.verdict), "alternative": site.idle_alternative,
                              "local_reason": arguments.local_reason}}
            if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
@@ -1093,8 +1133,32 @@ def submit(argv: list[str]) -> str:
         "requeued for urgent work and resumed from its checkpoint" if arguments.job_class == gpu_jobs.JobClass.RESUME
         else "never pre-empted"
     )
-    print(f"[submit] job {job_id} ({partition}: {pauses}); log {log}")
+    if handed:
+        print(f"[submit] job {job_id} starts at {handed.choice.to.place.title if handed.choice.to else 'no machine yet'}; log {log}")
+    else:
+        print(f"[submit] job {job_id} ({partition}: {pauses}); log {log}")
     return job_id
+
+
+def place(arguments: argparse.Namespace, site: site_config.Site, here: placement_record.Shape, *, queue: list[gpu_jobs.QueuedJob] | None, named: str | None,
+          **more: object) -> hand_in.Handed:
+    """Judge every machine for a job that may run on several, and print the table."""
+    if arguments.job_class == gpu_jobs.JobClass.RESUME and not arguments.resume_ok:
+        raise Refused("a resume job needs --resume-ok: running its command again must continue from its latest checkpoint")
+    try:
+        handed = hand_in.prepare(arguments, machines.mine(site), here, name=named, queue=queue, now=time.time(), seconds=seconds, **more)
+    except outside_provider.Refused as refusal:
+        raise Refused(str(refusal)) from None
+    for line in handed.lines:
+        print(gpu_jobs.printable(f"[submit] place: {line}"))
+    return handed
+
+
+def say_where_else(arguments: argparse.Namespace, site: site_config.Site, rooms: list[jobs_view.NodeRoom] | None) -> None:
+    """One line for a job with one GPU that will wait here."""
+    if arguments.gpus == 1 and not arguments.after and rooms is not None and all(room.lacks for room in rooms) and (
+            line := hand_in.where_else(machines.mine(site))):
+        print(f"[submit] {line}")
 
 
 def note_sent(arguments: argparse.Namespace, site: site_config.Site, output: str, began: float) -> None:
@@ -1128,8 +1192,8 @@ def drive_outside(arguments: argparse.Namespace, site: site_config.Site) -> subm
     # a name of its own: this small job's memory and cores must never size the user's local jobs of that name
     arguments.name = f"{arguments.name}@{arguments.site}"
     arguments.command, arguments.cpus, arguments.mem = prepared.command, submission.DRIVER_CPUS, submission.DRIVER_MEM
-    arguments.site = arguments.entry = arguments.accel = arguments.spend = arguments.data_base = arguments.data_env = None
-    arguments.setup, arguments.data, arguments.fetch_back, arguments.fetch_to = "", [], [], []
+    arguments.site = arguments.entry = arguments.accel = arguments.data_base = arguments.data_env = None
+    arguments.setup, arguments.data, arguments.fetch_back, arguments.fetch_to, arguments.spend = "", [], [], [], []
     return prepared
 
 

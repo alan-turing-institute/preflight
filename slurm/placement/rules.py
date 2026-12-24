@@ -74,7 +74,7 @@ def waits_to_pay(place: Place, paid: Paid, waited_s: float, after_s: float) -> s
     if not place.paid:
         return ""
     if paid is Paid.NO:
-        return "it may use no credit (--paid no)"
+        return "it may use no credit (--paid no, or until its owner says so)"
     if not (place.cheap or place.named):
         return f"only for a job that names it: --accel {place.name.partition('@')[2]}"
     if paid is Paid.DEFAULT and waited_s < after_s:

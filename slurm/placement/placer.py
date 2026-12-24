@@ -215,10 +215,11 @@ class Pass:
     def _wait(self, one: Placed, works: Mapping[str, There], held: Path | None) -> None:
         """A job that runs nowhere gets the best machine that can take it now, or its place in the line here."""
         state = self._settle(one, waiting_since=one.state.waiting_since or self.now)
-        paid, waited = record.paid_of(one.asked, state, self.projects), self.now - state.waiting_since
+        paid, waited = record.paid_of(one.asked, state, self.projects), max(self.now - state.waiting_since, 0.0)
         chosen = settle(self._options(one, works), paid, waited, one.asked.wait_first_s)
         if chosen.to:
-            self.free.take(chosen.to, one.asked.here.gpus)
+            if held or not chosen.to.site or chosen.to.site != one.job.outside:  # else its place there is counted already
+                self.free.take(chosen.to, one.asked.here.gpus)
         elif not one.job.outside and not one.job.uses_card:  # it holds itself already
             self._settle(one, waiting_since=state.waiting_since, why=chosen.why)
             return

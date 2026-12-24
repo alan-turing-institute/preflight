@@ -606,3 +606,33 @@ def test_a_gpu_job_loads_the_torch_cap_in_any_python_and_keeps_its_own_path(tmp_
     done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     assert done.stdout == "True\n"
     assert job_wrapper.cap_torch(bare := {}, gpu_asked=True) and bare["PYTHONPATH"] == str(job_wrapper.HOSTGUARD_DIR)
+
+
+def test_a_placed_job_without_a_gpu_drives_the_machine_its_record_names_or_holds_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same script line in both shapes: slurm's GPU decides, never the record alone."""
+    for sub in ("jobs", "requests", "events", "footprints"):
+        (tmp_path / sub).mkdir()
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
+    monkeypatch.setenv("SLURM_JOB_ID", "80")
+    for name in (job_wrapper.JOB_GPUS_ENV, job_wrapper.SHARDS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    ran, asked = [], []
+    monkeypatch.setattr(job_wrapper, "run_and_measure", lambda command, *_a, **_k: ran.append(command) or {
+        "exit": 0, "pid": 1, "signals": [], "peak_gpu_mib": 0.0, "peak_mem_bytes": 1, "docker": False})
+    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda argv: asked.append(argv) or 0)
+    monkeypatch.setattr(job_wrapper, "wait_for_card", lambda **_: (True, ""))
+    folder = tmp_path / "placed"
+    folder.mkdir()
+    line = ["job_wrapper.py", "--needs-lease", "--needs-card", "--manifest", str(tmp_path / "none.json"), "--placed", str(folder), "--", "python", "train.py"]
+    monkeypatch.setattr(sys, "argv", line)
+    gpu_jobs.update_sidecar("80", placed={"folder": str(folder)}, outside=None)
+    assert job_wrapper.main() == 0 and not ran and asked == [["scontrol", "requeuehold", "80"]]
+    assert gpu_jobs.read_json(folder / "parked.json")["placed"]
+    gpu_jobs.update_sidecar("80", outside={"site": "c", "folder": str(tmp_path / "w")})
+    assert job_wrapper.main() == 0 and ran.pop()[-1] == str(tmp_path / "w" / "work.json")  # the card, the lease and the manifest were not asked
+    record = gpu_jobs.read_json(gpu_jobs.sidecar_path("80"))
+    assert record["last_leg"]["outside"] == "c" and not gpu_jobs.legs_here(record)  # it sizes no job
+    monkeypatch.setenv(job_wrapper.JOB_GPUS_ENV, "0")
+    monkeypatch.setattr(sys, "argv", [word for word in line if word not in ("--manifest", str(tmp_path / "none.json"))])
+    assert job_wrapper.main() == 0 and ran == [["python", "train.py"]]
+    assert len(gpu_jobs.legs_here(gpu_jobs.read_json(gpu_jobs.sidecar_path("80")))) == 1

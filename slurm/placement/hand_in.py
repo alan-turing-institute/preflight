@@ -216,14 +216,14 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
 
 
-def where_else(mine: machines.Mine, project: str) -> str:
+def where_else(mine: machines.Mine) -> str:
     """The line for an ordinary GPU job that will wait: how it could run on another machine; "" for a user who has none."""
-    user = gpu_jobs.current_user()
-    others = {name: there for name, there in {**mine.site.remotes, **mine.site.outside}.items()
-              if there.access.admits(user) and any(kind.runs is Runs.CUDA for kind in lenders.terms(there).accelerators)}
+    user, site = gpu_jobs.current_user(), mine.site
+    lent = {name: there for name, there in site.outside.items() if any(kind.runs is Runs.CUDA for kind in there.accelerators)}
+    others = [name for name, there in {**site.remotes, **lent}.items() if there.access.admits(user) and name not in mine.leaving]
     if not others:
         return ""
-    pays = [name for name, there in others.items() if lenders.terms(there).cheap]
+    pays = [name for name in others if name in lent and lent[name].cheap]
     more = f"; one that costs credit ({', '.join(pays)}) also needs --spend N, and is used after an hour of waiting (--paid now: at once, --paid no: never)" if pays else ""
     return (f"it could also run on {', '.join(others)}: with --repo, --entry and --fetch-back RESULTS (and --data for folders it reads) it starts on the best "
             f"machine that is free{more}")

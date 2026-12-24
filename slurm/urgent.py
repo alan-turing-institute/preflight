@@ -44,6 +44,7 @@ import jobs_view  # noqa: E402
 import site_config  # noqa: E402
 import submit  # noqa: E402
 from gpu_jobs import mem_mb  # noqa: E402
+from placement.rules import Paid  # noqa: E402
 
 #: slurm's own delay from an urgent submission to its start, measured in the trial (build notes).
 SLURM_START_S = (31, 46)
@@ -183,10 +184,33 @@ def parser() -> argparse.ArgumentParser:
         "--max-jobs", type=int, default=1,
         help="GPU jobs allowed on the card, this one included; above 1 only against a measured sharing result",
     )
+    p.add_argument("--fetch-back", action="append", default=[], metavar="PATH",
+                   help="the folder of --repo with the job's results: when it cannot start here, it is handed in as `gpujobs-submit --paid now`, "
+                        "for the best machine that is free")
+    p.add_argument("--spend", action="append", default=[], metavar="N|NAME=N", help="with --fetch-back: the most it may use at a service that costs credit")
     checks.add_arguments(p)
     p.add_argument("--dry-run", action="store_true", help="print the plan and the job script; change nothing")
     p.add_argument("command", nargs=argparse.REMAINDER)
     return p
+
+
+def elsewhere(arguments: argparse.Namespace, blocked: list[str], named: str | None) -> int:
+    """Urgent work that cannot start here goes to the best machine that is free, as a job that uses credit at once. It starts from nothing
+    there, as it would here."""
+    print(f"[urgent] {blocked} cannot be paused here: it is handed in for the best machine that is free")
+    argv = ["--project", arguments.project, "--what", arguments.what, "--class", gpu_jobs.JobClass.RESTART.value, "--gpu", "--level", gpu_jobs.Level.HIGH.value,
+            "--repo", str(arguments.repo), "--entry", arguments.entry, "--workdir", str(arguments.workdir), "--wait-limit", arguments.wait_limit,
+            "--paid", Paid.NOW.value, "--paid-why", f"urgent: {arguments.what}"]
+    several = {"--search": arguments.search, "--fetch-back": arguments.fetch_back, "--spend": arguments.spend}
+    argv += [word for flag, values in several.items() for value in values for word in (flag, value)]
+    single = {"--name": named, "--mem": arguments.mem, "--log": arguments.log, "--check": arguments.check, "--no-check": arguments.no_check}
+    argv += [word for flag, value in single.items() if value is not None for word in (flag, str(value))]
+    try:
+        print(submit.submit([*argv, *(["--dry-run"] if arguments.dry_run else []), "--", *arguments.command]))
+    except submit.Refused as refused:
+        print(f"[urgent] REFUSED: {refused}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def run(argv: list[str]) -> int:
@@ -297,6 +321,8 @@ def run(argv: list[str]) -> int:
     print(f"[urgent] expected start: slurm's own {SLURM_START_S[0]}-{SLURM_START_S[1]} s after the pre-empted jobs "
           "end (trial), plus the slowest yield above")
     blocked = wait_only + ([] if arguments.requeue_steady else steady)
+    if blocked and not arguments.wait and arguments.fetch_back and arguments.gpus == 1 and arguments.repo and arguments.entry:
+        return elsewhere(arguments, blocked, named)
     if blocked and not arguments.wait:
         print(f"[urgent] STOPPED, nothing submitted: {blocked} cannot be paused. Pass --wait to queue behind them"
               + (", or --requeue-steady to requeue the steady jobs (they lose their progress)" if steady else ""),

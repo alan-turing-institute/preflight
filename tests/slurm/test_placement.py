@@ -1,0 +1,435 @@
+"""A job for the best machine that is free: handed in through `submit.py`, then looked after by the placer, against a stand-in slurm."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+
+import gpu_jobs
+import jobs_view
+import machines
+import pauses
+import pytest
+import site_config
+import sites_view
+import specs
+import submit
+from conftest import a_reading, a_record
+from outside import book, files, slurm_job
+from outside.driver import End, Spell
+from outside.provider import Credit
+from outside.slurm_job import WISH, SlurmJob
+from placement import placer, record
+from placement.placer import Pass
+from placement.rules import HOUR_S, Paid
+
+ME = gpu_jobs.current_user()
+#: Milliseconds a step of the larger network, as measured on 24 December 2026.
+MS = {"here": 49.9, "A100": 17.5, "L4": 38.0, "T4": 64.6}
+KINDS = tuple(site_config.Accelerator(name, site_config.Runs.CUDA, 4, 50.0, memory, rate=rate) for name, memory, rate in (("A100", 43, 9.67), ("L4", 24, 2.73), ("T4", 16, 1.32)))
+PAID = site_config.Outside(site_config.OutsideKind.COLAB, KINDS, max_open=2, cheap=("L4", "T4"))
+FREE = dataclasses.replace(PAID, spend_required=False, accelerators=(dataclasses.replace(KINDS[2], rate=0.0),), cheap=())
+
+
+class World:
+    """Slurm, the services' last answers and the clock."""
+
+    def __init__(self, repo: Path, site: site_config.Site) -> None:
+        self.repo, self.site, self.jobs, self.now, self.number = repo, site, {}, time.time(), 100
+        self.gpu_free, self.left, self.refuse_updates = True, {"paid": 100.0, "free": 30.0}, False
+        self.asked: list[list[str]] = []
+
+    # slurm
+    def queue(self) -> list[gpu_jobs.QueuedJob]:
+        return list(self.jobs.values())
+
+    def rooms(self, *_: object) -> Callable[[jobs_view.Need], list[jobs_view.NodeRoom]]:
+        lacks = () if self.gpu_free else (jobs_view.Lack.GPUS,)
+        return lambda need: [jobs_view.NodeRoom("n1", 10**6, 10**6, 20, 20, int(self.gpu_free), 0, None, None, lacks if need.gpus else (), ())]
+
+    def run(self, argv: list[str]) -> int:
+        self.asked.append(argv)
+        if argv[1] == "requeuehold":
+            self.change(argv[2], state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE.value, priority=0, start=0)
+            return 0
+        job = argv[2].removeprefix("JobId=")
+        if self.refuse_updates or self.jobs[job].active:
+            return 1
+        words = dict(word.partition("=")[::2] for word in argv[3:])
+        shape = {"partition": words["Partition"], "cpus": int(words["NumCPUs"]), "mem_mb": int(words["MinMemoryNode"]), "gpus": gpu_jobs.parse_gpus(words["TresPerNode"]),
+                 "outside": words["Extra"].removeprefix(site_config.OUTSIDE_MARK)} if "Partition" in words else {}
+        self.change(job, **shape, **({"dependency": words["Dependency"]} if "Dependency" in words else {}))
+        return 0
+
+    def change(self, job: str, **fields: object) -> None:
+        self.jobs[job] = dataclasses.replace(self.jobs[job], **fields)
+
+    def start(self, job: str) -> None:
+        self.change(job, state="RUNNING", reason="None", start=int(self.now), priority=5)
+
+    def release(self) -> None:
+        """What the agent does with a pause whose end has come."""
+        for pause in pauses.read(pauses.folder()):
+            if (end := pause.read_end()) and end.at is not None and end.at <= time.time() and pause.job in self.jobs:
+                self.change(pause.job, reason="Priority", priority=5)
+                pause.path.unlink()
+
+    def step(self) -> Pass:
+        done = Pass(machines.Mine(self.site), self.queue(), self.now, run=self.run, read=self.queue, out=print)
+        done.step()
+        self.release()
+        return done
+
+    # what a driver writes
+    def folder(self, job: str) -> Path:
+        return files.of_job(gpu_jobs.read_sidecar(job))
+
+    def at_work(self, job: str, kind: str, *, for_s: float = 0.0, setup_s: float = 100.0) -> None:
+        self.start(job)
+        folder, spells = self.folder(job), files.spells(self.folder(job))[1]
+        begun = self.now - for_s
+        files.save_spells(folder, job, [*spells, Spell(f"gj-{job}-{len(spells)}", kind, begun - setup_s, until=9e12, begun=begun)])
+
+    def leaves(self, job: str, how: End = End.MOVED) -> None:
+        """Its driver does as it is told: its last machine is given back, and the job holds itself."""
+        folder, spells = self.folder(job), files.spells(self.folder(job))[1]
+        files.save_spells(folder, job, [*spells[:-1], dataclasses.replace(spells[-1], ended=how)])
+        SlurmJob(job, folder, self.jobs[job].outside, placed=True).park(time.time() + 1800, "x")
+        self.change(job, state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE.value, priority=0, start=0)
+
+    def other(self, *, gpus: int = 1, reason: str = "Resources") -> str:
+        self.number += 1
+        self.jobs[str(self.number)] = gpu_jobs.QueuedJob(str(self.number), "normal", "PENDING", reason, "q:resume:other", user="sam", priority=9, gpus=gpus)
+        return str(self.number)
+
+    def hand_in(self, *extra: str, spend: str = "5", job_class: str = "resume") -> str:
+        argv = ["--project", "p", "--what", "w", "--class", job_class, *(["--resume-ok"] if job_class == "resume" else []), "--gpu", "--mem", "10G", "--repo", str(self.repo),
+                "--entry", "run.py", "--workdir", str(self.repo), "--fetch-back", "results", "--no-check", "x", "--spend", spend, "--cpus", "4", "--name", f"j{self.number}"]
+        return submit.submit([*argv, *extra, "--", "python", "run.py"])
+
+    def where(self, job: str) -> str:
+        """The shape the job has: "here", the machine it drives, or "" when it holds itself."""
+        shown = self.jobs[job]
+        assert not (shown.gpus and shown.outside)
+        return "here" if shown.gpus else shown.outside
+
+    def state(self, job: str) -> record.State:
+        return record.load_state(record.of_job(gpu_jobs.read_sidecar(job)))
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    repo = tmp_path / "repo"
+    (repo / "results").mkdir(parents=True)
+    (repo / "run.py").write_text("X = 1\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    state = tmp_path / "gj"
+    for sub in ("logs", "scripts", "jobs", "requests", "events", "manifests"):
+        (state / sub).mkdir(parents=True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", state)
+    node = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x"),))
+    site = dataclasses.replace(site_config.load(), nodes=(node,), outside={"paid": PAID, "free": FREE}, remotes={}, lease=None, dgx_gate=False, idle_alternative="",
+                               require_check=site_config.Policy.OFF, refuse_jobs=())
+    world = World(repo, site)
+    monkeypatch.setattr(gpu_jobs, "load_site", lambda: world.site)
+    monkeypatch.setattr(gpu_jobs, "read_queue", world.queue)
+    monkeypatch.setattr(gpu_jobs, "run_slurm", world.run)
+    monkeypatch.setattr(gpu_jobs, "_sacct_jobs", lambda *_a, **_k: [])
+    monkeypatch.setattr(jobs_view, "rooms_now", world.rooms)
+    monkeypatch.setattr(submit.audit, "unregistered", list)
+    monkeypatch.setattr(submit.guard, "switch_on", lambda **_: "")
+    kept = [a_record(key, gpu=specs.OnGpu("X", 2.0, ms, 1.0)) for key, ms in (("n1", MS["here"]), *((f"colab@{kind}", MS[kind]) for kind in ("A100", "L4", "T4")))]
+    monkeypatch.setattr(specs, "load", lambda: tuple(kept))
+    monkeypatch.setattr(sites_view, "refresh", lambda *_a, **_k: {})
+
+    def saved(name: str, _identity: str) -> sites_view.View:
+        if name in world.site.remotes:
+            return sites_view.View(world.lent)
+        return sites_view.View(sites_view.Balance(world.now, Credit(world.left[name], "units", 0, free=name == "free")))
+
+    monkeypatch.setattr(sites_view, "saved", saved)
+    real = subprocess.run
+
+    def queue_it(argv: list[str], **more: object) -> object:
+        if argv[0] != "sbatch":
+            return real(argv, **more)
+        world.number += 1
+        asked = dict(line.removeprefix("#SBATCH --").partition("=")[::2] for line in Path(argv[-1]).read_text().splitlines() if line.startswith("#SBATCH --"))
+        world.script = Path(argv[-1]).read_text()
+        waits = "dependency" in asked
+        world.jobs[str(world.number)] = gpu_jobs.QueuedJob(
+            str(world.number), asked["partition"], "PENDING", "Dependency" if waits else "Priority", asked["job-name"], user=ME, priority=5, cpus=int(asked["cpus-per-task"]),
+            gpus=gpu_jobs.parse_gpus(asked.get("gres", "")), outside=asked.get("extra", "").removeprefix(site_config.OUTSIDE_MARK), dependency=asked.get("dependency", ""))
+        return SimpleNamespace(returncode=0, stdout=f"{world.number}\n", stderr="")
+
+    monkeypatch.setattr(submit.subprocess, "run", queue_it)
+    return world
+
+
+def checkpoint(world: World, age_s: float) -> None:
+    path = world.repo / "results" / "last.ckpt"
+    path.write_bytes(b"x" * 100)
+    os.utime(path, (world.now - age_s, world.now - age_s))
+
+
+def test_a_job_starts_on_the_fastest_machine_that_is_free_and_costs_nothing(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    assert world.where(world.hand_in()) == "here"
+    assert "--placed" in world.script and "--gres=gpu:1" in world.script and "--needs-card" in world.script
+    said = capsys.readouterr().out
+    rows = [line for line in said.splitlines() if " x  " in line]
+    assert [next(name for name in ("A100", "L4", "T4", "n1") if name in row) for row in rows] == ["A100", "L4", "n1", "T4", "T4"]  # the free T4 before the paid one
+    assert "2.9 x" in rows[0] and "--accel A100" in rows[0] and "9.67 units an hour" in rows[0]
+    world.gpu_free = False
+    job = world.hand_in()
+    assert world.where(job) == "free" and world.jobs[job].partition == "cpu" and "--gres" not in world.script
+    work = files.load_work(world.folder(job) / "work.json")
+    assert work.placed and work.command == ("python3", "run.py") and (work.code / "run.py").read_text() == "X = 1\n"
+    assert world.jobs[job].name == "p:resume:j101"  # its own name, wherever it runs
+
+
+def test_a_paid_machine_is_used_after_an_hour_or_at_once_and_its_last_place_is_kept(world: World) -> None:
+    world.gpu_free, world.left = False, {"free": 0.0, "paid": 1000.0}
+    job = world.hand_in()
+    world.step()
+    assert world.where(job) == "here"
+    world.now += HOUR_S + 1
+    world.step()
+    assert world.where(job) == "paid" and files.load_work(world.folder(job) / "work.json").accelerators == ("L4", "T4")
+    assert files.load_work(world.folder(job) / "work.json").leaves_free == 1
+    second = world.hand_in()
+    world.now += HOUR_S + 1
+    world.step()
+    assert world.where(second) == "here"  # one place is left, and that stays free
+    third = world.hand_in("--paid", "now", "--paid-why", "the paper")
+    assert world.where(third) == "paid"
+    assert world.where(world.hand_in("--paid", "no")) == "here"
+
+
+def test_a_refused_job_goes_back_to_the_line_and_keeps_its_hour(world: World) -> None:
+    world.gpu_free, world.left["free"] = False, 0.0
+    job = world.hand_in()
+    world.now += HOUR_S + 1
+    world.step()
+    world.start(job)
+    world.step()  # its driver asks for a machine
+    files.save_spells(world.folder(job), job, [Spell(f"gj-{job}-0", "L4", world.now)])
+    for kind in ("L4", "T4"):
+        files.note_refusal("paid", kind, world.now)
+    world.leaves(job, End.NOT_OPENED)
+    world.step()
+    assert world.where(job) == "here" and world.jobs[job].waiting and world.jobs[job].priority  # let go, not held
+    world.now += PAID.retry_no_machine_s + 1
+    world.step()
+    assert world.where(job) == "paid"
+
+
+def test_a_place_that_cannot_serve_the_job_is_never_tried_again(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    world.start(job)
+    SlurmJob(job, world.folder(job), "free").leave("no package")
+    files.save_spells(world.folder(job), job, [Spell(f"gj-{job}-0", "T4", world.now)])
+    world.leaves(job, End.REFUSED)
+    world.step()
+    assert world.where(job) == "here"
+    world.step()
+    assert world.where(job) == "here"
+
+
+def test_a_running_job_moves_up_only_when_it_pays_and_nobody_waits(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    world.at_work(job, "T4", for_s=1000)
+    checkpoint(world, 100)
+    world.gpu_free = True
+    folder = world.folder(job)
+    world.step()
+    assert not (folder / WISH).exists()  # 23% of 1000 s would be saved, against 160 s and 77% of the 100 s done again
+    world.now += 600
+    checkpoint(world, 100)
+    waiting = world.other()
+    world.step()
+    assert not (folder / WISH).exists()  # somebody waits for it
+    del world.jobs[waiting]
+    world.step()
+    assert gpu_jobs.read_json(folder / WISH) == {"to": ""}
+    world.leaves(job)
+    world.step()
+    assert world.where(job) == "here" and not world.jobs[job].held
+    assert "leaves for n1" in Path(gpu_jobs.read_sidecar(job)["log"]).read_text()
+
+
+def test_a_job_without_a_checkpoint_stays(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    world.at_work(job, "T4", for_s=7200)
+    checkpoint(world, 9000)  # from before it came here
+    world.gpu_free = True
+    world.step()
+    assert not (world.folder(job) / WISH).exists()
+
+
+def test_a_job_on_a_paid_machine_goes_home_unless_it_was_sent_there_at_once(world: World) -> None:
+    world.gpu_free, world.left["free"] = False, 0.0
+    jobs = [world.hand_in("--paid", "now", "--paid-why", "the paper"), world.hand_in()]
+    record.save_state(record.of_job(gpu_jobs.read_sidecar(jobs[1])), record.State(waiting_since=world.now - 2 * HOUR_S))
+    world.site = dataclasses.replace(world.site, outside={**world.site.outside, "paid": dataclasses.replace(PAID, max_open=3)})
+    world.step()
+    assert [world.where(job) for job in jobs] == ["paid", "paid"]
+    for job in jobs:
+        world.at_work(job, "L4", for_s=1000)
+    world.gpu_free = True
+    world.step()
+    assert [(world.folder(job) / WISH).exists() for job in jobs] == [False, True]
+
+
+def test_a_job_here_leaves_for_a_faster_machine_by_the_pause_that_only_it_may_end(world: World) -> None:
+    lent = site_config.Remote("box", "sync")
+    world.lent = a_reading(at=world.now, host="box", gpus_free=0, mem_mb=10**5, cards=(gpu_jobs.Card("NVIDIA A100", 80.0, "1"),))
+    world.site = dataclasses.replace(world.site, remotes={"lent": lent}, outside={})
+    kept = (*specs.load(), a_record("lent", identity="box", gpu=specs.OnGpu("X", 2.0, MS["A100"], 1.0)))
+    specs.load = lambda: kept  # restored with the fixture's own patch
+    job = world.hand_in()
+    world.start(job)
+    world.now += 3000
+    checkpoint(world, 60)
+    world.lent = dataclasses.replace(world.lent, gpus_free=1, at=world.now)
+    world.step()
+    assert world.jobs[job].held and slurm_job.own_pause(job, record.of_job(gpu_jobs.read_sidecar(job)))
+    world.step()
+    assert world.where(job) == "lent" and not world.jobs[job].held
+    assert files.load_work(world.folder(job) / "work.json").asks[:2] == ("--project", "p")
+    pauses.arm(job, pauses.PauseEnd())  # by hand
+    world.change(job, reason=gpu_jobs.Reason.HELD_USER.value, priority=0)
+    world.asked.clear()
+    world.step()
+    assert not world.asked and world.jobs[job].held
+
+
+@pytest.mark.parametrize("ended", [End.OPEN, End.NOT_HOME])
+def test_what_a_job_asks_for_never_changes_while_a_machine_may_be_open_or_results_are_away(world: World, ended: End) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    files.save_spells(world.folder(job), job, [Spell(f"gj-{job}-0", "T4", world.now, begun=world.now, ended=ended)])
+    SlurmJob(job, world.folder(job), "free", placed=True).park(time.time() + 1800, "x")
+    world.gpu_free = True
+    world.asked.clear()
+    world.step()
+    assert not world.asked and world.where(job) == "free"
+
+
+def test_a_change_that_slurm_refuses_leaves_the_record_as_slurm_shows_the_job(world: World) -> None:
+    world.gpu_free, world.left["free"] = False, 0.0
+    job = world.hand_in()
+    world.left["free"], world.refuse_updates = 30.0, True
+    world.step()
+    assert world.where(job) == "here" and world.folder(job) is None
+    world.refuse_updates = False
+    world.step()
+    assert world.where(job) == "free" and world.folder(job).parent.name == "free"
+
+
+def test_a_restart_job_waits_for_its_first_choice_and_is_never_moved(world: World) -> None:
+    world.site = dataclasses.replace(world.site, outside={"free": FREE})
+    world.gpu_free = False
+    job = world.hand_in("--wait-first", "2h", job_class="restart")
+    assert world.where(job) == "here"  # its first choice, and slurm starts it when that frees
+    world.now += 7201
+    world.step()
+    assert world.where(job) == "here"  # there it would be cut off after 12 h
+    world.site = dataclasses.replace(world.site, outside={"free": dataclasses.replace(FREE, session_max_h=float("inf"))})
+    world.step()
+    assert world.where(job) == "free"
+    world.at_work(job, "T4", for_s=9000)
+    checkpoint(world, 10)
+    world.gpu_free = True
+    world.step()
+    assert not (world.folder(job) / WISH).exists()
+
+
+def test_a_job_that_can_run_only_here_keeps_its_turn(world: World) -> None:
+    world.gpu_free, world.left = False, {"paid": 0.0, "free": 0.0}
+    first = world.other(gpus=1)
+    job = world.hand_in()
+    world.step()
+    assert world.jobs[job].dependency == f"after:{first}" and world.state(job).behind == first
+    world.left["free"] = 30.0
+    world.step()
+    assert world.where(job) == "free" and not world.jobs[job].dependency  # it may still go elsewhere
+    second = world.hand_in("--paid", "no", spend="paid=5")
+    world.left["free"] = 0.0
+    world.step()
+    world.change(first, reason="Priority")
+    world.step()
+    assert not world.jobs[second].dependency
+
+
+def test_code_that_changed_here_keeps_a_job_that_ran_elsewhere_away(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    world.at_work(job, "T4", for_s=9000)
+    world.leaves(job)
+    (world.repo / "run.py").write_text("X = 2\n")
+    world.gpu_free, world.left["free"] = True, 0.0
+    world.step()
+    assert world.where(job) == "" and "run.py was changed here" not in world.state(job).why  # it waits for the others
+    world.left["free"] = 30.0
+    world.step()
+    assert world.where(job) == "free"
+
+
+def test_the_owner_is_asked_before_much_of_the_credit_goes(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    world.gpu_free, world.left = False, {"paid": 100.0, "free": 0.0}
+    now = ("--paid", "now", "--paid-why")
+    job = world.hand_in(*now, "the paper", spend="11")
+    assert world.where(job) == "here" and "over 10% of it" in capsys.readouterr().out and world.state(job).ask
+    assert world.where(world.hand_in(*now, "owner: 'yes, use it'", spend="11")) == "paid"
+    record.save_state(record.of_job(gpu_jobs.read_sidecar(job)), record.State(paid=str(Paid.NOW)))
+    world.site = dataclasses.replace(world.site, outside={"paid": dataclasses.replace(PAID, max_open=3)})
+    world.step()
+    assert world.where(job) == "paid"
+
+
+@pytest.mark.parametrize(("extra", "word"), [
+    (("--paid", "now"), "--paid-why"), (("--accel", "A100"), "--paid-why"), (("--accel", "H100"), "your machines have"), (("--gpus", "2"), "not allowed"),
+    (("--fetch-to", "/x"), "--fetch-to does not go"), (("--runs", "abacus"), "--runs"), (("--spend", "nowhere=3"), "your machines are"), (("--remote-python", "python3"), "NAME=PATH"),
+])
+def test_what_a_placed_job_cannot_ask_for_is_refused_before_anything_is_written(world: World, extra: tuple[str, ...], word: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises((submit.Refused, SystemExit)) as refused:
+        world.hand_in(*extra)
+    assert word in str(refused.value) + capsys.readouterr().err and not world.jobs and not record.base().exists()
+
+
+def test_a_dry_run_shows_the_table_and_leaves_nothing(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    world.hand_in("--dry-run")
+    assert "->" in capsys.readouterr().out and not world.jobs and not list(record.base().glob("*/job.json"))
+
+
+def test_a_run_in_a_services_queue_comes_back_when_home_is_free(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    files.save_spells(world.folder(job), job, [Spell(f"gj-{job}-0", "T4", world.now, begun=world.now, queued=True)])
+    SlurmJob(job, world.folder(job), "free", placed=True).park(time.time() + 1800, "x")
+    world.gpu_free = True
+    world.step()
+    assert gpu_jobs.read_json(world.folder(job) / WISH) == {"to": ""} and not world.jobs[job].held  # its driver takes it back
+
+
+def test_the_time_on_a_machine_counts_its_starts_together(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    world.at_work(job, "T4", for_s=5000)
+    name = files.spells(world.folder(job))[1][0].name
+    book.write(book.path_of("free"), book.Entry(name, "w", job, "p", "T4", world.now - 5100, world.now - 1000))
+    files.save_spells(world.folder(job), job, [dataclasses.replace(files.spells(world.folder(job))[1][0], ended=End.LOST)])
+    world.at_work(job, "T4", for_s=500)
+    one = record.queued(world.queue())[0]
+    works = placer.works_of(one)
+    assert placer.rules.ran_there(placer.stays(one, works, world.now)) == pytest.approx(4500)
+    assert placer.move_cost(works, world.site.tuning) == pytest.approx(100 + placer.REQUEUE_S)
