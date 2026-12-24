@@ -206,19 +206,23 @@ def time_gpu(torch, device, name):
     return dict(found, gb_s=3 * a.element_size() * TRIAD_NUMBERS / ms / 1e6, spread=watch.spread)
 
 
-def together(torch, cpus, networks):
-    """(milliseconds a step, spread) when each of `cpus` trains `networks` small networks of its own, all at once."""
+def together(cpus, networks):
+    """(milliseconds a step, spread) when each of `cpus` trains `networks` small networks of its own, all at once. Never in a process that has
+    loaded PyTorch: it sets itself up for the cores it sees when it loads, and tied to one of eight afterwards a step took 17 ms instead
+    of 4 (GB10, 24 December 2026)."""
     fork = multiprocessing.get_context("fork")
     gate = fork.Barrier(len(cpus) + 1)
 
     def work(cpu):
         os.sched_setaffinity(0, {cpu})
+        import torch
+
         torch.set_num_threads(1)
         step = training(torch, "cpu", (networks, *SMALL[1:]))
         for _ in range(WARM_STEPS):
             step()
         for _ in range(ROUNDS):
-            gate.wait(FACT_WAIT_S)
+            gate.wait(TIMING_WAIT_S)  # the others may still be loading PyTorch
             for _ in range(CORE_STEPS):
                 step()
             gate.wait(FACT_WAIT_S)
@@ -237,23 +241,22 @@ def together(torch, cpus, networks):
     return min(took), max(took) / min(took)
 
 
-def time_cores(torch, cpus, kinds):
+def time_cores(cpus, kinds):
     """The small set shared out over `cpus`, and what one core of each kind (`one_of_each`) takes for the share it has when there are
     `CORES`."""
-    ms, spread = together(torch, cpus, SMALL[0] // len(cpus))
-    one = {str(mhz): together(torch, [cpu], SMALL[0] // CORES) for mhz, cpu in sorted(kinds.items(), reverse=True)}
+    ms, spread = together(cpus, SMALL[0] // len(cpus))
+    one = {str(mhz): together([cpu], SMALL[0] // CORES) for mhz, cpu in sorted(kinds.items(), reverse=True)}
     return {"cores": len(cpus), "small_ms": ms, "one_core_ms": {mhz: ms for mhz, (ms, _) in one.items()},
             "spread": max([spread] + [spread for _, spread in one.values()])}
 
 
 def timings(asked):
     """What the second process prints: `asked` is its `cpus`, `kinds` and whether a GPU is held."""
+    # the cores first, before PyTorch is loaded here (`together`)
+    cores = time_cores(asked["cpus"], {int(mhz): cpu for mhz, cpu in asked["kinds"].items()}) if PINS else None
     import torch
 
-    # the cores first: a process that has used the GPU, or PyTorch's own threads, must not be forked
-    found = {"torch": torch.__version__}
-    if PINS:
-        found["cpu"] = time_cores(torch, asked["cpus"], {int(mhz): cpu for mhz, cpu in asked["kinds"].items()})
+    found = {"torch": torch.__version__, **({"cpu": cores} if cores else {})}
     if asked["gpu"]:
         device, name = gpu_here(torch)
         if device:
