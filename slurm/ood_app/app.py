@@ -1981,7 +1981,7 @@ def _account_card(a: pool_view.Account, first: pool_view.Machine | None, viewer:
     left = (a.renews - now.date()).days if a.renews else None
     facts = [
         ("Credit left", f"{credit.left:.1f} {unit_name}" if credit else "not known", promised),
-        ("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us"),
+        ("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else "")),
         ("Machines open now", str(a.open_here), f"at most {a.places} at once"),
         (f"Used in the last {a.days:g} days", f"{sum(a.used.values()):.1f} {unit_name}", used),
     ]

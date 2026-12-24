@@ -15,7 +15,7 @@ import site_config
 import sites_view
 from gpu_jobs import Card, QueuedJob
 from conftest import a_reading
-from outside import book
+from outside import balances, book
 from outside.provider import Credit, Unreadable
 from pool_view import State
 
@@ -116,7 +116,10 @@ def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen,
     for name, work, kind, at, ended in (("m0", "p", "T4", NOW - 40 * 86400, "done"), ("m1", "p", "T4", NOW, "done"), ("m2", "q", "T4", NOW, ""), ("m3", "q", "T4", NOW, "")):
         book.write(book.path_of("gpu"), book.Entry(name, "w", name[1:], work, kind, at - 3600, at, rate=1.5, measured=True, ended=ended))
     sites_view._save("gpu", sites_view.identity(lent), sites_view.View(sites_view.Balance(NOW, Credit(7.0, "units", 1))))
+    for at, left in ((NOW - 9000, 1.0), (NOW - 5000, 9.0), (NOW, 7.0)):
+        balances.note("gpu", "", lambda left=left: Credit(left, "units", 0), at, 1)
     account = seen(outside={"gpu": lent}).accounts[0]
+    assert (account.rose, account.renews) == (NOW - 5000, None)
     assert (account.credit.left, account.read_at, account.open_here, account.places) == (7.0, NOW, 1, 2) and account.used == {"q": 3.0, "p": 1.5}
     timed, new = account.offers
     assert (timed.rate, timed.measured, new.rate, new.measured, new.speed) == (1.5, True, 9.0, False, None) and timed.speed

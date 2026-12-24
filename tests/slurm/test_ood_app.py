@@ -577,7 +577,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
         view.Machine("far", far, view.State.SILENT, "No answer", host="lab", gpus=4, gpu="A100", gpu_gb=85.9, cores=96, cores_free=72, others=3,
                      ours=(view.Holder("9", "p: there", False),), note="No answer since 09:20: run `x <y>`", read_at=at))
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, view.Speed(1.0, 20.0)), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
-    account = view.Account("lent", "colab", view.Terms("Lent <it>", "everyone"), offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), date(2026, 10, 30), 10.0, "", at)
+    account = view.Account("lent", "colab", view.Terms("Lent <it>", "everyone"), offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), date(2026, 10, 30), at - 86400, 10.0, "", at)
     pool = view.Pool(machines, (account,), ("/x/old.toml is not used: <why>",), ends_warn_days=30)
     page = app.machines_page(app.replace(fake.backend, pool=lambda: pool), "/r/")
     box, silent, lent = page[page.index(">box<"):page.index("&lt;far&gt; one<")], page[page.index("&lt;far&gt; one<"):page.index("h-account")], page[page.index("h-account"):]
@@ -606,7 +606,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
         page = app.machines_page(app.replace(fake.backend, pool=lambda b=lent: view.Pool((view.Machine("pc", terms, view.State.FREE, "Free", lent=b, cores=8),))))
         assert shown in page and ("no GPU" in page) is not lent
     page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((), (app.replace(account, renews=None),))))
-    assert "nobody has told us" in page
+    assert "nobody has told us; the balance last went up yesterday 09:06" in page
     old = app.replace(machines[0], state=view.State.OLD, label="Being asked", host="n", read_at=at - 864000)
     for credit, more, shown in ((account, {"old": True}, "not known"), (account, {"promised": None, "promised_why": "slurm is silent"}, "not known"), (account, {"promised": 110.0}, "none free")):
         page = app.machines_page(app.replace(fake.backend, pool=lambda c=credit, m=more: view.Pool((old,), (app.replace(c, **m),))))

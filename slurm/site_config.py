@@ -393,6 +393,7 @@ class Tuning:
     sites_metered_every_s: float = 600.0  # ... over a link with `link_max_mb`: a page left open would read all month
     sent_days: int = 14  # a job sent to another site stays on the page this many days
     credit_every_s: float = 300.0  # what is left on an account is asked at most this often, and only while someone looks (D68)
+    balance_record_s: float = 3600.0  # what is left on an account in use is written down this often, by the guard's timer
     stale_after: float = 3.0  # a reading older than this many times its pace above is shown as old, and as no news of what is free
     credit_use_days: float = 30.0  # the use of an account is counted over this many days
     ends_warn_days: float = 30.0  # a machine that goes on a known day is marked this many days before

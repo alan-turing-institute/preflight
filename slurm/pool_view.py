@@ -22,7 +22,7 @@ import machines
 import node_check
 import site_config
 import sites_view
-from outside import book, guard, submission
+from outside import balances, book, guard, submission
 from outside.provider import Credit, Unreadable
 
 #: The size in a GPU's name ("A100 80GB PCIe") counts in units of 2^30; every size shown here is decimal, so it is left out.
@@ -123,6 +123,7 @@ class Account:
     days: float = 0.0  # over which `used` counts
     credit: Credit | None = None
     renews: date | None = None  # the next day the credit renews; None: nobody has said
+    rose: float | None = None  # when the balance was last seen to go up, by a renewal or a purchase
     promised: float | None = None  # to jobs already queued; None: not known, `promised_why`
     promised_why: str = ""
     read_at: float | None = None
@@ -300,7 +301,8 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
     good, failure = view.good, view.failure
     return Account(
         name, there.kind, _terms(mine, there, name), tuple(map(offer, there.accelerators)), there.max_open, len(opened), there.spend_required,
-        book.by_project(entries, now - days * guard.DAY_S), days, good.credit if good else None, renews(there, good.credit if good else None, now), promised, why,
+        book.by_project(entries, now - days * guard.DAY_S), days, good.credit if good else None, renews(there, good.credit if good else None, now),
+        balances.last_rise(balances.read(name, there.access.file)), promised, why,
         good.at if good else None, _silence(failure),
         bool(good) and _old(mine.site, there, good.at, now))
 

@@ -23,7 +23,7 @@ import machines
 import pool_view
 import site_config
 import sites_view
-from outside import guard, lenders
+from outside import balances, guard, lenders
 from outside.provider import Refused, Unreadable
 
 
@@ -55,6 +55,7 @@ def run_guard(site: site_config.Site) -> int:
             guard.step(name, there, provider, queue)
             guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time())
             guard.sweep(name, provider, time.time())
+            balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
         except (site_config.SiteError, Refused, Unreadable) as error:
             blind = guard.left_open(name, file)
             print(f"[guard] {name}: {error}" + (f"; nobody looks after {', '.join(blind)}, which may be open there" if blind else ""), file=sys.stderr)

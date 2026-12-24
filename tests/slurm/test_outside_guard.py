@@ -10,7 +10,7 @@ import gpu_jobs
 import machines
 import pytest
 import site_config
-from outside import book, files, guard, submission
+from outside import balances, book, files, guard, submission
 from outside.driver import End, Spell
 from outside.provider import Credit, NotCopied, Phase, Status, Unreadable, Work
 
@@ -181,6 +181,7 @@ def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: P
     monkeypatch.setattr(credit.guard, "sweep", lambda name, *_: asked.append(f"sweep {name}"))
     monkeypatch.setattr(credit.guard, "prune", lambda name, *_a, keep_days, **_k: asked.append(keep_days))
     assert credit.main(["guard"]) == 0 and asked == ["c", 30, "sweep c"]  # nothing was ever opened at d
+    assert [(kept.left, kept.open) for kept in balances.read("c", "")] == [(9.0, 2)] and not balances.read("d", "")
     assert credit.main(["nowhere"]) == 1
     hers = dataclasses.replace(site, access=site_config.Access(owner="her", users=("her",)))
     monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": hers}))
@@ -224,3 +225,22 @@ def test_a_machine_whose_settings_cannot_be_read_is_named_and_the_others_are_loo
     own.write_text(table)
     at[0] = 1100.0
     assert credit.main(["guard"]) == 0 and not accounts[str(own)].open_now  # the time it stood alone was not forgotten
+
+
+def test_the_balance_is_written_down_once_an_hour_and_a_rise_keeps_its_day(folder: Path) -> None:
+    def note(at: float, left: float, account: str = "") -> None:
+        balances.note("c", account, lambda: Credit(left, "units", 0), at, 3600)
+
+    for at, left in ((0.0, 50.0), (3599.0, 1.0), (3600.0, 30.0), (7200.0, 30.9), (10800.0, 130.0), (14400.0, 120.0), (18000.0, 140.0)):
+        note(at, left)
+    note(30000.0, 500.0, "/her/c.toml")  # another account of that name
+    with balances.path_of("c").open("a") as cut:
+        cut.write('{"at": 14')
+    kept = balances.read("c", "")
+    assert [entry.left for entry in kept] == [50.0, 30.0, 30.9, 130.0, 120.0, 140.0] and balances.last_rise(kept) == 18000.0
+    assert balances.last_rise(kept[:3]) is None and balances.last_rise([]) is None  # what a machine cost was settled
+    assert balances.path_of("c").stat().st_mode & 0o077 == 0
+    note(100.0, 7.0)  # the clock was set back: the record goes on
+    assert len(balances.read("c", "")) == 6  # after a cut line the next one is lost with it, and the one after that is not
+    note(200.0, 8.0)
+    assert balances.read("c", "")[-1].left == 8.0

@@ -268,6 +268,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # sites_metered_every_s = 600     # ... over a link with link_max_mb
 # sent_days = 14                  # a job sent to another site is shown this many days
 # credit_every_s = 300            # what is left on an account is asked at most this often, and only while someone looks (D68)
+# balance_record_s = 3600         # what is left on an account in use is written down this often, by the guard's timer
 # stale_after = 3                 # a reading older than this many times its pace is shown as old, and as no news of what is free
 # credit_use_days = 30            # the use of an account is counted over this many days
 # ends_warn_days = 30             # a machine with an `ends` date is marked this many days before
