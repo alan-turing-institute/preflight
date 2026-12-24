@@ -10,7 +10,7 @@ from __future__ import annotations
 import calendar
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
@@ -182,6 +182,7 @@ class Measured:
     under_way: Mapping[str, measuring.UnderWay] = field(default_factory=dict)
     queue: Sequence[gpu_jobs.QueuedJob] = ()
     titles: Mapping[str, str] = field(default_factory=dict)
+    may_time: Callable[[measuring.Target], bool] = lambda _: False
 
     @classmethod
     def of(cls, mine: machines.Mine, user: str, queue: Sequence[gpu_jobs.QueuedJob]) -> Measured:
@@ -190,7 +191,7 @@ class Measured:
             title = machine.access.title or name
             kinds = machine.accelerators if isinstance(machine, site_config.Outside) else ()
             titles |= {specs.key(name, machine, kind.name): f"{title} {kind.name}" for kind in kinds} or {name: title}
-        return cls(specs.load(), measuring.under_way(), queue, titles)
+        return cls(specs.load(), measuring.under_way(), queue, titles, lambda target: measuring.may_time(mine.site, target.machine, user))
 
     def spec(self, target: measuring.Target, known: specs.Facts | None = None, *, gpus: bool = True) -> Spec:
         """What is known of a machine; `known`: its facts, when they were read without a job."""
@@ -201,7 +202,8 @@ class Measured:
             return "" if record is None or record is found.own else self.titles.get(record.machine, "another machine")
 
         going = self.under_way.get(target.key)
-        note = measuring.said(going, target.machine, self.queue) if going else found.own.problem if found.own else ""
+        note = (measuring.said(going, target.machine, self.queue) if going else found.own.problem if found.own
+                else f"timing it costs a little credit: `gpujobs-pool measure {target.name} --accel {target.accelerator}`" if target.accelerator and self.may_time(target) else "")
         return Spec(found.facts, found.gpu.gpu if found.gpu else None, elsewhere(found.gpu), found.cores.cores if found.cores else None,
                     found.cores.copy_gb_s if found.cores else found.own.copy_gb_s if found.own else None, elsewhere(found.cores), found.own, note)
 

@@ -62,6 +62,7 @@ def test_the_facts_of_three_real_machines() -> None:
         "arm_two_kinds": [(10, 10, "Cortex-X925", 3.9, False), (10, 10, "Cortex-A725", 2.808, False)],
         "intel_hybrid_laptop": [(6, 12, "Intel Core Ultra 9 185H", 2.3, False), (8, 8, "Intel Core Ultra 9 185H", 1.8, False), (2, 2, "Intel Core Ultra 9 185H", 1.0, False)],
         "xeon_virtual_a100": [(48, 96, "Intel Xeon Gold 6342", 2.8, True)]}  # a virtual machine tells no top speed
+    assert specs.record("x", "x", a_result()).cores.one_core_ms == {"3900": 320.0, "2808": 504.0}  # a core is timed on its share, an eighth of the work
     arm, laptop, xeon = (specs.facts(raw) for raw in TOLD.values())
     assert [round(one.memory_gb) for one in (arm, laptop, xeon)] == [131, 33, 270]
     assert (arm.cards[0].memory_gb, len(xeon.cards), round(xeon.cards[0].memory_gb or 0), xeon.cards[0].driver) == (None, 4, 86, "620.70.10")

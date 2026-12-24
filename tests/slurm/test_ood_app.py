@@ -660,23 +660,26 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     rows = {part.partition('"')[0]: part for part in page.split('<tr id="')[1:]}
     assert list(rows) == ["box", "twin", "far", "pc", "lent-T4", "lent-A100"]
     box, twin, far, laptop = rows["box"], rows["twin"], rows["far"], rows["pc"]
-    assert "4 × Fast, up to 3.0 GHz" in box and "one core: 40 ms a step" in box and "8 cores together: 20 ms a step" in box and "jobs may have 20 threads" in box
-    assert "100 GB" in box and "jobs may have 87 GB" in box and "90 GB/s" in box and "GB10, shares the machine&#x27;s memory" in box and "200 GB/s" in box
-    assert "9 Sep 2001" in box and "PyTorch 2.15.0+cu132" in box and "driver 580.1" in box and "differed by up to 40%" in box
+    assert "<div>Fast</div>" in box and "4 cores, up to 3.0 GHz; one alone: 40 ms a step" in box and "8 together: 20 ms a step" in box and "jobs may have 20 threads, two on each core" in box
+    assert "100 GB" in box and "jobs may have 87 GB" in box and "speed: 90 GB/s" in box and "GB10, shares the machine&#x27;s memory" in box and "200 GB/s" in box
+    assert "9 Sep 2001" in box and "PyTorch 2.15.0+cu132" in box and "driver 580.1" in box and "unsteady: its rounds differed by up to 40%" in box
     assert "The other GPUs are compared with it. Room for 87 GB of model and data." in box
-    assert "As fast as Our &lt;box&gt;. Room for 117 GB" in twin and "timed its GPU on Our &lt;box&gt;, which has the same one" in twin and "2001" not in twin
+    assert "As fast as Our &lt;box&gt;. Room for 117 GB" in twin and "figures of Our &lt;box&gt;, which has the same GPU and processor" in twin and "not itself" in twin and "2001" not in twin
     assert "Not timed yet. Room for 86 GB of model and data on each GPU. 4 jobs with a GPU each can run at once." in far and "job 7 there" in far
-    assert "48 × Xeon &lt;9&gt;, 2.8 GHz" in far and "up to 2.8" not in far and "jobs may have 96 threads" in far and "ms a step" not in far
+    assert "<div>Xeon &lt;9&gt;</div>" in far and "48 cores, 2.8 GHz" in far and "jobs may have 96 threads" in far and "ms a step" not in far
     assert "For work without a GPU: up to 8 cores and 12 GB of memory. Small networks take 10 times as long to train as on the GPU of Our &lt;box&gt;." in laptop
     assert "Arc &lt;G&gt;, not lent to jobs" in laptop
     assert "For large networks: 2.9 times as fast as Our &lt;box&gt;. Small ones gain less: 1.2 times. Room for 43 GB" in rows["lent-A100"]
     assert "Not timed yet. Room for 16 GB" in rows["lent-T4"]
     charts = page.split('<section class="measure">')[1:]
     assert [len(chart.split("<svg")) - 1 for chart in charts] == [3, 3, 4, 5, 3, 4]  # one bar for each figure, and none for a missing one
-    assert "Not timed yet: Far, Colab T4" in charts[0] and charts[0].index("Colab A100") < charts[0].index("Our &lt;box&gt;</div>") and "2.9×" in charts[0]
+    assert "not timed yet: Far, Colab T4<" in page and charts[0].index("Colab A100") < charts[0].index("Our &lt;box&gt;</div>") and "2.9×" in charts[0]
     assert "40 ms, 2 cores" in charts[2] and "Laptop" not in charts[0]
     nothing = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool(machines[2:3])))
-    assert "<svg" not in nothing.split('class="card-body measures"')[1].split("Room for model")[0] and "Not timed yet: Far" in nothing
+    assert "<svg" not in nothing.split('class="card-body measures"')[1].split("Room for model")[0] and "not timed yet: Far<" in nothing and "No figures yet" in nothing
+    unread = view.Machine("new", view.Terms("new", "alice"), view.State.UNREAD, "Not read yet", host="n")
+    new = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,)))).split('<tr id="new"')[1]
+    assert "Not read yet" in new and "none for jobs" not in new and "without a GPU" not in new  # what it has is not known
     assert "No machine is open to you" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool()))
 
 

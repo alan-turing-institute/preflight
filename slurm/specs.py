@@ -72,7 +72,7 @@ class OnGpu:
 class OnCores:
     cores: int  # timed together
     small_ms: float
-    one_core_ms: Mapping[str, float]  # by the top speed of the kind, in MHz
+    one_core_ms: Mapping[str, float]  # what one core alone takes for the same work, by the top speed of its kind in MHz
 
 
 @dataclass(frozen=True)
@@ -177,7 +177,8 @@ def record(machine: str, identity: str, raw: Mapping[str, object]) -> Record:
         machine, identity, _time(raw["at"]), facts({str(k): str(v) for k, v in raw["facts"].items()}), int(_time(copy["cores"])), _time(copy["gb_s"]),
         str(raw.get("torch", "")), str(raw.get("torch_package", "")),
         OnGpu(str(gpu["name"]), _time(gpu["small_ms"]), _time(gpu["large_ms"]), _time(gpu["gb_s"])) if gpu else None,
-        OnCores(int(_time(cores["cores"])), _time(cores["small_ms"]), {str(k): _time(v) for k, v in cores["one_core_ms"].items()}) if cores else None,
+        OnCores(int(_time(cores["cores"])), _time(cores["small_ms"]), 
+                {str(k): _time(v) * measure.CORES for k, v in cores["one_core_ms"].items()}) if cores else None,  # it was timed on its share of the work
         max(_time((part or {}).get("spread", 1.0)) for part in (gpu, cores)), str(raw.get("problem", "")))
 
 
