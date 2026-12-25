@@ -27,7 +27,7 @@ import site_config
 from access import git, tracked
 
 from outside import book, files, lenders
-from outside.arrivals import refuse_programs
+from outside.arrivals import refuse_programs, unfit
 from outside.provider import Credit, Provider, Refused, Unreadable, Work
 
 RUNNER = Path(__file__).resolve().parent.parent / "outside_run.py"
@@ -229,6 +229,8 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     except remote.RemoteRefused as error:
         raise Refused(str(error)) from None
     sent = parcel(arguments)
+    if why := unfit(Path(here) for _, here in sent.folders):
+        raise Refused(why)
     refuse_private_parcel(there, name, arguments.project, sent)
     provider = lender(name, there)
     work_id = new_id(arguments.name)

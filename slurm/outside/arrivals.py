@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
+import remote
 
 from outside import files
 from outside.provider import Refused, Work
@@ -30,6 +31,16 @@ GIT = ".git"
 ENVIRONMENT = "pyvenv.cfg"
 #: How many names one line of the log shows.
 SHOWN = 3
+
+
+def unfit(results: Iterable[Path]) -> str:
+    """Why a results folder cannot be sent to another machine as it is, "" when it can."""
+    for folder in results:
+        if links := remote.stray_links(folder):
+            return f"{folder} holds a link that would lead nowhere there ({links[0]}): replace it by what it names, or give the job a results folder of its own"
+        if inside := next((at for at, _, names in os.walk(folder) if Path(at) != folder and (".git" in names or os.path.isdir(f"{at}/.git"))), None):
+            return f"{folder} holds a checkout ({inside}), which would go along: give the job a results folder of its own"
+    return ""
 
 
 def refuse_programs(folder: Path) -> None:
@@ -71,7 +82,11 @@ class Arrivals:
 
     def note_sent(self, folders: Iterable[Path]) -> None:
         """Before the results go to a machine: what is in them now is what its files go on from. Where one does not stand yet, the job may make a
-        file of that name: so the folder around it is noted too."""
+        file of that name: so the folder around it is noted too. Refused when they cannot go as they are now: the job, or another, may have
+        changed them since it was handed in."""
+        folders = list(folders)
+        if why := unfit(folders):
+            raise Refused(why)
         self.record.parent.mkdir(parents=True, exist_ok=True)
         noted = dict.fromkeys(each for folder in folders for each in ((folder,) if folder.is_dir() else (folder, folder.parent)))
         gpu_jobs.write_json(self.record, {str(folder): {"sent": _now_there(folder) if folder.is_dir() else 0, "ours": {}, "aside": []} for folder in noted})

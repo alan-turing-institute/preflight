@@ -11,7 +11,7 @@ import os
 import re
 import shlex
 import subprocess
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +24,7 @@ import sites_view
 import slurm_release
 from access import git
 from outside import book, carried, files, lenders, submission
+from outside.arrivals import unfit
 from outside.provider import PROJECT, Refused, Work
 from outside.slurm_job import submissions
 from site_config import Remote, Runs
@@ -259,16 +260,6 @@ def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine],
     return named
 
 
-def unfit(results: Iterable[Path]) -> str:
-    """Why a results folder cannot be sent to another machine as it is, "" when it can."""
-    for folder in results:
-        if links := remote.stray_links(folder):
-            return f"{folder} holds a link that would lead nowhere there ({links[0]}): replace it by what it names, or give the job a results folder of its own"
-        if inside := next((at for at, _, names in os.walk(folder) if Path(at) != folder and (".git" in names or os.path.isdir(f"{at}/.git"))), None):
-            return f"{folder} holds a checkout ({inside}), which would go along: give the job a results folder of its own"
-    return ""
-
-
 def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | None) -> tuple[str, ...]:
     """The options for the other slurm's own `submit.py`: this job's, less what holds only here."""
     env = ["env", f"{arguments.data_env}={there.data_root}"] if arguments.data_env else []
@@ -276,15 +267,15 @@ def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | N
     return tuple(remote.forwarded(its_own, env))
 
 
-def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None) -> Work:
-    """The job's work at one machine; raises `Refused` with why it cannot go there."""
+def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, held: str) -> Work:
+    """The job's work at one machine (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go there."""
     terms = lenders.terms(there)
     if why := there.access.refusal(name, gpu_jobs.current_user(), arguments.project, sent.plan.repo):
         raise Refused(why)
     submission.refuse_private_parcel(terms, name, arguments.project, sent)
     if isinstance(there, Remote) and not there.data_root and (sent.plan.outside or arguments.data_env):
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
-    if held := unfit(Path(here) for _, here in sent.folders):
+    if held:
         raise Refused(held)
     places_.refuse_left(words_to_find(arguments.command, arguments.check or ""))
     words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
@@ -333,9 +324,10 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus})
     (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
     works, out = {}, {}
+    held = unfit(Path(here) for _, here in sent.folders)
     for each, found in there.items():
         try:
-            works[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem)
+            works[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, held=held)
         except Refused as error:
             out[each] = str(error)
     card_gb, other_gb = places.needs(name, here.mem_mb or None, arguments.card_gb)

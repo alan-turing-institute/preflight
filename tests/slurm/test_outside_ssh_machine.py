@@ -17,7 +17,7 @@ import site_config
 import submit
 from conftest import with_folders_from_here
 from outside import arrivals as arrivals_module
-from outside import ssh_machine, submission
+from outside import packed, ssh_machine, submission
 from outside.arrivals import Arrivals
 from outside.carried import landing, sent_whole
 from outside.provider import (
@@ -452,17 +452,18 @@ def test_a_copy_that_was_cut_and_a_row_added_during_one_leave_nothing_wrong(mach
 
 def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachine, work: Work, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     out, elsewhere = work.repo / "out", tmp_path / "elsewhere"
-    for folder in (out / "clone" / ".git", out / "env", elsewhere):
+    for folder in (out / "env", elsewhere):
         folder.mkdir(parents=True)
     (out / "env" / "pyvenv.cfg").touch()
-    (out / "latest").symlink_to(elsewhere)
     (out / "table").write_text("job1\n")
     (out / "mine").write_text("1")
-    line = ("echo job2 >> out/table; echo 2 > out/mine; rm out/latest; mkdir -p out/latest out/clone/.git/hooks out/env/bin; "
+    line = ("echo job2 >> out/table; echo 2 > out/mine; mkdir -p out/latest out/clone/.git/hooks out/env/bin; "
             "for f in latest/a clone/run.py clone/.git/hooks/pre-commit env/bin/python; do echo theirs > out/$f; done; mkdir out/note; echo 1 > out/note/x; echo 'gitdir: x' > out/.git")
     work = replace(work, command=("bash", "-c", line), resumes=False, placed=True)  # one that never goes on, yet finds what it would find here
     machine.start(work, **PLAIN)
     wait(machine)
+    (out / "clone" / ".git").mkdir(parents=True)
+    (out / "latest").symlink_to(elsewhere)
     (out / "table").write_text("job1\njob3\n")
     (out / "note").write_text("a file here")
     for _ in range(2):  # the second time nothing is new
@@ -479,6 +480,8 @@ def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachin
     assert (out / "mine").read_text() == "3"  # what this job brought it may bring again
     assert Arrivals.of(work).brought() == {out / "mine"}
     shutil.rmtree(machine.root)
+    shutil.rmtree(out / "clone")
+    (out / "latest").unlink()
     machine.start(work, **PLAIN)
     assert not Path(machine.root, "out", ".from-there").exists() and Path(machine.root, "out", "table").read_text().startswith("job1\njob3\n")
 
@@ -493,3 +496,14 @@ def test_a_file_written_outside_the_result_folders_is_named_before_the_machine_g
     assert capsys.readouterr().out == ""
     machine.fetch(work, ended=True)
     assert f"stay on gj-1 and are lost with it: {landing(tmp_path / 'here' / 'far')}/other, my logs/a. Name" in capsys.readouterr().out
+
+
+def test_results_that_became_unfit_after_the_hand_in_are_not_sent(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    out = work.repo / "out"
+    (out / "clone" / ".git").mkdir(parents=True)
+    (out / "clone" / ".env").write_text("key")
+    with pytest.raises(Refused, match="holds a checkout"):
+        machine.start(work, **PLAIN)
+    with pytest.raises(Refused, match="holds a checkout"):
+        packed.pack(work, tmp_path / "pack.tar")
+    assert not list(Path(machine.root).rglob(".env")) and not (tmp_path / "pack.tar").exists()
