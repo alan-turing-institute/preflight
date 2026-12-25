@@ -408,7 +408,7 @@ def _caller(name: str, there: site_config.Outside, mine: machines.Mine, measured
     state, label = (State.CLOSED, "Away") if away else _busy(gpus, 0 if opened else gpus, 0 if opened else kind.cores)
     return Machine(
         name, terms, state, label, accel=kind.name, spec=spec, gpus=gpus, gpus_free=0 if opened else gpus, gpu=gpu_name(spec.gpu.name) if spec.gpu and not spec.gpu_on else kind.name,
-        gpu_gb=kind.memory_gb or None, unified=kind.runs is site_config.Runs.MPS, cores=kind.cores, cores_free=0 if opened else kind.cores,
+        gpu_gb=kind.memory_gb or None, unified=kind.runs in {site_config.Runs.MPS, site_config.Runs.XPU}, cores=kind.cores, cores_free=0 if opened else kind.cores,
         memory_gb=kind.ram_gb, memory_free_gb=0.0 if opened else kind.ram_gb,
         ours=_ours(book.read(book.path_of(name)).values(), opened, kind.name), note=f"{away}; a job sent there waits for it" if away else "")
 

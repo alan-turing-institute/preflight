@@ -32,14 +32,18 @@ SCRIPTED = SUBMIT.replace('[ "$1" = --name ] && name=$2;', '[ "$1" = --name ] &&
     's="$HOME/state/scripts/$name-20300101-120000.sbatch"; : > "$s"; printf %s "$s" > "$HOME/script_of/$n";').replace(
     '( setsid "$@" &', '( setsid env -u TMPDIR -u XDG_CACHE_HOME "$@" > "${log:-/dev/null}" 2>&1 &')  # a slurm that hands on none of them
 SAYS_SCRIPT = SQUEUE.replace('for f in', 'case "$*" in *%o*) cat "$HOME/script_of/$(echo "$*" | sed "s/.*-j \\([0-9]*\\).*/\\1/")"; exit;; esac\nfor f in')
-#: Each fails while the file of its name is in the login's home.
-PODMAN = '#!/bin/sh\n[ -e "$HOME/podman-fails" ] && exit 1\nshift; exec "$@"\n'
+#: Each fails while the file of its name is in the login's home. Podman makes the empty folders of its store again when it ends.
+PODMAN = """#!/bin/sh
+[ -e "$HOME/podman-fails" ] && exit 1
+shift; "$@"; code=$?
+mkdir -p "$(sed -n 's/^graphroot = "\\(.*\\)"/\\1/p' "$CONTAINERS_STORAGE_CONF")/overlay"; exit $code
+"""
 TAR = '#!/bin/sh\ncase "$*" in *-xf*) [ -e "$HOME/unpack-fails" ] && exit 2;; *--files-from*) [ -e "$HOME/changes" ] && exit 1;; esac\nexec {tar} "$@"\n'
 DF = '#!/bin/sh\n[ -e "$HOME/no-room" ] && {{ echo head; echo "x 0 0 1 0% /"; exit; }}\nexec {df} "$@"\n'
 #: A job that writes wherever a program would keep something.
 WRITES = """import os, pathlib, re
 for name in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "TMPDIR", "PYTHONPYCACHEPREFIX"):
-    if ".gpujobs-run" in (value := os.environ.get(name, "")):  # a guest's are in the run's folder
+    if "/.placed/" in (value := os.environ.get(name, "")):  # a guest's are in the run's folder
         pathlib.Path(value, "left").write_text(name)
 if conf := os.environ.get("CONTAINERS_STORAGE_CONF"):
     store = pathlib.Path(re.search('graphroot = "(.*)"', pathlib.Path(conf).read_text()).group(1))
@@ -90,6 +94,7 @@ def test_every_step_of_a_guest_keeps_what_it_writes_in_the_runs_folder(lender: O
     for noted in ("at-setup", "at-submit", "in-setup", "in-check", "first"):
         said = (home / noted).read_text().split()
         assert said and all(line.removeprefix("at=").startswith(str(root)) for line in said), noted
+        assert all(len(line.removeprefix("at=")) <= len(str(root)) + 5 for line in said), "a socket's name must fit below it"
     assert (root / ".gpujobs-run" / "slurm.log").exists() and not (root / ".gpujobs-run" / "in.tar").exists()
     ended(run)
     assert list((root / ".gpujobs-run" / "home" / "cache").iterdir())  # the job's own command, which that slurm handed nothing

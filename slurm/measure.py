@@ -194,6 +194,8 @@ def gpu_here(torch):
         return "cuda", torch.cuda.get_device_name()
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return "mps", told(FACTS["mac"][:1] + ("-n", "machdep.cpu.brand_string")).strip() + " GPU"
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return "xpu", torch.xpu.get_device_name()
     return "", ""
 
 

@@ -6,7 +6,8 @@ sends its log and results back. Standard library only, one file, Python 3.9 or n
     python3 ~/.gpujobs/worker.py off | on | status | uninstall
 
 `off`: take no new job, and let the one here stand still until `on`. On battery it does both by itself, unless installed with `--on-battery`.
-It renews itself from the pool, and needs no root. On macOS it runs under launchd; elsewhere start `worker.py run` your own way.
+It renews itself from the pool, and needs no root. It runs under launchd on macOS and under the
+user's own systemd on Linux; elsewhere start `worker.py run` your own way.
 """
 
 from __future__ import annotations
@@ -30,6 +31,11 @@ HOME = Path(os.environ.get("GPUJOBS_WORKER_HOME") or "~/.gpujobs").expanduser()
 SELF, SETTINGS, KEY, RUNS, OFF, SAID, CALLED = (HOME / name for name in ("worker.py", "worker.json", "key", "runs", "off", "worker.log", "called"))
 LABEL = "org.gpujobs.worker"
 AGENT = Path("~/Library/LaunchAgents").expanduser() / f"{LABEL}.plist"
+UNIT = Path("~/.config/systemd/user/gpujobs-worker.service").expanduser()
+#: Where Linux says what feeds the machine.
+POWER = Path("/sys/class/power_supply")
+#: Asked of the Python with PyTorch: the name of an Intel GPU it can use.
+INTEL_GPU = "import torch; print(torch.xpu.get_device_name(0) if torch.xpu.is_available() else '')"
 #: Seconds between two calls, and while there is work here.
 IDLE_S, BUSY_S = 30, 10
 CALL_S, COPY_S = 60, 6 * 3600
@@ -73,7 +79,13 @@ def told(*argv: str) -> str:
 
 
 def on_battery() -> bool:
-    """macOS only; elsewhere, or when it is not told, the machine counts as on mains."""
+    """When it is not told, the machine counts as on mains."""
+    if platform.system() == "Linux":
+        try:
+            mains = [(supply / "online").read_text().strip() for supply in POWER.iterdir() if (supply / "type").read_text().strip() == "Mains"]
+        except OSError:
+            return False
+        return bool(mains) and "1" not in mains
     return "Battery Power" in told("pmset", "-g", "batt").partition("\n")[0]
 
 
@@ -314,20 +326,41 @@ def torch_python() -> str:
 
 def facts() -> dict[str, object]:
     """What the pool lists the machine as."""
+    python = torch_python()
     if platform.system() == "Darwin":
         chip, memory = told("sysctl", "-n", "machdep.cpu.brand_string").strip(), int(told("sysctl", "-n", "hw.memsize") or 0)
         runs = "mps" if platform.machine() == "arm64" else "cpu"
     else:
-        chip, memory, runs = platform.machine(), os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"), "cpu"
-    name = "".join(letter for letter in chip.replace("Apple", "") if letter.isascii() and letter.isalnum()) or "CPU"
-    return {"name": name, "runs": runs, "cores": os.cpu_count() or 1, "ram_gb": round(memory / 1e9, 1), "torch_python": torch_python()}
+        gpu = told(python, "-c", INTEL_GPU).strip() if python else ""
+        chip, memory, runs = gpu or platform.machine(), os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"), "xpu" if gpu else "cpu"
+    for word in ("Apple", "(R)", "(TM)", "Graphics"):  # no part of a short name
+        chip = chip.replace(word, "")
+    name = "".join(letter for letter in chip if letter.isascii() and letter.isalnum()) or "CPU"
+    return {"name": name, "runs": runs, "cores": os.cpu_count() or 1, "ram_gb": round(memory / 1e9, 1), "torch_python": python}
+
+
+def by_systemd() -> bool:
+    """Whether this user's own systemd can run the worker."""
+    return platform.system() == "Linux" and bool(told("systemctl", "--user", "show-environment"))
 
 
 def unload() -> None:
+    if platform.system() == "Linux":
+        if UNIT.exists():
+            subprocess.run(["systemctl", "--user", "disable", "--now", UNIT.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return
     subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
 def load() -> None:
+    if platform.system() == "Linux":
+        UNIT.parent.mkdir(parents=True, exist_ok=True)
+        # KillMode=process: a job has a session of its own and outlives a worker that renews itself, as under launchd
+        write(UNIT, (f"[Unit]\nDescription=lifecycle=service gpujobs worker\n\n[Service]\nExecStart=\"{sys.executable}\" \"{SELF}\" run\nRestart=always\nRestartSec={IDLE_S}\nKillMode=process\n"
+                     f"StandardOutput=append:{SAID}\nStandardError=append:{SAID}\n\n[Install]\nWantedBy=default.target\n").encode(), 0o644)
+        for words in (("daemon-reload",), ("enable", UNIT.name), ("restart", UNIT.name)):
+            subprocess.run(["systemctl", "--user", *words], check=True)
+        return
     AGENT.parent.mkdir(parents=True, exist_ok=True)
     # Interactive: no limits of launchd's own (launchd.plist(5)); the command runs under `nice`
     write(AGENT, plistlib.dumps({"Label": LABEL, "ProgramArguments": [sys.executable, str(SELF), "run"], "RunAtLoad": True, "KeepAlive": True,
@@ -355,15 +388,15 @@ def install(asked: argparse.Namespace) -> None:
     done = subprocess.run([*by_hand, shlex.join(words)], stdin=subprocess.DEVNULL, check=False)
     if done.returncode:
         raise SystemExit("the pool did not take this machine: see above")
-    if platform.system() == "Darwin":
+    if platform.system() == "Darwin" or by_systemd():
         CALLED.unlink(missing_ok=True)
         load()
         until = time.monotonic() + FIRST_CALL_S
         while not CALLED.exists() and time.monotonic() < until:
             time.sleep(1)
         if not CALLED.exists():
-            raise SystemExit(f"the worker runs but could not reach the pool:\n{told('tail', '-n', '3', str(SAID))}If {asked.host} is on your own network, allow "
-                             "Python and ssh in System Settings, Privacy & Security, Local Network; the worker goes on trying by itself")
+            allow = f"If {asked.host} is on your own network, allow Python and ssh in System Settings, Privacy & Security, Local Network; " if platform.system() == "Darwin" else ""
+            raise SystemExit(f"the worker runs but could not reach the pool:\n{told('tail', '-n', '3', str(SAID))}{allow}the worker goes on trying by itself")
         print(f"[worker] {asked.name} takes jobs now. `python3 {SELF} off` stops that, `on` starts it again, `uninstall` removes it")
     else:
         print(f"[worker] start it with: {shlex.join([sys.executable, str(SELF), 'run'])}")
@@ -372,6 +405,7 @@ def install(asked: argparse.Namespace) -> None:
 def uninstall() -> None:
     unload()
     AGENT.unlink(missing_ok=True)
+    UNIT.unlink(missing_ok=True)
     for run in RUNS.iterdir() if RUNS.is_dir() else ():
         if Worker({}).lives(run):
             (run / "stop").write_text("0")

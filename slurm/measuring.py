@@ -256,7 +256,7 @@ def has_gpu(target: Target) -> bool:
         return bool(target.machine.gpus)
     if isinstance(target.machine, Outside):
         kind = target.machine.accelerator(target.accelerator)
-        return kind is not None and kind.runs in {site_config.Runs.CUDA, site_config.Runs.MPS}  # the kinds `measure.py` can time
+        return kind is not None and kind.runs in {site_config.Runs.CUDA, site_config.Runs.MPS, site_config.Runs.XPU}  # the kinds `measure.py` can time
     seen = sites_view.saved(target.name, target.machine.host).good
     return bool(seen and seen.gpus)
 

@@ -1336,12 +1336,13 @@ sends the log and the results back. One command on that machine adds it, for a u
 
 `HOST` is how ssh there reaches this machine. The command makes a key that can do nothing here but serve this worker (a `restrict,command=`
 line in `~/.ssh/authorized_keys`), adds the machine as that user's own ("Your own machines" below) with its processor, cores and memory,
-and starts the worker: under launchd on macOS, by hand elsewhere. It needs Python 3.9 or newer there and no root. Then:
+and starts the worker: under launchd on macOS, under your own systemd on Linux (`loginctl enable-linger` keeps it going while you are
+not signed in), by hand elsewhere. It needs Python 3.9 or newer there and no root. Then:
 
     gpujobs-submit --site mymac --accel M2Pro --repo ~/myproj --entry train.py --setup 'uv sync' \
         --fetch-back results --class resume --resume-ok --no-check 'why' --project myproj -- .venv/bin/python train.py
 
-- `gpujobs-pool list --now` names the kind for `--accel` and says whether the machine is ready. The code must support what it has: `mps` on an Apple GPU.
+- `gpujobs-pool list --now` names the kind for `--accel` and says whether the machine is ready. The code must support what it has: `mps` on an Apple GPU, `xpu` on an Intel one.
 - **A closed lid loses nothing.** The run sleeps with the machine and goes on when it wakes, and its time limit stands still
   meanwhile. (`--spend`, in hours and optional here, counts by the clock on the wall.) After 3 minutes without a call the job here holds itself and looks again every `retry_no_machine_s`, so it keeps no
   core. After a restart of the machine a `resume` job goes on from the results that had come home.
