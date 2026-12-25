@@ -278,19 +278,21 @@ def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachin
     (out / "table").write_text("job1\n")
     (out / "mine").write_text("1")
     line = ("echo job2 >> out/table; echo 2 > out/mine; rm out/latest; mkdir -p out/latest out/clone/.git/hooks out/env/bin; "
-            "for f in latest/a clone/run.py clone/.git/hooks/pre-commit env/bin/python; do echo theirs > out/$f; done")
+            "for f in latest/a clone/run.py clone/.git/hooks/pre-commit env/bin/python; do echo theirs > out/$f; done; mkdir out/note; echo 1 > out/note/x; echo 'gitdir: x' > out/.git")
     work = replace(work, command=("bash", "-c", line), resumes=False, placed=True)  # one that never goes on, yet finds what it would find here
     machine.start(work, **PLAIN)
     wait(machine)
     (out / "table").write_text("job1\njob3\n")
+    (out / "note").write_text("a file here")
     for _ in range(2):  # the second time nothing is new
         machine.fetch(work, ended=True)
     beside = out / ".from-there" / work.id
     assert (out / "table").read_text() == "job1\njob3\n" and (beside / "table").read_text() == "job1\njob2\n"
     assert (out / "mine").read_text() == "2\n" and not list(elsewhere.iterdir()) and (out / "latest").is_symlink()
-    assert {str(path.relative_to(beside)) for path in beside.rglob("*") if path.is_file()} == {"table", "latest/a", "clone/run.py", "clone/.git/hooks/pre-commit", "env/bin/python"}
+    assert {str(path.relative_to(beside)) for path in beside.rglob("*") if path.is_file()} == {"table", "latest/a", "clone/run.py", "env/bin/python", "note/x"}
     assert not (out / "clone" / "run.py").exists() and not (out / "clone" / ".git" / "hooks").exists() and not (out / "env" / "bin").exists()
     assert (said := capsys.readouterr().out).count("was changed here meanwhile") == 1 and str(beside) in said and "and 2 more" in said
+    assert said.count("what lies in a .git there is not taken (./clone/.git/hooks/pre-commit)") == 1 and (out / "note").read_text() == "a file here"
     Path(machine.root, "out", "mine").write_text("3")
     machine.fetch(work, ended=True)
     assert (out / "mine").read_text() == "3"  # what this job brought it may bring again

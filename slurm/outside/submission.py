@@ -184,7 +184,7 @@ def words_there(command: list[str], check: str, python: str, *, named: str = "",
     if not Path(word).name.startswith(remote.INTERPRETER_PREFIX):
         if not named:
             raise Refused(f"the command starts with {word!r}, not a Python: --remote-python NAME=PATH names the Python its imports are checked with there")
-        return Words(tuple(map(each, command)), there, translate(check))
+        return Words((*first, *map(each, command)), there, f"{shlex.join(first)} {translate(check)}" if first and check else translate(check))
     shown = f'{shlex.join(first)} "$HOME"/{shlex.quote(use[2:])}'.strip() if home else shlex.join([*first, use])
     pieces = re.split(rf"(?<![\w./-]){re.escape(word)}(?![\w./-])", check)
     before = tuple(map(each, command[:at]))

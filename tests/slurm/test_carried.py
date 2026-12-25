@@ -27,7 +27,7 @@ GUARD = Path(__file__).resolve().parents[2] / "hostguard"
 def known(tmp_path: Path) -> Places:
     for name in ("repo/conf", "cache/results/mine", "cache/results/other", "cache/results2", "sets/gpe/x"):
         (tmp_path / name).mkdir(parents=True)
-    return Places(tmp_path / "repo", tmp_path / "alias", (tmp_path / "cache/results/mine", tmp_path / "cache/results/other"), tmp_path / "sets", ("gpe",))
+    return Places(tmp_path / "repo", tmp_path / "alias", (tmp_path / "cache/results/mine", tmp_path / "cache/results/other"), tmp_path / "sets", ("gpe",), workdir=tmp_path / "repo")
 
 
 def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Path) -> None:
@@ -48,13 +48,13 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
     for word in (f"{here}/cache/results2", f"{here}/repo/../cache/results2", f"x={here}/sets/other", f"{Path.home()}/no-such-folder/out.csv"):
         (tmp_path / "sets" / "other").mkdir(exist_ok=True)
         with pytest.raises(Refused, match="not sent there: name each folder with --fetch-back"):
-            known.refuse_left([f"{here}/repo/x", word], known.repo)
-    assert known.word("--x=../cache/results/mine/a=1/new.csv", known.repo) == f"--x={there}/cache/results/mine/a=1/new.csv"  # neither stands here yet
-    assert known.word("../cache/results/mine/a=1/new.csv", known.repo) == f"{there}/cache/results/mine/a=1/new.csv"
+            known.refuse_left([f"{here}/repo/x", word])
+    assert known.word("--x=../cache/results/mine/a=1/new.csv") == f"--x={there}/cache/results/mine/a=1/new.csv"  # neither stands here yet
+    assert known.word("../cache/results/mine/a=1/new.csv") == f"{there}/cache/results/mine/a=1/new.csv"
     (known.repo / "a=1").mkdir()
     (known.repo / "a=1" / "f").write_text("")
     with pytest.raises(Refused, match="a=1/f, not sent"):
-        known.refuse_left(["a=1/f"], known.repo)
+        known.refuse_left(["a=1/f"])
     assert carried.outside_folders([f"--out={here}/cache/results2", f"{here}/repo/x", "/s0/", "/usr/bin/env", "5 // 2"], known.repo) == [f"{here}/cache/results2"]
 
 
@@ -97,8 +97,8 @@ def test_a_file_named_here_is_there_under_the_name_the_command_has_for_it(
     given_.command = ["python", "run.py", f"{option}{path}"]
     with mock.patch.dict(os.environ, HOME=str(base / "home")):
         sent, known = hand_in._parcel(given_)
-        known.refuse_left(hand_in.words_to_find(given_.command), workdir)
-        words = submission.words_there(given_.command, "", "python3", translate=known.translate, translate_word=lambda word: known.word(word, workdir))
+        known.refuse_left(hand_in.words_to_find(given_.command))
+        words = submission.words_there(given_.command, "", "python3", translate=known.translate, translate_word=known.word)
     work = submission.work_of(given_, "m", site_config.Outside(site_config.OutsideKind.COLAB, ()), sent, words, work_id=base.name, code=repo, kinds=("T4",), spend=None)
     if work.fetch:
         work = dataclasses.replace(work, fetch=((work.fetch[0][0], str(folder)),))  # as `--fetch-to` may name it: through a link

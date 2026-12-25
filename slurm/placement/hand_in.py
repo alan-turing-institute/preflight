@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import itertools
 import os
 import re
 import shlex
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -140,12 +141,14 @@ def words_to_find(command: Sequence[str], check: str = "") -> list[str]:
 SHOWN = 5
 
 
-def _not_found_there(known: carried.Places, sent: Sequence[str], *, same_home: bool) -> list[str]:
-    """A line for the submitter: the paths in the job's own files that another machine does not have."""
+def _not_found_there(known: carried.Places, sent: Sequence[str], words: Sequence[str], *, same_home: bool) -> list[str]:
+    """Lines for the submitter: folders that the command may name, and the paths in the job's own files, that another machine does not have."""
+    named = known.folders_named(words)
     found = [f"{path} ({name})" for path, name in carried.named_in_files(known, sent, same_home=same_home).items()]
+    said = [f"note: {', '.join(named)}: in the command, and also {'folders' if len(named) > 1 else 'a folder'} here that do{'' if len(named) > 1 else 'es'} not go. If it is meant: --data, or --fetch-back when the job writes it"] if named else []
     if not found:
-        return []
-    return [(f"note: its files name paths that another machine does not have: {', '.join(found[:SHOWN])}{f' and {len(found) - SHOWN} more' if len(found) > SHOWN else ''}. If this job "
+        return said
+    return [*said, (f"note: its files name paths that another machine does not have: {', '.join(found[:SHOWN])}{f' and {len(found) - SHOWN} more' if len(found) > SHOWN else ''}. If this job "
             "uses one: --data DIR sends it, and --same-home makes ~ find it; an absolute path goes on the command line instead")]
 
 
@@ -172,6 +175,7 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
     named = carried.named_files([*arguments.command, *_words_of(arguments.check or "")], repo, workdir)
     alias = Path(os.path.normpath(arguments.repo.absolute()))
     at = {given: _as_named(repo, alias, given) for given in (*arguments.data, *arguments.fetch_back)}
+    _refuse_two_readings(arguments, repo, workdir, at)
     plainly = {given for given, path in at.items() if path.is_relative_to(repo) and path.resolve() == path}  # in the repository, through no link
     reads = [] if arguments.data_base or arguments.data_env else [given for given in arguments.data if given not in plainly]
     writes = [given for given in arguments.fetch_back if given not in plainly]
@@ -182,6 +186,9 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
             if at[read].resolve().is_relative_to(at[write].resolve()) or at[write].resolve().is_relative_to(at[read].resolve()):
                 raise Refused(f"--data {read} and --fetch-back {write} lie in each other: the job would write into what it only reads. Name each folder once "
                               "(a --fetch-back folder is sent too, with what is in it)")
+    for one, other in itertools.permutations(dict.fromkeys(arguments.fetch_back), 2):
+        if at[one].resolve().is_relative_to(at[other].resolve()):
+            raise Refused(f"--fetch-back {one} lies in --fetch-back {other}: name the outer one alone")
     base = Path(os.path.normpath(arguments.data_base.absolute())) if arguments.data_base else None
     if base and (odd := next((given for given, path in at.items() if given in arguments.fetch_back and (path.is_relative_to(base) or base.is_relative_to(path))), None)):
         raise Refused(f"--fetch-back {odd} and --data-base {base} lie in each other, and the data has a folder of its own there: name the data folders with --data alone")
@@ -203,13 +210,25 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
     more = tuple(carried.sent_through_a_link(repo, inside(at[given])) if at[given].is_relative_to(repo) else carried.sent_whole(at[given]) for given in reads)
     return (dataclasses.replace(sent, folders=folders, carried=more),
             carried.Places(repo, alias, tuple(at[given] for given in (*reads, *writes) if not at[given].is_relative_to(repo)), base,
-                           tuple(name for _, name in sent.plan.outside if base), (*sent.plan.files, *sent.plan.data, *(inside(at[given]) for given in (*reads, *writes)), *(name for name, _ in sent.folders))))
+                           tuple(name for _, name in sent.plan.outside if base), (*sent.plan.files, *sent.plan.data, *(inside(at[given]) for given in (*reads, *writes)), *(name for name, _ in sent.folders)),
+                           workdir, tuple(sorted(((at[given].resolve(), f"{PROJECT}/{inside(at[given])}") for given in (*reads, *writes)), key=lambda one: len(str(one[0])), reverse=True))))
 
 
 def _as_named(repo: Path, alias: Path, given: str) -> Path:
-    """A folder as the job names it, links left as they are; one in the repository below its real path."""
+    """A folder as the job names it, links left as they are; one in the repository below its real path, by whatever way it was named."""
     path = Path(os.path.normpath(alias / Path(given).expanduser()))
-    return repo / path.relative_to(alias) if path.is_relative_to(alias) else path
+    if path.is_relative_to(alias):
+        return repo / path.relative_to(alias)
+    return real if (real := path.resolve()).is_relative_to(repo) else path
+
+
+def _refuse_two_readings(arguments: argparse.Namespace, repo: Path, workdir: Path, at: Mapping[str, Path]) -> None:
+    """A name after `--data` or `--fetch-back` is read from the repository's top, the same name in the command from the working folder."""
+    words = {carried.path_in(word, workdir) for word in words_to_find(arguments.command, arguments.check or "")}
+    for given, path in at.items():
+        ours = Path(os.path.normpath(workdir / given))
+        if not Path(given).is_absolute() and not given.startswith("~") and ours != path and any(Path(word).is_relative_to(given) for word in words if word):
+            raise Refused(f"{given}: after --data and --fetch-back it is {path}, from the top of --repo {repo}, and in the command {ours}, from --workdir. Give the whole path of the one you mean")
 
 
 def _runs(text: str) -> tuple[Runs, ...]:
@@ -240,6 +259,16 @@ def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine],
     return named
 
 
+def unfit(results: Iterable[Path]) -> str:
+    """Why a results folder cannot be sent to another machine as it is, "" when it can."""
+    for folder in results:
+        if links := remote.stray_links(folder):
+            return f"{folder} holds a link that would lead nowhere there ({links[0]}): replace it by what it names, or give the job a results folder of its own"
+        if inside := next((at for at, _, names in os.walk(folder) if Path(at) != folder and (".git" in names or os.path.isdir(f"{at}/.git"))), None):
+            return f"{folder} holds a checkout ({inside}), which would go along: give the job a results folder of its own"
+    return ""
+
+
 def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | None) -> tuple[str, ...]:
     """The options for the other slurm's own `submit.py`: this job's, less what holds only here."""
     env = ["env", f"{arguments.data_env}={there.data_root}"] if arguments.data_env else []
@@ -255,9 +284,11 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     submission.refuse_private_parcel(terms, name, arguments.project, sent)
     if isinstance(there, Remote) and not there.data_root and (sent.plan.outside or arguments.data_env):
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
-    places_.refuse_left(words_to_find(arguments.command, arguments.check or ""), arguments.workdir.resolve())
+    if held := unfit(Path(here) for _, here in sent.folders):
+        raise Refused(held)
+    places_.refuse_left(words_to_find(arguments.command, arguments.check or ""))
     words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
-                                  translate_word=lambda word: places_.word(word, arguments.workdir.resolve()),
+                                  translate_word=places_.word,
                                   home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
@@ -313,7 +344,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
                   tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, seconds(arguments.wait_first))
     places.look(mine, works, now)
     options = Now(mine, queue, now).options(asked, works)
-    lines, ask = _not_found_there(known, sent.plan.files, same_home=arguments.same_home) if works else [], ""
+    lines, ask = _not_found_there(known, sent.plan.files, words_to_find(arguments.command, arguments.check or ""), same_home=arguments.same_home) if works else [], ""
     set_for_all = record.projects()
     state = State(str(arguments.paid or ""), arguments.paid_why.strip(), waiting_since=0.0 if arguments.after else now)
     if record.paid_of(asked, state, set_for_all) is not Paid.NO and not OWNERS_WORDS.search(arguments.paid_why):

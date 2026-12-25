@@ -294,8 +294,10 @@ def test_a_job_without_a_checkpoint_stays(world: World) -> None:
     arrivals.note_sent([world.repo / "results"])
     world.step()
     assert not (world.folder(job) / WISH).exists()  # another job that shares the folder wrote it
-    with arrivals.taking(world.repo / "results", ["last.ckpt"]):
-        checkpoint(world, 100)
+    (parts := arrivals.parts(world.repo / "results")).mkdir(parents=True)
+    checkpoint(world, 100)
+    os.replace(world.repo / "results" / "last.ckpt", parts / "last.ckpt")
+    arrivals.put(world.repo / "results", parts, ["last.ckpt"])
     world.step()
     assert (world.folder(job) / WISH).exists()
 
