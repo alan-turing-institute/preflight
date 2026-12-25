@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -92,6 +93,19 @@ def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(
     wait(machine)
     machine.fetch(work, ended=True)
     assert (work.repo / "out" / "state").read_text() == "snapshot57!snapshot57!"
+
+
+@pytest.mark.parametrize("code", [24, 23])
+def test_only_a_file_that_vanished_while_results_are_sent_is_no_failure(machine: SshMachine, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.write_text(f'#!/bin/sh\n{shutil.which("rsync")} "$@"; exit {code}\n')
+    rsync.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{rsync.parent}:{os.environ['PATH']}")
+    (work.repo / "out").mkdir()
+    (work.repo / "out" / "state").write_text("earlier")
+    with contextlib.nullcontext() if code == min(remote.SENT - {0}) else pytest.raises(NotCopied):
+        machine._send_results(work)
+    assert Path(machine.root, "out", "state").read_text() == "earlier"
 
 
 def test_a_running_command_is_seen_stopped_with_its_children_and_only_whole_files_come_home(machine: SshMachine, work: Work) -> None:

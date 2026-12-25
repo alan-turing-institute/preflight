@@ -684,7 +684,7 @@ def test_the_share_found_while_it_waits_is_kept_for_a_job_of_several_machines(wo
         assert record.load_asked(record.of_job(gpu_jobs.read_sidecar(job))).here.shards == 4
 
 
-def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World, tmp_path: Path) -> None:
+def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     far, repo = tmp_path / "far", world.repo
     for name in ("mine", "theirs"):
         (far / name).mkdir(parents=True)
@@ -710,6 +710,14 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     assert world.where(left_out) == "here"  # it names a folder that is not sent
     asked = record.load_asked(record.of_job(gpu_jobs.read_sidecar(left_out)))
     assert set(asked.out) == {"paid", "free"} and "theirs, not sent there" in asked.out["free"]
+    (repo / "train").mkdir()
+    (far / "mine" / "last").symlink_to(tmp_path / "nowhere")
+    capsys.readouterr()
+    unfit = submit.submit([*words, "--name", "unfit", "--fetch-back", str(far / "mine"), "--", *command, "train"])
+    assert world.where(unfit) == "here" and "holds a link that would lead nowhere there" in record.load_asked(record.of_job(gpu_jobs.read_sidecar(unfit))).out["free"]
+    (far / "mine" / "last").unlink()
+    submit.submit([*words, "--name", "mode", "--fetch-back", str(far / "mine"), "--", *command, "train"])
+    assert "note: train: in the command, and also a folder here that does not go" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("policy", "extra", "busy_here", "said"), [

@@ -38,13 +38,14 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
         f"a:{here}/cache/results/other/x.csv,b": f"a:{there}/cache/results/other/x.csv,b",
         f"cd '{here}/repo/conf' && ls {here}/repo": f"cd '{PROJECT}/conf' && ls {PROJECT}",
         f"{here}/alias/conf": f"{PROJECT}/conf",
+        f"PYTHONPATH={here}/repo/src:{here}/repo/lib": f"PYTHONPATH={PROJECT}/src:{PROJECT}/lib",
         f"path={here}/sets/gpe/x root={here}/sets": f"path={DATA}/gpe/x root={DATA}",
         "--only /zurich_delays/s0/,/news/s0/": "--only /zurich_delays/s0/,/news/s0/",  # no paths: nothing here is called that
         "/usr/bin/env conf/a.yaml 1/2 https://x.org/home": "/usr/bin/env conf/a.yaml 1/2 https://x.org/home",
         "/dev/null /tmp /tmp/no-such-file-here": "/dev/null /tmp /tmp/no-such-file-here",
         f"PYTHONPATH={GUARD}:src": f"PYTHONPATH={GUARD}:src",
     }.items():
-        assert known.translate(word) == expected
+        assert known.translate(word) == known.word(word) == expected
     for word in (f"{here}/cache/results2", f"{here}/repo/../cache/results2", f"x={here}/sets/other", f"{Path.home()}/no-such-folder/out.csv"):
         (tmp_path / "sets" / "other").mkdir(exist_ok=True)
         with pytest.raises(Refused, match="not sent there: name each folder with --fetch-back"):
