@@ -340,7 +340,7 @@ def values_of(arguments: argparse.Namespace) -> dict[str, object]:
             raise Refused(f"--shared-account {shared}: yes or no")
         table |= {"shared_account": True} if shared == "yes" else {}
         given = {"setup": a.setup, "submit_command": a.submit_command, "status_command": a.status_command, "data_root": a.data_root,
-                 "link_max_mb": a.link_max_mb, "my_projects": a.my_project}
+                 "link_max_mb": a.link_max_mb, "my_projects": a.my_project, "my_folders": a.my_folder}
     else:
         if not a.refuse_repo and not a.refuse_none:
             said = _asked(None, "--refuse-repo TEXT, or --refuse-none", "code or data that must never go there: texts of git remotes or paths, "
@@ -527,6 +527,7 @@ def parser() -> argparse.ArgumentParser:
     new.add_argument("--root", default=None, metavar="DIR", help="slurm: the folder there for code and results (default gpujobs-sync)")
     new.add_argument("--shared-account", default=None, metavar="yes|no", help="slurm: whether several people log in there as one user")
     new.add_argument("--my-project", action="append", default=[], metavar="P", help="slurm, shared account: a project whose jobs there count as yours")
+    new.add_argument("--my-folder", action="append", default=[], metavar="PATH", help="slurm, shared account: a folder there; the jobs that run in it count as yours")
     new.add_argument("--setup", default="", metavar="LINE", help="slurm: a shell line to run there before its own commands")
     new.add_argument("--submit-command", default="", metavar="TEXT", help="slurm: these tools' submit command there")
     new.add_argument("--status-command", default="", metavar="TEXT", help="slurm: these tools' status command there")

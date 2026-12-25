@@ -211,6 +211,8 @@ class QueuedJob:
         (and may cost money) while nobody watches it."""
         return self.partition in PAUSABLE_PARTITIONS and self.state == State.RUNNING and not self.uses_card and not self.outside
     gpu_indices: frozenset[int] = frozenset()  # the GPU numbers slurm gave it (`gres_detail`, "gpu:1(IDX:2)"); empty when not listed
+    folder: str = ""  # where it runs (its working folder)
+    comment: str = ""  # what its submission said it is for
 
     @property
     def uses_card(self) -> bool:
@@ -364,7 +366,7 @@ def parse_squeue(text: str) -> list[QueuedJob]:
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
                 BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""),
                 "" if driven == site_config.NOWHERE else driven, tres_count(total, "gpu"), driven == site_config.NOWHERE,
-                _gpu_indices(raw),
+                _gpu_indices(raw), str(raw.get("current_working_directory") or ""), str(raw.get("comment") or ""),
             )
         )
     return jobs

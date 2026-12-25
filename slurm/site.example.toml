@@ -147,7 +147,8 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # status_timeout_s = 30               # how long a read of its queue may take (idle_alternative; status.py --site); above 0
 # link_max_mb = 0                     # the most one submission may send, or one fetched folder bring home; 0 = no limit
 # shared_account = false              # several people log in there as one user: only jobs sent from here are shown as ours ...
-# my_projects = []                    # ... and those of these projects
+# my_projects = []                    # ... and those of these projects ...
+# my_folders = []                     # ... and those that run in these folders there, such as "/scratch/me", also when sent on the machine itself
 # storage = ""                        # a [storage.NAME]: what a job needs and writes crosses through it instead of staying under `root`
 # guests = false                      # a project `projects` does not name may send a job without a GPU, leaving nothing there (needs both)
 # What it is called and who may use it; the same six keys go in [[nodes]] and [outside.NAME]. All optional, the defaults let everyone:

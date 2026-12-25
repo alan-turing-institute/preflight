@@ -349,8 +349,9 @@ folder there for code and results) are required; the fetch-back keys are in `sit
 | `data_root` | `""` | Absolute folder there for `--data` folders from outside the repository. |
 | `status_timeout_s` | `30` | How long a read of its queue may take. |
 | `link_max_mb` | `0` | The most one copy may send there (the code, all data folders together, the earlier results), or one fetched folder bring home, over a link that costs by the megabyte; 0: no limit. It is measured before anything is copied. |
-| `shared_account` | `false` | Whether several people log in there as one user. Then only the jobs sent from here, and those of `my_projects`, are shown as ours. |
+| `shared_account` | `false` | Whether several people log in there as one user. Then only the jobs sent from here, those of `my_projects` and those in `my_folders` are shown as ours. |
 | `my_projects` | `[]` | On such an account: the projects whose jobs are ours, whoever sent them. |
+| `my_folders` | `[]` | On such an account: folders there (absolute paths); a job that runs in or below one is ours, also when it was sent on the machine itself. |
 | `storage` | `""` | The name of a `[storage.NAME]`. A job placed there then sends its data and earlier results, and brings its results home, through that storage, in a folder of its own run; only the code is copied over `host`, within `link_max_mb`. `data_root` is not needed. |
 | `guests` | `false` | Take a job without a GPU of a project that `projects` does not name, for a user `users` admits, and leave nothing of it there afterwards. Needs `storage` and `projects`. |
 
@@ -1052,7 +1053,7 @@ the other site. The queue is that site's own: `status.py --site NAME` prints it,
 other machines", with how busy each site is and our jobs there. A site is read with one ssh call, at most every `sites_every_s`
 (2 minutes; 10 for a site with `link_max_mb`) and only while somebody looks. The page never waits for a site: it shows the last
 reading, and since when there has been no answer. On an account that several people share, a job is ours when its number, name
-and host are those noted, or its project is in `my_projects`; the others are counted, never named. When the connection breaks
+and host are those noted, or its project is in `my_projects`, or it runs in one of `my_folders`; the others are counted, never named. When the connection breaks
 while a job is being queued, `submit.py` says so, and the next reading looks for that job by its name and time; one it does not
 find stays unknown, and on a shared account it does not look, since the job could be somebody else's.
 

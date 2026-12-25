@@ -82,6 +82,18 @@ def test_on_a_shared_account_only_what_we_sent_or_named_is_ours(there: There) ->
     assert {job.job for job in read(there).jobs if not job.over} == {"1", "2", "3", "4"}  # an account of our own: all of its jobs
 
 
+def test_a_job_that_runs_in_our_folder_there_is_ours_to_its_end_however_it_was_sent(there: There) -> None:
+    mine = dataclasses.replace(SHARED, my_folders=("/scratch/me",))
+    at = lambda number, name, folder, **more: queued(number, name, **more) | {"current_working_directory": folder, "comment": f"why {name}"}
+    there.jobs = [at(1, "p:resume:a", "/scratch/me/study"), at(2, "p:resume:b", "/scratch/me"), at(3, "p:resume:hers", "/scratch/me-too/x"),
+                  at(4, "p:resume:other", "/scratch/me", user="other")]
+    first = read(there, mine)
+    assert [(job.job, job.what) for job in first.jobs] == [("1", "why p:resume:a"), ("2", "why p:resume:b")] and first.gpus_ours == 2
+    assert len(read(there, mine).jobs) == len(sites_view.sent("far", "box")) == len(first.jobs)  # noted once, not at each reading
+    there.jobs, there.ended = there.jobs[1:], "1|COMPLETED|1100|1200|4|100|p:resume:a\n"
+    assert {job.job: job.state for job in read(there, mine, before=first).jobs} == {"1": "COMPLETED", "2": "RUNNING"}
+
+
 def test_only_a_job_that_lacks_nothing_but_cores_or_memory_stands_before_ours(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
     def waits(number: int, reason: str, gpus: int = 0) -> dict:
         return queued(number, "p:resume:x", "PENDING", "other", gpus) | {"state_reason": reason, "tres_per_node": f"gres/gpu:{gpus}" if gpus else ""}

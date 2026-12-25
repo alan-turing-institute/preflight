@@ -10,7 +10,7 @@ there has been no answer. A page or a list shows what is kept and never waits: i
 
 Which jobs are ours: all of the login's own account; on an account that several people share (`shared_account`), those that
 `submit.py --site` noted (`<user state>/gpujobs/sent/NAME.jsonl`) when number, name and host agree, since numbers come round
-again, and those of the site's `my_projects`. Other jobs are counted, never named.
+again, those of the site's `my_projects`, and those that run in one of its `my_folders`. Other jobs are counted, never named.
 
 Each of ours that has ended is also written once to `<user state>/gpujobs/used/NAME.jsonl`, which outlives the reading and the
 site's entry: `usage.py` counts hours from it.
@@ -73,7 +73,7 @@ class NoAnswer(Exception):
 
 @dataclass(frozen=True)
 class Sent:
-    """One job `submit.py --site` queued there."""
+    """One job `submit.py --site` queued there, or one of ours first seen in its queue."""
 
     job: str  # its number there; "" when the connection broke before that was told
     host: str
@@ -322,6 +322,11 @@ def _found_again(name: str, noted: list[Sent], queue: Iterable[gpu_jobs.QueuedJo
     return again
 
 
+def _claimed(there: site_config.Remote, job: gpu_jobs.QueuedJob) -> bool:
+    """Whether the site file says that a job of the shared account is ours, however it was sent."""
+    return jobs_view.project_of(job.name) in there.my_projects or any(f"{job.folder}/".startswith(f"{folder}/") for folder in there.my_folders)
+
+
 def read(name: str, there: site_config.Remote, before: Reading | None, tuning: site_config.Tuning, *, now: float, run: Runner = subprocess.run) -> Reading:
     """Ask the site once. `before`: the last good reading, so that how a job ended is asked for only once, and what the machine is
     made of once a day."""
@@ -358,9 +363,11 @@ def read(name: str, there: site_config.Remote, before: Reading | None, tuning: s
     for job in queue:
         entry = by_number.get(job.job_id)
         sent_by_us = entry is not None and entry.name == job.name
-        mine = job.user == login and (not there.shared_account or sent_by_us or jobs_view.project_of(job.name) in there.my_projects)
+        mine = job.user == login and (not there.shared_account or sent_by_us or _claimed(there, job))
         if mine:
-            what = entry.what if sent_by_us else ""
+            what = entry.what if sent_by_us else job.comment
+            if there.shared_account and not sent_by_us:  # noted like one sent from here, so that its end is asked for too
+                note(name, Sent(job.job_id, there.host, job.name, what, max(job.gpus, job.gpus_total), job.submitted))
             ours.append(Job(job.job_id, job.name, job.state, job.reason, job.node, max(job.gpus, job.gpus_total), job.cpus, what, job.submitted, job.start,
                             shards=job.shards))
         else:

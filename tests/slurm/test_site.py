@@ -315,6 +315,7 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nprojects = 'p'\n", "remote.t.projects = 'p'; expected a list"),  # would match by its letters
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nends = '2027-01-11'\n", "expected a date without quotes"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nshared_account = 'no'\n", "shared_account = 'no'"),  # a string is truthy
+        (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nmy_folders = ['/']\n", "my_folders = ['/']"),  # it would claim everybody's jobs
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nstorage = 'gone'\n", "names no [storage.NAME] table (known: none)"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nguests = true\nprojects = ['p']\n", "guests needs `storage`"),
         (MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nguests = true\nstorage = 'gone'\n", "guests needs `projects`"),

@@ -378,8 +378,9 @@ class Remote:
     status_timeout_s: float = 30.0  # how long a read of its queue may take (`submit.py` "Turing first"); then it counts as unreachable
     setup: str = ""  # a shell line run there before each of that site's own commands, for one whose tools are not on every shell's path
     link_max_mb: float = 0.0  # the most one submission may send there, or one fetched folder may bring home; 0 = no limit
-    shared_account: bool = False  # several people log in there as one user: only jobs recorded here, or of `my_projects`, are ours
+    shared_account: bool = False  # several people log in there as one user: only jobs recorded here, of `my_projects` or in `my_folders` are ours
     my_projects: tuple[str, ...] = ()  # projects whose jobs there count as ours, whoever sent them
+    my_folders: tuple[str, ...] = ()  # folders there: jobs that run in or below them count as ours, however they were sent
     access: Access = Access()  # who may use it, and from which projects (`access.py`)
     storage: str = ""  # a `[storage.NAME]`: what a job needs and writes crosses through it, not through `root`
     guests: bool = False  # a project `projects` does not name may send a job without a GPU there, leaving nothing behind
@@ -884,9 +885,13 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
             if (isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value)
                     or value < 0 or (above_zero and value == 0)):
                 raise SiteError(f"{where}.{key} = {value!r}; expected a finite number{' above 0' if above_zero else ', 0 or more'}")
+        my_folders = _names(t["my_folders"], f"remote.{name}.my_folders", "folders")
+        if not all(folder.startswith("/") and folder.strip("/") for folder in my_folders):
+            raise SiteError(f"{where}.my_folders = {list(my_folders)!r}; expected absolute paths of folders there, such as /scratch/me")
         remotes[name] = Remote(**{
             **{key: value for key, value in t.items() if key not in ACCESS_KEYS}, "access": _access(t, f"remote.{name}"),
             "my_projects": _names(t["my_projects"], f"remote.{name}.my_projects", "project names"),
+            "my_folders": tuple(folder.rstrip("/") for folder in my_folders),
             "link_max_mb": float(t["link_max_mb"]), "fetch_exclude": tuple(exclude), "fetch_retry_s": tuple(retry),
             "fetch_keep_free_gb": float(t["fetch_keep_free_gb"]), "fetch_wait_days": float(t["fetch_wait_days"]),
             "status_timeout_s": float(t["status_timeout_s"]),
