@@ -16,7 +16,8 @@ import sites_view
 import specs
 from gpu_jobs import Card, QueuedJob
 from conftest import a_reading, a_record
-from outside import balances, book
+from outside import balances, book, files
+from outside.driver import End, Spell
 from outside.provider import Credit, Unreadable
 from placement import record as placed
 from pool_view import State
@@ -114,6 +115,23 @@ def test_another_site_shows_its_last_answer_and_that_it_is_old(seen, monkeypatch
     old = look(good, sites_view.Failure(NOW + 10, NOW + 20, "no route"))
     assert (old.state, old.cores_free, old.read_at) == (State.SILENT, 72, NOW) and "no route" in old.note
     assert look(None, old and sites_view.Failure(NOW, NOW, "x")).label == "No answer" and look(None).label == "Not read yet"
+
+
+def test_a_gpu_that_our_own_job_was_just_sent_to_is_not_free(seen, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """The other machine is asked every few minutes: a job sent there since is in no answer yet."""
+    sites_view._save("lab", "lab", sites_view.View(a_reading(at=NOW, host="lab", gpus=1, gpus_free=1, gpus_ours=0, gpus_others=0), None))
+    drives = QueuedJob("7", "cpu", "RUNNING", "None", "p:resume:a", node="gpu-node-1", outside="lab")
+    monkeypatch.setattr(pool_view.slurm_job, "submissions", lambda queue, site: [(job, tmp_path) for job in queue if job.outside == site])
+    for spell, state in (
+        ({}, State.BUSY),  # its files are being copied
+        ({"begun": NOW + 5}, State.BUSY),
+        ({"begun": NOW - 5}, State.FREE),  # asked since: the answer counts
+        ({"ended": End.DONE}, State.FREE),
+        ({"accelerator": "cores"}, State.FREE),
+    ):
+        files.save_spells(tmp_path, "7", [Spell(**{"name": "gj-7-0", "accelerator": "GPU", "opened_at": NOW - 9} | spell)])
+        lab = seen(queue=(drives,), remotes={"lab": site_config.Remote("lab", "r")}).machines[-1]
+        assert (lab.state, [h.job for h in lab.ours]) == (state, ["7"] * (state is State.BUSY)), spell
 
 
 def test_a_machine_that_calls_here_is_a_machine_like_the_others(seen, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001

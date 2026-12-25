@@ -26,7 +26,16 @@ import node_check
 import site_config
 import sites_view
 import specs
-from outside import balances, book, guard, lenders, lent_runs, slurm_job, submission
+from outside import (
+    balances,
+    book,
+    files,
+    guard,
+    lenders,
+    lent_runs,
+    slurm_job,
+    submission,
+)
 from outside.bucket import Bucket
 from outside.provider import Credit, Refused, Unreadable
 from placement import record as placed
@@ -369,6 +378,20 @@ def _old(site: site_config.Site, there: machines.Machine, at: float, now: float)
     return now - at > site.tuning.stale_after * sites_view.every_s(site.tuning, there)
 
 
+def _on_the_way(name: str, good: sites_view.Reading, queue: Sequence[gpu_jobs.QueuedJob]) -> tuple[Holder, ...]:
+    """Our jobs with a GPU that were sent there and that its last answer cannot tell of: their files are still being copied, or they were
+    handed in after it was asked. Each has a place there, so nothing else of ours is sent to that GPU."""
+    found = []
+    for job, folder in slurm_job.submissions(queue, name):
+        try:
+            opened = files.spells(folder)[1] if folder else []
+        except (OSError, ValueError, TypeError, KeyError):  # its own driver tells of a damaged record
+            continue
+        if any(not one.ended and one.accelerator != lenders.CORES and (not one.begun or one.begun > good.at) for one in opened):
+            found.append(Holder(job.job_id, _label(job.name), True))
+    return tuple(found)
+
+
 def _remote(name: str, there: site_config.Remote, mine: machines.Mine, measured: Measured, now: float) -> Machine:
     view, terms = sites_view.saved(name, sites_view.identity(there)), _terms(mine, there, name)
     good, failure = view.good, view.failure
@@ -378,7 +401,9 @@ def _remote(name: str, there: site_config.Remote, mine: machines.Mine, measured:
         return Machine(name, terms, State.SILENT if failure else State.UNREAD, "No answer" if failure else "Not read yet", host=there.host, note=silent, spec=spec,
                        read_at=failure.at if failure else None)
     held = [job for job in good.jobs if (job.gpus or job.shards) and job.state in gpu_jobs.ACTIVE_STATES]
-    state, label = _busy(good.gpus, good.gpus_free, good.cpus_free)
+    coming = _on_the_way(name, good, measured.queue)
+    gpus_free = max(0, good.gpus_free - len(coming))
+    state, label = _busy(good.gpus, gpus_free, good.cpus_free)
     if good.all_closed:
         state, label = State.CLOSED, "Closed"
     if _old(mine.site, there, good.at, now):
@@ -386,8 +411,8 @@ def _remote(name: str, there: site_config.Remote, mine: machines.Mine, measured:
     if failure:
         state, label = State.SILENT, "No answer"
     return Machine(
-        name, terms, state, label, host=there.host, spec=spec, gpus=good.gpus, gpus_free=good.gpus_free, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
-        memory_free_gb=_gb(good.mem_free_mb), ours=tuple(Holder(job.job, _label(job.name), False) for job in held), others=good.gpus_others,
+        name, terms, state, label, host=there.host, spec=spec, gpus=good.gpus, gpus_free=gpus_free, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
+        memory_free_gb=_gb(good.mem_free_mb), ours=(*(Holder(job.job, _label(job.name), False) for job in held), *coming), others=good.gpus_others,
         waiting=good.waiting_others + (mine_waiting := sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)), ours_waiting=mine_waiting,
         note=silent or (f"closed there: {', '.join(good.closed)}" if good.closed else ""), read_at=good.at,
         **(_cards(good.cards) if good.cards else {}))
