@@ -9,7 +9,7 @@ detect = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(detect)
 
 
-def text_from(fixture: str | None, *, reserve_mb: int = detect.DEFAULT_RESERVE_MB, cpu_root: Path = Path("/nonexistent")) -> str:
+def text_from(fixture: str | None, *, reserve_mb: int | None = None, cpu_root: Path = Path("/nonexistent"), meminfo: Path | None = None) -> str:
     """Run detect against a recorded fixture dir; None = a box with no nvidia-smi. `cpu_root`: no core speeds by default."""
     base = FIXTURES / (fixture or "gb10")
 
@@ -19,12 +19,12 @@ def text_from(fixture: str | None, *, reserve_mb: int = detect.DEFAULT_RESERVE_M
         return (base / "sinfo_version.txt").read_text()
 
     return detect.detect(
-        run=run, meminfo_path=base / "meminfo", os_release_path=base / "os_release",
+        run=run, meminfo_path=meminfo or base / "meminfo", os_release_path=base / "os_release",
         hostname="testbox", cpus=20, reserve_mb=reserve_mb, cpu_root=cpu_root,
     )
 
 
-def site_from(fixture: str | None, *, reserve_mb: int = detect.DEFAULT_RESERVE_MB) -> dict:
+def site_from(fixture: str | None, *, reserve_mb: int | None = None) -> dict:
     return tomllib.loads(text_from(fixture, reserve_mb=reserve_mb))
 
 
@@ -75,7 +75,10 @@ def test_h100x8_is_discrete_with_eight_gpus():
     assert site["nodes"][0]["real_memory_mb"] == 2113474560 // 1024 - 1000
 
 
-def test_no_nvidia_smi_gives_empty_gpu_list():
+def test_no_nvidia_smi_gives_empty_gpu_list(tmp_path: Path):
+    small = tmp_path / "meminfo"
+    small.write_text("MemTotal:        8000000 kB\nMemAvailable:    7000000 kB\n")  # a small machine that only queues: 12 GB kept back would leave less than none
+    assert tomllib.loads(text_from(None, meminfo=small))["nodes"][0]["real_memory_mb"] == 5859
     site = site_from(None)
     assert "gpus" not in site["nodes"][0]
     assert site["unified_memory"] is False

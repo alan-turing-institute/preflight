@@ -20,6 +20,7 @@ import site_config  # noqa: E402
 import host_memory  # noqa: E402 - path set just above
 
 DEFAULT_RESERVE_MB = 12288  # the host memory guard's 12 GiB
+RESERVE_SHARE = 4  # ... but no more than this part of a small machine, or nothing would be left for jobs
 NO_VALUE = "[N/A]"
 GPU_QUERY = ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader"]
 
@@ -77,6 +78,7 @@ SUDO_CHECK = ["sudo", "-n", "true"]
 USER_MODE_NOTE = (
     "# This account has no root and no passwordless sudo, so the draft is for the user-space install (mode = \"user\"):\n"
     "# slurm is built from SchedMD's tarball in a rootless container and runs as this account under its own folders.\n"
+    "# If you do have root and sudo only asks for your password, draft again: `sudo python3 slurm/install/install.py detect > site.toml`.\n"
     "# Fill in [slurm] (the release and the sha256 of its tarball), then `install.py apply`. README, \"Installing without admin rights\".\n"
 )
 
@@ -151,18 +153,19 @@ def detect(
     os_release_path: Path = Path("/etc/os-release"),
     hostname: str | None = None,
     cpus: int | None = None,
-    reserve_mb: int = DEFAULT_RESERVE_MB,
+    reserve_mb: int | None = None,
     cpu_root: Path = cores.CPU_ROOT,
     user_mode: bool | None = None,
     home: str | None = None,
     group: str | None = None,
 ) -> str:
     speeds = cores.CoreSpeeds.read(cpu_root)
+    total_mb = parse_mem_total_mb(meminfo_path.read_text())
     os_text = os_release_path.read_text() if os_release_path.exists() else ""
     return render(
         hostname=hostname or socket.gethostname(),
         cpus=cpus or os.cpu_count() or 1,
-        real_memory_mb=parse_mem_total_mb(meminfo_path.read_text()) - reserve_mb,
+        real_memory_mb=total_mb - (min(DEFAULT_RESERVE_MB, total_mb // RESERVE_SHARE) if reserve_mb is None else reserve_mb),
         gpus=probe_gpus(run),
         slurm_version=(run(["sinfo", "-V"]) or "not found").strip(),
         os_name=parse_os_name(os_text),
@@ -175,8 +178,8 @@ def detect(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reserve-mb", type=int, default=DEFAULT_RESERVE_MB,
-                        help="memory left to the host, subtracted from MemTotal (default 12288)")
+    parser.add_argument("--reserve-mb", type=int, default=None,
+                        help="memory left to the host, subtracted from MemTotal (default 12288, or a quarter of a machine with less than four times that)")
     args = parser.parse_args(argv)
     sys.stdout.write(detect(reserve_mb=args.reserve_mb))
     return 0
