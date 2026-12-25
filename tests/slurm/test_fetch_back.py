@@ -332,7 +332,10 @@ def test_a_submitted_job_gets_its_record_or_the_exact_command_that_writes_it(the
     there.workdir = "/home/alice/gpujobs-sync/proj"
     ctx = context(there, tmp_path)
     said = fb.record_after_submit(given, site, "[submit] job 41 (normal)\n41\n", pairs, ctx)
-    assert said.startswith("[fetch] job 41: 1 folder(s) come home")
+    assert said.startswith("[fetch] job 41: 1 folder(s) come home") and "BUT" not in said
+    assert there.calls[-1] == ["systemctl", "--user", "enable", "--now", fb.TIMER]  # without it nothing ever comes home, and nobody was told
+    there.then_exit, there.states["42"] = 1, "PENDING"
+    assert f"did not start (systemctl ended with 1): `systemctl --user enable --now {fb.TIMER}`" in fb.record_after_submit(given, site, "42\n", pairs, ctx)
     record = fr.find(fr.store_dir("site-b", ctx.env), "41")
     assert record.paths[0].filters == (("-", "snapshot-*.ckpt"), ("+", "*resume_*"), ("-", "*"))
     assert record.workdir_root == "/home/alice/gpujobs-sync/proj" and record.repo == str(repo.resolve())

@@ -33,6 +33,7 @@ import remote
 import site_config
 import transfer
 from fetch_record import Existing, FetchPath
+from outside import guard
 
 #: Where rsync keeps an interrupted file until the next run finishes it, inside the destination folder: never under the
 #: real name, so a reader of the folder never sees a truncated file (measured with plain --partial: it does, design 4).
@@ -468,6 +469,12 @@ def flags_of(options: Options, pairs: list[tuple[str, str]]) -> list[str]:
     return out
 
 
+def timer_on(ctx: Context) -> str:
+    """Start this user's timer, without which no recorded folder ever comes home; "" when it runs, else what to do."""
+    why = guard.switch_on(ctx.runner, TIMER)
+    return f"; BUT the timer that brings them did not start ({why}): `systemctl --user enable --now {TIMER}`, or `fetch_back.py run` from cron" if why else ""
+
+
 def record_after_submit(arguments: argparse.Namespace, site: site_config.Site, output: str,
                         pairs: list[tuple[str, str]], ctx: Context | None = None) -> str:
     """Write the record for a job `submit.py --site` has just queued; the job id is the last line the remote
@@ -480,14 +487,12 @@ def record_after_submit(arguments: argparse.Namespace, site: site_config.Site, o
     try:
         if not gpu_jobs.JOB_ID.fullmatch(job):
             raise FetchRefused(f"the remote submit did not end with a job id ({job!r})")
-        remote_ = remote.pick(site, name)
-        record = add_record(name, Settings.from_site(site, name), [job], pairs, options,
-                            ctx or Context(notify_command=site.notify_command),
-                            repo=repo,
+        remote_, ctx = remote.pick(site, name), ctx or Context(notify_command=site.notify_command)
+        record = add_record(name, Settings.from_site(site, name), [job], pairs, options, ctx, repo=repo,
                             workdir_root=remote.project_root(remote_, arguments.project))
     except (FetchRefused, remote.RemoteRefused, OSError) as error:  # never a traceback: the job id must stay last
         return f"[fetch] NOT RECORDED: {error}; the job is queued: once that is fixed, run `{shlex.join(command)}`"
-    return f"[fetch] job {job}: {len(record.paths)} folder(s) come home when it ends (fetch_back.py status --site {name})"
+    return f"[fetch] job {job}: {len(record.paths)} folder(s) come home when it ends (fetch_back.py status --site {name}){timer_on(ctx)}"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -609,11 +614,9 @@ def _sources(site: site_config.Site, name: str, env: Mapping[str, str]) -> list[
 def main(argv: list[str] | None = None, ctx: Context | None = None, sleep: Callable[[float], None] = time.sleep) -> int:
     arguments = parser().parse_args(argv)
     if arguments.action == "enable":
-        command = ["systemctl", "--user", "enable", "--now", TIMER]
-        done = subprocess.run(command, capture_output=True, text=True, check=False)
-        print(f"[fetch] {TIMER} enabled" if done.returncode == 0 else
-              f"[fetch] could not enable it ({_tail(done.stderr)}); run `{shlex.join(command)}`, or `fetch_back.py run` from cron")
-        return done.returncode
+        said = timer_on(ctx or Context())
+        print(f"[fetch] {TIMER} {'enabled' if not said else said.removeprefix('; BUT ')}")
+        return int(bool(said))
     mine = machines.mine(gpu_jobs.load_site())
     site = mine.site
     for problem in mine.problems:
@@ -628,7 +631,7 @@ def main(argv: list[str] | None = None, ctx: Context | None = None, sleep: Calla
             record = add_record(name, Settings.from_site(site, name), arguments.job.split(","),
                                 list(zip(arguments.sources, arguments.targets, strict=True)),
                                 options_from(arguments, arguments.project), ctx, repo=arguments.repo)
-            print(f"[fetch] recorded {name} job {','.join(record.jobs)}: {len(record.paths)} folder(s) when it ends")
+            print(f"[fetch] recorded {name} job {','.join(record.jobs)}: {len(record.paths)} folder(s) when it ends{timer_on(ctx)}")
             return 0
         if arguments.action == "status":
             for name in names:
