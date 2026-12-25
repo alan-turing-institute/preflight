@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from pathlib import Path
 
@@ -9,12 +10,14 @@ import gpu_jobs
 from site_config import Accelerator, Outside, OutsideKind, Remote, Runs
 
 from outside import borrowed, spool
+from outside.bucket import Bucket
 from outside.colab import Colab
 from outside.kaggle import Kaggle
 from outside.lent import LentColab, Loan
-from outside.other_slurm import OtherSlurm
+from outside.other_slurm import OtherSlurm, SlurmRun
 from outside.provider import Provider, Refused, Work
 from outside.pull import Pull
+from outside.stored_run import StoredRun
 
 #: Another slurm gives a job one of its GPUs, whichever kind it has, or only cores.
 ANY_GPU, CORES = "GPU", "cores"
@@ -55,7 +58,10 @@ def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
         return Pull(spool.of(name), site.sync_every_s)
     if site.kind is OutsideKind.SLURM and site.slurm:
         whose = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{gpu_jobs.load_site().cluster_name}-{gpu_jobs.current_user()}")
-        return OtherSlurm(site.slurm, whose, lambda kind: _busy(name, site.slurm, kind))
+        machine = SlurmRun
+        if site.slurm.storage:  # its data and results cross through object storage
+            machine = functools.partial(StoredRun, bucket=Bucket(gpu_jobs.load_site().storages[site.slurm.storage]), where=name)
+        return OtherSlurm(site.slurm, whose, lambda kind: _busy(name, site.slurm, kind), machine=machine)
     raise Refused(f"[outside.{name}] kind = {site.kind.value!r}: this version of the tools cannot drive it yet")
 
 

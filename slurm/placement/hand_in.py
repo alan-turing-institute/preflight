@@ -25,7 +25,7 @@ import slurm_release
 from access import git
 from outside import book, carried, files, lenders, submission
 from outside.arrivals import unfit
-from outside.provider import PROJECT, Refused, Work
+from outside.provider import DATA, PROJECT, Refused, Work
 from outside.slurm_job import submissions
 from site_config import Remote, Runs
 
@@ -118,13 +118,20 @@ def refuse(arguments: argparse.Namespace) -> None:
                           "results come home to their own folder all the time. Name one with --site, or leave the option out")
     if arguments.gpus > 1:
         raise Refused("--fetch-back without --site is for a job with one GPU or none: one with several runs here or at the --site it names")
-    given = {**given_only_here(arguments), "--accel": arguments.accel, "--spend": arguments.spend, "--setup": arguments.setup}
+    given = {**given_only_here(arguments), "--accel": arguments.accel, "--spend": arguments.spend}
     if not arguments.gpus and (odd := [flag for flag, value in given.items() if value and flag not in FOR_ANY]):
         raise Refused(f"{', '.join(odd)}: for a job with a GPU. One without (no --gpu) goes only to another slurm of yours, when it would wait here")
     if arguments.max_jobs and arguments.max_jobs > 1:
         raise Refused("--max-jobs: a job that may run on several machines has a whole GPU on each")
     if arguments.card_gb is not None and not 0 < arguments.card_gb < float("inf"):
         raise Refused(f"--card-gb {arguments.card_gb:g}: a number above 0")
+
+
+def _guest(arguments: argparse.Namespace, there: machines.Machine, user: str, repo: Path) -> bool:
+    """Whether the job goes to this machine as a guest: it is another slurm that takes guests, the job has no GPU and may be taken back, and the
+    machine does not take its project as its own. Who may not use the machine at all is never a guest."""
+    return (isinstance(there, Remote) and there.guests and not arguments.gpus and arguments.job_class == gpu_jobs.JobClass.RESUME
+            and there.access.admits(user) and not there.access.takes(arguments.project, repo))
 
 
 def top_of(folder: Path) -> Path | None:
@@ -282,7 +289,8 @@ def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine],
 
 def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | None) -> tuple[str, ...]:
     """The options for the other slurm's own `submit.py`: this job's, less what holds only here."""
-    env = ["env", f"{arguments.data_env}={there.data_root}"] if arguments.data_env else []
+    data = DATA if there.storage else there.data_root  # with a storage, the data lands in the run's own folder
+    env = ["env", f"{arguments.data_env}={data}"] if arguments.data_env else []
     level = arguments.level if arguments.gpus else gpu_jobs.Level.LOW  # there it takes only what nobody else waits for
     its_own = argparse.Namespace(**{**vars(arguments), "after": [], "max_jobs": None, "check": check, "mem": mem, "size": None, "level": level})
     return tuple(remote.forwarded(its_own, env))
@@ -290,11 +298,12 @@ def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | N
 
 def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, runs: Sequence[Runs], held: str) -> Work:
     """The job's work at one machine (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go there."""
-    terms = lenders.terms(there)
-    if why := there.access.refusal(name, gpu_jobs.current_user(), arguments.project, sent.plan.repo):
+    terms, user = lenders.terms(there), gpu_jobs.current_user()
+    guest = _guest(arguments, there, user, sent.plan.repo)
+    if not guest and (why := there.access.refusal(name, user, arguments.project, sent.plan.repo)):
         raise Refused(why)
     submission.refuse_private_parcel(terms, name, arguments.project, sent)
-    if isinstance(there, Remote) and not there.data_root and (sent.plan.outside or arguments.data_env):
+    if isinstance(there, Remote) and not (there.data_root or there.storage) and (sent.plan.outside or arguments.data_env):
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
     if held:
         raise Refused(held)
@@ -304,7 +313,7 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
                                   home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
-                              kinds=tuple(kind.name for kind in terms.accelerators if kind.runs in runs), spend=spend, check="" if asks else words.check, asks=asks, placed=True)
+                              kinds=tuple(kind.name for kind in terms.accelerators if kind.runs in runs), spend=spend, check="" if asks else words.check, asks=asks, placed=True, guest=guest)
 
 
 def _must_ask(mine: machines.Mine, options: Sequence[Option], works: Mapping[str, Work], project: str, queue: Sequence[gpu_jobs.QueuedJob], now: float) -> str:
@@ -342,6 +351,8 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     if not arguments.gpus:  # a service's machines are for jobs with a GPU
         there = {each: found for each, found in there.items() if isinstance(found, Remote)}
     there = {each: found for each, found in there.items() if any(kind.runs in runs for kind in lenders.terms(found).accelerators)}
+    if arguments.setup and not arguments.gpus and not any(found.guests for found in there.values()):
+        raise Refused("--setup: for a job with a GPU. One without (no --gpu) takes it only where one of your other slurms takes guests (guests = true)")
     named, spends, pythons = _named(arguments, there, paid), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
@@ -375,7 +386,8 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
         choice = Choice(next(option for option in options if option.place.here), (), "it waits for another job")
     if choice.to and choice.to.site:
         works[choice.to.site] = ready(works[choice.to.site], choice.kinds, options, paid)
-    lines = [*places.table(options, paid, choice.to), *lines, choice.why]
+    guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]
+    lines = [*places.table(options, paid, choice.to), *guests, *lines, choice.why]
     return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
 
 

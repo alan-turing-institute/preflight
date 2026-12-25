@@ -148,6 +148,8 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # link_max_mb = 0                     # the most one submission may send, or one fetched folder bring home; 0 = no limit
 # shared_account = false              # several people log in there as one user: only jobs sent from here are shown as ours ...
 # my_projects = []                    # ... and those of these projects
+# storage = ""                        # a [storage.NAME]: what a job needs and writes crosses through it instead of staying under `root`
+# guests = false                      # a project `projects` does not name may send a job without a GPU, leaving nothing there (needs both)
 # What it is called and who may use it; the same six keys go in [[nodes]] and [outside.NAME]. All optional, the defaults let everyone:
 # title = "Team A100 server"         # what the pages call it; commands always use the name in the table's head. Default: that name
 # owner = "alice"                     # whose machine it is; the owner may always use it
@@ -164,6 +166,20 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # auth_expired_text = ""              # text in ssh's error when the login there has expired; "" = never checked
 # renew_hint = ""                     # what to tell the user to run when it has
 # A remote this site only fetches from (its jobs are queued another way): submit_command = ""
+
+# Optional. Object storage that speaks the S3 protocol, for a [remote.NAME] that names it (README, section 4). Nothing is
+# sent past these limits, which stay inside the free allowance of the service they were written for.
+# [storage.mine]
+# endpoint = "https://account.r2.cloudflarestorage.com"   # https, without a path
+# bucket = "moving"                  # a bucket of its own; everything in it is deleted after keep_days
+# key_file = "~/.config/storage/key" # lines NAME=VALUE, readable by you alone
+# region = "auto"
+# hold_max_gb = 9                    # the most held at once, all buckets of the account counted
+# writes_max = 100000                # calls that write or list, in a calendar month
+# reads_max = 1000000                # calls that read, in a calendar month
+# keep_days = 1
+# piece_max_gb = 1
+# link_s = 3600                      # how long a signed link for one piece is valid
 
 # Optional. A machine outside every slurm (README, section 4, `outside`): `submit.py --site colab` queues a small job here that
 # opens a machine there, runs the work, brings the results home and closes it. Keys and account names never go in this file.

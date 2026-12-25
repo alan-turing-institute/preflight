@@ -27,7 +27,8 @@ import site_config
 import sites_view
 import specs
 from outside import balances, book, guard, lenders, lent_runs, slurm_job, submission
-from outside.provider import Credit, Unreadable
+from outside.bucket import Bucket
+from outside.provider import Credit, Refused, Unreadable
 from placement import record as placed
 
 #: The size in a GPU's name ("A100 80GB PCIe") counts in units of 2^30; every size shown here is decimal, so it is left out.
@@ -207,6 +208,7 @@ class Pool:
     accounts: tuple[Account, ...] = ()
     problems: tuple[str, ...] = ()  # files of the user's own machines that could not be used
     ends_warn_days: float = 0.0
+    storages: tuple[str, ...] = ()  # a line for each object storage results cross through
 
 
 # -- who ----------------------------------------------------------------------------------------------------------------
@@ -460,6 +462,20 @@ def _open_for_others(name: str) -> list[lent_runs.LentRun]:
         return []
 
 
+def storage_lines(storages: Iterable[site_config.Storage]) -> tuple[str, ...]:
+    """A line for each storage, from this user's own record of it: no call to the service is made."""
+    lines = []
+    for storage in storages:
+        try:
+            use = Bucket(storage).use()
+        except (Refused, Unreadable, OSError) as error:
+            lines.append(f"storage {storage.name}: {error}")
+            continue
+        lines.append(f"storage {storage.name}: {use.held / site_config.GB:.2f} of {use.hold_max / site_config.GB:g} GB held; this month "
+                     f"{use.writes} of {use.writes_max} writes and {use.reads} of {use.reads_max} reads used; costs nothing")
+    return tuple(lines)
+
+
 def account(mine: machines.Mine, name: str, there: site_config.Outside, view: sites_view.View, *, days: float, now: float,
             measured: Measured | None = None) -> Account:
     """The account as `view` (what the service last said) and this user's own book show it."""
@@ -510,4 +526,4 @@ def pool(mine: machines.Mine, user: str, queue: Sequence[gpu_jobs.QueuedJob], *,
             accounts.append(account(mine, name, machine, view, days=mine.site.tuning.credit_use_days, now=now, measured=measured))
         elif machine.submit_command:
             found.append(_remote(name, machine, mine, measured, now))
-    return Pool(tuple(found), tuple(accounts), mine.problems, mine.site.tuning.ends_warn_days)
+    return Pool(tuple(found), tuple(accounts), mine.problems, mine.site.tuning.ends_warn_days, storage_lines(mine.site.storages.values()))

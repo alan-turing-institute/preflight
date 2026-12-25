@@ -236,7 +236,7 @@ section 2 holds for it. The machines that do the work are added afterwards, by e
 
 ## 4. The site file
 
-TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `[lease.services]`, `[service]`, `[outside.NAME]`, `[slurm]`, `[metrics]`,
+TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `[lease.services]`, `[service]`, `[outside.NAME]`, `[storage.NAME]`, `[slurm]`, `[metrics]`,
 `[portal]` with `[portal.auth_settings]`. "required" means there is no default. The source of truth is
 `slurm/site_config.py`.
 
@@ -329,7 +329,7 @@ through these tools, not a lock on the machine: what slurm or an account there a
 | `title` | `""` | What the pages call the machine (`Team A100 server`). Commands always use its name. Empty: the name. |
 | `owner` | `""` | The Unix user whose machine or account it is, named to whoever is refused. The owner may always use it. |
 | `users` | `[]` | Who may use it beside the owner. Empty: everyone. |
-| `projects` | `[]` | Whose jobs it takes: a project's name (`--project`), or a folder, which is an entry with a `/` or a leading `~` (the submitter's home). A folder takes every job whose `--repo`, else `--workdir`, really lies in it; a git worktree kept elsewhere counts as its main checkout. Empty: every project. |
+| `projects` | `[]` | Whose jobs it takes: a project's name (`--project`), or a folder, which is an entry with a `/` or a leading `~` (the submitter's home). A folder takes every job whose `--repo`, else `--workdir`, really lies in it; a git worktree kept elsewhere counts as its main checkout. Empty: every project. A `[remote.NAME]` with `guests = true` also takes, as a guest, a job without a GPU of another project (section 7, "Without a GPU"). |
 | `ends` | absent | A date (`2027-01-31`, without quotes): the day the machine goes. It is shown with the machine and blocks nothing. |
 
 A job for another site or a service is refused by these keys. For the nodes of this site, the ones that do not take the job are
@@ -349,6 +349,28 @@ folder there for code and results) are required; the fetch-back keys are in `sit
 | `link_max_mb` | `0` | The most one copy may send there (the code, all data folders together, the earlier results), or one fetched folder bring home, over a link that costs by the megabyte; 0: no limit. It is measured before anything is copied. |
 | `shared_account` | `false` | Whether several people log in there as one user. Then only the jobs sent from here, and those of `my_projects`, are shown as ours. |
 | `my_projects` | `[]` | On such an account: the projects whose jobs are ours, whoever sent them. |
+| `storage` | `""` | The name of a `[storage.NAME]`. A job placed there then sends its data and earlier results, and brings its results home, through that storage, in a folder of its own run; only the code is copied over `host`, within `link_max_mb`. `data_root` is not needed. |
+| `guests` | `false` | Take a job without a GPU of a project that `projects` does not name, for a user `users` admits, and leave nothing of it there afterwards. Needs `storage` and `projects`. |
+
+### `[storage.NAME]`
+
+Object storage that speaks the S3 protocol, for a `[remote.NAME]` that names it. A file crosses it in pieces, each read or written
+with a signed link, so the other side holds no key. Nothing is sent past the limits below, which are counted on this side per
+calendar month; set them inside the free allowance of the service. Give it a bucket of its own: the service is told to delete
+everything in it after `keep_days`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `endpoint`, `bucket`, `key_file` | required | The service's https address without a path, the bucket, and a file only you can read with lines `NAME=VALUE`: `ACCESS_KEY_ID` and `SECRET_ACCESS_KEY`, or `CLOUDFLARE_R2_TOKEN`. |
+| `region` | `auto` | The region the requests are signed for. |
+| `hold_max_gb` | `9` | The most held at once, all buckets of the account counted. |
+| `writes_max`, `reads_max` | `100000`, `1000000` | Calls that write or list, and calls that read, in a calendar month. |
+| `keep_days` | `1` | When the service deletes what is left. |
+| `piece_max_gb` | `1` | The size of a piece. |
+| `link_s` | `3600` | How long a signed link for one piece is valid. |
+
+`gpujobs-credit` and the Machines page show one line for each storage: what is held and what is used of the month's limits.
+The guard deletes pieces a broken run left there once their links have long run out, and says which.
 
 ### `[[nodes]]`
 
@@ -1118,8 +1140,16 @@ It is refused with two GPUs or more, and with `--service`, `--anywhere`, `--node
 **Without a GPU.** A job without `--gpu` starts here whenever there is room. It goes to another slurm of yours only while it
 would wait here, that slurm has the cores and the memory free and no job waits there for cores or memory; one core and about 1 GB must still be free
 here for the job that drives it. It is handed in there at the lowest level and never moves once it has begun. Services that
-lend machines are not used for it, so `--paid`, `--paid-why`, `--spend`, `--accel`, `--card-gb`, `--runs`, `--network` and
-`--setup` are refused. `--data`, `--also`, `--same-home`, `--after`, `--wait-first` and `--check` work as for a job with a GPU.
+lend machines are not used for it, so `--paid`, `--paid-why`, `--spend`, `--accel`, `--card-gb`, `--runs` and `--network`
+are refused, and `--setup` is too unless one of your other slurms takes guests. `--data`, `--also`, `--same-home`, `--after`, `--wait-first` and `--check` work as for a job with a GPU.
+
+**Guests.** A `resume` job without a GPU, of a project that a `[remote.NAME]` with `guests = true` does not name, may run there as a
+guest. Its data and earlier results cross through the storage into a folder made for that run, with its caches, temporary files,
+container storage and that slurm's output kept inside it; `--setup` and the checks run there too. Its results come home when it
+has ended, not while it runs. Then the job's containers, the folder, the job's script in that site's `scripts` folder and every
+piece in the storage are deleted, and the job's log says what was deleted and what is left (slurm's own record of the job). A
+clean-up that fails says what is left and where, and the guard tries again. Nothing is shared between runs, so each run sends its
+data again. A job with a GPU is never a guest.
 
 **Where it goes.** For a job with a GPU, the machines are ranked by the speed measured on each (the Specifications page); no run time is ever
 estimated. A job starts at once on the fastest one that is free, one without a price before one with. Jobs that are waiting

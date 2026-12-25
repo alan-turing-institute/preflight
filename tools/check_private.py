@@ -31,7 +31,7 @@ GENERIC = (
      rf"\b(192\.168\.(?!0\.0/16\b){_OCTET}\.{_OCTET}|10\.(?!0\.0\.){_OCTET}\.{_OCTET}\.{_OCTET}"
      rf"|172\.(?!17\.0\.1\b)(?!16\.0\.0/12\b)(1[6-9]|2\d|3[01])\.{_OCTET}\.{_OCTET})\b"),
     ("tailnet host name", r"\b[\w-]+\.(?!tailnet-example\.)[\w-]+\.ts\.net\b"),
-    ("secret-shaped string", r"ghp_[A-Za-z0-9]{20}|github_pat_|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12}|BEGIN (RSA|OPENSSH|EC|PRIVATE)"),
+    ("secret-shaped string", r"ghp_[A-Za-z0-9]{20}|github_pat_|sk-[A-Za-z0-9]{20,}|AKIA(?![0-9A-Z]{9}EXAMPLE)[0-9A-Z]{12}|BEGIN (RSA|OPENSSH|EC|PRIVATE)"),
 )
 
 
