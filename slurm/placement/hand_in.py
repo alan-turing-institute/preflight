@@ -263,6 +263,8 @@ def _pythons(given: Sequence[str], known: Sequence[str]) -> dict[str, str]:
         name, _, path = text.partition("=")
         if not path or name not in known:
             raise Refused(f"--remote-python {text}: NAME=PATH, with NAME one of {', '.join(known) or 'your machines (there are none)'}")
+        if "$" in path:  # quoted on its way there
+            raise Refused(f"--remote-python {text}: no variable is filled in there; write the whole path, or ~/... for a file in the home folder there")
         found[name] = path
     return found
 
