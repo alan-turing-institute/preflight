@@ -39,7 +39,7 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
         (tmp_path / "sets" / "other").mkdir(exist_ok=True)
         with pytest.raises(Refused, match="not sent there: name each folder with --fetch-back"):
             known.refuse_left([f"{here}/repo/x", word])
-    assert carried.outside_folders([f"--out={here}/cache/results2", f"{here}/repo/x", "/s0/", "/usr/bin/env"], known.repo) == [f"{here}/cache/results2"]
+    assert carried.outside_folders([f"--out={here}/cache/results2", f"{here}/repo/x", "/s0/", "/usr/bin/env", "5 // 2"], known.repo) == [f"{here}/cache/results2"]
 
 
 @given(st.lists(st.text("abc-_.2", min_size=1, max_size=4).filter(lambda name: set(name) != {"."}), min_size=1, max_size=4), st.sampled_from(["", "x=", "x:", "a,", "'"]))
@@ -66,6 +66,19 @@ def test_no_machine_may_write_where_programs_keys_or_code_are(tmp_path: Path, mo
             carried.refuse_written(folder)
     carried.refuse_written(home / "results")
     carried.refuse_written(home / "results" / "new")
+
+
+def test_paths_in_the_jobs_own_files_are_told_unless_they_will_be_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    for folder in (home / "sets" / "a", home / "sets" / "b", repo):
+        folder.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    (repo / "a.yaml").write_text(f"root: ~/sets/a\nother: '~/sets/b/'\ngone: ~/not-here\nout: {tmp_path}/home/sets  # {tmp_path}/repo-notes\n")
+    (repo / "a.py").write_text(f"ROOT = '~/sets/a'\nEXAMPLE = '{home}'\n")
+    (repo / "a.bin").write_bytes(b"\xff\xfe")
+    known = Places(repo, (home / "sets" / "a",))
+    assert carried.named_in_files(known, ["a.py", "a.bin", "a.yaml"], same_home=False) == {"~/sets/a": "a.py", "~/sets/b/": "a.yaml", str(home / "sets"): "a.yaml"}
+    assert set(carried.named_in_files(known, ["a.py", "a.yaml"], same_home=True)) == {"~/sets/b/", str(home / "sets")}
 
 
 def test_what_goes_with_the_code_and_which_script_is_run(tmp_path: Path) -> None:

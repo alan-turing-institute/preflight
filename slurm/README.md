@@ -1088,7 +1088,8 @@ Your code is frozen when the job is queued, and each other machine gets that cop
 
 A folder outside the repository keeps its whole path there, below `.from-here` in the project, and the paths in the command
 and in `--check` are changed to match: with `--fetch-back /big/results/mine --data /big/results/other`, a command that says
-`RESULTS=/big/results` finds both. Paths inside your settings files are not changed: give those on the command line. A command that names a path of
+`RESULTS=/big/results` finds both. Paths inside your settings files are not changed; `gpujobs-submit` lists those another machine will not have. One
+that begins with `~/` is found with `--data ~/THAT/FOLDER --same-home`, which makes `~` mean your home folder here; give an absolute one on the command line. A command that names a path of
 this machine which is not sent leaves the other machines out, and the table says which path.
 
 | Option | Meaning |

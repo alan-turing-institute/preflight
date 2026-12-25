@@ -23,7 +23,7 @@ import sites_view
 import slurm_release
 from access import git
 from outside import book, carried, files, lenders, submission
-from outside.provider import Refused, Work
+from outside.provider import PROJECT, Refused, Work
 from outside.slurm_job import submissions
 from site_config import Remote, Runs
 
@@ -49,13 +49,16 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="which timed network the job is most like: small for one that does not keep the GPU busy; it ranks the machines")
     p.add_argument("--card-gb", type=float, default=None, metavar="GB", help="how much of the GPU's own memory the job needs (default: as measured under --name, else all of --mem)")
     p.add_argument("--runs", default=Runs.CUDA.value, metavar="KIND[,KIND]", help=f"what the job's code can run on: {', '.join(Runs)} (default cuda)")
+    p.add_argument("--same-home", action="store_true",
+                   help="for a job whose settings files name folders as ~/...: on another machine ~ is the home the --data and --fetch-back folders came from "
+                        "(HOME is changed for the job there: what it keeps in its own home there, such as a sign-in, is not found)")
     p.add_argument("--wait-first", default="0", metavar="TIME", help="wait up to this long for the fastest machine that can take the job, before it goes to another (2h)")
 
 
 def given_only_here(arguments: argparse.Namespace) -> list[str]:
     """The options above that were given."""
     said = {"--paid": arguments.paid, "--paid-why": arguments.paid_why, "--network": arguments.network is not Network.LARGE, "--card-gb": arguments.card_gb,
-            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0"}
+            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home}
     return [flag for flag, value in said.items() if value]
 
 
@@ -121,6 +124,19 @@ def _words_of(check: str) -> list[str]:
         return shlex.split(check)
     except ValueError:
         return []
+
+
+#: So many of the paths a job's files name are shown.
+SHOWN = 5
+
+
+def _not_found_there(known: carried.Places, sent: Sequence[str], *, same_home: bool) -> list[str]:
+    """A line for the submitter: the paths in the job's own files that another machine does not have."""
+    found = [f"{path} ({name})" for path, name in carried.named_in_files(known, sent, same_home=same_home).items()]
+    if not found:
+        return []
+    return [(f"note: its files name paths that another machine does not have: {', '.join(found[:SHOWN])}{f' and {len(found) - SHOWN} more' if len(found) > SHOWN else ''}. If this job "
+            "uses one: --data DIR sends it, and --same-home makes ~ find it; an absolute path goes on the command line instead")]
 
 
 def _program(arguments: argparse.Namespace) -> int:
@@ -212,7 +228,8 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     at = _program(arguments)  # its Python is another there
     program = arguments.command[at]
     places_.refuse_left([*arguments.command[:at], *arguments.command[at + 1:], *(word for word in _words_of(arguments.check or "") if word != program)])
-    words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate)
+    words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
+                                  home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
                               kinds=tuple(kind.name for kind in terms.accelerators), spend=spend, check="" if asks else words.check, asks=asks, placed=True)
@@ -267,7 +284,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
                   tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, seconds(arguments.wait_first))
     places.look(mine, works, now)
     options = Now(mine, queue, now).options(asked, works)
-    lines, ask = [], ""
+    lines, ask = _not_found_there(known, sent.plan.files, same_home=arguments.same_home) if works else [], ""
     set_for_all = record.projects()
     state = State(str(arguments.paid or ""), arguments.paid_why.strip(), waiting_since=0.0 if arguments.after else now)
     if record.paid_of(asked, state, set_for_all) is not Paid.NO and not OWNERS_WORDS.search(arguments.paid_why):

@@ -27,6 +27,9 @@ _KERNEL = ("/dev", "/proc", "/sys", "/etc", *SYSTEM_ROOTS)
 #: An absolute path in a word or a shell line: it begins where a word, a value or a quotation does, and ends before the next.
 _PATH = re.compile(r"""(?<![\w./~@-])/[^\s'"`,:;=()\[\]{}|&<>]+""")
 
+#: The same from the user's home, as a program that knows `~` reads it.
+_FROM_HOME = re.compile(r"""(?<![\w./~@-])~/[^\s'"`,:;=()\[\]{}|&<>#]+""")
+
 
 def landing(folder: Path) -> str:
     """Where a folder of this machine is in the project there."""
@@ -98,7 +101,7 @@ def _missing(path: Path) -> bool:
         return False
     if _below(path, map(Path, SCRATCH)):
         return path.exists() and str(path) not in SCRATCH
-    return Path(*path.parts[:2]).exists()
+    return len(path.parts) > 1 and Path(*path.parts[:2]).exists()  # `//` is a division
 
 
 def outside_folders(texts: Iterable[str], repo: Path) -> list[str]:
@@ -110,6 +113,25 @@ def outside_folders(texts: Iterable[str], repo: Path) -> list[str]:
             if not path.is_relative_to(repo) and not path.is_relative_to(ONLY_HERE) and _missing(path):
                 found[str(path)] = None
     return list(found)
+
+
+def named_in_files(places: Places, files: Iterable[str], *, same_home: bool) -> dict[str, str]:
+    """The paths of this machine that the job's own files name and that will not be found elsewhere, each with a file that names it. Files are
+    sent as they are: `~/x` is found there only with `--same-home`, and only when it is sent; a whole path never is."""
+    found: dict[str, str] = {}
+    for name in files:
+        try:
+            text = (places.repo / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for word in _FROM_HOME.findall(text):
+            path = Path(os.path.normpath(Path.home() / word[2:]))
+            if path != Path.home() and path.exists() and not (same_home and places.there(path)):
+                found.setdefault(word, name)
+        if Path(name).suffix != ".py":  # in a program an absolute path is as often an example
+            for path in outside_folders([line.partition("#")[0] for line in text.splitlines()], places.repo):
+                found.setdefault(path, name)
+    return found
 
 
 def also(repo: Path, given: Sequence[str]) -> list[str]:

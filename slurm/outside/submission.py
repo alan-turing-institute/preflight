@@ -160,22 +160,23 @@ def refuse_private_parcel(there: site_config.Outside, name: str, project: str, s
                    [Path(here) for _, here in sent.folders])
 
 
-def words_there(command: list[str], check: str, python: str, *, named: str = "", translate: Callable[[str], str] = str) -> Words:
+def words_there(command: list[str], check: str, python: str, *, named: str = "", translate: Callable[[str], str] = str, home_there: str = "") -> Words:
     """The command, and its check, for a machine with another Python than this one: the word that starts Python is replaced, in both, by
     `named` (`--remote-python`) or else by the machine's own `python`. Raises `Refused` when no word is a Python and none is named.
-    `translate`: what every other word calls the folders of this machine there."""
+    `translate`: what every other word calls the folders of this machine there. `home_there`: the folder that `~` is to mean for the program."""
     try:
         at = command_words.program_index(command)
     except ValueError as error:
         raise Refused(str(error)) from None
     word, use = command[at], named or python
     home = use.startswith("~/")  # the login's home there: a shell has to say where that is
-    there = ("sh", "-c", f'exec "$HOME"/{shlex.quote(use[2:])} "$@"', remote.INTERPRETER_PREFIX) if home else (use,)
+    first = ("env", f"HOME={home_there}") if home_there else ()  # after the shell has found Python in the login's own home
+    there = ("sh", "-c", f'exec {shlex.join(first)} "$HOME"/{shlex.quote(use[2:])} "$@"', remote.INTERPRETER_PREFIX) if home else (*first, use)
     if not Path(word).name.startswith(remote.INTERPRETER_PREFIX):
         if not named:
             raise Refused(f"the command starts with {word!r}, not a Python: --remote-python NAME=PATH names the Python its imports are checked with there")
         return Words(tuple(map(translate, command)), there, translate(check))
-    shown = f'"$HOME"/{shlex.quote(use[2:])}' if home else shlex.quote(use)
+    shown = f'{shlex.join(first)} "$HOME"/{shlex.quote(use[2:])}'.strip() if home else shlex.join([*first, use])
     pieces = re.split(rf"(?<![\w./-]){re.escape(word)}(?![\w./-])", check)
     before = tuple(map(translate, command[:at]))
     return Words((*before, *there, *map(translate, command[at + 1:])), (*before, *there), shown.join(map(translate, pieces)))

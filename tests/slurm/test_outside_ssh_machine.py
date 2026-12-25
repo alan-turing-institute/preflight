@@ -13,8 +13,17 @@ from pathlib import Path
 import pytest
 import remote
 from conftest import with_folders_from_here
-from outside import ssh_machine
-from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
+from outside import ssh_machine, submission
+from outside.carried import landing
+from outside.provider import (
+    PROJECT,
+    NotCopied,
+    Phase,
+    Refused,
+    Status,
+    Unreachable,
+    Work,
+)
 from outside.ssh_machine import RUN_DIR, SELF_END_AFTER_S, SelfEnd, SshMachine
 from outside.warden import Warden
 
@@ -214,3 +223,19 @@ def test_folders_from_outside_the_repository_go_there_and_come_home(machine: Ssh
     assert wait(machine).exit == 0
     machine.fetch(work, ended=True)
     assert (tmp_path / "here" / "far" / "writes" / "new").read_text() == "readearlier"
+
+
+@pytest.mark.parametrize("python", ["~/there/bin/python3", "python3"])
+def test_home_is_the_home_the_folders_came_from(machine: SshMachine, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python: str) -> None:
+    login, home = tmp_path / "login", tmp_path / "home"
+    (login / "there" / "bin").mkdir(parents=True)
+    (login / "there" / "bin" / "python3").symlink_to(sys.executable)
+    (home / "sets").mkdir(parents=True)
+    (home / "sets" / "a").write_text("found")
+    monkeypatch.setenv("HOME", str(login))  # the login's there
+    line = "import pathlib; print(pathlib.Path('~/sets/a').expanduser().read_text())"
+    words = submission.words_there(["env", "A=1", "/here/python", "-c", line], "/here/python -c 'import os; os.stat(os.path.expanduser(\"~/sets/a\"))'", python,
+                                   home_there=f"{PROJECT}/{landing(home)}")
+    machine.start(replace(work, command=words.command, python=words.python, check=words.check, carried=(str(home / "sets"),)), **PLAIN)
+    assert wait(machine).exit == 0
+    assert machine.log(0) == b"found\n"
