@@ -464,9 +464,10 @@ def test_our_jobs_at_other_machines_are_rows_among_the_others() -> None:
     backend = app.replace(fake.backend, other_sites=lambda: sites, pool_site=lambda: app.replace(site_config.load(), remotes={"far": far}))
     page = app.index_page(backend, "/r/")
     jobs, recent = page[page.index('id="h-queue"'):page.index('id="h-recent"')], page[page.index('id="h-recent"'):].split("</section>")[0]
-    assert "<script>" not in page and "study" not in page and "/mnt/" not in jobs + recent and 'id="h-sites"' not in page
+    assert "<script>" not in page and "study" not in without_hover(page) and "/mnt/" not in without_hover(jobs + recent) and 'id="h-sites"' not in page
     busy, waiting = row_of(jobs, "4"), row_of(jobs, "3")
-    assert busy.startswith('<tr class="job running">') and "2 GPUs" in busy and '<span class="title">busy</span>' in busy and "href" not in busy
+    assert 'title="a &quot;study&quot; of /mnt/x' in waiting and cells(waiting)["user"] == cells(row_of(recent, "1"))["user"] == "alice"  # the viewer's own
+    assert busy.startswith('<tr class="job running">') and "2 GPUs" in busy and '>busy</span>' in busy and "href" not in busy
     assert waiting.startswith('<tr class="job waiting">') and "needs a free GPU at The &lt;far&gt; server" in waiting and "next&lt;script&gt;" in waiting
     assert jobs.index(">#4<") < jobs.index(">#3<") and ">#5<" not in page  # running before waiting; the helper is its job here
     over, lost = row_of(recent, "1"), row_of(recent, "2")
@@ -802,6 +803,10 @@ def row_of(page: str, job_id: str) -> str:
     return next(row for row in re.findall(r'<tr class="job .*?</tr>', page, flags=re.DOTALL) if f">#{job_id}<" in row)
 
 
+def without_hover(page: str) -> str:
+    return re.sub(r' title="[^"]*"', "", page)
+
+
 def cells(row: str) -> dict[str, str]:
     """A row's cells by their class, as they read."""
     return {css: html.unescape(re.sub(r"<[^>]+>", "", text)) for css, text in re.findall(r'<td class="([^"]*)"[^>]*>(.*?)</td>', row, flags=re.DOTALL)}
@@ -943,7 +948,8 @@ def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table()
     assert seen["21"]["state"] == "Failedexit code 1" and seen["8"]["where"] == "needs a free GPU" and seen["9"]["where"] == "paused"
     assert 'title="Today 09:53"' in row_of(jobs, "7")
     assert ">high</span>" in row_of(jobs, "7") and "level-low" not in jobs
-    assert "study" not in jobs + recent and "/mnt/" not in jobs + recent and "/logs/" not in jobs + recent
+    told = without_hover(jobs + recent)  # a row has no room for the description: its name says it on hover
+    assert "study" not in told and "/mnt/" not in told and "/logs/" not in jobs + recent
     for table in (jobs, recent):  # the two are one table drawn twice: every row has a cell under every heading
         headings = len(re.findall(r"<th[ >]", table.split("</thead>")[0]))
         assert headings == len(app.QUEUE_COLUMNS)
@@ -986,3 +992,42 @@ def test_only_the_last_few_finished_jobs_are_shown_newest_first() -> None:
 @pytest.mark.parametrize(("code", "words"), [("0:0", ""), ("5:0", "exit code 5"), ("0:9", "ended by signal 9"), ("0:125", "")])
 def test_how_a_job_ended_in_words(code: str, words: str) -> None:
     assert app._exit_words(code) == words  # 125 is slurm's mark for out of memory, which the state says already
+
+
+#: What each page tells, by the words that head it. A new design may move these; one that drops any needs the owner's yes, and then
+#: the line goes from here in the same commit (25 December 2026: a redesign lost the user of every job, and nobody noticed or said so).
+HEADINGS = {
+    "/": ["State", "Job", "Project", "User", "Runs on", "Machine, or why it waits", "Queued", "Started", "Run for", "Cores used", "Memory used",
+          "Ended", "Cores, average", "Memory, peak", "Machine", "GPU", "Cores", "Memory", "What runs there"],
+    "/history": ["Job", "Project", "Result", "Queued at", "Started", "Ended", "Took", "GPUs", "Memory", "Cores used", "User"],
+    "/projects": ["By person", "By machine"],
+    "/machines": ["Machine", "Now", "GPU", "Cores free", "Memory free", "Who may use it", "Kind of machine", "GPU memory", "Cost", "Credit lasts"],
+    "/specifications": ["Machine", "Large networks", "Many small networks", "GPU", "Processor", "Memory", "Published", "Timed"],
+}
+JOB_PAGE = ("Description", "Class", "User", "Level", "Partition", "GPUs", "Memory asked", "Project", "Timeline", "Dependencies", "Log")
+
+
+def test_no_page_loses_anything_it_told(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake, view = Fake("alice"), app.pool_view
+    terms = view.Terms("Far", "alice", ends=date(2027, 1, 11))
+    node = {"name": "gpu-node-1", "here": 1, "comment": "available_mb=90000;total_mb=120000;cores=20;cores_busy=9.8;gpu_procs=1;gpu_leases=0;gpu_watts=77",
+            "cpus": 20, "cpus_used": 13, "mem_mb": 83000, "mem_used_mb": 37200, "gpus": 1, "gpus_used": 1, "shards": 0, "shards_used": 0}
+    pool = view.Pool((view.Machine("gpu-node-1", view.Terms("Our DGX", "everyone"), view.State.BUSY, "GPU in use", gpus=1, gpu="GB10", cores=20, memory_gb=87.0),
+                      view.Machine("far", terms, view.State.BUSY, "x", host="f", gpus=1, gpu="A100", cores=96, memory_gb=257.0, waiting=3, ours_waiting=1)),
+                     (view.Account("lent", "colab", view.Terms("Colab", "everyone"), (view.Offer("T4", "cuda", 16, 2, 13, 2.0, True),), 2, 0, credit=view.Credit(110.0, "units", 0)),))
+    over = jobs_view.HistoryRow("20", "p:resume:run", "p", "bob", "normal", "COMPLETED", "0:0", datetime(2026, 10, 19, 8), datetime(2026, 10, 19, 9),  # noqa: DTZ001
+                                datetime(2026, 10, 19, 10), 3600, 1, 2 * 1024**3, cpus=4)  # noqa: DTZ001
+    live = {"cpu": 2 * 10**9, "mem_avg": 10**9, "mem_peak": 3 * 10**9, "cores_now_milli": 500, "cores_peak_milli": 1500, "cpu_ms": 60_000}
+    fake.application = app.make_application(app.replace(fake.backend, pool=lambda: pool, node_capacity=lambda: [node], history=lambda *_a: [over], live_memory=lambda _j: live,
+                                                        queue=lambda: [app.replace(queued("7", "alice"), cpus=4), queued("8", "bob")],
+                                                        record=lambda *_a, **_k: {"what": "a study", "job_class": "restart"}))
+    pages = {path: call(fake, path)[1] for path in (*HEADINGS, "/job/7")}
+    for path, headings in HEADINGS.items():
+        there = {re.sub(r"<[^>]+>", "", text).strip() for text in re.findall(r"<(?:th|h2|h3)\b[^>]*>(.*?)</(?:th|h2|h3)>", pages[path], flags=re.DOTALL)}
+        assert not (gone := [h for h in headings if h not in there]), f"{path} no longer tells: {gone}; it has {sorted(there)}"
+    assert not [word for word in JOB_PAGE if f">{word}<" not in pages["/job/7"]]
+    queue, (mine, ended) = pages["/"], (row_of(pages["/"], i) for i in ("7", "20"))
+    assert (cells(mine)["user"], cells(row_of(queue, "8"))["user"], cells(ended)["user"]) == ("alice", "bob", "bob")
+    assert 'title="a study\nClass restart: Never pre-empted' in mine and "Level normal" in mine and "a study" in ended
+    assert 'title="average 1.0, peak 1.5"' in mine and 'title="average 1.0 GB, peak 3.0 GB"' in mine
+    assert "GB10, 77 W" in queue and "2 jobs of others wait, goes away 11&nbsp;Jan&nbsp;2027" in queue

@@ -205,23 +205,24 @@ svg.block { width: 13px; height: 13px; flex: none; }
 table.jobs { font-size: 13px; }
 table.jobs th, table.jobs td { padding-inline: 7px; }
 table.jobs thead th { white-space: normal; vertical-align: bottom; }
-table.jobs th.state { width: 9.5%; }
-table.jobs th.job { width: 16%; }
+table.jobs th.state { width: 8.5%; }
+table.jobs th.job { width: 14.5%; }
 table.jobs th.pj { width: 12%; }
+table.jobs th.user { width: 6%; }
 table.jobs th.runs { width: 5.5%; }
-table.jobs th.where { width: 14.5%; }
-table.jobs th.queued, table.jobs th.started { width: 8.5%; }
+table.jobs th.where { width: 12.5%; }
+table.jobs th.queued, table.jobs th.started { width: 8%; }
 table.jobs th.took { width: 8%; }
 table.jobs th.cores { width: 7.5%; }
-table.jobs th.memory { width: 10%; }
-@media (min-width: 1100px) and (max-width: 1299px) {  /* "Completed", a dated time and a job named in a reason need their width */
-  table.jobs th.state { width: 11%; }
-  table.jobs th.job { width: 15.4%; }
+table.jobs th.memory { width: 9.5%; }
+@media (min-width: 1150px) and (max-width: 1299px) {  /* "Completed", a dated time and a job named in a reason need their width */
+  table.jobs th.state { width: 10%; }
+  table.jobs th.job { width: 14%; }
   table.jobs th, table.jobs td { padding-inline: 5px; }
-  table.jobs th.pj { width: 11%; }
-  table.jobs th.where { width: 13.4%; }
+  table.jobs th.pj { width: 9.8%; }
+  table.jobs th.where { width: 12.5%; }
   table.jobs th.cores { width: 7.1%; }
-  table.jobs th.queued, table.jobs th.started { width: 9.3%; }
+  table.jobs th.queued, table.jobs th.started { width: 8.9%; }
 }
 table.jobs td.lead, table.jobs td.pj, table.jobs td.runs, table.jobs td.where { overflow-wrap: break-word; }  /* a name breaks at its hyphens first */
 table.jobs td .project { white-space: normal; align-items: baseline; }
@@ -406,7 +407,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 .skip:focus { top: 8px; }
 #h-queue { scroll-margin-top: 80px; }
 /* Narrower than this the fixed columns break words and print dates over each other: a job is a card, as on the phone. */
-@media (max-width: 1099px) {
+@media (max-width: 1149px) {
   .topbar-inner { gap: 4px 16px; padding-block: 6px; }
   .topbar .who .name { display: none; }  /* its sign-out button stays */
   table.jobs, table.jobs tbody { display: block; }
@@ -431,7 +432,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs tr.job > td.took, table.jobs tr.job > td.waited { float: right; margin-left: 8px; }
   table.jobs tr.job > td.took:not(:empty)::before { content: "ran "; }  /* no heading says it here */
   table.jobs tr.job.running > td.took::before { content: "running "; }
-  table.jobs td.runs::before, table.jobs td.where::before, table.jobs td.started::before { content: " · "; color: var(--muted); }
+  table.jobs td.user::before, table.jobs td.runs::before, table.jobs td.where::before, table.jobs td.started::before { content: "\a0· "; color: var(--muted); }
   table.jobs td.queued, table.jobs td.started { color: var(--muted); font-size: 12.5px; }
   table.jobs td.queued::before { content: attr(data-k) " "; }
   table.jobs td.started::before { content: " · " attr(data-k) " "; }
