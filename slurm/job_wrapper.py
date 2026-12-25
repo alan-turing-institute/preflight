@@ -56,6 +56,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
@@ -68,7 +69,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 HOSTGUARD_DIR = Path(__file__).resolve().parents[1] / "hostguard"
 sys.path.insert(0, str(HOSTGUARD_DIR))
 
-import cores  # noqa: E402 - path set just above
+import busy  # noqa: E402 - path set just above
+import cores  # noqa: E402
 import gpu_jobs  # noqa: E402
 import memory_guard  # noqa: E402
 import portability  # noqa: E402
@@ -224,6 +226,7 @@ def sample(cgroup: Path | None, fallback_pids: set[int], job_id: str = "", since
         "t": int(time.time()),
         "gpu_mib": sum(gpu.values()),
         "gpu_by_pid": gpu,
+        "gpu_others": len(usage) - len(gpu),  # compute processes on the card that are not this job's
         "mem_current": read_int(cgroup / "memory.current") if cgroup else None,
         "mem_peak": read_int(cgroup / "memory.peak") if cgroup else None,
         # what the memory guard counts (page cache it could drop left out): the figure a job is sized by
@@ -394,8 +397,10 @@ def cap_torch(environ: MutableMapping[str, str], *, gpu_asked: bool) -> str | No
 
 
 def run_and_measure(
-    command: list[str], footprint: Path, cgroup: Path | None, sample_s: float, job_id: str = "", leg_started: float = 0.0
+    command: list[str], footprint: Path, cgroup: Path | None, sample_s: float, job_id: str = "", leg_started: float = 0.0,
+    meter: busy.Meter | None = None, on_settled: Callable[[], None] = lambda: None,
 ) -> dict[str, object]:
+    """`meter` is fed how busy the card is; `on_settled` runs once, beside the loop, when that is known."""
     received: list[int] = []
     senders: list[str] = []  # who sent the signals taken while waiting (most of them; see waited_signal)
 
@@ -430,7 +435,9 @@ def run_and_measure(
     told: set[str] = set()  # containers already sent the job's SIGTERM
     stopped: dict[str, object] | None = None
     # waits in short slices so a memory stop is seen within STOP_POLL_S; samples every sample_s
-    next_sample = time.monotonic() + sample_s
+    begun = time.monotonic()
+    next_sample = begun + sample_s
+    settled = False
     out = best_effort("footprint", open_footprint, footprint)
     with out or contextlib.nullcontext():
         while True:
@@ -458,6 +465,12 @@ def run_and_measure(
             if out:
                 best_effort("footprint", append_row, out, row)
             peak_gpu = max(peak_gpu, float(row["gpu_mib"]))
+            if meter is not None:
+                percent = gpu_jobs.gpu_numbers("utilization.gpu", GPU_ANSWER_S)
+                meter.add(time.monotonic() - begun, max(percent) if percent else None, alone=not row["gpu_others"])
+                if meter.settled and not settled:
+                    settled = True  # slurm may take seconds to answer, and a stop signal must not wait for it
+                    threading.Thread(target=best_effort, args=("busy share", on_settled), daemon=True).start()
             # each container's own peak, summed: an upper bound of what they held together, the safe side for sizing
             peak_ctr = max(peak_ctr, int(row["ctr_peak"]))
             total = int(row["mem_peak"] or row["mem_current"] or 0) + int(row["ctr_peak"])
@@ -489,6 +502,21 @@ def run_and_measure(
         "docker": docker,
         **({"stopped": stopped} if stopped else {}),
     }
+
+
+#: How long a sample waits for the driver to say how busy the card is.
+GPU_ANSWER_S = 5.0
+
+
+def tell_busy(job_id: str, figure: Mapping[str, object] | None, command: list[str], site: site_config.Site) -> None:
+    """Keep how busy this program keeps the card, and give the waiting jobs of the same program their share of it (D82)."""
+    if figure is None:
+        return
+    gpu_jobs.update_sidecar(job_id, **{busy.BUSY: {**figure, "at": int(time.time())}})
+    record = gpu_jobs.read_json(gpu_jobs.sidecar_path(job_id), gpu_jobs.current_user()) or {}
+    changed = busy.tell_waiting(str(record.get("project") or ""), command, site)
+    print(f"[job] this program keeps the card busy {figure['percent']:.0f}% of the time"
+          + (f"; the waiting jobs {', '.join(changed)} of the same program now ask for their share of it" if changed else ""), flush=True)
 
 
 #: Bytes in one of slurm's MB.
@@ -859,7 +887,10 @@ def main() -> int:
     print(hide_gpu_unless_held(os.environ, gpu_asked=arguments.needs_card or arguments.needs_lease), flush=True)
     # core time and memory-cap kills are read right around the command, on a monotonic clock (D37's report)
     before, clock_start = cgroup_counters(cgroup), time.monotonic()
-    outcome = run_and_measure(command, footprint, cgroup, arguments.sample, job_id, leg_started=leg_started)
+    one_card = arguments.needs_card and holds_gpu(os.environ) and "," not in os.environ.get(JOB_GPUS_ENV, "")
+    meter = busy.Meter(site.tuning) if one_card and job_id.isdigit() else None
+    outcome = run_and_measure(command, footprint, cgroup, arguments.sample, job_id, leg_started=leg_started, meter=meter,
+                              on_settled=lambda: tell_busy(job_id, meter.figure() if meter else None, command, site))
     after, wall_s = cgroup_counters(cgroup), time.monotonic() - clock_start
     ended = int(time.time())
     # slurm's own SIGTERM (pre-emption, cancel, time limit) ends the job its own way; only an unforwarded one is a kill.
@@ -878,9 +909,10 @@ def main() -> int:
     report = [] if elsewhere else usage_lines(
         usage, gpu_job=gpu_job, cores_cap=cores_cap, most_mb=max((n.jobs_mb for n in site.nodes), default=None),
         by_speed=speeds if isinstance(speeds, dict) else None)
+    figure = meter.figure(finished=not outcome["exit"] and not outcome["signals"] and killed is None) if meter else None
     outcome.update(leg=restart, started_at=started, ended_at=ended, **({"killed_by": killed} if killed else {}),
                    **({"cores": received} if received else {}), **({gpu_jobs.OUTSIDE: elsewhere} if elsewhere else {}),
-                   usage=usage_record(usage, report))
+                   **({busy.BUSY: figure} if figure else {}), usage=usage_record(usage, report))
     earlier = record.get("legs")
     legs = [*(earlier if isinstance(earlier, list) else []), outcome]
     best_effort("sidecar", lambda: gpu_jobs.update_sidecar(job_id, legs=legs, last_leg=outcome))
@@ -889,6 +921,8 @@ def main() -> int:
           flush=True)
     if report:
         print("\n".join(report), flush=True)  # what the run used, and what to ask for next time (D37)
+    if figure and meter and not meter.settled:  # else they were told while it ran
+        best_effort("busy share", tell_busy, job_id, figure, command, site)
     if outcome["signals"] and outcome["docker"]:  # slurm is ending the job: its containers get the rest of KillWait to stop
         wait_for_containers(job_id, leg_started, poll_s=STOP_POLL_S)
     if killed:

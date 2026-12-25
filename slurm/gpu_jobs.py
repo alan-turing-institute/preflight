@@ -232,6 +232,16 @@ class QueuedJob:
         return tuple(re.findall(r":(\d+)", self.dependency))
 
     @property
+    def free_of_others(self) -> bool:
+        """It waits for no other job, by number or otherwise (`singleton` names none)."""
+        return self.dependency in ("", "(null)")
+
+    @property
+    def keeps_turn(self) -> bool:
+        """It wants the card and waits only for the first in line for it to start (`busy.behind`)."""
+        return self.uses_card and self.dependency.startswith("after:") and len(self.depends_on) == 1
+
+    @property
     def held(self) -> bool:
         """Pending and held: it will not start until a person (or the requeue limit) releases it."""
         return self.state == State.PENDING and self.reason in HELD_REASONS
@@ -269,6 +279,11 @@ def parse_shards(gres: str) -> int:
         if match:
             total += int(match[1] or 1)
     return total
+
+
+def card_tres(gpus: int, shards: int = 0) -> str:
+    """What `scontrol update TresPerNode=` is told for whole GPUs or, with `shards`, for that share of one; "" for neither."""
+    return f"gres/shard:{shards}" if shards else f"gres/gpu:{gpus}" if gpus else ""
 
 
 def tres_count(tres: str, name: str) -> int:
@@ -980,6 +995,7 @@ class Packing:
     shards: int = 0
     cores: int = 0
     line: str = ""
+    bound: bool = False  # its cores are the fast ones only, as a whole-card job's (D46)
 
 
 def plan_packing(

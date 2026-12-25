@@ -1390,3 +1390,36 @@ def test_no_file_anyone_leaves_stops_or_stalls_the_agent(world: World, monkeypat
     beat = world.step()
     assert beat["pauses"] == {} and releases(world) == []
     assert [name for name in read if name.startswith("pause-")] == ["pause-2-2.json"]  # only a record that counts is read
+
+
+def test_a_small_job_waits_for_the_whole_card_job_before_it_and_is_let_go_when_that_one_leaves(world: World) -> None:
+    node = {"name": "n1", "cpus": 20, "real_memory_mb": 1000, "gpus": [{"index": 0, "uuid": "GPU-x", "device": "/dev/nvidia0", "type": "t", "shards": 12}]}
+    world.agent.site = site_config.parse({"name": "t", "nodes": [node]})
+
+    def on_card(number: str, state: str, reason: str, *, shards: int = 0, dependency: str = "") -> gpu_jobs.QueuedJob:
+        return dataclasses.replace(job(number, state, reason), gpus=0 if shards else 1, shards=shards, mem_mb=10, cpus=1, dependency=dependency)
+
+    running, whole, late = on_card("1", "RUNNING", "None", shards=4), on_card("2", "PENDING", "Resources"), on_card("3", "PENDING", "Priority", shards=4)
+    own = on_card("4", "PENDING", "Dependency", shards=4, dependency="afterok:1(unfulfilled)")
+    world.queue = [running, whole, late, own]
+    world.agent.step()
+    assert world.writes == [["update", "JobId=3", "Dependency=after:2"]]
+    waits = dataclasses.replace(late, reason="Dependency", dependency="after:2(unfulfilled)")
+    world.queue, world.writes = [running, whole, waits, own], []
+    world.agent = world.new_agent()  # restarted: it still knows the wait is its own
+    world.agent.site = site_config.parse({"name": "t", "nodes": [node]})
+    world.agent.step()
+    assert world.writes == []
+    world.queue = [running, dataclasses.replace(whole, reason="JobHeldUser"), waits, own]  # paused by hand: nobody waits for it
+    world.agent.step()
+    assert world.writes == [["update", "JobId=3", "Dependency="]]
+    world.fail.add("update")  # slurm refuses: it is tried again
+    world.agent.step()
+    world.fail.clear()
+    world.writes = []
+    world.agent.step()
+    assert world.writes == [["update", "JobId=3", "Dependency="]]
+    world.queue = [running, whole, dataclasses.replace(late, dependency="singleton(unfulfilled)", reason="Dependency")]
+    world.writes = []
+    world.agent.step()
+    assert world.writes == []  # a rule of its own is never written over

@@ -644,3 +644,22 @@ def test_a_placed_job_without_a_gpu_drives_the_machine_its_record_names_or_holds
     monkeypatch.setattr(sys, "argv", [word for word in line if word not in ("--manifest", str(tmp_path / "none.json"))])
     assert job_wrapper.main() == 0 and ran == [["python", "train.py"]]
     assert len(gpu_jobs.legs_here(gpu_jobs.read_json(gpu_jobs.sidecar_path("80")))) == 1
+
+
+def test_a_run_alone_on_the_card_tells_its_busy_share_once_while_it_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(job_wrapper.gpu_jobs, "STATE_DIR", tmp_path / "state")
+    row = {"gpu_mib": 0.0, "mem_peak": 1, "mem_current": 1, "ctr_peak": 0, "ctr_ids": [], "gpu_others": 0}
+    monkeypatch.setattr(job_wrapper, "sample", lambda *_a: row)
+    monkeypatch.setattr(job_wrapper.gpu_jobs, "gpu_numbers", lambda *_a: [40.0])
+    tuning = job_wrapper.site_config.Tuning(busy_after_s=0.2, busy_skip_s=0.05)
+    told: list[bool] = []
+
+    def run() -> object:
+        meter = job_wrapper.busy.Meter(tuning)
+        job_wrapper.run_and_measure([sys.executable, "-c", "import time; time.sleep(0.8)"], tmp_path / "b.jsonl", None, 0.05,
+                                    meter=meter, on_settled=lambda: told.append(True))
+        return meter.figure()
+
+    assert run()["percent"] == 40.0 and told == [True]  # noqa: PLR2004
+    row["gpu_others"] = 1  # another job is on the card
+    assert run() is None and told == [True]

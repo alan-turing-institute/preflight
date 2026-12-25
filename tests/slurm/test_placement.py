@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import subprocess
 import time
@@ -10,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
+import busy
 import gpu_jobs
 import jobs_view
 import machines
@@ -46,6 +48,7 @@ class World:
         self.gpu_free, self.left, self.refuse_updates = True, {"paid": 100.0, "free": 30.0}, False
         self.core_free, self.version, self.keeps_gpu = True, (26, 11, 1), False
         self.asked: list[list[str]] = []
+        self.parts_free = 0
 
     # slurm
     def queue(self) -> list[gpu_jobs.QueuedJob]:
@@ -53,7 +56,8 @@ class World:
 
     def rooms(self, *_: object) -> Callable[[jobs_view.Need], list[jobs_view.NodeRoom]]:
         no_gpu, no_core = () if self.gpu_free else (jobs_view.Lack.GPUS,), () if self.core_free else (jobs_view.Lack.PARTITION_CORES,)
-        return lambda need: [jobs_view.NodeRoom("n1", 10**6, 10**6, 20, 20, int(self.gpu_free), 0, None, None, no_gpu if need.gpus else no_core, ())]
+        return lambda need: [jobs_view.NodeRoom("n1", 10**6, 10**6, 20, 20, int(self.gpu_free), self.parts_free, None, None,
+                                                   no_gpu if need.gpus else (jobs_view.Lack.SHARDS,) if need.shards > self.parts_free else no_core, ())]
 
     def run(self, argv: list[str]) -> int:
         self.asked.append(argv)
@@ -64,7 +68,7 @@ class World:
         if self.refuse_updates or self.jobs[job].active:
             return 1
         words = dict(word.partition("=")[::2] for word in argv[3:])
-        shape = {"partition": words["Partition"], "cpus": int(words["NumCPUs"]), "mem_mb": int(words["MinMemoryNode"]), "gpus": gpu_jobs.parse_gpus(words["TresPerNode"]),
+        shape = {"partition": words["Partition"], "cpus": int(words["NumCPUs"]), "mem_mb": int(words["MinMemoryNode"]), "gpus": gpu_jobs.parse_gpus(words["TresPerNode"]), "shards": gpu_jobs.parse_shards(words["TresPerNode"]),
                  "outside": words["Extra"].removeprefix(site_config.OUTSIDE_MARK)} if "Partition" in words else {}
         if self.keeps_gpu and shape:
             shape["gpus"] = self.jobs[job].gpus or shape["gpus"]
@@ -171,7 +175,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
         waits = "dependency" in asked
         world.jobs[str(world.number)] = gpu_jobs.QueuedJob(
             str(world.number), asked["partition"], "PENDING", "Dependency" if waits else "Priority", asked["job-name"], user=ME, priority=5, cpus=int(asked["cpus-per-task"]),
-            gpus=gpu_jobs.parse_gpus(asked.get("gres", "")), outside=asked.get("extra", "").removeprefix(site_config.OUTSIDE_MARK), dependency=asked.get("dependency", ""))
+            gpus=gpu_jobs.parse_gpus(asked.get("gres", "")), shards=gpu_jobs.parse_shards(asked.get("gres", "")), outside=asked.get("extra", "").removeprefix(site_config.OUTSIDE_MARK), dependency=asked.get("dependency", ""))
         return SimpleNamespace(returncode=0, stdout=f"{world.number}\n", stderr="")
 
     monkeypatch.setattr(submit.subprocess, "run", queue_it)
@@ -614,3 +618,42 @@ def test_the_time_on_a_machine_counts_its_starts_together(world: World) -> None:
     works = placer.works_of(one)
     assert placer.rules.ran_there(placer.stays(one, works, world.now)) == pytest.approx(4500)
     assert placer.move_cost(works, world.site.tuning) == pytest.approx(100 + placer.REQUEUE_S)
+
+
+def test_a_job_that_shares_our_card_counts_in_parts_of_it_and_takes_its_share_when_it_comes_back(world: World) -> None:
+    node = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x", shards=12),))
+    world.site = dataclasses.replace(world.site, nodes=(node,), sharing_from_history=site_config.Policy.ENFORCE, unified_memory=True)
+    leg = {"exit": 0, "signals": [], "ended_at": 5, busy.BUSY: {"percent": 50.0, "seconds": 1300}}
+    (gpu_jobs.STATE_DIR / "jobs" / "1.json").write_text(json.dumps({"project": "p", "command": ["python", "run.py"], "legs": [leg]}))
+    world.gpu_free, world.parts_free = False, 6  # another job has half the card
+    first = world.hand_in()
+    assert "--gres=shard:6" in world.script and world.jobs[first].shards == 6 and not world.jobs[first].outside
+    second = world.hand_in()
+    assert world.jobs[second].shards == 6  # the machine looks free while the first one has not started
+    world.step()
+    assert world.jobs[first].shards == 6 and world.jobs[second].outside  # the half that is free is the first one's
+    assert world.jobs[second].shards == 0
+    world.change(first, state="RUNNING", reason="None")
+    world.parts_free = 0
+    for name in ("paid", "free"):
+        world.left[name] = 0.0  # nothing left elsewhere, so it is to come back once there is room
+    world.parts_free = 6
+    world.step()
+    assert world.jobs[second].shards == 6 and "TresPerNode=gres/shard:6" in world.asked[-1]
+
+
+def test_the_share_found_while_it_waits_is_kept_for_a_job_of_several_machines(world: World) -> None:
+    node = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x", shards=12),))
+    world.site = dataclasses.replace(world.site, nodes=(node,), sharing_from_history=site_config.Policy.ENFORCE, unified_memory=True)
+    world.gpu_free, world.parts_free = True, 12
+    here = world.hand_in()
+    assert world.jobs[here].gpus == 1  # its program is not known yet
+    world.gpu_free = False
+    there = world.hand_in()
+    assert world.jobs[there].outside
+    record_1 = {"project": "p", "command": ["python", "run.py"], busy.BUSY: {"percent": 30.0, "seconds": 1200, "at": 5}}
+    (gpu_jobs.STATE_DIR / "jobs" / "1.json").write_text(json.dumps(record_1))
+    assert busy.tell_waiting("p", ["python", "run.py"], world.site, run=lambda argv: world.asked.append(argv) or 0) == [here, there]
+    assert [argv[2] for argv in world.asked if "TresPerNode=gres/shard:4" in argv] == [f"JobId={here}"]  # the other has no card to change
+    for job in (here, there):
+        assert record.load_asked(record.of_job(gpu_jobs.read_sidecar(job))).here.shards == 4

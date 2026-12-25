@@ -418,7 +418,8 @@ def waiting_reason(
         return ""
     if reason == Reason.DEPENDENCY:
         waits = " and ".join(_describe(dep, queue, records) for dep in job.depends_on)
-        return f"waits for {waits} to finish" if waits else "waits for a job it depends on"
+        begins = job.dependency.startswith("after:")  # it keeps its turn: the first in line for the card goes before it
+        return f"waits for {waits} to {'start' if begins else 'finish'}" if waits else "waits for a job it depends on"
     held = [e for e in events if e.job == job.job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
     if reason in {Reason.HELD_REQUEUE, Reason.HELD_ADMIN} and held and _held_for_room(held[-1]):
         return (f"held since {_when(held[-1].at)} so a job that ranks above it keeps the room made for it (levels pause "

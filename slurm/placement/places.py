@@ -25,7 +25,7 @@ from outside.slurm_job import LEFT, SlurmJob
 from site_config import Outside, Remote, Runs
 
 from placement import rules
-from placement.record import CODE, DRIVER, Asked, folder_of
+from placement.record import CODE, DRIVER, Asked, Shape, folder_of
 from placement.rules import HOUR_S, Network, Paid, Place
 
 UNKNOWN_MEMORY = "how much memory it needs is not known: say --mem, or --card-gb for the GPU's part"
@@ -93,15 +93,20 @@ class Now:
         self.mine, self.queue, self.now = mine, queue, now
         self.records = specs.load()
         self.rooms = jobs_view.rooms_now({job.job_id: job for job in queue}, mine.site)
-        self.before_here = 0  # GPUs here that jobs before this one in the line wait for
+        self.before_here = 0  # GPUs here (`parts`) that jobs before this one in the line wait for
         self.still_to_come = 0  # and, while a job that runs elsewhere is judged, those that jobs behind it wait for: slurm gives them to these
         self.given: Counter[str] = Counter()
 
-    def take(self, option: Option, gpus: int = 1) -> None:
+    def parts(self, gpus: int, shards: int) -> int:
+        """How much of the GPUs here a job has: in parts of a card where the site cuts its cards into them, else in GPUs."""
+        node = site_config.gpu_node(self.mine.site)
+        return shards or gpus * ((node.gpus[0].shards if node else 0) or 1)
+
+    def take(self, option: Option, here: Shape) -> None:
         if option.site:
             self.given[option.site] += 1
         else:
-            self.before_here += gpus
+            self.before_here += self.parts(here.gpus, here.shards)
 
     def options(self, asked: Asked, works: Mapping[str, Work], job: str = "", *, elsewhere_before: bool = False, drives: bool = False) -> list[Option]:
         """Every place for the job, the fastest first. `elsewhere_before`: it has run on another machine, from the frozen copy. `drives`: it
@@ -147,9 +152,11 @@ class Now:
                       "" if Runs.CUDA in asked.runs else "its code does not run on an NVIDIA GPU")
         if self.rooms is None:
             return Option(place, busy="slurm does not say what is free")
-        need = jobs_view.Need(asked.here.mem_mb, asked.here.cpus, asked.here.gpus, 0, asked.bound, asked.here.partition, frozenset(asked.excluded))
+        shards = asked.here.shards
+        need = jobs_view.Need(asked.here.mem_mb, asked.here.cpus, 0 if shards else asked.here.gpus, shards, asked.bound, asked.here.partition, frozenset(asked.excluded))
         rooms = self.rooms(need)
-        if any(not room.lacks and room.free_gpus - self.before_here - self.still_to_come >= asked.here.gpus for room in rooms):
+        wants, before = self.parts(asked.here.gpus, shards), self.before_here + self.still_to_come
+        if any(not room.lacks and (room.free_shards if node.gpus[0].shards else room.free_gpus) - before >= wants for room in rooms):
             return Option(place)
         if any(not room.lacks for room in rooms):
             return Option(place, busy="jobs before it in the line wait for it")

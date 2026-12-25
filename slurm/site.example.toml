@@ -22,6 +22,10 @@ state_dir = "/var/lib/gpujobs"
 # 'Memory from a declared size'): "off", "recommend" (print the figure, ask as before) or "enforce" (ask for it;
 # a whole-box figure is printed, never applied). Default: recommend
 # memory_from_size = "recommend"
+# The share of a card (cards with `shards`) a GPU job asks for, from how much of the time its program kept the card busy in its last
+# runs (README, 'Sharing the card by busy time'): "off", "recommend" (print it, ask for the whole card) or "enforce" (ask for it).
+# Default: recommend
+# sharing_from_history = "recommend"
 # A submission stating neither --check nor --no-check (README, 'Checks before queuing'): "off" (accept it),
 # "recommend" (accept it with a warning) or "enforce" (refuse it). Default: recommend
 # require_check = "recommend"
@@ -277,6 +281,8 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # credit_use_days = 30            # the use of an account is counted over this many days
 # ends_warn_days = 30             # a machine with an `ends` date is marked this many days before
 # pause_settle_s = 120            # a hand pause's work is done once none of it was queued this long (D62)
+# busy_after_s = 1200.0           # a run's busy share of the card is used by waiting jobs once it was seen this long
+# busy_skip_s = 120.0             # ... its start left out; a run that ended cleanly counts once it was seen this long after it
 # room_search_sets = 5000         # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 # move_cost_s = 360               # what moving a job to another machine takes, until the job has made such a copy and set-up itself
 # credit_ask_share = 0.1          # its owner is asked before a project's queued jobs may use over this share of an account's credit

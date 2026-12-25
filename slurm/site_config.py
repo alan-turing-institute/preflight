@@ -83,7 +83,7 @@ GITHUB_OFFER_HEADER = "X-Gpujobs-Github-Offer"
 
 
 class Policy(StrEnum):
-    """One closed set for every off/recommend/enforce site field (`cpus_from_history`, `memory_from_size`, `require_check`)."""
+    """One closed set for every off/recommend/enforce site field (`cpus_from_history`, `memory_from_size`, `sharing_from_history`, `require_check`)."""
 
     OFF = "off"  # do nothing: no query, no line
     RECOMMEND = "recommend"  # print what it would do; act as before
@@ -409,6 +409,8 @@ class Tuning:
     credit_ask_days: float = 30.0  # ... and when, at the rate of the last `credit_rate_days`, it would be gone within this many days
     credit_rate_days: float = 7.0
     pause_settle_s: float = 120.0  # a hand pause's work is done once none of it was queued this long: a failed run is sent again (D62)
+    busy_after_s: float = 1200.0  # a run's busy share of the card is used by waiting jobs once it was seen this long (D82)
+    busy_skip_s: float = 120.0  # ... its start left out; a run that ended cleanly counts once it was seen this long after it
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 
@@ -484,6 +486,7 @@ class Site:
     sharing_memory_fraction: float | None = None  # a site's own tightening of the share of a node's jobs memory that co-running shard jobs may fill
     cpus_from_history: Policy = Policy.RECOMMEND  # cores for a named CPU-only job without --cpus (D35)
     memory_from_size: Policy = Policy.RECOMMEND  # memory for a job given --size, from runs of its project and unit (D48)
+    sharing_from_history: Policy = Policy.RECOMMEND  # the share of a card a GPU job asks for, from how busy its program kept it (D82)
     require_check: Policy = Policy.RECOMMEND  # every submission states --check or --no-check REASON (D47)
     idle_alternative: str = ""  # a `[remote.NAME]` a local GPU job that cannot start now is refused for while it is idle; "" = none
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
@@ -1022,6 +1025,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "sharing_memory_fraction": None,
             "cpus_from_history": Policy.RECOMMEND.value,
             "memory_from_size": Policy.RECOMMEND.value,
+            "sharing_from_history": Policy.RECOMMEND.value,
             "require_check": Policy.RECOMMEND.value,
             "idle_alternative": "",
             "part_time_group": "",
@@ -1133,6 +1137,7 @@ def parse(raw: dict[str, Any]) -> Site:
         sharing_memory_fraction=None if fraction is None else float(fraction),
         cpus_from_history=_enum(Policy, top["cpus_from_history"], "cpus_from_history"),
         memory_from_size=_enum(Policy, top["memory_from_size"], "memory_from_size"),
+        sharing_from_history=_enum(Policy, top["sharing_from_history"], "sharing_from_history"),
         require_check=_enum(Policy, top["require_check"], "require_check"),
         idle_alternative=_idle_alternative(top["idle_alternative"], remotes),
         tuning=_parse_tuning(top["tuning"]),

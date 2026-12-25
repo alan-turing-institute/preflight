@@ -30,6 +30,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               node_python: str = "/usr/bin/python3", sharing_memory_fraction: float | None = None,
               cpus_from_history: site_config.Policy = site_config.Policy.OFF,
               memory_from_size: site_config.Policy = site_config.Policy.RECOMMEND,
+              sharing_from_history: site_config.Policy = site_config.Policy.OFF,
               require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "", part_time_group: str = "",
               remotes: dict | None = None, fill_fast_cores: bool = False, refuse_jobs: tuple = (),
               gpu_check_hint: site_config.CheckHint | None = None) -> None:
@@ -40,11 +41,11 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
     site = SimpleNamespace(lease=lease, dgx_gate=dgx_gate, nodes=nodes, cpu_job_cap=cpu_job_cap, service=service,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
-                           memory_from_size=memory_from_size, require_check=require_check,
+                           memory_from_size=memory_from_size, sharing_from_history=sharing_from_history, require_check=require_check,
                            idle_alternative=idle_alternative, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
                            fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs,
-                           gpu_check_hint=gpu_check_hint, outside={})
+                           gpu_check_hint=gpu_check_hint, outside={}, unified_memory=True)
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -427,6 +428,30 @@ def test_a_named_measured_job_asks_for_shards_and_its_share_of_the_cores(
     (tmp_path / "jobs" / "2.json").write_text(json.dumps({"name": "n", "legs": [{**leg, "ended_at": 9}]}))
     dry(*argv, "--name", "n", "--", "x")
     assert "re-measure" in capsys.readouterr().err
+
+
+def test_a_job_asks_for_the_share_its_program_kept_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    gpu = site_config.Gpu(0, "GPU-a", "/dev/nvidia0", "gb10", shards=12)
+    node = site_config.Node("n", 20, 100_000, (gpu,), cores_per_gpu=12, fast_cpus="5-9,15-19")
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
+    (tmp_path / "jobs").mkdir()
+    leg = {"ended_at": 5, "exit": 0, "signals": [], "gpu_busy": {"percent": 40.0, "seconds": 1300}}
+    (tmp_path / "jobs" / "1.json").write_text(json.dumps({"name": "earlier", "project": "p", "command": ["python", "fit.py"], "legs": [leg]}))
+    argv = ["--project", "p", "--what", "w", "--class", "restart", "--gpu", "--name", "new", "--mem", "8G"]
+
+    def script(policy: site_config.Policy, *more: str, program: str = "fit.py") -> str:
+        fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(node,), sharing_from_history=policy)
+        return dry(*argv, *more, "--", "python", program)
+
+    shared = script(site_config.Policy.ENFORCE)
+    assert f"{DIRECTIVE} --gres=shard:5" in shared and f"{DIRECTIVE} --cpus-per-task=4" in shared and "enforce-binding" in shared
+    assert "kept the card busy 40% of the time" in capsys.readouterr().out
+    whole = f"{DIRECTIVE} --gres=gpu:1"
+    assert whole in script(site_config.Policy.ENFORCE, program="new.py")  # no earlier run
+    assert whole in script(site_config.Policy.ENFORCE, "--max-jobs", "1")  # it times itself
+    assert whole in script(site_config.Policy.ENFORCE, "--mem", "0")  # it leaves no memory for another
+    capsys.readouterr()
+    assert whole in script(site_config.Policy.RECOMMEND) and "would share" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

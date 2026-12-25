@@ -15,6 +15,11 @@ Plan 3.5 (`plan notes`). One system service, run as SlurmUser
    yet (just submitted, or released) waits behind them all. The level is the job's QOS, slurm's own field; every
    level is open to everyone, so reading it grants nothing. An admin's hand-set priority is overwritten at the
    next look: move a job by changing its level (`scontrol update jobid=J qos=high`).
+2a. TURNS ON A SHARED CARD (D82, sites that share a card): slurm's backfill lets a later small job into the parts of the card the
+   first job in line waits for, again and again, as no job has a time limit; planned ends would cure it, but slurm then keeps the whole
+   node from every other job (container, 25 December 2026). So a waiting job that would not fit beside the first one
+   (`busy.behind`) is made to wait for it to start (`Dependency=after:FIRST`, which ends by itself). Never a job with a dependency
+   of its own, nor one handed in for several machines: `placement` keeps those jobs' turns.
 3. RESTORE ORDER after urgent work: `requests/restore_order-*.json` written by an admin names the urgent job
    (`urgent`), the jobs it may pre-empt (`victims`) and the jobs held meanwhile (`held`). The held jobs are released
    once the urgent job has left the queue and every victim is running, gone or held (a pre-empted victim can run
@@ -90,6 +95,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import busy
 import gpu_jobs  # the path is set just above
 import jobs_view
 import levels
@@ -430,6 +436,7 @@ class State:
     part_time_resources: dict[str, dict[str, object]] = field(default_factory=dict)  # node -> jobs_memory_gb, keep_cpus
     idle_since: dict[str, int] = field(default_factory=dict)  # "<waiting job>:<rule>" -> when the finding first showed
     idle_told: dict[str, float] = field(default_factory=dict)  # "<waiting job>:<holder job>" -> when it was last told
+    turns: dict[str, str] = field(default_factory=dict)  # waiting job -> the job the agent made it wait for (2a)
     idle_recorded: list[str] = field(default_factory=list)  # "<waiting job>:<holder job>" pairs already written as events
 
 
@@ -699,6 +706,7 @@ class Agent:
             if isinstance(saved.get("given_up"), dict) else {},
             pauses={k: v for k, v in saved["pauses"].items() if v is None or isinstance(v, (int, float))}
             if isinstance(saved.get("pauses"), dict) else {},
+            turns={str(k): str(v) for k, v in (saved.get("turns") or {}).items()} if isinstance(saved.get("turns"), dict) else {},
             part_time_done=_strings(saved.get("part_time_done")),
             part_time_extra=_dicts(saved.get("part_time_extra")),
             part_time_resources=_dicts(saved.get("part_time_resources")),
@@ -740,6 +748,8 @@ class Agent:
             errors.append("squeue did not answer; keeping the last state")
         else:
             self._place_jobs(queue, errors)
+            if self.site.sharing or self.state.turns:
+                self._keep_turns(queue, errors)
             self._pauses = self._pause_records({job.job_id: job for job in queue}, read_at_ns)
             self._restore_order(queue, read_at_ns, errors)
             self._end_pauses(queue, read_at_ns, now, errors)
@@ -779,6 +789,7 @@ class Agent:
                 "helping": s.helping,
                 "given_up": s.given_up,
                 "pauses": s.pauses,
+                "turns": s.turns,
                 "part_time_done": s.part_time_done,
                 "part_time_extra": s.part_time_extra,
                 "part_time_resources": s.part_time_resources,
@@ -874,6 +885,34 @@ class Agent:
         for job in queue:
             if job.state == gpu_jobs.State.PENDING and job.priority:  # 0 is slurm's hold, which refuses a priority
                 self._place(job, errors)
+
+    def _keep_turns(self, queue: list[gpu_jobs.QueuedJob], errors: list[str]) -> None:
+        """Step 2a."""
+        turns, node = self.state.turns, site_config.gpu_node(self.site)
+        wanted = busy.behind(queue, node, lambda job: (-levels.rank(self._level_of(job)), _by_id(job.job_id)), turns) if self.site.sharing and node else {}
+        for job in queue:
+            first, last = wanted.get(job.job_id, ""), turns.get(job.job_id, "")
+            if job.state != gpu_jobs.State.PENDING or job.depends_on == ((first,) if first else ()) and (first or job.free_of_others):
+                if not first:
+                    turns.pop(job.job_id, None)
+                continue  # started, or as it should be
+            ours = bool(last) and job.depends_on == (last,)
+            if not (ours or (first and job.free_of_others)):
+                continue  # it waits for something of its own
+            if ours:  # the old wait goes first; a new one follows at the next step, once slurm shows none
+                words, said = "Dependency=", f"no longer waits for job {last}"
+            elif gpu_jobs.PLACED in (gpu_jobs.read_sidecar(job.job_id, job.user) or {}):
+                continue
+            else:
+                turns[job.job_id] = first  # write-ahead: a wait the agent forgot would be taken for the job's own
+                self._save_state()
+                words, said = f"Dependency=after:{first}", f"waits for job {first} to start: both do not fit on the card"
+            if call(self.scontrol, ["scontrol", "update", f"JobId={job.job_id}", words]).returncode:
+                errors.append(f"keeping the turns before job {job.job_id} failed; will retry")
+                continue
+            print(f"[agent] job {job.job_id} {said}", flush=True)
+        here = {job.job_id for job in queue if job.state == gpu_jobs.State.PENDING}
+        self.state.turns = {job_id: other for job_id, other in turns.items() if job_id in here}
 
     def _level_of(self, job: gpu_jobs.QueuedJob) -> levels.Level:
         """The level a job waits and ranks at: a service job's is high (a person waits on it), any other's its own or its

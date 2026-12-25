@@ -1717,12 +1717,14 @@ def stage_sharing() -> None:
     jumped, why = state(late), jobinfo(late).get("Reason")
     cl("scancel", held[1], held[2])
     started = wait_state(whole, "RUNNING", 90)
-    # Under backfill (D38) the later shard job MAY take the freed shards ahead of the whole-card job: the accepted gap while no
-    # job has a time limit (D4). Recorded, not asserted; sched_switch proves both schedulers' behaviour explicitly.
+    # Backfill alone lets the later shard job take the freed shards ahead of the whole-card job (sched_switch shows it): the agent
+    # makes it wait for that job to start (agent.py, 2a), and then slurm itself lets it go.
     check("E3: the whole-card job waits while shards hold its card", bool(whole) and whole_while_held == "PENDING",
           f"whole {whole} was {whole_while_held}")
-    note(f"E4 (known gap, D38): later shard job {late} was {jumped} ({why}) after one shard freed; whole-card job "
-         f"{'started' if started else 'not started'} once the earlier shards ended; late now {state(late)}")
+    check("E4: a shard job submitted after the whole-card job does not take the freed shards, and the whole-card job starts first",
+          jumped == "PENDING" and why == "Dependency" and started and state(late) == "PENDING", f"late was {jumped} ({why}), now {state(late)}; whole started: {started}")
+    cl("scancel", whole)
+    check("E4: once the whole-card job has started and gone, the shard job runs", wait_state(late, "RUNNING", 90), state(late))
     # E5: `urgent.py` against live shard jobs: it names them as in the way and slurm requeues every one of them for it
     clear_queue()
     victims = [shard_job(f"shard-victim{i}", SHARD_JOB_SHARDS) for i in range(3)]

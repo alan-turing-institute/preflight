@@ -35,11 +35,12 @@ class Shape:
     cpus: int
     mem_mb: int  # slurm MB; 0: the whole node
     gpus: int = 0
+    shards: int = 0  # it has this share of the one GPU
 
     def words(self, site: str = "") -> list[str]:
         """What `scontrol update` is told to give a waiting job this shape; `site`: the machine it will drive."""
         return [f"Partition={self.partition}", f"NumCPUs={self.cpus}", f"CPUsPerTask={self.cpus}", f"MinMemoryNode={self.mem_mb}",
-                f"TresPerNode={f'gres/gpu:{self.gpus}' if self.gpus else ''}", f"Extra={site_config.outside_mark(site) if site else ''}"]
+                f"TresPerNode={gpu_jobs.card_tres(self.gpus, self.shards)}", f"Extra={site_config.outside_mark(site) if site else ''}"]
 
 
 #: What a placed job asks for while it drives a machine, or waits to be given one.

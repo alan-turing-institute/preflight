@@ -23,10 +23,12 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import busy
 import gpu_jobs
 import levels
 import machines
 import site_config
+from busy import in_line
 from outside import book, files, lenders, slurm_job
 from outside.driver import End, Spell
 from outside.provider import Unreadable, Work
@@ -68,11 +70,6 @@ def works_of(one: Placed) -> dict[str, There]:
 def all_home(works: Mapping[str, There]) -> bool:
     """Whether every machine the job ever had has ended, with its results here."""
     return all(spell.ended and spell.ended is not End.NOT_HOME for there in works.values() for spell in there.spells)
-
-
-def in_line(job: gpu_jobs.QueuedJob, behind: str = "") -> bool:
-    """Whether slurm starts the waiting job by itself once there is room; `behind`: the one job it may wait for all the same."""
-    return job.waiting and job.priority > 0 and set(job.depends_on) <= {behind}
 
 
 def checkpoint_age(results: Sequence[str], since: float, now: float) -> float | None:
@@ -155,13 +152,13 @@ class Pass:
         names = {name for one in self.placed.values() for name in one.asked.works}
         places.look(self.mine, names, self.now)
         self.free = Now(self.mine, self.queue, self.now)
-        self.to_come = sum(max(job.gpus, 1) for job in self.queue if job.uses_card and in_line(job))
-        for job in sorted((job for job in self.queue if job.job_id in self.placed or (job.uses_card and in_line(job))), key=self._order):
-            if job.uses_card and in_line(job):
-                self.to_come -= max(job.gpus, 1)
+        self.to_come = sum(self.free.parts(job.gpus, job.shards) for job in self.queue if job.uses_card and (in_line(job) or job.keeps_turn))
+        for job in sorted((job for job in self.queue if job.job_id in self.placed or (job.uses_card and (in_line(job) or job.keeps_turn))), key=self._order):
+            if job.uses_card and (in_line(job) or job.keeps_turn):
+                self.to_come -= self.free.parts(job.gpus, job.shards)
             one = self.placed.get(job.job_id)
             if one is None:
-                self.free.before_here += max(job.gpus, 1)
+                self.free.before_here += self.free.parts(job.gpus, job.shards)
                 continue
             try:
                 self._place(one, works_of(one))
@@ -170,8 +167,11 @@ class Pass:
         self._keep_turns()
 
     def _order(self, job: gpu_jobs.QueuedJob) -> tuple[int, bool, int]:
-        level = levels.effective(job.level, job.user, self.mine.site.priority_users)
-        return -levels.rank(level), job.active, int(job.job_id)
+        rank, number = self._place_in_line(job)
+        return rank, job.active, number
+
+    def _place_in_line(self, job: gpu_jobs.QueuedJob) -> tuple[int, int]:
+        return -levels.rank(levels.effective(job.level, job.user, self.mine.site.priority_users)), int(job.job_id)
 
     # -- one job ----------------------------------------------------------------------------------------------------------
 
@@ -223,7 +223,7 @@ class Pass:
         chosen = settle(self._options(one, works), paid, waited, 0.0 if stays(one, works, self.now) else one.asked.wait_first_s)  # until it has run once
         if chosen.to:
             if held or not chosen.to.site or chosen.to.site != one.job.outside:  # else its place there is counted already
-                self.free.take(chosen.to, one.asked.here.gpus)
+                self.free.take(chosen.to, one.asked.here)
         elif not one.job.outside and not one.job.uses_card:  # it holds itself already
             self._settle(one, waiting_since=state.waiting_since, why=chosen.why)
             return
@@ -259,7 +259,7 @@ class Pass:
                 continue
             if not (goes_home or self._faster(one, option, now_at, ran, move)):
                 continue
-            self.free.take(option, one.asked.here.gpus)
+            self.free.take(option, one.asked.here)
             self._leave(one, works, option, "home is free" if goes_home else "it is faster, and the move pays for itself")
             return
 
@@ -291,7 +291,7 @@ class Pass:
         options = self._options(one, works)
         home = next((option for option in options if option.place.here), None)
         if home and home.free:
-            self.free.take(home, one.asked.here.gpus)
+            self.free.take(home, one.asked.here)
             self._say(one, "comes back from the queue there: this machine has room")
             gpu_jobs.write_json(there.folder / WISH, {"to": ""})
             slurm_job.end_pause(one.job.job_id, held)
@@ -364,11 +364,13 @@ class Pass:
         first = line[0] if line else None
         if first and (first.reason != gpu_jobs.Reason.RESOURCES or any(option.site and not option.place.out for option in self.choices.get(first.job_id, ()))):
             first = None
+        node = site_config.gpu_node(self.mine.site)
+        beside = busy.behind(queue, node, self._place_in_line, {job.job_id: self._behind(job) for job in line}) if self.mine.site.sharing and node else None
         for job in line:
             one = self.placed.get(job.job_id)
             if one is None:
                 continue
-            wanted = first.job_id if first and job is not first else ""
+            wanted = first.job_id if first and job is not first and (beside is None or job.job_id in beside) else ""
             if job.depends_on == ((wanted,) if wanted else ()):
                 saved = wanted
             else:  # what slurm shows decides: a change that was cut or refused is made again. One it waits for wrongly goes first
@@ -379,7 +381,7 @@ class Pass:
             if job.depends_on:
                 if job.depends_on != (wanted,):
                     self.run(["scontrol", "update", f"JobId={job.job_id}", "Dependency="])
-            elif wanted:
+            elif wanted and job.free_of_others:
                 self.run(["scontrol", "update", f"JobId={job.job_id}", f"Dependency=after:{wanted}"])
 
     def _behind(self, job: gpu_jobs.QueuedJob) -> str:

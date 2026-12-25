@@ -107,6 +107,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import audit  # noqa: E402 - path set just above
+import busy
 import checks
 import cores
 import fetch_back
@@ -669,19 +670,37 @@ def priority_line(site: site_config.Site, user: str, *, cpu_only: bool) -> str |
     return line + "; the pause covers CPU-only jobs, so this one waits for the card as before"
 
 
-def resolve_packing(arguments: argparse.Namespace, named: str | None, site: site_config.Site) -> gpu_jobs.Packing:
+def share_by_busy_time(arguments: argparse.Namespace, asked: int | None, mem: str | None, site: site_config.Site, node: site_config.Node) -> gpu_jobs.Packing | None:
+    """D82: the share of the card a job asks for from how busy its program kept it in earlier runs (`busy.py`); None when that says
+    nothing (`off`, the number of jobs was stated, no earlier run). Prints the decision. A job that asks for all the memory leaves none
+    for another, so it has the whole card."""
+    if site.sharing_from_history is site_config.Policy.OFF or asked is not None or not site.unified_memory:
+        return None
+    if (found := busy.look_up(arguments.project, arguments.command)) is None:
+        return None
+    share = busy.packing(found, node, arguments.cpus)
+    if share.shards and mem in (None, WHOLE_BOX):
+        share = gpu_jobs.Packing(line="its program leaves the card room for others, but it asks for all the memory -> the whole card")
+    print(gpu_jobs.printable(f"[submit] card: {'' if busy.applies(site) else 'would share: '}{share.line}"))
+    return share if busy.applies(site) else None
+
+
+def resolve_packing(arguments: argparse.Namespace, named: str | None, site: site_config.Site, mem: str | None) -> gpu_jobs.Packing:
     """Share the card with other copies of a named job, as far as its measurements allow (D27-D30). Only one card of a
     site whose card has shards is ever shared (`--gpus` above 1 never is), and only a job given `--name`: the default
-    name is shared by unrelated jobs. Prints the decision, and a warning when the job has outgrown its measurement."""
+    name is shared by unrelated jobs. Prints the decision, and a warning when the job has outgrown its measurement.
+    Without a `--max-jobs` or a measurement the program's own busy time decides (`share_by_busy_time`)."""
     node = site_config.gpu_node(site)
     if arguments.gpus != 1 or node is None or not node.gpus[0].shards:
         return gpu_jobs.Packing()
     asked, arguments.max_jobs = arguments.max_jobs, 1  # the level is settled here: the wrapper's declared-sharing flag is for sites without shards
+    record = gpu_jobs.measured_sharing(named) if named else None
+    if record is None and (share := share_by_busy_time(arguments, asked, mem, site, node)):
+        return share
     if named is None:
         if asked and asked > 1:
             warn(f"--max-jobs {asked} needs --name (the default name is shared by unrelated jobs): the whole card")
         return gpu_jobs.Packing()
-    record = gpu_jobs.measured_sharing(named)
     peak = gpu_jobs.measured_peak_bytes(named) or gpu_jobs.measured_peak_bytes(named, clean=False)
     packing = gpu_jobs.plan_packing(
         gpu=node.gpus[0], node=node, record=record, peak_bytes=peak, fraction=site.sharing_memory_fraction,
@@ -735,11 +754,11 @@ def _default_cpus(gpus: int, site: site_config.Site, shared_cores: int) -> int:
 FAST_CORE_BINDING = ("--ntasks=1", "--gres-flags=enforce-binding")
 
 
-def binding(cpus: int, gpus: int, shards: int, site: site_config.Site, said: str = "[submit]") -> tuple[str, ...]:
+def binding(cpus: int, gpus: int, shards: int, site: site_config.Site, said: str = "[submit]", *, strict: bool = False) -> tuple[str, ...]:
     """The directives for a GPU or shard job on a GPU node with `fast_cpus` (D46): `FAST_CORE_BINDING` when its cores
     fit in the fast ones, so it gets only fast cores (and waits for them, or pre-empts a `cpu_fill` job holding them);
     none above that, or for a shard job when the cores held for the card (which its copies share) exceed the fast
-    ones: slurm then hands it the fast cores first and slow ones after. Prints which.
+    ones: slurm then hands it the fast cores first and slow ones after (`strict`: its cores are its own, not a part of those held). Prints which.
 
     Strict binding can wait behind a `cpu` or `service` job that started on fast cores while the slow ones were full
     (slurm never pre-empts those). Accepted (D46): such `cpu` jobs ran 3.6 min at the median, 36 min at the 90th
@@ -747,7 +766,7 @@ def binding(cpus: int, gpus: int, shards: int, site: site_config.Site, said: str
     node = site_config.gpu_node(site)
     if not (gpus or shards) or node is None or not node.fast_cpus:
         return ()
-    if shards and node.gpu_cores > node.fast_cores:  # copies sharing a card hold its cores together: each bound alone,
+    if shards and not strict and node.gpu_cores > node.fast_cores:  # copies sharing a card hold its cores together: each bound alone,
         print(f"{said} cores: {cpus}, fast cores first (copies sharing the card hold {node.gpu_cores} cores together, "
               f"more than its {node.fast_cores} fast ones, so the binding cannot be strict)")  # the last would wait
         return ()
@@ -842,8 +861,9 @@ def parser() -> argparse.ArgumentParser:
         "--max-jobs",
         type=int,
         default=None,
-        help="GPU jobs allowed on the card, this one included: the level to share it at. Default: the level "
-             "`sharing.py measure` recorded for --name, else 1 (the whole card)",
+        help="GPU jobs allowed on the card, this one included: the level to share it at; 1 is the whole card, for a job that "
+             "times itself. Default: the level `sharing.py measure` recorded for --name, else, where the site has "
+             "sharing_from_history, the share its program kept busy in earlier runs, else 1",
     )
     p.add_argument("--service", action="store_true",
                    help="a background service's CPU stand-in: starts at once by suspending CPU-only jobs (D20)")
@@ -995,7 +1015,8 @@ def submit(argv: list[str]) -> str:
     if size is not None:
         mem, sized = memory_from_size(arguments.project, size, arguments.mem, mem, arguments.gpu, site, named)
     named_cpus = arguments.cpus
-    packing = gpu_jobs.Packing() if placing else resolve_packing(arguments, named, site)
+    alone = arguments.max_jobs is not None
+    packing = resolve_packing(arguments, named, site, mem)
     arguments.max_jobs = arguments.max_jobs or 1  # from here on: the level asked for, 1 when none
     arguments.cpus = resolve_cpus(arguments.cpus, arguments.gpus, site, packing.cores, cores.CoreSpeeds.read())
     if arguments.anywhere:
@@ -1034,7 +1055,7 @@ def submit(argv: list[str]) -> str:
                "are held for GPU jobs (cores_per_gpu in the site file)")
         raise Refused(msg)
     history_cores = cores_from_history(arguments, named, named_cpus is not None, site, packing.shards)
-    bound = binding(arguments.cpus, arguments.gpus, packing.shards, site)
+    bound = binding(arguments.cpus, arguments.gpus, packing.shards, site, strict=packing.bound)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log = arguments.log or gpu_jobs.STATE_DIR / "logs" / f"{arguments.name}-{stamp}.log"
     gated = bool(arguments.entry) and site.dgx_gate
@@ -1057,7 +1078,7 @@ def submit(argv: list[str]) -> str:
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )
     queue = gpu_jobs.read_queue()  # once: the places, room, device and chain lines all describe the same moment
-    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX), arguments.gpus), named=named,
+    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX), arguments.gpus, packing.shards), named=named,
                    bound=bool(bound), excluded=excluded, log=log, mem=mem, named_cpus=named_cpus, queue=queue) if placing else None
     if outside:  # never requeued to make room: the machine there goes on meanwhile
         partition = gpu_jobs.Partition.CPU
@@ -1070,7 +1091,7 @@ def submit(argv: list[str]) -> str:
         barred += (f"--extra={site_config.outside_mark(driven)}",)
     script = sbatch_script(
         arguments, mem=mem, log=log, manifest=manifest, node_python=site.node_python, partition=handed.shape.partition if handed else partition,
-        extra=barred, requirements=placed.requirements if included else (), shards=packing.shards,
+        extra=barred, requirements=placed.requirements if included else (), shards=handed.shape.shards if handed else packing.shards,
         placed=handed.folder if handed else None, asks=handed.shape if handed else None,
     )
     card_gpus = 0 if packing.shards else arguments.gpus  # a shard job holds shards of a card, no whole GPU
@@ -1132,6 +1153,7 @@ def submit(argv: list[str]) -> str:
         manifest=str(manifest) if manifest else None,
         after=arguments.after,
         max_jobs=arguments.max_jobs,
+        **({busy.OPEN: named_cpus} if not (alone or outside or (named and gpu_jobs.measured_sharing(named))) and arguments.gpus == 1 and mem not in (None, WHOLE_BOX) else {}),
         **({"shards": packing.shards} if packing.shards else {}),  # a chain's later step reads its shape (D48)
         submitted_at=int(time.time()),
         **({"may_suspend": None if consent is None else sorted(consent)} if arguments.service else {}),
