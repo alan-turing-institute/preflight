@@ -4,7 +4,9 @@ home, and what each answer of the service means here."""
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
+import os
 import math
 import subprocess
 import sys
@@ -127,7 +129,7 @@ def test_a_run_from_the_pack_to_its_results_at_home(service: Service, work: Work
     assert (out / "step").read_text() == "8" and (out / "deep" / "new").read_text() == "new"
     assert (out / "same").read_text() == "8" and (out / "now" / "kept").read_text() == "kept"  # a second name of a file, a folder renamed
     assert (out / "old").read_text() == "changed here since"  # what was only sent there never comes back
-    assert not (out / "link").exists() and not (out / packed.PARTS).exists() and not (service.base / "there" / "project" / "out" / packed.PARTS).exists()
+    assert not (out / "link").exists() and [path.name for path in (out / packed.PARTS).iterdir()] == ["half"] and not (service.base / "there" / "project" / "out" / packed.PARTS).exists()
     assert not list(work.code.parent.glob("to-kaggle-*"))  # nothing of the packing stays
 
 
@@ -259,3 +261,19 @@ def test_folders_from_outside_the_repository_go_in_the_pack_and_come_home(servic
     assert run.poll().exit == 0
     run.fetch(work, ended=True)
     assert (tmp_path / "here" / "far" / "writes" / "new").read_text() == "readearlier"
+
+
+def test_the_pack_has_the_frozen_code_and_not_what_vanished_and_a_result_may_be_one_file(
+        service: Service, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A data folder that also holds code, edited since; a file that is gone when tar comes to it; a result named as a file."""
+    for folder, text in ((work.code, "frozen"), (work.repo, "edited since")):
+        (folder / "inside").mkdir(exist_ok=True)
+        (folder / "inside" / "lib.py").write_text(text)
+    walk = os.walk
+    monkeypatch.setattr(packed.os, "walk", lambda top: ((at, folders, [*names, "gone"]) for at, folders, names in walk(top)))
+    work = dataclasses.replace(work, files=(*work.files, "inside/lib.py"), command=("sh", "-c", "cat ../inside/lib.py > ../table"), fetch=(("table", str(work.repo / "table")),))
+    run = run_of(service)
+    run.start(work, check="", until=time.time() + 100)
+    assert run.poll().exit == 0
+    run.fetch(work, ended=True)
+    assert (work.repo / "table").read_text() == "frozen"

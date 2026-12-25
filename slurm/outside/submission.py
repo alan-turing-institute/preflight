@@ -27,7 +27,7 @@ import site_config
 from access import git, tracked
 
 from outside import book, files, lenders
-from outside.arrivals import refuse_programs
+from outside.arrivals import refuse_programs, unfit
 from outside.provider import Credit, Provider, Refused, Unreadable, Work
 
 RUNNER = Path(__file__).resolve().parent.parent / "outside_run.py"
@@ -184,7 +184,7 @@ def words_there(command: list[str], check: str, python: str, *, named: str = "",
     if not Path(word).name.startswith(remote.INTERPRETER_PREFIX):
         if not named:
             raise Refused(f"the command starts with {word!r}, not a Python: --remote-python NAME=PATH names the Python its imports are checked with there")
-        return Words(tuple(map(each, command)), there, translate(check))
+        return Words((*first, *map(each, command)), there, f"{shlex.join(first)} {translate(check)}" if first and check else translate(check))
     shown = f'{shlex.join(first)} "$HOME"/{shlex.quote(use[2:])}'.strip() if home else shlex.join([*first, use])
     pieces = re.split(rf"(?<![\w./-]){re.escape(word)}(?![\w./-])", check)
     before = tuple(map(each, command[:at]))
@@ -229,6 +229,8 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     except remote.RemoteRefused as error:
         raise Refused(str(error)) from None
     sent = parcel(arguments)
+    if why := unfit(Path(here) for _, here in sent.folders):
+        raise Refused(why)
     refuse_private_parcel(there, name, arguments.project, sent)
     provider = lender(name, there)
     work_id = new_id(arguments.name)

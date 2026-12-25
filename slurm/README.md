@@ -1084,12 +1084,15 @@ Your code is frozen when the job is queued, and each other machine gets that cop
 | the code | `--repo` (default: the git checkout of `--workdir`) and `--entry` (default: the script or `-m` module in the command), with all it imports |
 | settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a tracked file the command names goes by itself |
 | data | `--data DIR`, inside the repository or not. With `--data-base` or `--data-env` it goes to the machine's own data folder, as for another site |
-| earlier results | the `--fetch-back` folder itself, with what is in it. It may lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from (a Python environment, `.git`), or one with source files: another machine writes into it. No `--data` folder may lie in it, nor it in one |
+| earlier results | the `--fetch-back` folder itself, with what is in it, for a `restart` job too. It may be a folder or one file, and lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from (a Python environment, `.git`), or one with source files: another machine writes into it. No `--data` or other `--fetch-back` folder may lie in it, nor it in one. One that holds a link which leads nowhere there, or a checkout below it, keeps the job here |
 
 **A results folder that others write into too** is safe to name. A file that somebody changed here while the job ran elsewhere is not replaced: the
 job's own version goes to `RESULTS/.from-there/NAME-OF-THE-RUN/`, and the log says which files. So does a file whose way leads through a link, into a checkout or
-into a Python environment. Two jobs that add rows to one table at the same time therefore leave two tables: give each job a file of its own. When the
-job ends, its log also names files it wrote outside its result folders, for they are lost with the machine.
+into a Python environment. Two jobs that add rows to one table at the same time therefore leave two tables: give each job a file of its own. Links the
+job makes there do not come home, nor anything in a `.git`. When the job ends, its log also names files it wrote outside its result folders, for they are lost with the machine.
+
+Names after `--data` and `--fetch-back` are read from the top of `--repo`, those in the command from `--workdir`; where the two would mean different folders the
+job is refused, and the whole path settles it. A folder may be named by any path that leads to it, through a link too.
 
 A folder outside the repository keeps its whole path there, below `.from-here` in the project, and the paths in the command
 and in `--check` are changed to match: with `--fetch-back /big/results/mine --data /big/results/other`, a command that says
@@ -1183,7 +1186,7 @@ it is listed as `NAME@SITE`, `train1@colab` below.
 | `--repo`, `--entry`, `--search` | the project and its entry script. The script's import closure is copied when the job is queued, so later edits do not reach it |
 | `--data DIR`, `--data-base`, `--data-env` | data folders, as for another site (above); read when a machine opens, not when the job is queued |
 | `--setup 'CMD'` | a shell line run once on each fresh machine, in the project folder, before the command: install what the machine lacks |
-| `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes and at the end, always as whole files: one the job is writing at that moment waits for the next time, and one it keeps open, such as a log it adds to, until nothing was added for two minutes or the job ends (`--fetch-to` puts it elsewhere). It may not hold source files. A `resume` job's folder is also sent there, so that the job can go on; what the command does not write there never comes back |
+| `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes and at the end, always as whole files: one the job is writing at that moment waits for the next time, and one it keeps open, such as a log it adds to, until nothing was added for two minutes or the job ends (`--fetch-to` puts it elsewhere). It may not hold source files. What is in the folder is also sent there, so that the job finds what it would find here; what the command does not write there never comes back |
 
 What happens to the job:
 

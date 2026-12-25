@@ -104,6 +104,7 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
     ({"--fetch-back": None}, [], "--fetch-back is required"),
     ({"--fetch-back": "src"}, [], "it holds source files"),
     ({"--fetch-back": "docs"}, [], "it holds source files"),
+    ({"--fetch-back": "old"}, [], "holds a link that would lead nowhere there"),
     ({"--project": "secret"}, [], "project secret may not go to c"),
     ({}, ["--gpu"], "--gpu does not go with c"),
     ({}, ["--mem", "8G"], "--mem does not go with c"),
@@ -111,8 +112,10 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
     ({"--class": "resume"}, [], "needs --resume-ok"),
 ])
 def test_what_cannot_run_there_is_refused_before_anything_is_written(
-    send: Callable[..., str], swap: dict, extra: list[str], message: str
+    send: Callable[..., str], repo: Path, swap: dict, extra: list[str], message: str
 ) -> None:
+    (repo / "old").mkdir()
+    (repo / "old" / "last").symlink_to("/nowhere/run1")
     with pytest.raises(submit.Refused, match=re.escape(message)):
         send(*extra, **swap)
     assert not files.site_dir("c").exists()
