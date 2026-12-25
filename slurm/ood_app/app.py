@@ -1475,7 +1475,7 @@ PARTS = ((Kind.RUNNING, "Running"), (Kind.WAITING, "Waiting"), (Kind.PAUSED, "Pa
 NAMED_LEVEL = "high"
 #: What a waiting job waits for, in the words of its row.
 WAIT_WORDS = {Wait.JOB: "after another job", Wait.GPU: "needs a free GPU", Wait.CORES: "needs free cores", Wait.MEMORY: "needs free memory",
-              Wait.MACHINE: "needs a machine that can take it", Wait.TURN: "next in line"}
+              Wait.MACHINE: "needs a machine that can take it", Wait.TURN: "other jobs go first"}
 
 
 def _short_clock(moment: datetime | None, now: datetime) -> str:

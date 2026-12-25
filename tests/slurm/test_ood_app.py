@@ -963,6 +963,8 @@ def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table()
         assert re.findall(r'jobid">#(\d+)<', ran[ran.index('id="h-queue"'):ran.index('id="h-recent"')]) == ids, order
     back = queue_page(app.replace(waiting, reason=gpu_jobs.Reason.BEGIN_TIME))
     assert cells(row_of(back, "8"))["where"] == "gpu-node-1back in the queue, starts again soon"
+    behind = queue_page(app.replace(waiting, reason=gpu_jobs.Reason.PRIORITY))  # slurm's word for a job that is not the first in line
+    assert cells(row_of(behind, "8"))["where"] == "gpu-node-1other jobs go first"
 
 
 def test_every_waiting_job_names_the_machine_in_whose_line_it_stands() -> None:
