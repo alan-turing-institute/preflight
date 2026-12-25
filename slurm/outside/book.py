@@ -28,6 +28,8 @@ from outside import borrowed
 #: Below the user's state folder; one file per site.
 STORE = borrowed.STORE
 HOUR_S = 3600
+#: How an entry ends for which the service gave no machine (`driver.End`).
+NOT_OPENED = "not opened"
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,8 @@ class Entry:
 
     @property
     def used(self) -> float:
+        if self.ended == NOT_OPENED and not self.measured:  # the time it took to be told that none is free, which no service charges
+            return 0.0
         return self.rate * max(self.at - self.opened_at, 0.0) / HOUR_S
 
 

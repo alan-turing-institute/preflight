@@ -39,6 +39,11 @@ def test_promised_is_what_live_work_may_still_use_over_all_its_machines() -> Non
         "q": 500.0, "p": 59.0}
 
 
+def test_a_machine_that_was_not_to_be_had_used_nothing() -> None:
+    refused = replace(T4, rate=2.0, ended=book.NOT_OPENED)
+    assert (refused.used, replace(refused, measured=True).used, replace(refused, ended="").used) == (0.0, 2.0, 2.0)  # measured: it was open
+
+
 def test_a_rate_is_the_services_newest_figure_never_the_listed_one() -> None:
     entries = [replace(T4, rate=1.2, measured=True), replace(T4, rate=1.3, measured=True), replace(T4, rate=9.0),
                replace(T4, rate=7.0, accelerator="L4", measured=True)]

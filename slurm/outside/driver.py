@@ -103,7 +103,7 @@ class End(StrEnum):
     IDLE = "left the accelerator unused"
     LOST = "lost"
     NOT_HOME = "results not home"
-    NOT_OPENED = "not opened"
+    NOT_OPENED = book.NOT_OPENED
     NOT_SENT = "work not sent"
     REFUSED = "refused"
     CANCELLED = "cancelled"
