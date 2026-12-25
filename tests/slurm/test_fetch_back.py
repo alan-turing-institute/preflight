@@ -30,7 +30,7 @@ FORBIDDEN = {"--delete", "--remove-source-files", "--trust-sender", "--old-args"
 needs_rsync = pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync is not installed")
 BIG_BYTES = 20_000_000
 SLOW_KBPS = 2000  # the copy of BIG_BYTES takes about 10 s at this rate, so it is still running when stopped
-STOP_AFTER_S = 2
+BEGUN_WITHIN_S = 9
 PLANNED_BYTES = 88_716_298  # a real dry run of a job folder (design 5)
 
 
@@ -111,7 +111,9 @@ def test_an_interrupted_pull_leaves_no_truncated_file_and_the_rerun_completes_it
     (source / "big.bin").write_bytes(os.urandom(BIG_BYTES))
     running = subprocess.Popen(pull(source, dest, fake_ssh, Existing.UPDATE, f"--bwlimit={SLOW_KBPS}"),
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(STOP_AFTER_S)
+    until = time.monotonic() + BEGUN_WITHIN_S
+    while not any(path.stat().st_size for path in dest.glob(".big.bin.*")) and time.monotonic() < until:  # rsync's own file while it copies
+        time.sleep(0.05)
     running.send_signal(signal.SIGTERM)
     running.wait()
     assert not (dest / "big.bin").exists()

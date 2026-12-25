@@ -27,7 +27,7 @@ import remote
 import site_config
 from access import git, tracked
 
-from outside import book, files, lenders
+from outside import book, files, lenders, packages
 from outside.arrivals import refuse_programs, unfit
 from outside.provider import Credit, Provider, Refused, Unreadable, Work
 
@@ -194,6 +194,18 @@ def parcel(arguments: argparse.Namespace) -> Parcel:
     return Parcel(shipped, tuple(folders), str(workdir.relative_to(shipped.repo)))
 
 
+def packages_of(arguments: argparse.Namespace, sent: Parcel) -> packages.Packages:
+    plan = sent.plan
+    return packages.of(plan.repo, tuple(plan.files), tuple(plan.roots), tuple(arguments.command), plan.repo / sent.workdir)
+
+
+def only_here(arguments: argparse.Namespace, sent: Parcel) -> list[str]:
+    """What to tell the submitter of packages that a machine new each time cannot get; nothing where `--setup` may see to them."""
+    names = () if arguments.setup else packages_of(arguments, sent).only_here
+    return [f"{', '.join(names)}: installed here from a folder, a private index or an address with a sign-in, so Colab or Kaggle cannot add it. If the job uses it, "
+            "send its code (--search DIR in the repository) or install it with --setup"] if names else []
+
+
 def refuse_private_parcel(there: site_config.Outside, name: str, project: str, sent: Parcel) -> None:
     plan = sent.plan
     refuse_private(there, name, project, plan.repo, [*(plan.repo / d for d in plan.data), *(parent / d for parent, d in plan.outside), *(Path(parent, name) for _, parent, name in sent.carried)],
@@ -229,7 +241,8 @@ def work_of(arguments: argparse.Namespace, name: str, there: site_config.Outside
         id=work_id, project=arguments.project, site=name, command=words.command, accelerators=kinds, code=code, files=tuple(plan.files),
         roots=tuple(plan.roots), names=tuple(plan.names), python=words.python, repo=plan.repo, workdir=sent.workdir, data=tuple(plan.data),
         data_outside=tuple((str(parent), d) for parent, d in plan.outside), data_env=arguments.data_env or "", fetch=sent.folders,
-        setup=arguments.setup, spend=spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME, machine_file=there.access.file, carried=sent.carried, **more)
+        setup=arguments.setup, spend=spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME, machine_file=there.access.file, carried=sent.carried,
+        packages=packages_of(arguments, sent).needs if lenders.new_each_time(there.kind) else (), **more)
 
 
 def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: bool,
@@ -276,7 +289,7 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     if not dry_run:
         freeze(work)
     lines = ((f"{len(work.files)} code file(s) frozen now; they and {len(work.data) + len(work.data_outside)} data folder(s) are sent "
-             f"when a machine opens: {', '.join(wanted)}"), said)
+             f"when a machine opens: {', '.join(wanted)}"), said, *(only_here(arguments, sent) if lenders.new_each_time(there.kind) else ()))
     return Prepared(work, folder, [sys.executable, str(RUNNER), str(folder / "work.json")], lines)
 
 

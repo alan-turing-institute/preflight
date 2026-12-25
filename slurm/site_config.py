@@ -522,6 +522,7 @@ class Tuning:
     size_extrapolation_limit: float = 2.0  # --size scales from the largest measured count up to this many times it (D48)
     cores_over_ask: float = 2.0  # a hand-set --cpus this many times the cores from history warns
     check_timeout_s: float = 240.0  # longest a --check may run (D47; the owner's limit)
+    packages_timeout_s: float = 600.0  # longest that a rented machine may spend adding packages before the job's own check
     check_reuse_s: float = 600.0  # a passed check from the same folder and user counts this long (D47)
     check_heavy_gb: float = 8.0  # a check holding more than this many GB is refused: such work is a job (D47)
     idle_every_s: float = 600.0  # the agent's idle check runs this often (D23 C2)

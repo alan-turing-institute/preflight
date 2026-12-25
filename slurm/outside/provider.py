@@ -110,6 +110,7 @@ class Work:
     data_env: str = ""  # variable that tells the command where `data_outside` landed
     fetch: tuple[tuple[str, str], ...] = ()  # (folder relative to `repo`, absolute folder here)
     setup: str = ""  # a shell line run once on a fresh machine, in the project folder
+    packages: tuple[tuple[str, str], ...] = ()  # (name the code imports, what pip is asked for when it is not found there), for a machine that is new each time
     spend: float | None = None  # the most it may use, in the service's unit; None: no cap
     resumes: bool = False  # running the command again goes on from the results brought home
     machine_file: str = ""  # the user's own file `site` stands in (`machines.py`); "": the site file

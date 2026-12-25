@@ -14,7 +14,7 @@ from types import MappingProxyType
 
 import remote
 
-from outside import kaggle_run
+from outside import kaggle_run, packages
 from outside.arrivals import ASIDE, PARTS, Arrivals
 from outside.provider import NotCopied, Work
 from outside.ssh_machine import TIME_UP_GRACE_S, WARDEN
@@ -42,7 +42,7 @@ def add_results(made: tarfile.TarFile, work: Work, project: Path) -> None:
             _add(made, Path(here), project / inside)
 
 
-def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPORT_CHECK), texts: Mapping[str, str] = MappingProxyType({})) -> None:
+def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPORT_CHECK, packages.THERE), texts: Mapping[str, str] = MappingProxyType({})) -> None:
     """Everything the run needs in one file: the project, its data, `tools` in their folder, and `texts`, files by name."""
     project, data = Path(kaggle_run.PROJECT), Path(kaggle_run.DATA)
     code = {project / name for name in work.files}
@@ -83,7 +83,8 @@ def plan_of(work: Work, *, check: str, limit_s: float, use: str = "", idle_s: fl
     to_root = os.path.relpath(".", work.workdir)
     shipped = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
     imports = f"{remote.import_check_line(shipped, list(work.python), to_root)} < {shlex.quote(str(root / kaggle_run.TOOLS / remote.IMPORT_CHECK.name))}"
-    steps = [("the set-up (--setup)", work.setup, "."), ("the check of the machine", check, "."), ("the import check", imports, work.workdir),
+    added = packages.line(work.python, work.packages, program=root / kaggle_run.TOOLS / packages.THERE.name) if work.packages else ""
+    steps = [("the set-up (--setup)", work.setup, "."), ("the packages", added, work.workdir), ("the check of the machine", check, "."), ("the import check", imports, work.workdir),
              ("the job's own check (--check)", work.check, work.workdir)]
     env = ["env", f"{work.data_env}={root / kaggle_run.DATA}"] if work.data_env else []
     return {
