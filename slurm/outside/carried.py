@@ -160,8 +160,10 @@ class Places:
 
     def _left_outside(self, text: str) -> list[str]:
         _, named = _path_in(text, self.workdir)
-        if self._told_anew(named) and (_exists(path := _whole(named, self.workdir)) or not named.startswith(("/", "~/"))):  # a word that is one path, whatever its name holds
-            return [] if self.there(path) is not None or _only_here(path) or not _missing(path) else [str(path)]
+        whole = named.startswith(("/", "~/"))
+        if self._told_anew(named) and (_exists(path := _whole(named, self.workdir)) or not whole):  # a word that is one path, whatever its name holds
+            # `../x` that does not stand here yet would be written beside the project's folder there, and stay there
+            return [] if self.there(path) is not None or _only_here(path) or (whole and not _missing(path)) else [str(path)]
         rest = self._pattern.sub(lambda found: "" if self.there(_whole(found[0], self.workdir)) is not None else found[0], text)
         return outside_folders([rest], self.repo, self.workdir)
 

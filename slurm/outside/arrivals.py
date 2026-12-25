@@ -105,11 +105,11 @@ class Arrivals:
                 os.replace(parts / name, target)
                 if theirs:
                     beside.append(name)
-                elif kept is not None:
-                    kept["ours"][name] = _change_time(target)
+                    if kept is not None:
+                        del kept["coming"][name]
         finally:
             if kept is not None:
-                kept["coming"] = {}
+                kept["ours"], kept["coming"] = _ours(folder, kept), {}
                 if new := sorted({*beside} - {*kept["aside"]}):
                     kept["aside"] = sorted({*kept["aside"], *new})
                     self.out(f"[outside] {folder} was changed here meanwhile, or leads elsewhere: {', '.join(new[:SHOWN])}"
