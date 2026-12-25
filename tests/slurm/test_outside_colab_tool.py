@@ -68,7 +68,7 @@ def google(monkeypatch: pytest.MonkeyPatch) -> Google:
     found = Google()
     parts = {
         "client": {"Assignment": Assignment, "Accelerator": Kind, "Variant": Enum("Variant", {n: n for n in ("DEFAULT", "GPU", "TPU")}, type=str),
-                   "resolve_assign_shape": lambda _: SimpleNamespace(name="STANDARD"),
+                   "resolve_assign_shape": lambda _, high_mem: SimpleNamespace(name="HIGH_RAM" if high_mem else "STANDARD"),
                    "ConnectionInfo": lambda expireTime, url, token, endpoint=None: SimpleNamespace(expire_time=expireTime, url=url, token=token, endpoint=endpoint),
                    "RuntimeProxyInfo": lambda token, tokenExpiresInSeconds, url: SimpleNamespace(token=token, url=url, expires_at=lambda: None)},
         "common": {"state": found.state}, "state": {"SessionState": SimpleNamespace},
@@ -96,7 +96,18 @@ def test_a_machine_is_opened_in_the_standard_shape_and_found_and_closed_by_its_n
     assert ended(colab_tool.find, "gj-1", "T4") == 1  # another kind under that name is not the one asked for, and not "gone"
     colab_tool.close("gj-1", "T4")  # given back all the same
     assert not google.runtimes and not google.records and colab_tool.find("gj-1", "A100") == {}
-    assert colab_tool.offered() == {"offered": ["A100", "T4"]}
+    assert colab_tool.offered() == {"offered": ["A100", "A100-HIGHMEM", "T4", "T4-HIGHMEM"]}
+
+
+def test_the_machine_with_more_memory_is_a_kind_of_its_own(google: Google) -> None:
+    colab_tool.open_machine("gj-2", "A100-HIGHMEM")
+    assert next(iter(google.runtimes.values()))["runtimeSpec"] == {"accelerator": "A100", "shape": "SHAPE_HIGHMEM"}
+    assert colab_tool.find("gj-2", "A100-HIGHMEM") and google.records["gj-2"].machine_shape == "HIGH_RAM"
+    colab_tool.close("gj-2", "A100-HIGHMEM")
+    colab_tool.open_machine("gj-3", "A100")
+    assert ended(colab_tool.find, "gj-3", "A100-HIGHMEM") == 1  # the smaller one is not what was asked for
+    only = {"accelerator": "L4", "shape": "SHAPE_HIGHMEM"}
+    assert colab_tool._name_of(only, [only]) == "L4"  # it comes in one shape, whatever Google calls that
 
 
 @pytest.mark.parametrize(("answer", "code"), [

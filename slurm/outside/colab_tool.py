@@ -37,6 +37,8 @@ class Exit(IntEnum):
     SIGN_IN = 6  # the tool wants to be signed in, which nobody can do here
 
 
+#: What a kind's name ends with when the machine with more memory is meant, which has a bigger A100 too: Google lends it apart from the standard one.
+HIGHMEM = "-HIGHMEM"
 NONE_FREE = frozenset({502, 503, 504})
 BAD_REQUEST, NOT_FOUND = 400, 404
 PROJECT, API = "GPUJOBS_COLAB_PROJECT", "https://colaboratory.googleapis.com/v1beta/"
@@ -85,14 +87,21 @@ def _find_public(name: str, accelerator: str) -> dict[str, object]:
     found = _call("GET", _runtime(name))
     if not found:
         return {}
-    kind = (found.get("runtimeSpec") or {}).get("accelerator")
-    if kind != accelerator or not found.get("connectionInfo"):  # one still being made or going away: not ours to use, and not gone
+    spec = found.get("runtimeSpec") or {}
+    kind = spec.get("accelerator")
+    if kind != accelerator.removesuffix(HIGHMEM) or (accelerator.endswith(HIGHMEM) and spec.get("shape") == "SHAPE_STANDARD") or not found.get("connectionInfo"):  # one still being made or going away: not ours to use, and not gone
         print(f"{name} is there as {kind}, not ready as {accelerator}", file=sys.stderr)
         raise SystemExit(1)
     link = ConnectionInfo(**found["connectionInfo"])
     seconds = int((datetime.fromisoformat(link.expire_time) - datetime.now(UTC)).total_seconds())
     info = RuntimeProxyInfo(token=link.token, tokenExpiresInSeconds=max(seconds, 0), url=link.url)
     return _keep(name, *_kind(accelerator), SimpleNamespace(runtime_proxy_info=info, endpoint=link.endpoint or found["name"].removeprefix("runtimes/")))
+
+
+def _name_of(key: dict[str, str], others: list[dict[str, str]]) -> str:
+    """What this layer calls one of Google's kinds: by its GPU alone, unless that comes in the standard shape as well."""
+    alone = not any(other["accelerator"] == key["accelerator"] and other.get("shape") != key.get("shape") for other in others)
+    return key["accelerator"] + (HIGHMEM if key.get("shape") == "SHAPE_HIGHMEM" and not alone else "")
 
 
 def _specs() -> list[dict[str, str]]:
@@ -102,18 +111,21 @@ def _specs() -> list[dict[str, str]]:
 
 def offered() -> dict[str, object]:
     """Their names; None without the public API, which alone says so."""
-    return {"offered": sorted({key["accelerator"] for key in _specs()}) if _public() else None}
+    if not _public():
+        return {"offered": None}
+    keys = _specs()
+    return {"offered": sorted({_name_of(key, keys) for key in keys})}
 
 
 def _open_public(name: str, accelerator: str) -> dict[str, object]:
     began = time.monotonic()
-    keys = [key for key in _specs() if key["accelerator"] == accelerator]
+    every = _specs()
+    keys = [key for key in every if _name_of(key, every) == accelerator]
     if not keys:  # it was offered when the job was sent, so this may pass
         print(f"Colab does not offer {accelerator} to this account now", file=sys.stderr)
         raise SystemExit(Exit.NO_MACHINE)
-    key = min(keys, key=lambda k: k.get("shape") != "SHAPE_STANDARD")  # the catalogue's figures are the standard shape's
     step = _call("POST", "runtimes", params={"runtimeId": _runtime(name).removeprefix("runtimes/"), "requestId": str(uuid.uuid4())},
-                 json={"runtimeSpec": key}) or {}
+                 json={"runtimeSpec": keys[0]}) or {}
     while not step.get("done") and time.monotonic() - began < READY_S:
         time.sleep(LOOK_S)
         step = _call("GET", str(step["name"])) or {}
@@ -129,9 +141,9 @@ def _open_public(name: str, accelerator: str) -> dict[str, object]:
 def _kind(accelerator: str):
     from colab_cli.client import Accelerator, Variant, resolve_assign_shape
 
-    chosen = Accelerator(accelerator)
+    chosen = Accelerator(accelerator.removesuffix(HIGHMEM))
     variant = Variant.DEFAULT if chosen is Accelerator.NONE else Variant.TPU if chosen.value.startswith("V") else Variant.GPU
-    return variant, chosen, resolve_assign_shape(chosen)
+    return variant, chosen, resolve_assign_shape(chosen, high_mem=accelerator.endswith(HIGHMEM))
 
 
 def _keep(name: str, variant, accelerator, shape, found) -> dict[str, object]:
