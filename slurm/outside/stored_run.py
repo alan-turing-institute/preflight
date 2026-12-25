@@ -33,8 +33,11 @@ from outside.ssh_machine import LOG_BYTES, RUN_DIR
 #: Below `RUN_DIR`: the data from outside the project, a guest's caches and containers, and the two packs while they cross.
 DATA_DIR, HOME_DIR, IN_PACK, OUT_PACK, SLURM_LOG = "data", "home", "in.tar", "out.tar", "slurm.log"
 #: What a guest's programs take as their folders, each below `HOME_DIR`.
-GUEST_ENV = {"XDG_CACHE_HOME": "cache", "XDG_DATA_HOME": "data", "XDG_CONFIG_HOME": "config", "TMPDIR": "tmp", "PYTHONPYCACHEPREFIX": "pycache",
+GUEST_ENV = {"XDG_CACHE_HOME": "cache", "XDG_DATA_HOME": "data", "XDG_CONFIG_HOME": "config", "PYTHONPYCACHEPREFIX": "pycache",
              "CONTAINERS_STORAGE_CONF": "storage.conf"}
+#: A guest's temporary folder, straight below the run's own: Linux takes 107 characters for the name of a socket, and Python's
+#: multiprocessing adds 32 to this folder's.
+TMP_DIR = ".tmp"
 #: A pack and what it unpacks to stand side by side until the pack is deleted.
 ROOM_TIMES = 2
 #: The folder of that site's `submit.py` that holds its batch scripts.
@@ -60,9 +63,13 @@ class StoredRun(SlurmRun):
         return f"{self._state}/{HOME_DIR}"
 
     @property
+    def _guest_places(self) -> dict[str, str]:
+        """The variables that point a guest's programs into the run's folder, each with its absolute path."""
+        return {"TMPDIR": f"{self.root}/{TMP_DIR}"} | {name: f"{self._home_dir}/{inside}" for name, inside in GUEST_ENV.items()}
+
+    @property
     def _export(self) -> str:
-        """The shell words that point a guest's programs into the run's folder."""
-        return "export " + " ".join(f"{name}={shlex.quote(f'{self._home_dir}/{inside}')}" for name, inside in GUEST_ENV.items()) + "; "
+        return "export " + " ".join(f"{name}={shlex.quote(path)}" for name, path in self._guest_places.items()) + "; "
 
     def _as_guest(self) -> StoredRun:
         export = self._export
@@ -85,7 +92,7 @@ class StoredRun(SlurmRun):
         """A guest's folders, the file that keeps its containers among them, and the mark that this run is a guest's. First of all, so that a run that
         fails at any step after is still cleaned as one."""
         home = self._home_dir
-        folders = " ".join(shlex.quote(f"{home}/{inside}") for name, inside in GUEST_ENV.items() if name != "CONTAINERS_STORAGE_CONF")
+        folders = " ".join(shlex.quote(path) for name, path in self._guest_places.items() if name != "CONTAINERS_STORAGE_CONF")
         store = f'[storage]\ndriver = "overlay"\ngraphroot = "{home}/containers/store"\nrunroot = "{home}/containers/run"\n'
         self._call(f"mkdir -p {folders} && cat > {shlex.quote(home)}/{GUEST_ENV['CONTAINERS_STORAGE_CONF']} && touch {shlex.quote(self._state)}/guest",
                    stdin=store.encode())

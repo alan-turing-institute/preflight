@@ -39,7 +39,7 @@ DF = '#!/bin/sh\n[ -e "$HOME/no-room" ] && {{ echo head; echo "x 0 0 1 0% /"; ex
 #: A job that writes wherever a program would keep something.
 WRITES = """import os, pathlib, re
 for name in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "TMPDIR", "PYTHONPYCACHEPREFIX"):
-    if ".gpujobs-run" in (value := os.environ.get(name, "")):  # a guest's are in the run's folder
+    if "/.placed/" in (value := os.environ.get(name, "")):  # a guest's are in the run's folder
         pathlib.Path(value, "left").write_text(name)
 if conf := os.environ.get("CONTAINERS_STORAGE_CONF"):
     store = pathlib.Path(re.search('graphroot = "(.*)"', pathlib.Path(conf).read_text()).group(1))
@@ -90,6 +90,7 @@ def test_every_step_of_a_guest_keeps_what_it_writes_in_the_runs_folder(lender: O
     for noted in ("at-setup", "at-submit", "in-setup", "in-check", "first"):
         said = (home / noted).read_text().split()
         assert said and all(line.removeprefix("at=").startswith(str(root)) for line in said), noted
+        assert all(len(line.removeprefix("at=")) <= len(str(root)) + 5 for line in said), "a socket's name must fit below it"
     assert (root / ".gpujobs-run" / "slurm.log").exists() and not (root / ".gpujobs-run" / "in.tar").exists()
     ended(run)
     assert list((root / ".gpujobs-run" / "home" / "cache").iterdir())  # the job's own command, which that slurm handed nothing
