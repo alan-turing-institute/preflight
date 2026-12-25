@@ -44,10 +44,10 @@ def arguments(repo: Path, **given: object) -> argparse.Namespace:
 class Box:
     """Stands in for subprocess.run: records calls; answers md5sum with the real digests unless told to differ."""
 
-    def __init__(self, repo: Path, *, stale: bool = False, stray: str = "", old: bool = False) -> None:
+    def __init__(self, repo: Path, *, stale: bool = False, stray: str = "", old: bool = False, rsync: int = 0) -> None:
         self.calls: list[list[str]] = []
         self.sent: list[str] = []  # what was piped to the other site's Python
-        self.repo, self.stale, self.stray, self.old = repo, stale, stray, old
+        self.repo, self.stale, self.stray, self.old, self.rsync = repo, stale, stray, old, rsync
 
     def __call__(self, argv: list[str], **kw: object) -> SimpleNamespace:
         self.calls.append(argv)
@@ -58,8 +58,8 @@ class Box:
         if argv[-1].endswith("gpujobs-submit --help"):
             return SimpleNamespace(returncode=0, stdout="usage: submit.py" + ("" if self.old else " [--check CMD]"), stderr="")
         if argv[0] == "rsync":
-            out = "<f.st...... run.py\n"  # a push itemizes sent files as "<f" (rsync(1))
-        elif argv[0] == "ssh" and "md5sum" in argv[-1]:
+            return SimpleNamespace(returncode=self.rsync, stdout="<f.st...... run.py\n", stderr="rsync says")  # a push itemizes sent files as "<f" (rsync(1))
+        if argv[0] == "ssh" and "md5sum" in argv[-1]:
             names = argv[-1].split("md5sum ")[1].replace("'", "").split()
             out = "".join(
                 f"{'0' * 32 if self.stale else hashlib.md5((self.repo / n).read_bytes()).hexdigest()}  {n}\n" for n in names
@@ -134,6 +134,14 @@ def test_a_job_goes_on_to_an_account_lent_at_the_other_site(repo: Path, monkeypa
     sent = submit.parser().parse_args([word.strip("{};") for word in words[words.index("gpujobs-submit") + 1:]])
     assert (sent.site, sent.accel, sent.spend, sent.setup, sent.fetch_back, sent.also, sent.local_reason) == ("colab@carol", "T4", ["2"], "pip install x", ["runs/a"], ["src/lib.py"], None)
     assert (str(sent.repo), sent.entry, sent.data, [word for word in sent.command if word != "--"]) == (".", "run.py", ["data/set"], ["python", "run.py", "a b"]) and not box.sent
+
+
+def test_a_file_that_vanished_during_the_copy_does_not_stop_the_job_and_a_failed_copy_does(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(remote.subprocess, "run", Box(repo, rsync=24))
+    assert remote.submit(arguments(repo), SimpleNamespace(remotes={"turing": REMOTE})).startswith("[submit] job 7")
+    monkeypatch.setattr(remote.subprocess, "run", Box(repo, rsync=23))
+    with pytest.raises(remote.RemoteRefused, match="rsync says"):
+        remote.submit(arguments(repo), SimpleNamespace(remotes={"turing": REMOTE}))
 
 
 def test_a_mismatch_after_the_copy_queues_nothing(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

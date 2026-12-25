@@ -110,7 +110,7 @@ class SlurmRun(SshMachine):
             self._prepare(work, check)
             state = shlex.quote(self._state)
             line = shlex.join([*work.asks, "--name", self._job_name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
-            self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent")
+            self._call(f"rm -f {state}/exit {state}/pid; {self._note_there(work)}")
             self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {remote.chosen_by_its_user(self.site.submit_command)} {line}) || "
                         f"{{ code=$?; [ $code = {SSH_FAILED} ] || rm -f {state}/sent; exit $code; }}; "  # refused: then nothing was handed in
                         f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)

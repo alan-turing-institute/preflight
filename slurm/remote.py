@@ -21,7 +21,7 @@ import json
 import os
 import shlex
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,6 +58,8 @@ class AnswerLost(RemoteUnreachable):
 #: Exit codes that speak of the connection, not of the work: ssh's own (ssh(1)), and rsync's for a broken stream, a socket
 #: error and the two timeouts (rsync(1)). rsync hands on ssh's.
 CONNECTION_FAILED = frozenset({255, 10, 12, 30, 35})
+#: ... and when it sent what was still there: a file may vanish while its folder is read (24), as one that is renamed when it is complete.
+SENT = frozenset({0, 24})
 
 
 def sharing(control: Path) -> list[str]:
@@ -114,12 +116,12 @@ def _parity():
     return module
 
 
-def _run(argv: list[str], what: str, stdin: str | None = None, timeout: float | None = None, env: Mapping[str, str] | None = None) -> str:
+def _run(argv: list[str], what: str, stdin: str | None = None, timeout: float | None = None, env: Mapping[str, str] | None = None, fine: Collection[int] = (0,)) -> str:
     try:
         done = subprocess.run(argv, capture_output=True, text=True, check=False, input=stdin, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         raise RemoteUnreachable(f"{what} did not answer within {timeout:g} s") from None
-    if done.returncode != 0:
+    if done.returncode not in fine:
         kind = RemoteUnreachable if done.returncode in CONNECTION_FAILED else RemoteRefused
         raise kind(f"{what} failed (exit {done.returncode}): {(done.stderr or done.stdout).strip()[:800]}")
     return done.stdout
@@ -251,7 +253,7 @@ def sync(
         if over := over_link(sum(planned), there.link_max_mb):
             raise RemoteRefused(f"{over}. Leave the large folders out of --data and bring them there another way: what is there already, "
                                 "byte for byte, is not sent again")
-    return sum(_changed_items(_run(argv, what)) for what, argv in copies)
+    return sum(_changed_items(_run(argv, what, fine=SENT)) for what, argv in copies)
 
 
 def verify(there: There, root: str, repo: Path, files: list[str]) -> None:

@@ -302,8 +302,10 @@ def test_a_job_without_a_checkpoint_stays(world: World) -> None:
     arrivals.note_sent([world.repo / "results"])
     world.step()
     assert not (world.folder(job) / WISH).exists()  # another job that shares the folder wrote it
-    with arrivals.taking(world.repo / "results", ["last.ckpt"]):
-        checkpoint(world, 100)
+    (parts := arrivals.parts(world.repo / "results")).mkdir(parents=True)
+    checkpoint(world, 100)
+    os.replace(world.repo / "results" / "last.ckpt", parts / "last.ckpt")
+    arrivals.put(world.repo / "results", parts, ["last.ckpt"])
     world.step()
     assert (world.folder(job) / WISH).exists()
 
@@ -747,7 +749,7 @@ def test_the_share_found_while_it_waits_is_kept_for_a_job_of_several_machines(wo
         assert record.load_asked(record.of_job(gpu_jobs.read_sidecar(job))).here.shards == 4
 
 
-def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World, tmp_path: Path) -> None:
+def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     far, repo = tmp_path / "far", world.repo
     for name in ("mine", "theirs"):
         (far / name).mkdir(parents=True)
@@ -773,6 +775,16 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     assert world.where(left_out) == "here"  # it names a folder that is not sent
     asked = record.load_asked(record.of_job(gpu_jobs.read_sidecar(left_out)))
     assert set(asked.out) == {"paid", "free"} and "theirs, not sent there" in asked.out["free"]
+    (repo / "train").mkdir()
+    (far / "mine" / "last").symlink_to(tmp_path / "nowhere")
+    capsys.readouterr()
+    unfit = submit.submit([*words, "--name", "unfit", "--fetch-back", str(far / "mine"), "--", *command, "train"])
+    assert world.where(unfit) == "here" and "holds a link that would lead nowhere there" in record.load_asked(record.of_job(gpu_jobs.read_sidecar(unfit))).out["free"]
+    (far / "mine" / "last").unlink()
+    (repo / "pkg" / "big.npy").write_text("")
+    submit.submit([*words, "--name", "mode", "--fetch-back", str(far / "mine"), "--", *command, "train", "--dir=pkg"])
+    said = capsys.readouterr().out
+    assert "note: train: in the command, and also a folder here that does not go" in said and "of pkg only what git tracks goes (big.npy does not)" in said
 
 
 @pytest.mark.parametrize(("policy", "extra", "busy_here", "said"), [

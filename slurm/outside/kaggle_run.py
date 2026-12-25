@@ -41,6 +41,10 @@ LINGER_S = 30
 STOPPED_BY_TIME = (124, 137)
 
 
+#: The note in a pack whose one entry is the result itself: the command made a file of the name that was given for a folder.
+ITSELF = "gpujobs.itself"
+
+
 class CannotRun(Exception):
     """The work cannot be run here; the message names why."""
 
@@ -84,9 +88,9 @@ def limited(limit_s: float, grace_s: int, argv: list[str]) -> list[str]:
 
 
 def files(folder: Path) -> dict[Path, int]:
-    """The plain files of a result folder, each with its change time, which no program can set."""
+    """The plain files of a result folder, each with its change time, which no program can set. The result may be one file of that name."""
     found = {}
-    for path in sorted(folder.rglob("*")) if folder.is_dir() else ():
+    for path in (folder, *sorted(folder.rglob("*"))) if folder.exists() else ():
         with contextlib.suppress(FileNotFoundError):  # the command renamed or deleted it meanwhile
             at = path.lstat()
             if stat.S_ISREG(at.st_mode):
@@ -103,11 +107,12 @@ def save(folder: Path, names: list[Path], target: Path) -> int:
     """Pack these files of a folder. How many bytes the pack has, 0 when there is nothing."""
     if not names:
         return 0
-    beside = target.with_suffix(".part")
+    beside, itself = target.with_suffix(".part"), names == [folder]
     try:
-        with tarfile.open(beside, "w", dereference=True) as pack:  # so a second name of a file is packed as a file, not as a link
+        # `dereference`: a second name of a file is packed as a file, not as a link
+        with tarfile.open(beside, "w", dereference=True, format=tarfile.PAX_FORMAT, pax_headers={ITSELF: "yes"} if itself else None) as pack:
             for path in names:
-                pack.add(path, path.relative_to(folder), recursive=False)
+                pack.add(path, folder.name if itself else path.relative_to(folder), recursive=False)
     except OSError:
         beside.unlink(missing_ok=True)
         raise
