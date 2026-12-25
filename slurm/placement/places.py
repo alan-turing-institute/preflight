@@ -23,7 +23,7 @@ import specs
 from outside import book, files, lenders, slurm_job
 from outside.provider import Credit, Unreadable, Work
 from outside.slurm_job import LEFT, SlurmJob
-from site_config import Outside, Remote, Runs
+from site_config import Outside, OutsideKind, Remote, Runs
 
 from placement import rules
 from placement.record import CODE, DRIVER, Asked, Placed, Shape, folder_of, queued
@@ -253,7 +253,7 @@ class Now:
             price = kind.rate if rate is None else rate
             place = Place(f"{name}@{kind.name}", f"{there.access.title or name} {kind.name}", self._ms(asked, name, there, kind.name),
                           0.0 if free_credit or lapses else price, credit.unit if credit else "", kind.name in there.cheap,
-                          kind.name in asked.named, there.session_max_h * HOUR_S)
+                          kind.name in asked.named, math.inf if there.kind is OutsideKind.PULL else there.session_max_h * HOUR_S)  # nobody ends a machine of one's own
             why = out or ("" if kind.runs in asked.runs else f"its code does not run on {kind.runs}") or short_of_memory(asked, kind.memory_gb or None, kind.ram_gb)
             why = why or (f"only for a job that names it: --accel {kind.name}" if not place.named and lenders.by_name_only(there, kind.name) else "")
             why = why or ("" if asked.resumes else rules.cut_off(place, price, mine))

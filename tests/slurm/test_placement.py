@@ -1041,4 +1041,6 @@ def test_a_waiting_job_is_told_once_of_a_free_gpu_that_nvidia_code_does_not_run_
     ordinary()
     assert told() == ""
     shut.clear()
-    assert world.where(world.hand_in("--runs", "cuda,mps")) == "mac" and told() == ""
+    for job_class in ("resume", "restart"):  # one that starts from nothing too: no service ends a machine of one's own
+        assert world.where(job := world.hand_in("--runs", "cuda,mps", job_class=job_class, spend="")) == "mac" and told() == ""
+        del world.jobs[job]
