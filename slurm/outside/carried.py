@@ -142,7 +142,7 @@ class Places:
 
     def _one(self, word: str) -> str:
         path = _whole(word, self.workdir)
-        if word.startswith("../") and path.is_relative_to(self.repo) and not self._led_out(path):
+        if word.startswith("../") and path.is_relative_to(self.repo) and not self._by_link(path):
             return word  # the same there, from whatever folder the shell line has gone to
         there = None if _only_here(path) else self.there(path)
         return word if there is None else there + ("/" if word.endswith("/") else "")
@@ -167,7 +167,11 @@ class Places:
         here = _whole(path, self.workdir)
         if not here.is_relative_to(self.repo) or self._goes(inside := here.relative_to(self.repo)):
             return False
-        return self._led_out(here) or self._in_place(inside) != inside
+        return self._by_link(here)
+
+    def _by_link(self, path: Path) -> bool:
+        """Whether a path of the repository is another one there, for a link on its way."""
+        return self._led_out(path) or self._in_place(inside := path.relative_to(self.repo)) != inside
 
     def refuse_left(self, texts: Sequence[str]) -> None:
         """Refuse a command that names paths of this machine which are not sent; all of them at once."""
@@ -176,7 +180,8 @@ class Places:
             raise Refused(f"the command names {', '.join(left)}, not sent there: name each folder with --fetch-back (the job writes it) or --data (it only reads it), "
                           "a file of the repository with --also")
         if odd := next((path for text in texts if not _exists(_whole(path_in(text, self.workdir), self.workdir)) for word in words_within(text)
-                         if not (path := path_in(word, self.workdir)).startswith(("/", "~/", "../")) and self._told_anew(path)), None):
+                         if not (path := path_in(word, self.workdir)).startswith(("/", "~/")) and (here := _whole(path, self.workdir)).is_relative_to(self.repo)
+                         and not self._goes(here.relative_to(self.repo)) and self._by_link(here)), None):
             raise Refused(f"{odd}: in a shell line or a list, this leads through a link that is not there: give its whole path")
 
     def _left_outside(self, text: str) -> list[str]:
