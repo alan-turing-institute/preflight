@@ -250,10 +250,22 @@ def test_a_damaged_reading_is_read_afresh_and_stops_no_page(there: There, damage
 
 def test_a_refresh_nobody_waits_for_starts_once(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
     site = dataclasses.replace(site_config.load(), remotes={"far": THERE})
-    started = []
-    monkeypatch.setattr(sites_view, "subprocess", SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=lambda argv, **kw: started.append((argv, kw))))
+    started, asked, answers = [], [], [0, 1, OSError("no systemd")]
+
+    def systemd(argv: list[str], **kw: object) -> SimpleNamespace:
+        asked.append(argv)
+        answer = answers.pop(0) if answers else 1
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(returncode=answer)
+
+    monkeypatch.setattr(sites_view, "subprocess", SimpleNamespace(DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
+                                                                  run=systemd, Popen=lambda argv, **kw: started.append((argv, kw))))
+    # the user's own systemd starts it, outside whatever holds the page's service in; where that does not take it, it is started here
+    assert sites_view.start_refresh(site, "py") and not started
+    assert asked[0][:2] == ["systemd-run", "--user"] and asked[0][asked[0].index("--") + 1 :][::2] == ["py", "refresh"]
     assert sites_view.start_refresh(site, "py") and started[0][0][::2] == ["py", "refresh"] and started[0][1]["start_new_session"]
-    assert sites_view.start_refresh(site, "py", accounts=True) and started.pop()[0][-1] == sites_view.ACCOUNTS
+    assert sites_view.start_refresh(site, "py", accounts=True) and started.pop()[0][-1] == sites_view.ACCOUNTS  # no systemd at all
     with sites_view._alone(wait=False):
         assert not sites_view.start_refresh(site)  # one runs
         assert sites_view.refresh(site) == {}

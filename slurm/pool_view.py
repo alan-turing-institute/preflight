@@ -111,6 +111,7 @@ class Machine:
     accel: str = ""  # of a machine that calls here for its jobs: what `--accel` calls it
     lent: bool = False  # somebody's own computer, which lends jobs a part of itself
     gpus: int = 0
+    gpus_free: int = 0  # of them, those nothing holds
     gpu: str = ""
     gpu_gb: float | None = None  # each GPU's own memory; None: not known, or it has none of its own
     unified: bool = False  # the GPU works in the machine's memory
@@ -350,7 +351,7 @@ def _node(node: site_config.Node, row: Mapping[str, int | str] | None, queue: Se
     state, label = _busy(gpus, free, cores_free) if gpu_jobs.takes_jobs(row) else (State.CLOSED, "Closed")
     partitions = set(str(row["partitions"]).split(","))
     return Machine(
-        node.name, terms, state, label, lent=node.part_time, spec=spec, gpus=gpus, cores=int(row["cpus"]), cores_free=cores_free, memory_gb=_gb(int(row["mem_mb"])),
+        node.name, terms, state, label, lent=node.part_time, spec=spec, gpus=gpus, gpus_free=free, cores=int(row["cpus"]), cores_free=cores_free, memory_gb=_gb(int(row["mem_mb"])),
         memory_free_gb=_gb(int(row["mem_mb"]) - int(row["mem_used_mb"])), ours=tuple(Holder(job.job_id, _label(job.name), True) for job in holders),
         waiting=sum(job.state == gpu_jobs.State.PENDING and bool(partitions & set(job.partition.split(","))) for job in queue),
         note=note or (str(row["reason"]).removeprefix(node_check.REASON_PREFIX).strip() or "slurm gives no reason") if state is State.CLOSED else note, **kind)
@@ -382,7 +383,7 @@ def _remote(name: str, there: site_config.Remote, mine: machines.Mine, measured:
     if failure:
         state, label = State.SILENT, "No answer"
     return Machine(
-        name, terms, state, label, host=there.host, spec=spec, gpus=good.gpus, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
+        name, terms, state, label, host=there.host, spec=spec, gpus=good.gpus, gpus_free=good.gpus_free, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
         memory_free_gb=_gb(good.mem_free_mb), ours=tuple(Holder(job.job, _label(job.name), False) for job in held), others=good.gpus_others,
         waiting=good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs),
         note=silent or (f"closed there: {', '.join(good.closed)}" if good.closed else ""), read_at=good.at,
@@ -403,7 +404,7 @@ def _caller(name: str, there: site_config.Outside, mine: machines.Mine, measured
     spec, gpus = measured.spec(measuring.Target(name, there, kind.name)), 0 if kind.runs is site_config.Runs.CPU else kind.count
     state, label = (State.CLOSED, "Away") if away else _busy(gpus, 0 if opened else gpus, 0 if opened else kind.cores)
     return Machine(
-        name, terms, state, label, accel=kind.name, spec=spec, gpus=gpus, gpu=gpu_name(spec.gpu.name) if spec.gpu and not spec.gpu_on else kind.name,
+        name, terms, state, label, accel=kind.name, spec=spec, gpus=gpus, gpus_free=0 if opened else gpus, gpu=gpu_name(spec.gpu.name) if spec.gpu and not spec.gpu_on else kind.name,
         gpu_gb=kind.memory_gb or None, unified=kind.runs is site_config.Runs.MPS, cores=kind.cores, cores_free=0 if opened else kind.cores,
         memory_gb=kind.ram_gb, memory_free_gb=0.0 if opened else kind.ram_gb,
         ours=_ours(book.read(book.path_of(name)).values(), opened, kind.name), note=f"{away}; a job sent there waits for it" if away else "")

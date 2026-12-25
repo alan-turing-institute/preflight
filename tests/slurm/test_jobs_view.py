@@ -135,8 +135,8 @@ def test_waiting_reason_sentences() -> None:
         "newest": "paused by root at 2026-10-20 12:40 UTC; resume: resume.py 300",
         "nobody": "paused; resume: resume.py 300",
         "admin": "held by an admin (requeue limit or admin hold)",
-        "urgent": "held since 2026-10-20 12:40 UTC while urgent work (timing) runs, so the jobs it "
-                  "pushed out start first; released automatically",
+        "urgent": "held since 2026-10-20 12:40 UTC until the jobs that urgent work (timing) pushed out have "
+                  "started again; released automatically",
         "released": "held by an admin (requeue limit or admin hold)",  # an old urgent hold, released since
         "for room": "held since 2026-10-21 16:26 UTC so a job that ranks above it keeps the room made for it (levels pause "
                     "lower CPU jobs); released automatically",

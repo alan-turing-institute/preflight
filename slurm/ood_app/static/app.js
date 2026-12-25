@@ -11,6 +11,7 @@ const SOON_MS = 3000;  // the first look again while a machine is being asked ([
 // scrolled sideways, are kept.
 function swap(part, next) {
   if (next.innerHTML === part.innerHTML) return;
+  if (part.querySelector("form[data-part-time][data-typed]")) return; // a limit half typed is not wiped
   const chosen = window.getSelection();
   if (chosen && !chosen.isCollapsed && chosen.containsNode(part, true)) return;
   const name = (e) => e.getAttribute("href") || e.getAttribute("aria-label");
@@ -183,21 +184,31 @@ function partTimeForm(form) {
   partTime(form.dataset.node, form.dataset.partTime, payload);
 }
 
+// Delegated: the controls sit in a live part, which is replaced while the page is open.
 function partTimeControls() {
-  for (const form of document.querySelectorAll("form[data-part-time]")) {
-    form.addEventListener("submit", (event) => { event.preventDefault(); partTimeForm(form); });
-  }
-  for (const box of document.querySelectorAll("input[data-part-time=switch]")) {
-    box.addEventListener("change", () => partTime(box.dataset.node, box.checked ? "accept" : "close", {}));
-  }
-  for (const button of document.querySelectorAll("button[data-part-time=give_back]")) {
-    button.addEventListener("click", async () => {
-      const jobs = Number(button.dataset.jobs);
-      const detail = "This closes " + button.dataset.node + " and sends back " + jobs + " running job" + (jobs === 1 ? "" : "s")
-        + " to the queue; each starts again from its checkpoint elsewhere.";
-      if (await confirmInPage("Give " + button.dataset.node + " back?", detail, false)) partTime(button.dataset.node, "give_back", {});
-    });
-  }
+  document.addEventListener("submit", (event) => {
+    const form = event.target.closest("form[data-part-time]");
+    if (form === null) return;
+    event.preventDefault();
+    delete form.dataset.typed;
+    partTimeForm(form);
+  });
+  document.addEventListener("input", (event) => {
+    const form = event.target.closest("form[data-part-time]");
+    if (form !== null) form.dataset.typed = "1";
+  });
+  document.addEventListener("change", (event) => {
+    const box = event.target.closest("input[data-part-time=switch]");
+    if (box !== null) partTime(box.dataset.node, box.checked ? "accept" : "close", {});
+  });
+  document.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-part-time=give_back]");
+    if (button === null) return;
+    const jobs = Number(button.dataset.jobs);
+    const detail = "This closes " + button.dataset.node + " and sends back " + jobs + " running job" + (jobs === 1 ? "" : "s")
+      + " to the queue; each starts again from its checkpoint elsewhere.";
+    if (await confirmInPage("Give " + button.dataset.node + " back?", detail, false)) partTime(button.dataset.node, "give_back", {});
+  });
 }
 
 // The admins' maintenance banner (D43): each button leaves one request for the site's restart slot, which decides.

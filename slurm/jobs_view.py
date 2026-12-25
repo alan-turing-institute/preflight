@@ -320,6 +320,13 @@ def _held_for_room(event: Event) -> bool:
             and event.fields.get("how") in _ROOM_HOLDS)
 
 
+def urgent_hold(job_id: str, events: Iterable[Event]) -> Event | None:
+    """The hold urgent work put on a job, while that is its newest hold, release or resume (a hold that keeps room for a
+    higher job counts as one)."""
+    held = [e for e in events if e.job == job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
+    return held[-1] if held and held[-1].action == EventAction.URGENT_HOLD else None
+
+
 @dataclass(frozen=True)
 class ChainNode:
     """A job with the jobs it waits for (`before`) or that wait for it (`after`); only one side is filled per node."""
@@ -436,12 +443,12 @@ def waiting_reason(
             return f"paused{by} with no end set ({paused[-1].fields.get('reason')}); resume: resume.py {job.job_id}"
         return f"paused{by}; starts again by itself {end.text()}; sooner: resume.py {job.job_id}"
     if reason == Reason.HELD_ADMIN:
-        holds = [e for e in held if e.action in _HOLD_ACTIONS]
-        if holds and holds[-1].action == EventAction.URGENT_HOLD:
-            urgent = str(holds[-1].fields.get("urgent") or "").split(": ", 1)[0]  # older holds also carry its description
+        hold = urgent_hold(job.job_id, held)
+        if hold is not None:
+            urgent = str(hold.fields.get("urgent") or "").split(": ", 1)[0]  # older holds also carry its description
             work = f" ({urgent})" if urgent else ""
-            return (f"held since {_when(holds[-1].at)} while urgent work{work} runs, so the jobs it pushed out start "
-                    "first; released automatically")
+            return (f"held since {_when(hold.at)} until the jobs that urgent work{work} pushed out have started again; "
+                    "released automatically")
         return "held by an admin (requeue limit or admin hold)"
     if reason == Reason.RESOURCES and rooms is not None:
         need = Need.of_job(job, records.get(job.job_id, {}))

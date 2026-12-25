@@ -52,6 +52,7 @@ from outside.provider import UNIT, Credit, Refused, Unreadable
 
 SENT, SITES, USED = Path("gpujobs") / "sent", Path("gpujobs") / "sites", Path("gpujobs") / "used"
 DAY_S = 86400
+SYSTEMD_RUN_S = 10  # seconds to wait for the user's systemd to take a reading that nobody waits for
 #: How far the clock of another machine may be off when a job is known by its name and time only.
 CLOCK_SLACK_S = 120
 #: `refresh`'s option for reading the accounts as well.
@@ -526,9 +527,22 @@ def start_refresh(site: site_config.Site, python: str = sys.executable, *, accou
     with _alone(wait=False) as alone:
         if not alone:
             return False
-    subprocess.Popen([python, str(Path(__file__).resolve()), "refresh", *([ACCOUNTS] if accounts else [])], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    command = [python, str(Path(__file__).resolve()), "refresh", *([ACCOUNTS] if accounts else [])]
+    if not _start_apart(command):
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return True
+
+
+def _start_apart(command: list[str]) -> bool:
+    """Start `command` through the user's own systemd; whether that took it. A page's service may be allowed to reach only a few
+    hosts, and what it starts itself inherits that: a reading started there finds no service at all."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    try:
+        done = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--", *command], env={**os.environ, "XDG_RUNTIME_DIR": runtime},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=SYSTEMD_RUN_S, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
 
 
 def clock(at: float) -> str:

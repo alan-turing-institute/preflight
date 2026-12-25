@@ -1,21 +1,20 @@
 <div class="page-head">
-<div><h1>Queue</h1><p class="sub">Which machines are free and what runs on them, then every job that has not finished, in the order slurm will start them. Click a heading of the queue to sort by it.</p></div>
-<p class="live-note" id="live-note" role="status" aria-live="polite">Updated $updated · refreshes every 10 s</p>
+  <h1>Queue</h1>
+  <p class="live-note" id="live-note" role="status" aria-live="polite">Updated $updated · refreshes every 10 s</p>
 </div>
 $offer
 $maintenance
 <div data-live="now">$now</div>
-<div data-live="tiles">$tiles</div>
+<div data-live="machines">$machines</div>
 $part_time
 <section class="card" aria-labelledby="h-queue">
-<div data-live="queue-head">$queue_head</div>
-$queue_tools
-<div data-live="queue">$queue</div>
-$levels
+  <div class="jobs-head">
+    <div data-live="queue-head">$queue_head</div>
+    $queue_tools
+  </div>
+  <div data-live="queue">$queue</div>
 </section>
+<section class="card" aria-labelledby="h-recent" data-live="recent">$recent</section>
 <div data-live="sites">$sites</div>
-<section class="card" aria-labelledby="h-recent">
-<div data-live="recent-head">$recent_head</div>
-$recent_tools
-<div data-live="recent">$recent</div>
-</section>
+$later
+$levels
