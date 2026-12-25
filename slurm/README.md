@@ -1139,6 +1139,13 @@ that cannot start here is handed in as such a job with `--paid now`, instead of 
 as this machine (`not timed`), its price an hour (`no cost`), and `free` or why it cannot have the job now. `--dry-run`
 prints it and queues nothing. The job's log gets a `[place]` line for every change, and its page says where it is and why.
 
+### Many independent pieces of work
+
+One job of 8 cores that walks through many single-core pieces (fits, seeds, splits) waits until 8 cores are free, keeps them all until its last
+piece is done, and cannot use a ninth. Hand in one small `resume` job for each piece instead: one core, a result file of its own, one
+`--project` for all and names such as `fit-001`. Each starts as soon as one core is free anywhere it may run, and a job that needs one piece waits for that
+piece alone (`--after`). Pieces of a few seconds go together, a few minutes of work to a job.
+
 ### The best machine by default
 
 With `say_where = "enforce"` in the site file, a job with one GPU that would wait here says one of two things: where its results go
