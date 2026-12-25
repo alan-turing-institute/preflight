@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import remote
+from conftest import with_folders_from_here
 from outside import ssh_machine
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
 from outside.ssh_machine import RUN_DIR, SELF_END_AFTER_S, SelfEnd, SshMachine
@@ -205,3 +206,11 @@ def test_a_machine_that_hangs_is_unreachable_within_the_limit(machine: SshMachin
 
     with pytest.raises(Unreachable, match="did not answer in 20 s"):
         replace(machine, run=hang).poll()
+
+
+def test_folders_from_outside_the_repository_go_there_and_come_home(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    work = with_folders_from_here(work, tmp_path / "here")
+    machine.start(work, **PLAIN)
+    assert wait(machine).exit == 0
+    machine.fetch(work, ended=True)
+    assert (tmp_path / "here" / "far" / "writes" / "new").read_text() == "readearlier"

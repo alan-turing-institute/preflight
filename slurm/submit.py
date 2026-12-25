@@ -72,9 +72,12 @@ job here (data that exists only on this box, a job that must run here): the reas
 record. A remote that does not answer, or whose output is not understood, allows the job (fail open) and says so. Every
 decision, a `--dry-run` too, prints one `[submit] turing-first: ...` line. Nothing is moved by itself.
 
+SAY WHERE (site field `say_where`): a job with one GPU that would wait here, and could run on another machine of its user, names its results
+folder (`--fetch-back`, see below) or says why it stays (`--local-reason`); one that does neither is told so (`recommend`) or refused (`enforce`).
+
 THE BEST MACHINE (`placement/`): a job with one GPU that names its results folder (`--fetch-back`) and no `--site` runs on the best
 machine that can take it, here or elsewhere, and may move while it runs. It stays one job of this slurm: what it asks for changes. The
-places are printed as a table, with what each costs and why one is left out (README, section 7).
+places are printed as a table (folders outside `--repo` go too, `outside/carried.py`), with what each costs and why one is left out (README, section 7).
 
 CHECK IN A DRY RUN: `--dry-run` only prints the job's `--check`. With `--run-check` (valid only with `--dry-run`, and not
 with `--site`) the dry run runs it as a real submission does, in `checks.settle`: the same time limit, folder, hidden GPU
@@ -128,7 +131,7 @@ from gpu_jobs import (  # shared with the job wrapper's advice (D37)
     MB_PER_G,
     OOM_BUMP_RATIO,
 )
-from outside import borrowed, guard, submission
+from outside import borrowed, carried, guard, submission
 from outside import provider as outside_provider
 from placement import hand_in
 from placement import record as placement_record
@@ -341,17 +344,24 @@ def print_room(need: jobs_view.Need, rooms: list[jobs_view.NodeRoom] | None) -> 
 
 
 def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: site_config.Site,
-                        rooms: list[jobs_view.NodeRoom] | None) -> turing_first.Decision:
-    """The module docstring's TURING FIRST: print the decision line (a dry run too), `Refused` when it is a refusal."""
+                        rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> turing_first.Decision:
+    """The module docstring's TURING FIRST and SAY WHERE: print the decision line (a dry run too), `Refused` when it is a refusal.
+    `others`: the machines this job could run on had it named its results folder."""
     there = site.remotes.get(site.idle_alternative)
     closed = there.access.refusal(site.idle_alternative, gpu_jobs.current_user(), arguments.project, _place(arguments)) if there else ""
     decision = turing_first.decide(
-        alternative=site.idle_alternative, closed=closed, gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
+        alternative=site.idle_alternative, closed=closed, others=bool(others), say_where=site.say_where, gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
         local=turing_first.local_verdict(rooms), reason=arguments.local_reason or "",
         read_remote=lambda: turing_first.read(site, site.idle_alternative))
     print(gpu_jobs.printable(decision.line(site.idle_alternative)))  # the reason is what its submitter typed
     if decision.verdict is turing_first.Verdict.REFUSED:
         raise Refused(turing_first.remedy(argv, site.idle_alternative, arguments))
+    if decision.verdict in (turing_first.Verdict.UNSAID, turing_first.Verdict.ADVISED):
+        repo = arguments.repo or hand_in.top_of(arguments.workdir) or arguments.workdir
+        ways = turing_first.both_ways(others, carried.outside_folders(arguments.command, repo.resolve()))
+        if decision.verdict is turing_first.Verdict.UNSAID:
+            raise Refused(f"this GPU job would wait here, and {ways}")
+        warn(f"this GPU job will wait here, and {ways}")
     return decision
 
 
@@ -845,6 +855,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", type=Path, default=None)
     p.add_argument("--search", action="append", default=[], metavar="DIR",
                    help="an import root the gate's code-parity leg also walks, relative to --repo (repeatable)")
+    p.add_argument("--also", action="append", default=[], metavar="PATH",
+                   help="a file inside --repo that is no Python (settings), or a folder of such files, sent with the code (repeatable); for a job that may run on several "
+                        "machines, a tracked file the command names goes by itself")
     p.add_argument("--after", action="append", default=[], metavar="JOBID")
     p.add_argument("--cpus", type=int, default=None,
                    help=f"default: a GPU job gets the cores the site holds per GPU (cores_per_gpu), else its GPUs' share "
@@ -882,7 +895,8 @@ def parser() -> argparse.ArgumentParser:
                         "closure and --data by checksum, then submits there with that site's own submit.py. Or to an outside "
                         "machine ([outside.NAME]): a small job here drives it (--accel, --spend, --setup)")
     p.add_argument("--data", action="append", default=[], metavar="DIR",
-                   help="with --site: a folder inside --repo to sync by checksum (repeatable)")
+                   help="with --site or --fetch-back: a folder the job reads, synced by checksum (repeatable). For a job that may run on several "
+                        "machines it may lie outside --repo; the command's paths to it are changed for the machine it runs on")
     p.add_argument("--data-base", type=Path, default=None, metavar="DIR",
                    help="with --site: the folder an outside-the-repo --data path is taken relative to, so "
                         "DIR/gpe/x lands at data_root/gpe/x there (default: its own name)")
@@ -890,7 +904,7 @@ def parser() -> argparse.ArgumentParser:
                    help="with --site: run the command with NAME set to the site's data_root (e.g. AUTOCAST_DATASETS)")
     p.add_argument("--fetch-back", action="append", default=[], metavar="PATH",
                    help="with --site: a folder inside --repo to bring home when the job ends (repeatable; D52). Without --site, for a "
-                        "job with one GPU: it runs on the best machine that can take it, and this folder comes home while it runs")
+                        "job with one GPU: it runs on the best machine that can take it, and this folder, which may then lie outside --repo, comes home while it runs")
     p.add_argument("--fetch-to", action="append", default=[], metavar="DIR",
                    help="with --fetch-back: where that folder lands here instead (absolute; one per --fetch-back, in order)")
     fetch_back.add_fetch_arguments(p)
@@ -904,8 +918,7 @@ def parser() -> argparse.ArgumentParser:
                    help="the job's size in a unit of the project's choosing (e.g. 30 detectors): memory is then sized from "
                         "earlier runs of this project that declared the same unit (D48, site field memory_from_size)")
     p.add_argument("--local-reason", default=None, metavar="TEXT",
-                   help="why this GPU job must be queued here although the site's idle alternative is idle (data that "
-                        "exists only on this box, a job that must run here); printed and kept in the job's record")
+                   help="why this GPU job must run here and on no other machine; printed, kept in the job's record and shown on its page")
     checks.add_arguments(p)
     p.add_argument("--dry-run", action="store_true", help="print the sbatch script and submit nothing")
     p.add_argument("command", nargs=argparse.REMAINDER)
@@ -937,6 +950,17 @@ def submit(argv: list[str]) -> str:
     arguments.gpus = 1 if arguments.gpu else arguments.gpus or 0
     arguments.gpu = arguments.gpus > 0
     placing = bool(arguments.fetch_back) and not arguments.site
+    if placing and arguments.repo is None:
+        arguments.repo = hand_in.top_of(arguments.workdir)
+        if arguments.repo is None:
+            raise Refused(f"--workdir {arguments.workdir} is in no git checkout: name the project's folder with --repo")
+    if arguments.also:
+        if arguments.repo is None or not (arguments.site or placing):
+            raise Refused("--also goes with --repo, and with --site or --fetch-back: it says what else is sent with the code")
+        try:
+            arguments.also = carried.also(arguments.repo.resolve(), arguments.also)
+        except outside_provider.Refused as refusal:
+            raise Refused(str(refusal)) from None
     arguments.site, _, arguments.onward = (arguments.site or "").partition("/")  # an account of the other site's, which that site's tools know
     arguments.site = arguments.site or None
     if arguments.site:
@@ -1102,8 +1126,12 @@ def submit(argv: list[str]) -> str:
     if handed:  # it goes to the idle one by itself
         first = turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "it may run on any machine")
     else:
-        first = settle_turing_first(argv, arguments, site, rooms)
-        say_where_else(arguments, site, rooms)
+        # one that asks for a machine or a share of the card by name has chosen
+        free = arguments.gpus == 1 and not (arguments.node or arguments.after) and arguments.max_jobs == 1 and turing_first.local_verdict(rooms) is turing_first.Local.WAITS
+        others = hand_in.others(machines.mine(site), arguments.project, _place(arguments)) if free else []
+        first = settle_turing_first(argv, arguments, site, rooms, others)
+        if first.verdict not in (turing_first.Verdict.ADVISED, turing_first.Verdict.DECLARED):
+            say_where_else(arguments, site, rooms, others)
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
     if arguments.dry_run:
@@ -1166,6 +1194,7 @@ def submit(argv: list[str]) -> str:
         **({"turing_first": {"verdict": str(first.verdict), "alternative": site.idle_alternative,
                              "local_reason": arguments.local_reason}}
            if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
+        **({"local_reason": arguments.local_reason} if arguments.local_reason else {}),
         **({"size": {"count": size[0], "unit": size[1]}, "size_memory": sized} if size else {}),
     )
     pauses = {
@@ -1200,10 +1229,10 @@ def place(arguments: argparse.Namespace, site: site_config.Site, here: placement
     return handed
 
 
-def say_where_else(arguments: argparse.Namespace, site: site_config.Site, rooms: list[jobs_view.NodeRoom] | None) -> None:
+def say_where_else(arguments: argparse.Namespace, site: site_config.Site, rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> None:
     """One line for a job with one GPU that will wait here."""
     if arguments.gpus == 1 and not arguments.after and rooms is not None and all(room.lacks for room in rooms) and (
-            line := hand_in.where_else(machines.mine(site))):
+            line := hand_in.where_else(site, others)):
         print(f"[submit] {line}")
 
 

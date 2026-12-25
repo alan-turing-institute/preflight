@@ -14,6 +14,7 @@ from types import MappingProxyType
 import remote
 
 from outside import kaggle_run
+from outside.carried import landing
 from outside.provider import NotCopied, Work
 from outside.ssh_machine import TIME_UP_GRACE_S, WARDEN
 
@@ -34,6 +35,12 @@ def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPOR
             made.add(work.repo / name, project / name)
         for parent, name in work.data_outside:
             made.add(Path(parent, name), data / name)
+        for folder in work.carried:
+            made.add(folder, project / landing(Path(folder)))
+        for inside in work.made_first():
+            entry = tarfile.TarInfo(str(project / inside))
+            entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+            made.addfile(entry)
         for inside, here in work.fetch if work.resumes else ():
             if Path(here).is_dir():
                 made.add(here, project / inside, filter=lambda entry: None if PARTS in Path(entry.name).parts else entry)
@@ -47,6 +54,7 @@ def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPOR
 
 def plan_of(work: Work, *, check: str, limit_s: float, use: str = "", idle_s: float = 0.0, root: Path = kaggle_run.ROOT) -> dict[str, object]:
     """What `kaggle_run.main` and `pull_run.py` are given: the shell lines that must succeed first, each with its folder in the project, then the command."""
+    work = work.at(str(root / kaggle_run.PROJECT), str(root / kaggle_run.DATA))
     to_root = os.path.relpath(".", work.workdir)
     shipped = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
     imports = f"{remote.import_check_line(shipped, list(work.python), to_root)} < {shlex.quote(str(root / kaggle_run.TOOLS / remote.IMPORT_CHECK.name))}"

@@ -145,6 +145,10 @@ this one or another, and may move while it runs:
     gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --name train1 --gpu --mem 24G \
         --repo ~/myproj --entry train.py --data data/small --fetch-back runs/train1 -- python train.py
 
+`--repo` and `--entry` may be left out when you stand in the project's git folder and the command starts Python. Folders outside the
+project work too: name each one the job writes with `--fetch-back` and each one it only reads with `--data`, and settings files with
+`--also`; the paths in your command are changed for the machine it runs on. A job that must run here says why with `--local-reason 'why'`.
+
 It stays one job here, with one number and one log, and its results come home to `runs/train1` all the time. Write
 checkpoints into that folder: a `resume` job moves to a faster machine when that saves time, and goes on from them. A
 `restart` job never moves. Its page says where it is and why.

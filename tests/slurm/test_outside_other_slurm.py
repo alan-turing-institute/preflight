@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 import site_config
-from outside import lenders, other_slurm
+from conftest import with_folders_from_here
+from outside import carried, lenders, other_slurm
 from outside.driver import Driver
 from outside.other_slurm import OtherSlurm, SlurmRun
 from outside.provider import (
@@ -241,3 +242,13 @@ def test_only_a_folder_of_a_run_is_ever_deleted_there(lender: OtherSlurm, home: 
     with pytest.raises(Refused, match="not deleted"):
         run.remove()
     assert (home / "sync").is_dir()
+
+
+def test_folders_from_outside_the_repository_are_kept_there_for_the_next_run(lender: OtherSlurm, home: Path, work: Callable[..., Work], tmp_path: Path) -> None:
+    sent = with_folders_from_here(work(), tmp_path / "here")
+    run = started(lender, sent)
+    assert ended(run) == Status(Phase.ENDED, 0)
+    run.fetch(sent, ended=True)
+    assert (tmp_path / "here" / "far" / "writes" / "new").read_text() == "readearlier"
+    lender.close(NAME, "gpu")
+    assert (home / "sync" / "p" / carried.landing(tmp_path / "here" / "far" / "reads") / "a").read_text() == "read"

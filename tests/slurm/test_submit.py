@@ -42,7 +42,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
                            memory_from_size=memory_from_size, sharing_from_history=sharing_from_history, require_check=require_check,
-                           idle_alternative=idle_alternative, part_time_group=part_time_group,
+                           idle_alternative=idle_alternative, say_where=site_config.Policy.OFF, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
                            fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs,
                            gpu_check_hint=gpu_check_hint, outside={}, unified_memory=True)
@@ -1036,7 +1036,7 @@ def local_card(monkeypatch: pytest.MonkeyPatch, *, held: bool | None) -> None:
 
 def first_site(monkeypatch: pytest.MonkeyPatch, alternative: str = "turing", *, projects: tuple[str, ...] = ()) -> None:
     fake_site(monkeypatch, lease=None, dgx_gate=False, idle_alternative=alternative,
-              remotes={"turing": SimpleNamespace(status_timeout_s=7.0, access=Access(projects=projects))})
+              remotes={"turing": SimpleNamespace(status_timeout_s=7.0, submit_command="submit", access=Access(projects=projects))})
 
 
 @pytest.mark.parametrize(

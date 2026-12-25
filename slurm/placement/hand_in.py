@@ -6,19 +6,23 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import command_words
 import gpu_jobs
 import machines
 import remote
 import site_config
 import sites_view
 import slurm_release
-from outside import book, files, lenders, submission
+from access import git
+from outside import book, carried, files, lenders, submission
 from outside.provider import Refused, Work
 from outside.slurm_job import submissions
 from site_config import Remote, Runs
@@ -106,6 +110,59 @@ def refuse(arguments: argparse.Namespace) -> None:
         raise Refused(f"--card-gb {arguments.card_gb:g}: a number above 0")
 
 
+def top_of(folder: Path) -> Path | None:
+    """The git checkout a folder is in, for a job that names no `--repo`."""
+    found = git(folder, "rev-parse", "--show-toplevel").strip()
+    return Path(found) if found else None
+
+
+def _words_of(check: str) -> list[str]:
+    try:
+        return shlex.split(check)
+    except ValueError:
+        return []
+
+
+def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.Places]:
+    """What the job takes along, folders outside its repository included, and what its command may call them there."""
+    repo, workdir = arguments.repo.resolve(), arguments.workdir.resolve()
+    entry, search, packages = arguments.entry, list(arguments.search), []
+    if not entry:
+        try:
+            at = command_words.program_index(arguments.command)
+        except ValueError as error:
+            raise Refused(str(error)) from None
+        found = carried.entry_of(arguments.command, at, workdir, [*(repo / root for root in search), repo / "src"])
+        if found is None or not found[0].resolve().is_relative_to(repo):
+            raise Refused(f"which script of {repo} the command runs is not clear: name it with --entry (its imports decide which files are sent)")
+        entry = str(found[0].resolve().relative_to(repo))
+        if found[1] and workdir.is_relative_to(repo):  # `python -m` searches the working folder
+            search.append(str(workdir.relative_to(repo)))
+        if found[1]:  # Python runs the packages above a module first, which nothing in it need import
+            packages = [str(init.relative_to(repo)) for folder in Path(repo / entry).parents if folder.is_relative_to(repo) and (init := folder / "__init__.py").is_file()]
+    named = carried.named_files([*arguments.command, *_words_of(arguments.check or "")], repo, workdir)
+    apart = lambda given: not (repo / given).resolve().is_relative_to(repo)
+    reads = [] if arguments.data_base or arguments.data_env else [given for given in arguments.data if apart(given)]
+    writes = [given for given in arguments.fetch_back if apart(given)]
+    plain = argparse.Namespace(**{**vars(arguments), "log": None, "repo": repo, "entry": entry, "search": search, "also": [*arguments.also, *named, *packages],  # the log is written here
+                                  "data": [given for given in arguments.data if given not in reads], "fetch_back": [given for given in arguments.fetch_back if given not in writes]})
+    sent = submission.parcel(plain)
+    outside_repo = {given: Path(os.path.normpath(repo / given)) for given in (*reads, *writes)}
+    for given in reads:
+        if not outside_repo[given].is_dir():
+            raise Refused(f"--data {given}: not a folder")
+        try:
+            remote.refuse_stray_links(outside_repo[given], given)
+        except remote.RemoteRefused as error:
+            raise Refused(str(error)) from None
+    for given in writes:
+        carried.refuse_written(outside_repo[given])
+    folders = (*sent.folders, *((carried.landing(outside_repo[given]), str(outside_repo[given])) for given in writes))
+    base = Path(os.path.normpath(arguments.data_base.absolute())) if arguments.data_base else None
+    return (dataclasses.replace(sent, folders=folders, carried=tuple(outside_repo[given] for given in reads)),
+            carried.Places(repo, tuple(outside_repo.values()), base, tuple(name for parent, name in sent.plan.outside if base)))
+
+
 def _runs(text: str) -> tuple[Runs, ...]:
     try:
         return tuple(dict.fromkeys(Runs(word.strip()) for word in text.split(",")))
@@ -141,7 +198,7 @@ def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | N
     return tuple(remote.forwarded(its_own, env))
 
 
-def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, work_id: str, *, python: str, spend: float | None, mem: str | None) -> Work:
+def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None) -> Work:
     """The job's work at one machine; raises `Refused` with why it cannot go there."""
     terms = lenders.terms(there)
     if why := there.access.refusal(name, gpu_jobs.current_user(), arguments.project, sent.plan.repo):
@@ -149,7 +206,7 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     submission.refuse_private_parcel(terms, name, arguments.project, sent)
     if isinstance(there, Remote) and not there.data_root and (sent.plan.outside or arguments.data_env):
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
-    words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python)
+    words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate)
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
                               kinds=tuple(kind.name for kind in terms.accelerators), spend=spend, check="" if asks else words.check, asks=asks, placed=True)
@@ -190,13 +247,12 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     named, spends, pythons = _named(arguments, there, paid), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
-    plain = argparse.Namespace(**{**vars(arguments), "log": None})  # the log is written here
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus})
-    sent, work_id = submission.parcel(plain), submission.new_id(arguments.name)
+    (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
     works, out = {}, {}
     for each, found in there.items():
         try:
-            works[each] = _work(there_asked, each, found, sent, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem)
+            works[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem)
         except Refused as error:
             out[each] = str(error)
     card_gb, other_gb = places.needs(name, here.mem_mb or None, arguments.card_gb)
@@ -232,15 +288,21 @@ def too_old() -> str:
     return "" if version[:2] >= site_config.RESHAPES else f"slurm {slurm_release.text_of(version)} here cannot take a waiting job's GPU request away, {slurm_release.text_of((*site_config.RESHAPES, 0))} can"
 
 
-def where_else(mine: machines.Mine) -> str:
-    """The line for an ordinary GPU job that will wait: how it could run on another machine; "" for a user who has none."""
+def others(mine: machines.Mine, project: str, place: Path) -> list[str]:
+    """The user's other machines with an NVIDIA GPU that take jobs of this project; none where a job cannot change machines."""
     user, site = gpu_jobs.current_user(), mine.site
-    lent = {name: there for name, there in site.outside.items() if any(kind.runs is Runs.CUDA for kind in there.accelerators)}
-    others = [name for name, there in {**site.remotes, **lent}.items() if there.access.admits(user) and name not in mine.leaving]
-    if not others or too_old():
+    lent = {name: there for name, there in site.outside.items() if any(kind.runs is Runs.CUDA for kind in there.accelerators) and project not in there.projects_refused}
+    slurms = {name: there for name, there in site.remotes.items() if there.submit_command}
+    found = [name for name, there in {**slurms, **lent}.items() if name not in mine.leaving and not there.access.refusal(name, user, project, place)]
+    return found if found and not too_old() else []
+
+
+def where_else(site: site_config.Site, others: Sequence[str]) -> str:
+    """The line for an ordinary GPU job that will wait: how it could run on another machine; "" for a user who has none."""
+    if not others:
         return ""
-    pays = [name for name in others if name in lent and lent[name].cheap]
+    pays = [name for name in others if name in site.outside and site.outside[name].cheap]
     more = f"; one that costs credit ({', '.join(pays)}) also needs --spend N, and is used after an hour of waiting (--paid now: at once, --paid no: never)" if pays else ""
-    return (f"it could also run on {', '.join(others)}: with --repo, --entry and --fetch-back RESULTS (and --data for folders it reads) it starts on the best "
+    return (f"it could also run on {', '.join(others)}: with --fetch-back RESULTS (and --data for folders it reads) it starts on the best "
             f"machine that is free{more}")
 

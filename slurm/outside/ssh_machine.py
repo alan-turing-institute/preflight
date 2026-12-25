@@ -21,6 +21,7 @@ from pathlib import Path
 import gpu_jobs
 import remote
 
+from outside import carried
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
 
 RUN_DIR = ".gpujobs-run"
@@ -96,6 +97,7 @@ class SshMachine:
         return f"{self.root}/{RUN_DIR}"
 
     def start(self, work: Work, *, check: str, until: float) -> None:
+        work = work.at(self.root, self.there.data_root)
         if self.self_end:  # first of all: from here on the machine ends by itself, whatever becomes of this side
             self._start_warden(self.self_end, until)
         self._prepare(work, check)
@@ -126,7 +128,7 @@ class SshMachine:
             remote.sync(self.there, self.root, work.code, list(work.files), [])
             remote.verify(self.there, self.root, work.code, list(work.files))
             self._send_data(work)
-            self._call(f"mkdir -p {shlex.quote(inside)} {shlex.quote(self._state)}")
+            self._call(f"mkdir -p {shlex.join([inside, self._state, *(f'{self.root}/{folder}' for folder in work.made_first())])}")
             if work.resumes:
                 self._send_results(work)
             if work.setup:
@@ -147,6 +149,11 @@ class SshMachine:
     def _send_data(self, work: Work) -> None:
         if work.data or work.data_outside:
             remote.sync(self.there, self.root, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
+        self._send_carried(work, self.root)
+
+    def _send_carried(self, work: Work, project: str) -> None:
+        if work.carried:
+            remote.sync(self.there, f"{project}/{carried.FROM_HERE}", Path("/"), [], [folder.lstrip("/") for folder in work.carried])
 
     def _start_warden(self, end: SelfEnd, until: float) -> None:
         state = shlex.quote(self._state)

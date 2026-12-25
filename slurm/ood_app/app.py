@@ -1696,6 +1696,8 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
     elif node := (job.node if job is not None else row.node if row else ""):
         kinds = f", {', '.join(jobs_view.accelerators(record))}" if outside else ""
         facts.insert(1, ("Runs on" if job is not None else "Ran on", esc(_place(node, outside, _titles(backend.pool_site() or backend.site())) + kinds)))
+    if reason := record.get("local_reason"):
+        facts.insert(2, ("Stays here", esc(str(reason))))
     if name and name != _short(name):
         facts.append(("Slurm name", f'<span class="mono">{esc(name)}</span>'))
     facts.append(("Checked before queuing", esc(_checked(record.get("check")))))

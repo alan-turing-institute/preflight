@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import with_folders_from_here
 from outside import kaggle, kaggle_run, packed
 from outside.provider import (
     Credit,
@@ -250,3 +251,11 @@ def test_the_text_of_the_run_needs_nothing_but_pythons_own_library() -> None:
     assert "from __future__" in text and "import remote" not in text
     assert text.rstrip().endswith("))") and compile(text, "run.py", "exec")
     assert kaggle_run.PACK.endswith(".bin")  # Kaggle unpacks .tar and .zip by itself, into a folder where nothing can be written
+
+
+def test_folders_from_outside_the_repository_go_in_the_pack_and_come_home(service: Service, work: Work, tmp_path: Path) -> None:
+    run, work = run_of(service), with_folders_from_here(work, tmp_path / "here")
+    run.start(work, check="", until=time.time() + 100)
+    assert run.poll().exit == 0
+    run.fetch(work, ended=True)
+    assert (tmp_path / "here" / "far" / "writes" / "new").read_text() == "readearlier"

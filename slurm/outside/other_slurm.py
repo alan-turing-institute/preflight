@@ -20,6 +20,7 @@ import gpu_jobs
 import remote
 import site_config
 
+from outside.carried import landing
 from outside.provider import (
     Credit,
     NoMachine,
@@ -71,16 +72,18 @@ class SlurmRun(SshMachine):
         return f"{self.name}.{Path(self.root).parent.name}"
 
     def _send_data(self, work: Work) -> None:
-        if not (work.data or work.data_outside):
+        if not (work.data or work.data_outside or work.carried):
             return
         project = f"{self.shared}/{work.project}"
         remote.sync(self.there, project, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
-        for name in work.data:
+        self._send_carried(work, project)
+        for name in (*work.data, *(landing(Path(folder)) for folder in work.carried)):
             target = shlex.quote(f"{self.root}/{name}")
             self._call(f"mkdir -p {target} && cp -alf {shlex.quote(f'{project}/{name}')}/. {target}/", timeout=self.copy_timeout_s)
 
     def start(self, work: Work, *, check: str, until: float) -> None:
         """`until` is for machines that cost credit: none does here."""
+        work = work.at(self.root, self.there.data_root)
         if not self._number():  # else handed in by a try whose answer was lost
             self._prepare(work, check)
             state = shlex.quote(self._state)

@@ -259,6 +259,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `cpus_from_history` | `recommend` | Cores for a CPU-only job given `--name` and no `--cpus` (section 7). `off`: nothing. `recommend`: `submit` prints the cores the job's 3 newest completed runs (`[tuning] history_runs`) of the same `project:class:name` justify and asks as before. `enforce`: it asks for them. The figure is their highest average cores in use (core time over wall time, from `sacct`) times 1.25 (`[tuning] cores_margin`), rounded up, from 1 to the cores the job may have. |
 | `memory_from_size` | `recommend` | Memory for a job given `--size COUNT UNIT` and no `--mem` (section 7, "Memory from a declared size"). `off`: nothing. `recommend`: `submit` prints the memory the project's earlier runs of that unit justify and asks as before. `enforce`: it asks for the larger of that figure and the name's own measured one, except a figure as large as the whole box, which is printed and never applied. |
 | `sharing_from_history` | `recommend` | Only for cards with `shards`: the share of the card a job with one GPU asks for, from how busy its program kept the card in earlier runs (section 7, "Sharing the card by busy time"). `off`: nothing. `recommend`: `submit` prints it and asks for the whole card. `enforce`: it asks for the share. Install the new tools before adding it. |
+| `say_where` | `off` | A job with one GPU that would wait here, and could run on another machine of its user, names its results folder or says why it stays (section 7, "The best machine by default"). `off`: nothing. `recommend`: it is told so and queued. `enforce`: it is refused. Install the new tools before adding it. |
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
 | `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`; what its machine is made of only every `facts_every_s`) and how many days a job sent to one is shown (`sent_days`), how often what is left on an account is asked (`credit_every_s`) and written down (`balance_record_s`) and over how many days its use is counted (`credit_use_days`), after how many times that pace a reading counts as old (`stale_after`), how many days before its `ends` date a machine is marked (`ends_warn_days`), when a run's busy share of the card is known (`busy_after_s`, `busy_skip_s`), the pause rule's search bound `room_search_sets`, for a job that may move between machines what a move takes (`move_cost_s`, used until the job has made such a copy and set-up itself) and when its owner is asked about credit (`credit_ask_share`, `credit_ask_days`, `credit_rate_days`), and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
@@ -1014,7 +1015,7 @@ here, a job that must run on this box), `--local-reason 'why'` queues the job he
 job's record (`turing_first`). A remote that does not answer, or whose output is not understood, lets the job through
 (fail open) and the line says so. Every decision, `--dry-run` included, prints one `[submit] turing-first: ...` line:
 refused; allowed (starts now here, room figures unavailable, declared reason, remote not idle, remote unreadable); or
-not applicable (CPU-only job, `--site` given, `--after` a job here, no `idle_alternative`). Nothing is moved by itself.
+not applicable (CPU-only job, `--site` given, `--after` a job here, no `idle_alternative` and nothing for `say_where` to ask). Nothing is moved by itself.
 `--service`, `--anywhere`, `--suspend` and `--log` belong to the owning site and are refused. `--after` takes ids on
 the other site. The queue is that site's own: `status.py --site NAME` prints it, and its tools act on the job.
 
@@ -1075,8 +1076,20 @@ the GPU of a job that is to run elsewhere); with an older one, name the machine 
         --repo ~/myproj --entry train.py --data data/small --fetch-back runs/train1 --spend 5 \
         --check 'python train.py --dry-run' -- python train.py
 
-`--repo`, `--entry` and `--data` mean what they mean for an outside machine (below): your code is frozen when the job is
-queued, and each other machine gets that copy and the data. The results come home to the `--fetch-back` folder all the time.
+Your code is frozen when the job is queued, and each other machine gets that copy and the data. The results come home to the
+`--fetch-back` folder all the time.
+
+| What is sent | How it is named |
+|---|---|
+| the code | `--repo` (default: the git checkout of `--workdir`) and `--entry` (default: the script or `-m` module in the command), with all it imports |
+| settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a tracked file the command names goes by itself |
+| data | `--data DIR`, inside the repository or not. With `--data-base` or `--data-env` it goes to the machine's own data folder, as for another site |
+| earlier results | the `--fetch-back` folder itself, for a `resume` job. It may lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from, or one with source files: another machine writes into it |
+
+A folder outside the repository keeps its whole path there, below `.from-here` in the project, and the paths in the command
+and in `--check` are changed to match: with `--fetch-back /big/results/mine --data /big/results/other`, a command that says
+`RESULTS=/big/results` finds both. Paths inside your settings files are not changed: give those on the command line. A command that names a path of
+this machine which is not sent leaves the other machines out, and the table says which path.
 
 | Option | Meaning |
 |---|---|
@@ -1125,6 +1138,15 @@ that cannot start here is handed in as such a job with `--paid now`, instead of 
 **What `gpujobs-submit` prints** is one line for each machine, `->` on the chosen one: its name, its speed as times as fast
 as this machine (`not timed`), its price an hour (`no cost`), and `free` or why it cannot have the job now. `--dry-run`
 prints it and queues nothing. The job's log gets a `[place]` line for every change, and its page says where it is and why.
+
+### The best machine by default
+
+With `say_where = "enforce"` in the site file, a job with one GPU that would wait here says one of two things: where its results go
+(`--fetch-back`), and then it starts on the best machine that is free, or why it must run here (`--local-reason 'why'`, kept in its
+record and shown on its page). One that says neither is refused, with the folders its own command names outside the repository. That data or
+earlier results lie on this machine is no reason: `--data` sends them. `recommend` prints the same as a warning and queues the job
+here. Not concerned: a job that starts here at once, one with `--site`, `--node`, `--after`, `--service` or `--max-jobs` above 1, urgent work, and a user
+who has no other machine with a GPU for that project.
 
 ### Running a job on an outside machine (Colab, Kaggle, a laptop that accepts no logins)
 

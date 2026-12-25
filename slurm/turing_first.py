@@ -24,6 +24,7 @@ import site_config
 #: The submit command as installed (README quick start); the remedy shows the user's own arguments after it.
 SUBMIT_COMMAND = "gpujobs-submit"
 PREFIX = "[submit] turing-first:"  # the label every decision line carries (the owner's name for the rule)
+WHERE = "[submit] where:"  # ... on a site that names no idle alternative (`say_where`)
 # status.py's own line formats (`status.lines`, `card_lines`): a file format fact of the other site's tool.
 _NODE = re.compile(r"^\[status\] node: ([^|\s]+)", re.MULTILINE)
 _CARD = re.compile(r"^\[card\] (FREE|HELD|UNKNOWN)\b(.*)$", re.MULTILINE)
@@ -51,6 +52,8 @@ class Verdict(StrEnum):
     REMOTE_BUSY = "remote_busy"
     REMOTE_UNREADABLE = "remote_unreadable"
     REFUSED = "refused"
+    ADVISED = "advised"  # it said neither where its results go nor why it stays, and the site only recommends it
+    UNSAID = "unsaid"  # ... and the site refuses it
 
 
 @dataclass(frozen=True)
@@ -73,8 +76,10 @@ class Decision:
             Verdict.REMOTE_BUSY: f"allowed: {alternative} is not idle ({self.detail})",
             Verdict.REMOTE_UNREADABLE: f"allowed: {alternative} could not be read ({self.detail}); failing open",
             Verdict.REFUSED: f"refused: it would wait here and {alternative} is idle ({self.detail})",
+            Verdict.ADVISED: "allowed, but it would wait here, and it says neither where its results go nor why it must stay",
+            Verdict.UNSAID: "refused: it would wait here, and it says neither where its results go nor why it must stay",
         }[self.verdict]
-        return f"{PREFIX} {text}"
+        return f"{PREFIX if alternative or self.verdict is Verdict.NOT_APPLICABLE else WHERE} {text}"
 
 
 def local_verdict(rooms: list[jobs_view.NodeRoom] | None) -> Local:
@@ -111,9 +116,11 @@ def read(site: site_config.Site, name: str) -> Reading:
 
 
 def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str], local: Local, reason: str,
-           read_remote: Callable[[], Reading], closed: str = "") -> Decision:
+           read_remote: Callable[[], Reading], closed: str = "", others: bool = False,
+           say_where: site_config.Policy = site_config.Policy.OFF) -> Decision:
     """The rule. `read_remote` is called only when the answer depends on it (the job would wait here, no reason given).
-    `closed`: why the alternative does not take this job (`access.py`), "" when it does.
+    `closed`: why the alternative does not take this job (`access.py`), "" when it does. `others`: the user has another machine
+    this job could run on had it named its results folder; `say_where` is what the site does about that.
 
     A job queued `--after` a job of this box's slurm is not the rule's: a slurm dependency does not cross boxes, and
     such a job usually reads its upstream's output here. It is also the case the room figures misread, since the card
@@ -125,9 +132,10 @@ def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str],
         return Decision(Verdict.NOT_APPLICABLE, "CPU-only job")
     if after:
         return Decision(Verdict.NOT_APPLICABLE, f"queued after job {', '.join(after)} on this box")
-    if not alternative:
+    asks = others and say_where is not site_config.Policy.OFF
+    if not alternative and not asks:
         return Decision(Verdict.NOT_APPLICABLE, "no idle_alternative in the site file")
-    if closed:
+    if closed and not asks:
         return Decision(Verdict.NOT_APPLICABLE, closed)
     if local is Local.STARTS_NOW:
         return Decision(Verdict.STARTS_HERE)
@@ -135,12 +143,26 @@ def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str],
         return Decision(Verdict.ROOM_UNKNOWN)
     if reason:
         return Decision(Verdict.DECLARED, reason)
+    unsaid = Decision(Verdict.UNSAID if say_where is site_config.Policy.ENFORCE else Verdict.ADVISED)
+    if closed or not alternative:
+        return unsaid
     reading = read_remote()
     if reading.state is RemoteState.IDLE:
         return Decision(Verdict.REFUSED, reading.detail)
+    if asks:
+        return unsaid
     if reading.state is RemoteState.BUSY:
         return Decision(Verdict.REMOTE_BUSY, reading.detail)
     return Decision(Verdict.REMOTE_UNREADABLE, reading.detail)
+
+
+def both_ways(others: Sequence[str], folders: Sequence[str]) -> str:
+    """What a GPU job says instead of nothing. `folders`: those outside the repository that its own command names."""
+    named = f" Its command names {', '.join(folders)}." if folders else ""
+    return (f"it could also run on {', '.join(others)}. Say one of two things.\n"
+            "  1. Where its results go: --fetch-back DIR for each folder it writes, and --data DIR for each it only reads (inside the project or not). It then starts on "
+            f"the best machine that is free, this one included; code, data and settings are sent, the command's paths follow, and the results come home.{named}\n"
+            "  2. Why it must run here: --local-reason 'why'. Data or earlier results that lie on this machine are no reason: --data sends them.")
 
 
 def remedy(argv: list[str], alternative: str, arguments: object) -> str:

@@ -55,6 +55,7 @@ class Parcel:
     plan: remote.Plan
     folders: tuple[tuple[str, str], ...]  # `Work.fetch`
     workdir: str
+    carried: tuple[Path, ...] = ()  # `Work.carried`
 
 
 @dataclass(frozen=True)
@@ -155,13 +156,14 @@ def parcel(arguments: argparse.Namespace) -> Parcel:
 
 def refuse_private_parcel(there: site_config.Outside, name: str, project: str, sent: Parcel) -> None:
     plan = sent.plan
-    refuse_private(there, name, project, plan.repo, [*(plan.repo / d for d in plan.data), *(parent / d for parent, d in plan.outside)],
+    refuse_private(there, name, project, plan.repo, [*(plan.repo / d for d in plan.data), *(parent / d for parent, d in plan.outside), *sent.carried],
                    [Path(here) for _, here in sent.folders])
 
 
-def words_there(command: list[str], check: str, python: str, *, named: str = "") -> Words:
+def words_there(command: list[str], check: str, python: str, *, named: str = "", translate: Callable[[str], str] = str) -> Words:
     """The command, and its check, for a machine with another Python than this one: the word that starts Python is replaced, in both, by
-    `named` (`--remote-python`) or else by the machine's own `python`. Raises `Refused` when no word is a Python and none is named."""
+    `named` (`--remote-python`) or else by the machine's own `python`. Raises `Refused` when no word is a Python and none is named.
+    `translate`: what every other word calls the folders of this machine there."""
     try:
         at = command_words.program_index(command)
     except ValueError as error:
@@ -172,10 +174,11 @@ def words_there(command: list[str], check: str, python: str, *, named: str = "")
     if not Path(word).name.startswith(remote.INTERPRETER_PREFIX):
         if not named:
             raise Refused(f"the command starts with {word!r}, not a Python: --remote-python NAME=PATH names the Python its imports are checked with there")
-        return Words(tuple(command), there, check)
+        return Words(tuple(map(translate, command)), there, translate(check))
     shown = f'"$HOME"/{shlex.quote(use[2:])}' if home else shlex.quote(use)
-    checked = re.sub(rf"(?<![\w./-]){re.escape(word)}(?![\w./-])", lambda _: shown, check)
-    return Words((*command[:at], *there, *command[at + 1:]), (*command[:at], *there), checked)
+    pieces = re.split(rf"(?<![\w./-]){re.escape(word)}(?![\w./-])", check)
+    before = tuple(map(translate, command[:at]))
+    return Words((*before, *there, *map(translate, command[at + 1:])), (*before, *there), shown.join(map(translate, pieces)))
 
 
 def work_of(arguments: argparse.Namespace, name: str, there: site_config.Outside, sent: Parcel, words: Words, *, work_id: str, code: Path,
@@ -185,7 +188,7 @@ def work_of(arguments: argparse.Namespace, name: str, there: site_config.Outside
         id=work_id, project=arguments.project, site=name, command=words.command, accelerators=kinds, code=code, files=tuple(plan.files),
         roots=tuple(plan.roots), names=tuple(plan.names), python=words.python, repo=plan.repo, workdir=sent.workdir, data=tuple(plan.data),
         data_outside=tuple((str(parent), d) for parent, d in plan.outside), data_env=arguments.data_env or "", fetch=sent.folders,
-        setup=arguments.setup, spend=spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME, machine_file=there.access.file, **more)
+        setup=arguments.setup, spend=spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME, machine_file=there.access.file, carried=tuple(map(str, sent.carried)), **more)
 
 
 def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: bool,

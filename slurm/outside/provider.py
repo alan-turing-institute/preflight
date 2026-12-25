@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
 #: What the credit of an account is counted in that was never asked for its balance.
 UNIT = "units"
+#: What stands in a job's command for the project's folder on the machine, and for its folder of data from outside the project.
+PROJECT, DATA = "@PROJECT@", "@DATA@"
 
 
 class Unreadable(Exception):
@@ -110,7 +112,19 @@ class Work:
     check: str = ""  # the job's own `--check`, run there in the command's folder before it starts; "": it was run here
     asks: tuple[str, ...] = ()  # for a machine behind another slurm: the options of that site's own `submit.py`
     leaves_free: int = 0  # of the places the account has, so many are kept for others
+    carried: tuple[str, ...] = ()  # absolute folders here, outside `repo`, that it only reads (`carried.py`)
     placed: bool = False  # it may also run elsewhere (`placement`): what this machine cannot do sends the job back to the line, and does not end it
+
+    def at(self, project: str, data: str) -> Work:
+        """The work as this machine runs it: `PROJECT` and `DATA` are these folders."""
+        def words(given: tuple[str, ...]) -> tuple[str, ...]:
+            return tuple(word.replace(PROJECT, project).replace(DATA, data) for word in given)
+
+        return replace(self, command=words(self.command), python=words(self.python), asks=words(self.asks), check=words((self.check,))[0])
+
+    def made_first(self) -> list[str]:
+        """The folders below the project that stand before the command starts, as they do here: a result folder, or the one it is made in."""
+        return [inside if Path(here).is_dir() else str(Path(inside).parent) for inside, here in self.fetch]
 
 
 class Machine(Protocol):

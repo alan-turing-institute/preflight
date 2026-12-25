@@ -183,7 +183,7 @@ def plan(arguments: argparse.Namespace, remote: site_config.Remote) -> Plan:
     repo = arguments.repo.resolve()
     parity = _parity()
     entry = repo / arguments.entry
-    found = parity.plan_comparison(argparse.Namespace(entry=entry, search=arguments.search, allow_diff=[], also=[]), repo)
+    found = parity.plan_comparison(argparse.Namespace(entry=entry, search=arguments.search, allow_diff=[], also=getattr(arguments, "also", None) or []), repo)
     if found is None:
         raise RemoteRefused("the code closure could not be built (see [parity] above)")
     roots = list(dict.fromkeys(root for root in parity.search_roots(entry.resolve(), repo, arguments.search) if root.is_relative_to(repo)))

@@ -45,7 +45,7 @@ def send(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callabl
     site = SimpleNamespace(outside={"c": COLAB}, remotes={}, refuse_jobs=(), gpu_check_hint=None, require_check=site_config.Policy.OFF, lease=None,
                            dgx_gate=True, nodes=(), cpu_job_cap=None, service=None, part_time_nodes=(), node_python="/usr/bin/python3",
                            sharing_memory_fraction=None, cpus_from_history=site_config.Policy.OFF, memory_from_size=site_config.Policy.OFF,
-                           idle_alternative="", part_time_group="", admin_group="a", pause_lower_levels=False, priority_users={},
+                           idle_alternative="", say_where=site_config.Policy.OFF, part_time_group="", admin_group="a", pause_lower_levels=False, priority_users={},
                            fill_fast_cores=False)
     monkeypatch.setattr(site_config, "load", lambda *_: site)
     monkeypatch.setattr(gpu_jobs, "read_queue", list)

@@ -657,3 +657,49 @@ def test_the_share_found_while_it_waits_is_kept_for_a_job_of_several_machines(wo
     assert [argv[2] for argv in world.asked if "TresPerNode=gres/shard:4" in argv] == [f"JobId={here}"]  # the other has no card to change
     for job in (here, there):
         assert record.load_asked(record.of_job(gpu_jobs.read_sidecar(job))).here.shards == 4
+
+
+def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World, tmp_path: Path) -> None:
+    far, repo = tmp_path / "far", world.repo
+    for name in ("mine", "theirs"):
+        (far / name).mkdir(parents=True)
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "__init__.py").write_text("")
+    (repo / "pkg" / "go.py").write_text("import run\n")
+    (repo / "a.yaml").write_text("")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    world.gpu_free = False
+    words = ["--project", "p", "--what", "w", "--class", "resume", "--resume-ok", "--gpu", "--mem", "10G", "--workdir", str(repo), "--no-check", "x", "--spend", "5"]
+    command = ["env", f"ROOT={far}", "python", "-m", "pkg.go", "--config", "a.yaml"]
+    job = submit.submit([*words, "--name", "far", "--fetch-back", str(far / "mine"), "--data", str(far / "theirs"), "--", *command])
+    work = files.load_work(world.folder(job) / "work.json")
+    assert work.command == ("env", f"ROOT=@PROJECT@/.from-here{far}", "python3", "-m", "pkg.go", "--config", "a.yaml")
+    assert work.carried == (str(far / "theirs"),) and work.fetch == ((f".from-here{far}/mine", str(far / "mine")),)
+    assert set(work.files) == {"pkg/__init__.py", "pkg/go.py", "run.py", "a.yaml"} and (work.code / "a.yaml").exists()
+    left_out = submit.submit([*words, "--name", "left-out", "--fetch-back", str(far / "mine"), "--", *command, str(far / "theirs")])
+    assert world.where(left_out) == "here"  # it names a folder that is not sent
+    asked = record.load_asked(record.of_job(gpu_jobs.read_sidecar(left_out)))
+    assert set(asked.out) == {"paid", "free"} and "theirs, which is not sent there" in asked.out["free"]
+
+
+@pytest.mark.parametrize(("policy", "extra", "busy_here", "said"), [
+    ("enforce", (), True, None),
+    ("recommend", (), True, "allowed, but it would wait here"),
+    ("off", (), True, "not applicable"),
+    ("enforce", (), False, "fits now on n1"),
+    ("enforce", ("--local-reason", "it times this machine"), True, "allowed: declared reason: it times this machine"),
+    ("enforce", ("--max-jobs", "2"), True, "not applicable"),
+])
+def test_a_job_that_would_wait_says_where_its_results_go_or_why_it_stays(
+        world: World, capsys: pytest.CaptureFixture[str], tmp_path: Path, policy: str, extra: tuple[str, ...], busy_here: bool, said: str | None) -> None:
+    world.site, world.gpu_free = dataclasses.replace(world.site, say_where=site_config.Policy(policy)), not busy_here
+    argv = ["--project", "p", "--what", "w", "--class", "restart", "--gpu", "--mem", "10G", "--workdir", str(world.repo), "--no-check", "x", "--name", "n", *extra,
+            "--", "python", "run.py", f"--out={tmp_path}/far.csv", f"{tmp_path}"]
+    if said is None:
+        with pytest.raises(submit.Refused, match="could also run on paid, free") as refused:
+            submit.submit(argv)
+        assert "--fetch-back DIR" in str(refused.value) and "--local-reason" in str(refused.value) and f"names {tmp_path}." in str(refused.value)
+        world.site = dataclasses.replace(world.site, outside={})  # a user with no other machine is asked nothing
+    job = submit.submit(argv)
+    assert (said or "not applicable") in capsys.readouterr().out
+    assert gpu_jobs.read_sidecar(job).get("local_reason") == (extra[1] if "--local-reason" in extra else None)

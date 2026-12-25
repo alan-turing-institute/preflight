@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import tempfile
@@ -75,3 +76,17 @@ def make_cgroup(tmp_path: Path) -> Callable[..., Path]:
         return cgroup
 
     return make
+
+
+def with_folders_from_here(work: object, base: Path) -> object:
+    """`work` (an outside `Work`) with a folder it reads and one it writes, neither in its repository, and a command that names their parent."""
+    from outside.carried import FROM_HERE, landing
+    from outside.provider import PROJECT
+
+    (base / "far" / "reads").mkdir(parents=True)
+    (base / "far" / "reads" / "a").write_text("read")
+    (base / "far" / "writes").mkdir()
+    (base / "far" / "writes" / "earlier").write_text("earlier")
+    line = 'cat "$1/reads/a" "$1/writes/earlier" > "$1/writes/new"'
+    return dataclasses.replace(work, command=("sh", "-c", line, "sh", f"{PROJECT}/{FROM_HERE}{base / 'far'}"), carried=(str(base / "far" / "reads"),),
+                               fetch=((landing(base / "far" / "writes"), str(base / "far" / "writes")),), check=f"test -d {PROJECT}/{FROM_HERE}{base}/far/writes", resumes=True)
