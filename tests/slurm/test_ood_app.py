@@ -520,7 +520,7 @@ def test_the_job_page_of_a_job_that_is_over_says_why_what_it_asked_and_what_happ
     over = page()
     assert "`bin/<wbr>run` passed" in over  # the check before queuing wraps at the marks of its paths
     assert '<span class="oneline small" title="ValueError: no &lt;data&gt;">ValueError:<wbr> no &lt;data&gt;</span>' in over
-    assert "<dt>Memory asked</dt><dd>53.7 GB<" in over and "<dt>GPUs</dt><dd>1<" in over  # its own size, not its driver's
+    assert "<dt>Memory asked</dt><dd>53.7 GB<" in over and "<dt>GPUs</dt><dd>1<" in over and "<dt>Partition<" not in over  # its own size, not its driver's
     assert "<summary>Gave way to higher jobs 2 times, last today 09:52</summary>" in over and over.count("Gave way") == 1 and "m40" in over
     assert "Gave way: m31" in page(gave[:1]) and "Gave way to higher jobs" not in page(gave[:1])
     assert "Today 07:00</span><span>Submitted<" in over and "Today 09:00</span><span>Put back in the queue<" in over
@@ -952,7 +952,7 @@ def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table()
         ran = queue_page(running, *both, query=f"?sort=running&order={order}", elapsed=lambda: {"7": "1:00"})
         assert re.findall(r'jobid">#(\d+)<', ran[ran.index('id="h-queue"'):ran.index('id="h-recent"')]) == ids, order
     back = queue_page(app.replace(waiting, reason=gpu_jobs.Reason.BEGIN_TIME))
-    assert cells(row_of(back, "8"))["where"] == "put back; slurm offers it a machine again shortly"
+    assert cells(row_of(back, "8"))["where"] == "back in the queue, starts again soon"
 
 
 def test_a_paused_job_says_who_or_what_holds_it() -> None:

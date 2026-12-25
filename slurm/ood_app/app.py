@@ -1585,7 +1585,7 @@ def _why_waits(r: Mapping[str, object], root: str, cores_free: int | None) -> st
     if r["elsewhere"] and r["reason"] == gpu_jobs.Reason.RESOURCES:
         return "needs free cores or memory"
     if r["reason"] == gpu_jobs.Reason.BEGIN_TIME:  # slurm holds a job it has put back for a moment before it offers it again
-        return "put back; slurm offers it a machine again shortly"
+        return "back in the queue, starts again soon"
     return esc(re.split(r";| \(", _why(str(r["waiting"])))[0])
 
 
@@ -2211,7 +2211,8 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         ("Class", _class_pill(record.get("job_class") or (job.partition if job else row.partition if row else ""))),
         ("User", esc(user or "—")),
         ("Level", _level_pill(job.level if job else "")),
-        ("Partition", esc((job.partition if job else row.partition if row else "") or "—")),
+        # where the size is the job's own, the partition in slurm is that of its small driver here
+        *([] if shape else [("Partition", esc((job.partition if job else row.partition if row else "") or "—"))]),
         ("GPUs", esc((shape.gpus or (_runs_on(0, shape.shards) if shape.shards else "—")) if shape
                      else record.get("gpus") or (job.gpus if job else row.gpus if row else "") or "—")),
         # a job slurm still holds: its live request; a finished one: what accounting says it was given (an

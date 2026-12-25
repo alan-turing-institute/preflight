@@ -407,6 +407,8 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 #h-queue { scroll-margin-top: 80px; }
 /* Narrower than this the fixed columns break words and print dates over each other: a job is a card, as on the phone. */
 @media (max-width: 1099px) {
+  .topbar-inner { gap: 4px 16px; padding-block: 6px; }
+  .topbar .who .name { display: none; }  /* its sign-out button stays */
   table.jobs, table.jobs tbody { display: block; }
   table.jobs thead { display: none; }
   table.jobs tr { display: grid; border-bottom: 1px solid var(--border); padding: 5px 12px; column-gap: 10px; }
@@ -438,11 +440,10 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 @media (max-width: 640px) {
   .page { padding-top: 10px; }
   #h-queue { scroll-margin-top: 120px; }  /* the bar is two rows of tabs here */
-  .topbar-inner { gap: 4px 16px; padding-block: 6px; }
   .tabs { flex-wrap: wrap; }  /* all of them in sight, in two rows where they do not fit in one */
   .tabs { column-gap: 10px; }
   .tabs a { padding: 8px 0; white-space: nowrap; font-size: 13.5px; }
-  .who .name, .who .role { display: none; }
+  .who .role { display: none; }
   .tabs { order: 1; flex-basis: 100%; }  /* the name and "Sign out" share the first row */
   .hide-sm { display: none; }
   .timeline li { grid-template-columns: 1fr; gap: 2px; }
