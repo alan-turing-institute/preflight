@@ -39,6 +39,8 @@ from placement.rules import DAY_S, Network, Paid
 OWNERS_WORDS = re.compile(r"""\bowner:\s*(['"]).+\1""")
 #: Options of a job sent to one named site that a placed job cannot have.
 NOT_WITH = submission.FETCH_ONLY | {"fetch_to": "--fetch-to", "service": "--service", "anywhere": "--anywhere", "node": "--node", "size": "--size"}
+#: The GPUs that code written for NVIDIA's does not run on by itself, and whose they are.
+OTHER_GPUS = {Runs.MPS: "an Apple GPU", Runs.XPU: "an Intel GPU"}
 
 
 def add_arguments(p: argparse.ArgumentParser) -> None:
@@ -400,6 +402,9 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
         choice = Choice(None if here_too.place.out else here_too, (), "it waits for another job")
     if choice.to and choice.to.site:
         works[choice.to.site] = ready(works[choice.to.site], choice.kinds, options, paid)
+    waits = not arguments.after and (choice.to is None or bool(choice.to.busy))
+    if waits and arguments.gpus and runs == (Runs.CUDA,) and not arguments.only:
+        lines += another_gpu(mine, arguments.project, sent.plan.repo, asked.total_gb, queue, now)
     guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]
     lines = [*places.table(options, paid, choice.to), *guests, *lines, choice.why]
     return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
@@ -422,6 +427,25 @@ def others(mine: machines.Mine, project: str, place: Path, *, gpu: bool = True) 
     slurms = {name: there for name, there in site.remotes.items() if there.submit_command}
     found = [name for name, there in {**slurms, **lent}.items() if name not in mine.leaving and not there.access.refusal(name, user, project, place)]
     return found if found and not too_old() else []
+
+
+def another_gpu(mine: machines.Mine, project: str, place: Path, total_gb: float | None, queue: Sequence[gpu_jobs.QueuedJob] | None, now: float, *,
+                more: str = "") -> list[str]:
+    """The line for a waiting job that did not say what its code runs on (`--runs`), while a GPU of another make stands free that costs
+    nothing, takes its project and has the memory. `more`: what else such a job must add."""
+    user = gpu_jobs.current_user()
+    there = {name: found for name, found in mine.site.outside.items() if name not in mine.leaving and project not in found.projects_refused
+             and any(kind.runs in OTHER_GPUS for kind in found.accelerators) and not found.access.refusal(name, user, project, place)}
+    if not there or total_gb is None or queue is None or too_old():
+        return []
+    places.look(mine, there, now)
+    free = Now(mine, queue, now)
+    fit = [(found.access.title or name, kind) for name, found in there.items() if free.stands_free(name, found)
+           for kind in found.accelerators if kind.runs in OTHER_GPUS and total_gb <= (kind.memory_gb or kind.ram_gb)]
+    if not fit:
+        return []
+    named = " and ".join(f"{title} ({kind.name}, {OTHER_GPUS[kind.runs]})" for title, kind in fit)
+    return [f"free now, and this job waits: {named}. If its code runs there too: --runs {','.join(dict.fromkeys([Runs.CUDA, *(kind.runs for _, kind in fit)]))}{more}"]
 
 
 def where_else(site: site_config.Site, others: Sequence[str], now: float) -> str:

@@ -1002,3 +1002,43 @@ def test_memory_that_nobody_shared_out_is_counted_once_and_the_submitter_is_told
     assert "until --card-gb N says what the job needs" in capsys.readouterr().out and world.where(big) != "free"
     told = record.load_asked(record.of_job(gpu_jobs.read_sidecar(job := world.hand_in("--card-gb", "9", mem="40G"))))
     assert told.split_known and told.total_gb == pytest.approx(42.9, abs=0.1) and world.where(job) == "free"
+
+
+def test_a_waiting_job_is_told_once_of_a_free_gpu_that_nvidia_code_does_not_run_on(world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    mac = site_config.Outside(site_config.OutsideKind.PULL, (site_config.Accelerator("M2", site_config.Runs.MPS, 10, 34.0, rate=1),),
+                              spend_required=False, access=site_config.Access(title="My Mac"))
+    world.site = dataclasses.replace(world.site, outside={"mac": mac})
+    monkeypatch.setattr(sites_view, "saved", lambda *_a: sites_view.View(sites_view.Balance(world.now, Credit(30.0, "units", 0, free=True))))
+    shut: list[str] = []
+    monkeypatch.setattr(places.lenders, "away", lambda *_a: "its lid is closed" if shut else "")
+    monkeypatch.setattr(submit, "known_to_slurm", lambda _job: True)
+    line = "My Mac (M2, an Apple GPU). If its code runs there too: --runs cuda,mps"
+
+    def ordinary(*extra: str, mem: str = "10G") -> str:
+        return submit.submit(["--project", "p", "--what", "w", "--class", "restart", "--gpu", "--mem", mem, "--repo", str(world.repo), "--workdir", str(world.repo),
+                              "--no-check", "x", "--name", "n", *extra, "--", "python", "run.py"])
+
+    def told() -> str:
+        return "".join(f"{said}\n" for said in capsys.readouterr().out.splitlines() if "If its code runs there too" in said)
+
+    world.hand_in()
+    ordinary()
+    assert told() == ""  # the GPU here is free
+    world.gpu_free = False
+    world.hand_in()
+    assert told() == f"[submit] place: free now, and this job waits: {line}\n"
+    ordinary()
+    assert told() == f"[submit] free now, and this job waits: {line}, with --fetch-back RESULTS\n"
+    world.hand_in(mem="40G")  # more than its 34 GB
+    ordinary(mem="40G")
+    world.hand_in("--after", "77")
+    ordinary("--after", "77")
+    world.hand_in("--only", "here")
+    world.hand_in("--runs", "cuda,xpu")  # it has said what its code runs on, and waits
+    ordinary("--local-reason", "it times this machine")
+    shut.append("closed")
+    world.hand_in()
+    ordinary()
+    assert told() == ""
+    shut.clear()
+    assert world.where(world.hand_in("--runs", "cuda,mps")) == "mac" and told() == ""

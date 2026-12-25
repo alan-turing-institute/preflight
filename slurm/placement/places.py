@@ -261,6 +261,11 @@ class Now:
             found.append(Option(replace(place, out=why), name, kind.name, busy or self._refused(name, kind.name, there), last, there.paid_after_s, left_s, lapses))
         return found
 
+    def stands_free(self, name: str, there: Outside) -> bool:
+        """Whether an account whose machines cost nothing has one for one more job now."""
+        good = sites_view.saved(name, sites_view.identity(there)).good
+        return not there.spend_required and isinstance(good, sites_view.Balance) and not self._account(name, there, good.credit, None, "", Path())[0]
+
     def _account(self, name: str, there: Outside, credit: Credit | None, mine: float | None, job: str, folder: Path) -> tuple[str, bool]:
         """Why no machine can be had there now, whatever its kind, and whether only one place is free."""
         if credit is None:

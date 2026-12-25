@@ -1140,6 +1140,10 @@ def submit(argv: list[str]) -> str:
         first = settle_turing_first(argv, arguments, site, rooms, others)
         if first.verdict not in (turing_first.Verdict.ADVISED, turing_first.Verdict.DECLARED) and not arguments.local_reason:
             say_where_else(arguments, site, rooms, others)
+            if free and arguments.gpus and not arguments.after:
+                total_gb = need.mem_mb * gpu_jobs.SLURM_MB / gpu_jobs.GB if need.mem_mb else None  # None or 0: the whole machine
+                for line in hand_in.another_gpu(machines.mine(site), arguments.project, _place(arguments), total_gb, queue, time.time(), more=", with --fetch-back RESULTS"):
+                    print(gpu_jobs.printable(f"[submit] {line}"))
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
     if arguments.dry_run:

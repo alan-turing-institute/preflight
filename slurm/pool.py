@@ -626,7 +626,7 @@ def parser() -> argparse.ArgumentParser:
     show.add_argument("--accounts", action="store_true", help="only the accounts, a line each, for a pool elsewhere that sends jobs through this one")
     new = sub.add_parser("add", help="add a machine or an account of your own")
     new.add_argument("name", metavar="NAME")
-    new.add_argument("--kind", required=True, choices=[SLURM, *OutsideKind], help="slurm: another slurm over ssh that has these tools; cluster: a slurm somebody else runs; else the service")
+    new.add_argument("--kind", required=True, choices=list(OutsideKind), help="slurm: another slurm over ssh that has these tools; cluster: a slurm somebody else runs; else the service")
     new.add_argument("--title", default="", metavar="TEXT", help="what the pages call it (default: NAME)")
     new.add_argument("--host", default=None, help="slurm, cluster: how ssh reaches it")
     new.add_argument("--root", default=None, metavar="DIR", help="slurm, cluster: the folder there for code and results (slurm: default gpujobs-sync; cluster: absolute)")
