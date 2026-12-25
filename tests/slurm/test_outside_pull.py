@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import machines
 import outside_door
 import pytest
+import site_config
 from outside import aside, kaggle_run, packed, pull, pull_run, pull_worker, spool
 from outside.arrivals import Arrivals
 from outside.provider import (
@@ -419,3 +420,26 @@ def test_what_runs_there_needs_only_pythons_own_library() -> None:
         done = subprocess.run([python, "-S", "-c", f"import {name}"], cwd=folder, capture_output=True, text=True, check=False)
         assert done.returncode == 0, done.stderr
     assert json.dumps(pull_worker.facts())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads what Linux says of the machine")
+def test_a_linux_machine_offers_its_intel_gpu_and_stands_still_on_battery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    python = tmp_path / "python"
+    python.write_text('#!/bin/sh\necho "$GPU"\n')
+    python.chmod(0o755)
+    monkeypatch.setattr(pull_worker, "torch_python", lambda: str(python))
+    monkeypatch.setenv("GPU", "Intel(R) Arc(TM) Graphics")
+    said = pull_worker.facts()
+    assert (said["name"], said["runs"]) == ("IntelArc", site_config.Runs.XPU)
+    monkeypatch.setenv("GPU", "")
+    assert pull_worker.facts()["runs"] == site_config.Runs.CPU
+    monkeypatch.setattr(pull_worker, "POWER", tmp_path / "power")
+    assert not pull_worker.on_battery()  # not told
+    for name, kind, online in (("BAT0", "Battery", None), ("AC0", "Mains", "0"), ("AC1", "Mains", "0")):
+        (tmp_path / "power" / name).mkdir(parents=True)
+        (tmp_path / "power" / name / "type").write_text(kind)
+        if online:
+            (tmp_path / "power" / name / "online").write_text(online)
+    assert pull_worker.on_battery()
+    (tmp_path / "power" / "AC1" / "online").write_text("1\n")
+    assert not pull_worker.on_battery()

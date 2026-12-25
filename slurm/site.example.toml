@@ -196,7 +196,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # Which kinds to offer; leave these tables out to offer those measured for the service (slurm/outside/catalogue.toml):
 # [[outside.colab.accelerators]]
 # name = "T4"
-# runs = "cuda"                # cuda, xla, mps or cpu
+# runs = "cuda"                # cuda, xla, mps, xpu or cpu
 # cores = 2
 # ram_gb = 12
 # memory_gb = 15

@@ -354,6 +354,7 @@ class Runs(StrEnum):
     CUDA = "cuda"
     XLA = "xla"  # TPUs
     MPS = "mps"  # Apple GPUs
+    XPU = "xpu"  # Intel GPUs
     CPU = "cpu"
 
 
