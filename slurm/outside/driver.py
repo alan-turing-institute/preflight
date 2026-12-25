@@ -338,7 +338,7 @@ class Driver:
         """Why this job may not open a machine now because of the others, "" when it may. `mine`: machines it has already; then it moves, and
         may use the last place."""
         taken = [r.job for r in rivals if r.has_machine] + [r.job for r in rivals if r.first]
-        if len(taken) + mine + (0 if mine else self.work.leaves_free) < self.site.max_open:
+        if len(taken) + mine + (0 if mine or self.site.max_open == 1 else self.work.leaves_free) < self.site.max_open:
             return ""
         if len(taken) < self.site.max_open:
             return "the last place of the account is kept free"

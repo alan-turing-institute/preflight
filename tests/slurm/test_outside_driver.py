@@ -809,6 +809,9 @@ def test_a_refusal_counts_for_half_an_hour_and_a_last_place_is_left_to_others(dr
     slurm = Slurm()
     slurm.others = [Rival("o", 9, 1.0, True)]
     assert drive(service, slurm, leaves_free=1).run() == 0 and "kept free" in slurm.parked[-1][1] and service.seen == []
+    alone = drive(service, leaves_free=1)
+    alone.site = replace(SITE, max_open=1)
+    assert alone.run() == 0 and service.seen  # the only place there is
 
 
 def test_a_command_that_ends_as_the_job_moves_is_done_and_the_new_machine_goes_back(drive: Callable[..., Driver]) -> None:

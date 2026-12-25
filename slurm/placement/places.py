@@ -275,7 +275,7 @@ class Now:
         left = credit.left - promised
         if left <= 0 or (mine is not None and left < mine):
             return f"too little credit: {max(left, 0):.1f} {credit.unit} free", False
-        return lenders.away(name, there, self.now), there.max_open - taken == 1
+        return lenders.away(name, there, self.now), there.max_open - taken == 1 < there.max_open  # an only place is not kept: nobody would ever have it
 
 
 def table(options: Sequence[Option], paid: Paid, chosen: Option | None, *, waited_s: float = 0.0) -> list[str]:

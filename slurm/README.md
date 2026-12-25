@@ -1168,14 +1168,14 @@ come first. A job that only one machine can take keeps its turn there: no job be
 time it has run where it is, run again there, would save more than the move costs: the copy and set-up, and the work
 since its last checkpoint. It goes on from the results that came home, so write checkpoints into that folder. A job on a
 machine that costs credit goes home once the machine without a price is free and it has run longer than the move costs.
-A `restart` job never moves. A run at work at Kaggle never moves; one still in Kaggle's own queue comes back when this
+A `restart` job never moves. Within an account that may have one machine at once (`max_open = 1`) a job keeps the machine it has. A run at work at Kaggle never moves; one still in Kaggle's own queue comes back when this
 machine has room.
 
 **Credit.**
 
 | `--paid` | when a machine that costs credit is used |
 |---|---|
-| not given | a cheap kind (`cheap` in the site file), after the job has waited an hour (`paid_after_s`), and never the account's last free place |
+| not given | a cheap kind (`cheap` in the site file), after the job has waited an hour (`paid_after_s`), and never the account's last free place, where it has more than one |
 | `now` | at once when no machine without a price is free, and the job stays there |
 | `no` | never; set while a `resume` job works on such a machine, it brings the job back to the line |
 

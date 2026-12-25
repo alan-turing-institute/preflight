@@ -294,6 +294,19 @@ def test_a_service_that_gives_its_hours_for_nothing_needs_no_spend(world: World)
     assert world.where(world.hand_in(spend="")) == "free"
 
 
+def test_an_accounts_only_place_is_not_kept_for_later(world: World) -> None:
+    world.gpu_free, world.left["free"] = False, 0.0
+    world.site = dataclasses.replace(world.site, outside={**world.site.outside, "paid": dataclasses.replace(PAID, max_open=1)})
+    job = world.hand_in("--accel", "A100", "--paid-why", "x")
+    world.now += HOUR_S + 1
+    world.step()
+    assert world.where(job) == "paid"
+    world.at_work(job, "T4", for_s=9000)
+    checkpoint(world, 10)
+    world.step()
+    assert not (world.folder(job) / WISH).exists()  # the faster A100 could only be opened beside its machine
+
+
 def test_a_refused_job_goes_back_to_the_line_and_keeps_its_hour(world: World) -> None:
     world.gpu_free, world.left["free"] = False, 0.0
     job = world.hand_in()
