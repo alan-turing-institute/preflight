@@ -49,7 +49,8 @@ import site_config
 import sites_view
 import specs
 import usage
-from outside import borrowed, guard, other_slurm
+from outside import borrowed, guard, lenders, other_slurm
+from placement import record as placed
 from gpu_jobs import QueuedJob
 
 APP_DIR = Path(__file__).resolve().parent
@@ -538,7 +539,6 @@ def _waits_on(job: gpu_jobs.QueuedJob, by_id: dict[str, gpu_jobs.QueuedJob],
              "what": str(records.get(dep, {}).get("what") or "")} for dep in job.depends_on]
 
 
-#: Jobs waited on listed open in the State cell; a longer list folds behind one line to click.
 def _waits_cell(waits_on: list[dict[str, str]], root: str, job_id: str = "") -> str:
     """The jobs waited on: "after" the one, linked to its page; more than one fold behind "after N jobs"."""
     links = [(f'<a href="{root}job/{esc(d["id"])}">{esc(d["short"] or "job " + d["id"])}</a>', d["id"]) for d in waits_on]
@@ -1398,7 +1398,7 @@ QUEUE_COLUMNS = (
     Column("Memory used", "res memory", "memory", lambda r: _num(r["memory_mb"])),
 )
 #: "Last finished" has the same columns; these, by their key, tell of what is over.
-FINISHED_HEADS = {"queued": "Started", "started": "Ended", "cores": "Cores, average", "memory": "Memory, peak"}
+FINISHED_HEADS = {"where": "Machine", "queued": "Started", "started": "Ended", "cores": "Cores, average", "memory": "Memory, peak"}
 QUEUE_VIEW = TableView(
     QUEUE_COLUMNS,
     (Filter("project", "Project", "Every project", lambda r: str(r["project"])),
@@ -1435,16 +1435,21 @@ def _runs_on(gpus: int, shards: int) -> str:
     return "CPU" if not gpus else "GPU" if gpus == 1 else f"{gpus} GPUs"
 
 
-#: What another slurm is asked for when a job wants its processors alone.
-PROCESSORS_ASKED = "cores"
-
-
 def _driven_on(record: Mapping[str, object], site: site_config.Site | None) -> str:
     """What a job that drives a machine elsewhere computes on there; the job here is only its small driver."""
     there = record.get(gpu_jobs.OUTSIDE)
     catalogue = site.outside.get(str(there.get("site"))) if site is not None and isinstance(there, Mapping) else None
     processors = {a.name for a in catalogue.accelerators if a.runs == site_config.Runs.CPU} if catalogue else set()
-    return "GPU" if record.get("gpu") or set(jobs_view.accelerators(record)) - processors - {PROCESSORS_ASKED} else "CPU"
+    return "GPU" if record.get("gpu") or set(jobs_view.accelerators(record)) - processors - {lenders.CORES} else "CPU"
+
+
+def _asked_there(record: Mapping[str, object]) -> placed.Shape | None:
+    """What a job that may run on several machines asked for itself; None for one sent to a machine by name, and for another user's, whose
+    folder is private."""
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+        if folder := placed.of_job(record):
+            return placed.load_asked(folder).here
+    return None
 
 
 def _paused_words(job: QueuedJob | sites_view.Job, events: Sequence[gpu_jobs.Event]) -> str:
@@ -1460,17 +1465,17 @@ def _paused_words(job: QueuedJob | sites_view.Job, events: Sequence[gpu_jobs.Eve
     return "held for urgent work" if jobs_view.urgent_hold(job_id, events) else "held by an admin"
 
 
-def _queue_rows(backend: Backend, events: list[gpu_jobs.Event], now: datetime) -> list[dict[str, object]]:
+def _queue_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[dict[str, object]]:
     """The queue page's jobs: this slurm's, then ours at other slurms, one dict each of one shape."""
     site = backend.site()
     rows = []
     for row, job, record in _job_rows(backend, events):
         driving = bool(job.outside) or (gpu_jobs.OUTSIDE in record and gpu_jobs.PLACED not in record)
-        sized = not driving or gpu_jobs.PLACED in record  # else the record and slurm tell of the driver only
+        asked = _asked_there(record) if driving else None  # slurm tells of the driver only
         rows.append({**row, "started": job.start, "elsewhere": False, "driving": driving,
-                     "runs_on": _driven_on(record, site) if driving else _runs_on(job.gpus, job.shards),
-                     "cores": None if driving else job.cpus,
-                     "memory_mb": row["mem_mb"] if not driving else gpu_jobs.mem_mb_or_none(record.get("mem")) if sized else None,
+                     "runs_on": _runs_on(asked.gpus, asked.shards) if asked else _driven_on(record, site) if driving else _runs_on(job.gpus, job.shards),
+                     "cores": job.cpus if not driving else asked.cpus if asked else None,
+                     "memory_mb": row["mem_mb"] if not driving else asked.mem_mb if asked else None,
                      "paused_words": _paused_words(job, events) if row["kind"] == Kind.PAUSED else ""})
     return rows
 
@@ -1534,7 +1539,7 @@ def _where(r: Mapping[str, object], root: str, cores_free: int | None) -> tuple[
 def _line(r: Mapping[str, object], root: str, now: datetime, cores_free: int | None) -> JobLine:
     """An unfinished job as its row of "Jobs"."""
     running, submitted, started = r["kind"] == Kind.RUNNING, _at(r["submitted"]), _at(r["started"])  # type: ignore[arg-type]
-    asked, used = r["cores"], r.get("cores_now") if running else None
+    asked, used = r["cores"], r.get("cores_now") if running and not r["driving"] else None
     if asked is None:
         cores = Figure()
     elif used is not None and asked:
@@ -1564,10 +1569,12 @@ def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: T
     """A job of this slurm that is over, as its row of "Last finished"."""
     kind, label = _result(r.state)
     record = backend.record(r.job_id, user=r.user) or {}
-    there = bool(jobs_view.ran_outside(record)) and gpu_jobs.PLACED not in record
+    there, asked = bool(jobs_view.ran_outside(record)), _asked_there(record)
     shards = int(str(record.get("shards") or 0))
     cores = memory = Figure()
-    if not there:
+    if asked and (there or not r.start):  # slurm's figures are those of the job here that drove the machine, or waited for one
+        cores, memory = Figure(f"{asked.cpus} asked"), Figure(f"{_asked_memory(asked.mem_mb)} asked")
+    elif not there:
         if r.cpus is not None:
             used = r.cpu_s / r.elapsed_s if r.start and r.cpu_s is not None and r.elapsed_s else None
             cores = Figure(f"{r.cpus} asked") if used is None or not r.cpus else Figure(f"{used:.1f} of {r.cpus}", used / r.cpus, warns=False)
@@ -1575,7 +1582,7 @@ def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: T
             memory = (Figure(_of(r.max_rss_bytes, r.req_mem_bytes), r.max_rss_bytes / r.req_mem_bytes) if r.start and r.max_rss_bytes
                       else Figure(f"{_size(r.req_mem_bytes)} asked"))
     return JobLine(r.job_id, _job_link(root, r.job_id, _short(r.name), ""), kind, label, r.project,
-                   _driven_on(record, backend.site()) if there else _runs_on(r.gpus, shards),
+                   _runs_on(asked.gpus, asked.shards) if asked else _driven_on(record, backend.site()) if there else _runs_on(r.gpus, shards),
                    esc(_place(r.node, told.outside, titles)) if r.node else "—", r.start, r.end, r.elapsed_s if r.start else None,
                    cores, memory, exit_words=_exit_words(r.exit_code) if kind != Kind.CANCELLED else "")
 
@@ -1785,7 +1792,7 @@ def _restart_near(backend: Backend) -> bool:
 def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] | None = None, offer: str = "") -> str:
     query = query or {}
     now = backend.now()
-    here = _queue_rows(backend, backend.events(None), now)
+    here = _queue_rows(backend, backend.events(None))
     there = _our_jobs_elsewhere(backend)
     rows = here + _elsewhere_rows(there, _titles(backend.pool_site() or backend.site()), now)
     shown = QUEUE_VIEW.rows(rows, query)

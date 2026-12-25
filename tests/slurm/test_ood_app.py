@@ -616,6 +616,16 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert cells(driving)["runs"] == "GPU" and cells(driving)["num res cores"] == cells(driving)["num res memory"] == "—"
     on_cores = app.replace(backend, record=lambda job_id, **_: {gpu_jobs.OUTSIDE: {"site": "lab", "accelerators": ["cores"]}} if job_id == "8" else {})
     assert cells(row_of(app.index_page(on_cores, "/r/"), "8"))["runs"] == "CPU"  # another slurm asked for processors alone
+    with monkeypatch.context() as patch:
+        patch.setattr(app.placed, "load_asked", lambda _folder: SimpleNamespace(here=app.placed.Shape("normal", 8, 51200, gpus=1)))
+        folder = {gpu_jobs.PLACED: {"folder": "/x"}}
+        placed = app.replace(backend, record=lambda job_id, **_: folder if job_id == "8" else {})
+        told = [cells(row_of(app.index_page(placed, "/r/"), "8"))]
+        over = jobs_view.HistoryRow("8", "p:resume:lid", "p", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 3600, 0, 2**30, 2**20, "gpu-node-1", cpus=1, cpu_s=1.0)  # noqa: DTZ001
+        for legs, start in (([{"outside": "mac"}], over.start), ([], None)):  # it ran there; it was cancelled before it had a machine
+            done = app.replace(backend, queue=list, history=lambda *_, start=start: [app.replace(over, start=start)], record=lambda *_a, legs=legs, **_k: {**folder, "legs": legs})
+            told.append(cells(row_of(app.index_page(done, "/r/"), "8")))
+    assert [(row["runs"], row["num res cores"], row["num res memory"]) for row in told] == [("GPU", "8 asked", "53.7 GB asked")] * 3  # its own size, never its driver's
     ended = jobs_view.HistoryRow("8", "p:resume:lid", "p", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 3600, 0, None, node="gpu-node-1")  # noqa: DTZ001
     done = app.replace(backend, queue=list, history=lambda *_: [ended], finished=lambda _: ended, record=lambda *_a, **_k: {"legs": [{"outside": "mac"}], gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}})
     asked: list[object] = []
