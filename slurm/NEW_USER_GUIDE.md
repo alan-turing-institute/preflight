@@ -140,7 +140,7 @@ restarts by itself from its checkpoint. Urgent work (administrators only) may re
 ### A job for the best machine that is free
 
 A job with one GPU that names its results folder and no `--site` starts on the fastest machine of yours that can take it,
-this one or another, and may move while it runs:
+this one or another, and may move while it runs (a job without a GPU: below):
 
     gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --name train1 --gpu --mem 24G \
         --repo ~/myproj --entry train.py --data data/small --fetch-back runs/train1 -- python train.py
@@ -152,6 +152,10 @@ project work too: name each one the job writes with `--fetch-back` and each one 
 It stays one job here, with one number and one log, and its results come home to `runs/train1` all the time. Write
 checkpoints into that folder: a `resume` job moves to a faster machine when that saves time, and goes on from them. A
 `restart` job never moves. A file there that somebody else changed meanwhile is not replaced: the job's own goes to `.from-there` in that folder. Its page says where it is and why.
+
+A job without `--gpu` takes `--fetch-back` too. It starts here whenever there is room, and goes to another slurm of yours only
+while it would wait here and that one has room with no job waiting. It never moves once it has begun, and never goes to a
+service that lends machines, so the options below do not apply to it.
 
 A machine that costs credit is used only when you give `--spend N`, the most the job may use there. `--paid` then says when:
 
