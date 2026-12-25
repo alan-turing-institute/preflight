@@ -405,10 +405,10 @@ def test_a_job_without_a_gpu_goes_elsewhere_only_for_room_and_stays_there(world:
     world.lent = dataclasses.replace(world.lent, cpus_free=7)  # 4 of them are for the one on its way
     world.step()
     assert cores(world, stays) == "here"
-    world.lent = dataclasses.replace(world.lent, cpus_free=8, waiting_others=1)
+    world.lent = dataclasses.replace(world.lent, cpus_free=8, waiting_others=2, waiting_cores=1)
     world.step()
-    assert cores(world, stays) == cores(world, away) == "here"  # somebody waits there
-    world.lent = dataclasses.replace(world.lent, waiting_others=0, mem_free_mb=15_000)
+    assert cores(world, stays) == cores(world, away) == "here"  # somebody waits there for cores
+    world.lent = dataclasses.replace(world.lent, waiting_cores=0, mem_free_mb=15_000)  # the others wait for a GPU, or for another job
     world.step()
     assert sorted((cores(world, stays), cores(world, away))) == ["here", "lent"]  # its memory would do for one of the two
     world.lent = dataclasses.replace(world.lent, mem_free_mb=10**5)

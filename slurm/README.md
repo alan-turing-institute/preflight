@@ -1116,7 +1116,7 @@ It is refused with two GPUs or more, and with `--service`, `--anywhere`, `--node
 `--fetch-to` or the other `--fetch-*` options.
 
 **Without a GPU.** A job without `--gpu` starts here whenever there is room. It goes to another slurm of yours only while it
-would wait here, that slurm has the cores and the memory free and no job waits there; one core and about 1 GB must still be free
+would wait here, that slurm has the cores and the memory free and no job waits there for cores or memory; one core and about 1 GB must still be free
 here for the job that drives it. It is handed in there at the lowest level and never moves once it has begun. Services that
 lend machines are not used for it, so `--paid`, `--paid-why`, `--spend`, `--accel`, `--card-gb`, `--runs`, `--network` and
 `--setup` are refused. `--data`, `--also`, `--same-home`, `--after`, `--wait-first` and `--check` work as for a job with a GPU.
