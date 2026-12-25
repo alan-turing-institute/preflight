@@ -106,7 +106,7 @@ def build_script(layout: Layout, plan: BuildPlan, jobs: int) -> str:
 wanted="{wanted}"
 found=$({family.offered} | sort -u)
 missing=""
-for p in $wanted; do printf '%s\\n' "$found" | grep -qx -- "$p" || missing="$missing $p"; done
+for p in $wanted; do grep -qx -- "$p" <<<"$found" || missing="$missing $p"; done
 if [ -n "$missing" ]; then echo "{MISSING_PACKAGES}$missing"; exit 3; fi
 {family.install}
 libdir="{family.lib_dir}"
