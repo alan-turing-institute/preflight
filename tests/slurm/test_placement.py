@@ -26,7 +26,7 @@ import slurm_release
 import specs
 import submit
 from conftest import a_reading, a_record
-from outside import book, files, slurm_job
+from outside import book, files, slurm_job, submission
 from outside.arrivals import Arrivals
 from outside.driver import End, Spell
 from outside.lenders import ANY_GPU, CORES
@@ -269,6 +269,23 @@ def test_a_job_that_names_its_only_machines_waits_for_them_and_stays(world: Worl
     assert world.where(behind) == "" and not world.jobs[behind].gpus  # else it would start here the moment the other one ends
     with pytest.raises(submit.Refused, match="paid@A100"):
         world.hand_in("--only", "paid@H100")
+
+
+def test_a_setup_that_makes_the_projects_environment_brings_its_files_and_its_python(world: World) -> None:
+    world.gpu_free, world.site = False, dataclasses.replace(world.site, outside={"free": dataclasses.replace(FREE, max_open=9)})
+    setup = "pip install -q uv && uv sync -q --frozen"
+    with pytest.raises(submit.Refused, match="pyproject.toml"):
+        world.hand_in("--setup", setup)
+    (world.repo / "pyproject.toml").write_text('[project]\nname = "x"\nreadme = "README.md"\nlicense = {file = "GONE"}\n')
+    for name in ("uv.lock", "README.md"):
+        (world.repo / name).write_text("x")
+    work = files.load_work(world.folder(world.hand_in("--setup", setup)) / "work.json")
+    assert work.command[0] == work.python[0] == ".venv/bin/python" and {"pyproject.toml", "uv.lock", "README.md"} <= set(work.files) and "GONE" not in work.files
+    named = files.load_work(world.folder(world.hand_in("--setup", setup, "--remote-python", "free=mine/python")) / "work.json")
+    other = files.load_work(world.folder(world.hand_in("--setup", "pip install -q einops")) / "work.json")
+    assert (named.command[0], other.command[0]) == ("mine/python", "python3") and "uv.lock" not in other.files
+    assert submission.made_python(setup, world.repo, world.repo / "a" / "b") == "../../.venv/bin/python"
+    assert submission.made_python("UV_PROJECT_ENVIRONMENT=/x uv sync", world.repo, world.repo) == ""
 
 
 def test_a_service_that_gives_its_hours_for_nothing_needs_no_spend(world: World) -> None:

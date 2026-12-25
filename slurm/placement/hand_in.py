@@ -319,6 +319,8 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     if held:
         raise Refused(held)
     places_.refuse_left(words_to_find(arguments.command, arguments.check or ""))
+    if not python and isinstance(there, site_config.Outside):  # a machine that is new each time has the packages only where --setup puts them
+        python = submission.made_python(arguments.setup or "", sent.plan.repo, sent.plan.repo / sent.workdir)
     words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
                                   translate_word=places_.word,
                                   home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")

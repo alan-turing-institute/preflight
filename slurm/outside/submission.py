@@ -14,6 +14,7 @@ import shlex
 import shutil
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,8 +148,38 @@ def new_id(name: str) -> str:
     return f"{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
 
 
+#: A `--setup` line in which `uv` makes the project's own environment, and what makes it another one than `.venv` at the top of the project.
+_UV_SYNC, _ELSEWHERE = re.compile(r"\buv\s+sync\b"), re.compile(r"UV_PROJECT_ENVIRONMENT|--active\b|--project\b|--directory\b")
+#: Where that environment's Python is (docs.astral.sh/uv, "Project environment"), and what `uv sync` reads beside `pyproject.toml`.
+UV_PYTHON, UV_READS = ".venv/bin/python", ("uv.lock", ".python-version")
+
+
+def makes_environment(setup: str) -> bool:
+    return bool(_UV_SYNC.search(setup)) and not _ELSEWHERE.search(setup)
+
+
+def made_python(setup: str, repo: Path, workdir: Path) -> str:
+    """The Python of the environment `--setup` makes there, from the job's folder; "" when it makes none."""
+    return os.path.relpath(repo / UV_PYTHON, workdir) if makes_environment(setup) else ""
+
+
+def uv_files(setup: str, repo: Path) -> list[str]:
+    """The files of the project that such a `--setup` reads there, which no program imports: its settings, its lock file, and the texts that
+    building the project itself needs."""
+    if not makes_environment(setup):
+        return []
+    try:
+        project = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise Refused(f"--setup runs `uv sync`, which needs a pyproject.toml at the top of {repo}: {error}") from None
+    texts = [found.get("file") if isinstance(found, dict) else found if key == "readme" else None for key in ("readme", "license") for found in (project.get(key),)]
+    return ["pyproject.toml", *(name for name in (*UV_READS, *texts) if isinstance(name, str) and (repo / name).is_file())]
+
+
 def parcel(arguments: argparse.Namespace) -> Parcel:
     """The files, data and result folders; refuses what cannot be shipped, and a result folder that holds code."""
+    more = uv_files(arguments.setup or "", arguments.repo.resolve())
+    arguments = argparse.Namespace(**{**vars(arguments), "also": list(dict.fromkeys([*(getattr(arguments, "also", None) or ()), *more]))})
     try:
         shipped = remote.plan(arguments, SimpleNamespace(data_root="there"))  # where it lands is the machine's own business
         folders = remote.fetch_folders(arguments)
