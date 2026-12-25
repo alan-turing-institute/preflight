@@ -224,11 +224,12 @@ class SshMachine:
         state = shlex.quote(self._state)
         said = self._call(f"[ ! -d {state} ] || touch {state}/seen; "
                           f"[ ! -s {state}/warden.pid ] || kill -0 $(cat {state}/warden.pid) 2>/dev/null || {{ {self._warden_line}; }}; "
-                          f"[ ! -f {state}/idle ] || echo idle; "
                           f"if [ -f {state}/exit ]; then cat {state}/exit; elif [ ! -s {state}/pid ]; then echo {Phase.UNSTARTED}; "
                           f"elif kill -0 $(cat {state}/pid) 2>/dev/null; then echo {Phase.RUNNING}; "
-                          f"else sleep 1; cat {state}/exit 2>/dev/null || echo {Phase.ENDED}; fi").decode().strip()
-        idle, now = said.startswith("idle"), said.removeprefix("idle").strip()  # `now` is empty when a full disk there kept the code out of `exit`
+                          f"else sleep 1; cat {state}/exit 2>/dev/null || echo {Phase.ENDED}; fi; "
+                          # last: the warden says why before it stops the command, so a code already read was explained by now
+                          f"[ ! -f {state}/idle ] || echo idle").decode().strip()
+        idle, now = said.endswith("idle"), said.removesuffix("idle").strip()  # `now` is empty when a full disk there kept the code out of `exit`
         if now in (Phase.UNSTARTED, Phase.RUNNING):
             return Status(Phase(now))
         return Status(Phase.ENDED, int(now) if now.isdigit() else None, idle=idle)  # None: killed with the shell that writes the code

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -237,6 +238,18 @@ def test_a_paid_machine_is_ready_to_end_itself_before_any_work_and_stops_an_unus
     assert gone.exists()
     (there.parent / "exit").write_text("")  # its disk was full when the code was to be written
     assert paid.poll() == Status(Phase.ENDED, None, idle=True)
+
+
+def test_a_job_stopped_for_idleness_while_it_is_being_looked_at_is_not_taken_for_a_failed_one(machine: SshMachine) -> None:
+    state = Path(machine.root, RUN_DIR)
+    state.mkdir(parents=True)
+    ended = subprocess.Popen(["true"])
+    ended.wait()
+    (state / "pid").write_text(str(ended.pid))  # gone, and its code not written yet: the look waits a second for it
+    stop = threading.Timer(0.4, lambda: ((state / "idle").touch(), (state / "exit").write_text("143\n")))
+    stop.start()
+    assert machine.poll() == Status(Phase.ENDED, 143, idle=True)
+    stop.join()
 
 
 def test_a_machine_that_hangs_is_unreachable_within_the_limit(machine: SshMachine) -> None:
