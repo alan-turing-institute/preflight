@@ -222,7 +222,14 @@ class SshMachine:
         return self._call(f"tail -c +{offset + 1} {shlex.quote(self._state)}/log 2>/dev/null | head -c {LOG_BYTES}")
 
     def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
-        state = shlex.quote(self._state)
+        state, arrivals, failed = shlex.quote(self._state), Arrivals.of(work), []
+
+        def bring(folder: str, here: str, names: bytes, *how: str) -> None:
+            try:
+                self._bring(arrivals, folder, here, names, limit_s, *how)
+            except NotCopied as error:  # it keeps no other folder away
+                failed.append(str(error))
+
         for number, (inside, here) in enumerate(work.fetch):
             folder = f"{self.root}/{inside}"
             # by the change time, which no program can set: a file sent there may have changed here since
@@ -230,13 +237,15 @@ class SshMachine:
             settled = "" if ended else f" -mmin +{SETTLED_MIN}"
             new = f"[ ! -f {state}/sent-{number} ] || find . -type f{settled} -print0 | LC_ALL=C sort -z | LC_ALL=C comm -z -13 {state}/sent-{number} -"
             names = self._call(f"{written}{settled} -print0 && {{ {new}; }} || true")
-            self._bring(Arrivals.of(work), folder, here, b"".join(name + b"\0" for name in dict.fromkeys(names.split(b"\0")) if name), limit_s)
+            bring(folder, here, b"".join(name + b"\0" for name in dict.fromkeys(names.split(b"\0")) if name))
             if ended and self._call(f"[ ! -f {shlex.quote(folder)} ] || echo file").strip():  # the job made a file of that name
-                self._bring(Arrivals.of(work), os.path.dirname(folder), str(Path(here).parent), os.fsencode(Path(inside).name) + b"\0", limit_s)
+                bring(os.path.dirname(folder), str(Path(here).parent), os.fsencode(Path(inside).name) + b"\0")
             if not ended:
                 newer = self._call(f"{written} ! -mmin +{SETTLED_MIN} -print0 > {state}/newer || exit 0; python3 - {state}/newer {state}/aside",
                                    stdin=ASIDE.read_bytes(), timeout=limit_s or self.copy_timeout_s)
-                self._bring(Arrivals.of(work), f"{self._state}/aside", here, newer, limit_s, "--remove-source-files")
+                bring(f"{self._state}/aside", here, newer, "--remove-source-files")
+        if failed:
+            raise NotCopied("; ".join(failed))
         if ended:
             self._say_left(work)
 
@@ -268,9 +277,11 @@ class SshMachine:
         home, parts = Path(here), arrivals.parts(Path(here))
         try:
             parts.mkdir(parents=True, exist_ok=True)
-            self._rsync([*FROM_THERE, *(f"--compare-dest={known}" for known in (home, home / arrivals.beside)), *how, "--from0", "--files-from=-",
-                         f"{self.there.host}:{folder}/", f"{parts}/"], stdin=names, limit_s=limit_s)
-            arrivals.put(home, parts, said)
+            try:
+                self._rsync([*FROM_THERE, *(f"--compare-dest={known}" for known in (home, home / arrivals.beside)), *how, "--from0", "--files-from=-",
+                             f"{self.there.host}:{folder}/", f"{parts}/"], stdin=names, limit_s=limit_s)
+            finally:  # one file that cannot be copied, or a copy that is cut, keeps no other away: rsync gives a file its name when it is whole
+                arrivals.put(home, parts, said)
         except OSError as error:
             raise NotCopied(f"{here} cannot be made: {error.strerror}" if not home.is_dir() else f"the results could not be put into {here}: {error}") from None
         arrivals.clear(home)

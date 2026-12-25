@@ -99,7 +99,7 @@ class Places:
     def there(self, path: Path) -> str | None:
         """What a path of this machine is called there, with the marks; None when it is not sent."""
         for repo in (self.repo, self.alias):
-            if path.is_relative_to(repo) and (self._goes(inside := path.relative_to(repo)) or not self._led_out(self.repo / inside)):
+            if path.is_relative_to(repo) and (self._goes(inside := self._in_place(path.relative_to(repo))) or not self._led_out(self.repo / inside)):
                 return _joined(PROJECT, inside)
         if self.base and (path == self.base or _below(path, (self.base / name for name in self.based))):
             return _joined(DATA, path.relative_to(self.base))
@@ -111,6 +111,11 @@ class Places:
     def _goes(self, inside: Path) -> bool:
         """Whether a place of the repository goes, or something below it."""
         return any(inside.is_relative_to(name) or Path(name).is_relative_to(inside) for name in self.sent)
+
+    def _in_place(self, inside: Path) -> Path:
+        """A place of the repository by the name under which it goes: of `latest/x`, with `latest` a link to `runs/7` that does not go itself, `runs/7/x`."""
+        real, top = (self.repo / inside).resolve(), self.repo.resolve()
+        return found if not self._goes(inside) and real.is_relative_to(top) and self._goes(found := real.relative_to(top)) else inside
 
     def _led_out(self, path: Path) -> bool:
         """Whether a path of the repository leads out of it, through a link."""
@@ -149,7 +154,9 @@ class Places:
         if path.startswith(("/", "~/")) or ".." in path.split("/"):
             return True
         here = _whole(path, self.workdir)
-        return here.is_relative_to(self.repo) and self._led_out(here) and not self._goes(here.relative_to(self.repo))
+        if not here.is_relative_to(self.repo) or self._goes(inside := here.relative_to(self.repo)):
+            return False
+        return self._led_out(here) or self._in_place(inside) != inside
 
     def refuse_left(self, texts: Sequence[str]) -> None:
         """Refuse a command that names paths of this machine which are not sent; all of them at once."""
@@ -173,14 +180,14 @@ class Places:
         for text in texts:
             for word in (_path_in(text, self.workdir)[1], *_PATH.findall(text)):
                 path = self._in_repo(word)
-                if path is not None and ("/" in word or path.is_file()) and not self._goes(path.relative_to(self.repo)):
+                if path is not None and ("/" in word or path.is_file()) and not self._goes(self._in_place(path.relative_to(self.repo))):
                     found[str(path)] = None
         return list(found)
 
     def folders_named(self, texts: Iterable[str]) -> list[str]:
         """The folders of the repository that do not go and whose name stands in the command as a word: it may mean one, or something else (`train`)."""
         paths = {word: self._in_repo(word) for text in texts if "/" not in (word := _path_in(text, self.workdir)[1])}
-        return [word for word, path in paths.items() if path is not None and path.is_dir() and path != self.repo and not self._goes(path.relative_to(self.repo))]
+        return [word for word, path in paths.items() if path is not None and path.is_dir() and path != self.repo and not self._goes(self._in_place(path.relative_to(self.repo)))]
 
     def _in_repo(self, word: str) -> Path | None:
         """The file or folder of the repository a word names, None when it names none."""

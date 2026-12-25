@@ -215,11 +215,11 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
 
 
 def _as_named(repo: Path, alias: Path, given: str) -> Path:
-    """A folder as the job names it, links left as they are; one in the repository below its real path, by whatever way it was named."""
+    """A folder as the job names it; one that is really in the repository by its real path, by whatever link it was named."""
     path = Path(os.path.normpath(alias / Path(given).expanduser()))
-    if path.is_relative_to(alias):
-        return repo / path.relative_to(alias)
-    return real if (real := path.resolve()).is_relative_to(repo) else path
+    if (real := path.resolve()).is_relative_to(repo):
+        return real
+    return repo / path.relative_to(alias) if path.is_relative_to(alias) else path
 
 
 def _refuse_two_readings(arguments: argparse.Namespace, repo: Path, workdir: Path, at: Mapping[str, Path]) -> None:

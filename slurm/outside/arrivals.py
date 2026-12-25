@@ -85,7 +85,8 @@ class Arrivals:
         return folder / PARTS / self.run
 
     def put(self, folder: Path, parts: Path, names: Iterable[str]) -> None:
-        """Each of these files of `parts`, a folder on the same disk, whole to its place in `folder`, or beside. One that is not in `parts` is here as it is."""
+        """Each of these files of `parts`, a folder on the same disk, whole to its place in `folder`, or beside. One that is not in `parts` is here as it is.
+        One that cannot be put stops no other: the `OSError` comes at the end."""
         everything = self._read()
         kept = everything.get(str(folder))
         come = [name for name in dict.fromkeys(map(os.path.normpath, names)) if os.path.lexists(parts / name)]
@@ -93,20 +94,28 @@ class Arrivals:
             self._tell(kept, f"{folder}: what lies in a {GIT} there is not taken ({gits[0]})", GIT)
             come = [name for name in come if GIT not in Path(name).parts]
         if kept is not None:  # first: a run that is cut short leaves files here that nobody noted
-            kept["ours"], kept["coming"] = _ours(folder, kept), {name: _change_time(folder / name) for name in come}
+            kept["ours"], kept["coming"] = _ours(folder, kept), {name: _same(parts / name) for name in come}
             gpu_jobs.write_json(self.record, everything)
         ways: dict[Path, bool] = {}
-        beside = []
+        beside, failed = [], []
         try:
             for name in come:
-                theirs = _led_away(folder, Path(name).parent, ways) or (kept is not None and _changed_since(folder / name, kept, name))  # asked for each at its turn
-                target = folder / self.beside / name if theirs else folder / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(parts / name, target)
+                try:
+                    theirs = _led_away(folder, Path(name).parent, ways) or (folder / name).is_dir() or (kept is not None and _changed_since(folder / name, kept, name))  # asked for each at its turn
+                    target = folder / self.beside / name if theirs else folder / name
+                    if theirs:
+                        _make_way(folder / self.beside, Path(name))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(parts / name, target)
+                except OSError as error:
+                    failed.append(f"{name}: {error.strerror}")
+                    continue
                 if theirs:
                     beside.append(name)
-                    if kept is not None:
-                        del kept["coming"][name]
+                if kept is not None:
+                    del kept["coming"][name]
+                    if not theirs:  # at once: another job may add to it while the rest is put
+                        kept["ours"][name] = _change_time(target)
         finally:
             if kept is not None:
                 kept["ours"], kept["coming"] = _ours(folder, kept), {}
@@ -115,6 +124,8 @@ class Arrivals:
                     self.out(f"[outside] {folder} was changed here meanwhile, or leads elsewhere: {', '.join(new[:SHOWN])}"
                              f"{f' and {len(new) - SHOWN} more' if len(new) > SHOWN else ''} from that machine went to {folder / self.beside}")
                 gpu_jobs.write_json(self.record, everything)
+        if failed:
+            raise OSError(f"{', '.join(failed[:SHOWN])}{f' and {len(failed) - SHOWN} more' if len(failed) > SHOWN else ''}")
 
     def clear(self, folder: Path) -> None:
         """What `parts` still holds goes; it is left where a copy failed, for the next one goes on from it."""
@@ -131,9 +142,26 @@ class Arrivals:
 
 
 def _ours(folder: Path, kept: dict[str, object]) -> dict[str, int]:
-    """The files of a folder this work brought, each with its change time; those too that were coming when a copy was cut short, once they changed."""
-    came = {name: now for name, was in kept.get("coming", {}).items() if (now := _change_time(folder / name)) is not None and now != was}
-    return {**kept["ours"], **came}
+    """The files of a folder this work brought, each with its change time; those too that had just been put when a copy was cut short."""
+    return {**kept["ours"], **{name: _change_time(folder / name) for name, was in kept.get("coming", {}).items() if was and _same(folder / name) == was}}
+
+
+def _same(path: Path) -> list[int] | None:
+    """What a file keeps when it is moved on its disk, and loses when somebody writes it."""
+    try:
+        found = path.lstat()
+    except OSError:
+        return None
+    return [found.st_ino, found.st_mtime_ns]
+
+
+def _make_way(ours: Path, name: Path) -> None:
+    """In the folder of this run alone: a file where one of its folders comes now, or the reverse, is an older state of the same results."""
+    for way in reversed(name.parents):
+        if (ours / way).is_file():
+            (ours / way).unlink()
+    if (ours / name).is_dir():
+        shutil.rmtree(ours / name)
 
 
 def _change_time(path: Path) -> int | None:
