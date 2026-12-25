@@ -468,7 +468,7 @@ def test_our_jobs_at_other_machines_are_rows_among_the_others() -> None:
     busy, waiting = row_of(jobs, "4"), row_of(jobs, "3")
     assert 'title="a &quot;study&quot; of /mnt/x' in waiting and cells(waiting)["user"] == cells(row_of(recent, "1"))["user"] == "alice"  # the viewer's own
     assert busy.startswith('<tr class="job running">') and "2 GPUs" in busy and '>busy</span>' in busy and "href" not in busy
-    assert waiting.startswith('<tr class="job waiting">') and "needs a free GPU at The &lt;far&gt; server" in waiting and "next&lt;script&gt;" in waiting
+    assert waiting.startswith('<tr class="job waiting">') and cells(waiting)["where"] == "The <far> serverneeds a free GPU" and "next&lt;script&gt;" in waiting
     assert jobs.index(">#4<") < jobs.index(">#3<") and ">#5<" not in page  # running before waiting; the helper is its job here
     over, lost = row_of(recent, "1"), row_of(recent, "2")
     assert '<span class="badge failed">Failed</span>' in over and "The &lt;far&gt; server" in over and "href" not in over
@@ -945,7 +945,7 @@ def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table()
     assert (seen["8"]["num queued"], seen["8"]["num waited"]) == ("10:10", "waiting 1 h 50 min")
     assert (seen["9"]["num queued"], seen["9"]["num waited"], seen["9"]["num res cores"]) == ("18 Oct 20:46", "waiting 15 h 14 min", "4 asked")
     assert (seen["20"]["num started"], seen["20"]["num took"]) == ("09:10", "10 min 00 s") and seen["20"]["num queued"] == "09:00"
-    assert seen["21"]["state"] == "Failedexit code 1" and seen["8"]["where"] == "needs a free GPU" and seen["9"]["where"] == "paused"
+    assert seen["21"]["state"] == "Failedexit code 1" and seen["8"]["where"] == "gpu-node-1needs a free GPU" and seen["9"]["where"] == "gpu-node-1paused"
     assert 'title="Today 09:53"' in row_of(jobs, "7")
     assert ">high</span>" in row_of(jobs, "7") and "level-low" not in jobs
     told = without_hover(jobs + recent)  # a row has no room for the description: its name says it on hover
@@ -962,7 +962,23 @@ def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table()
         ran = queue_page(running, *both, query=f"?sort=running&order={order}", elapsed=lambda: {"7": "1:00"})
         assert re.findall(r'jobid">#(\d+)<', ran[ran.index('id="h-queue"'):ran.index('id="h-recent"')]) == ids, order
     back = queue_page(app.replace(waiting, reason=gpu_jobs.Reason.BEGIN_TIME))
-    assert cells(row_of(back, "8"))["where"] == "back in the queue, starts again soon"
+    assert cells(row_of(back, "8"))["where"] == "gpu-node-1back in the queue, starts again soon"
+
+
+def test_every_waiting_job_names_the_machine_in_whose_line_it_stands() -> None:
+    node = site_config.load().nodes[0]
+    gpu, lent = app.replace(node, name="big"), app.replace(node, name="small", gpus=(), part_time=True, address="x")
+    site = app.replace(site_config.load(), nodes=(gpu, lent))
+    job = app.replace(queued("8", "alice"), state="PENDING", node="")
+    cpu = app.replace(job, gpus=0, partition=gpu_jobs.ANYWHERE_PARTITIONS)
+    placed = {gpu_jobs.PLACED: {"folder": "/x"}}
+    said = lambda one, record, outside="": app._machine_for(one, record, outside, site, {"big": "Our big one", "colab": "Colab"})
+    assert said(job, {}) == "Our big one" and said(job, placed) == "Our big one, or another"
+    assert said(cpu, {}) == "Our big one or small" and said(app.replace(cpu, excluded="small"), {}) == "Our big one"
+    assert said(app.replace(cpu, partition="cpu"), {}) == "Our big one"  # a lent machine takes only what may go there
+    assert said(app.replace(cpu, partition="part_time"), {}) == "small"
+    assert said(app.replace(cpu, nowhere=True), placed) == "First free machine" and said(job, placed, "colab") == "Colab"
+    assert said(app.replace(job, excluded="big"), placed) == "No machine can take it"
 
 
 def test_a_paused_job_says_who_or_what_holds_it() -> None:
@@ -970,9 +986,9 @@ def test_a_paused_job_says_who_or_what_holds_it() -> None:
     events = [gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, "bob<", 1),
               gpu_jobs.Event("10", gpu_jobs.EventAction.GAVE_WAY, "root", 2, {"how": gpu_jobs.GaveWay.HELD, "message": "keeps room"})]
     page = queue_page(held, app.replace(kept, reason="JobHeldAdmin"), events=lambda _j: events)
-    assert cells(row_of(page, "9"))["where"] == "paused by bob<" and cells(row_of(page, "10"))["where"] == "held to keep room"
+    assert cells(row_of(page, "9"))["where"] == "gpu-node-1paused by bob<" and cells(row_of(page, "10"))["where"] == "gpu-node-1held to keep room"
     later = [*events, gpu_jobs.Event("9", gpu_jobs.EventAction.RESUME, "bob<", 3)]
-    assert cells(row_of(queue_page(held, events=lambda _j: later), "9"))["where"] == "paused"  # a pause since released is not this hold
+    assert cells(row_of(queue_page(held, events=lambda _j: later), "9"))["where"] == "gpu-node-1paused"  # a pause since released is not this hold
 
 
 def test_only_the_last_few_finished_jobs_are_shown_newest_first() -> None:
@@ -997,7 +1013,7 @@ def test_how_a_job_ended_in_words(code: str, words: str) -> None:
 #: What each page tells, by the words that head it. A new design may move these; one that drops any needs the owner's yes, and then
 #: the line goes from here in the same commit (25 December 2026: a redesign lost the user of every job, and nobody noticed or said so).
 HEADINGS = {
-    "/": ["State", "Job", "Project", "User", "Runs on", "Machine, or why it waits", "Queued", "Started", "Run for", "Cores used", "Memory used",
+    "/": ["State", "Job", "Project", "User", "Runs on", "Queued", "Started", "Run for", "Cores used", "Memory used",
           "Ended", "Cores, average", "Memory, peak", "Machine", "GPU", "Cores", "Memory", "What runs there"],
     "/history": ["Job", "Project", "Result", "Queued at", "Started", "Ended", "Took", "GPUs", "Memory", "Cores used", "User"],
     "/projects": ["By person", "By machine"],

@@ -428,6 +428,8 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs td .project { display: inline; }
   table.jobs td .project .dot { display: inline-block; margin-right: 6px; }
   table.jobs td.where details { display: inline-block; vertical-align: top; }
+  table.jobs td.where .why { display: inline; }
+  table.jobs td.where .why::before { content: ": "; }
   table.jobs td.where::after { content: "\A"; white-space: pre; }
   table.jobs tr.job > td.took, table.jobs tr.job > td.waited { float: right; margin-left: 8px; }
   table.jobs tr.job > td.took:not(:empty)::before { content: "ran "; }  /* no heading says it here */
