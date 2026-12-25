@@ -119,7 +119,6 @@ class Pull:
     sync_every_s: float
     results_while_running: bool = True
     goes_on_alone: bool = True
-    parks: bool = False
     clock: Callable[[], float] = time.time
 
     def credit(self) -> Credit:

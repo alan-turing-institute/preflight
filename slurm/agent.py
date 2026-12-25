@@ -1270,6 +1270,7 @@ class Agent:
         s = self.state
         jobs = {job.job_id: job for job in queue}
         s.pauses = {name: since for name, since in s.pauses.items() if name in {p.path.name for p, _ in self._pauses.values()}}
+        themselves = {number for number, (_, end) in self._pauses.items() if end.own}  # held, and yet work still to be done
         for job_id, (pause, end) in list(self._pauses.items()):
             job, name = jobs[job_id], pause.path.name
             if pause.written_ns >= read_at_ns or _hold_unseen(job):
@@ -1279,7 +1280,7 @@ class Agent:
                     del self._pauses[job_id]
                     gpu_jobs.remove_quietly(pause.path)
                 continue
-            if end.unfinished(job_id, queue, self._urgent_held.union(s.held)):
+            if end.unfinished(job_id, queue, self._urgent_held.union(s.held, themselves)):
                 s.pauses[name] = None
             elif s.pauses.get(name) is None:
                 s.pauses[name] = now
@@ -1295,7 +1296,7 @@ class Agent:
             if job.reason == gpu_jobs.Reason.HELD_ADMIN and not pauses.is_admin(pause.user, self.site):
                 self._ignore(pause.path, f"an admin holds job {job_id}: only an admin releases it")
                 continue
-            if not self._release_in_order([job_id], jobs, errors, why):
+            if not self._release_in_order([job_id], jobs, errors, why, told=not end.look):
                 errors.append(f"ending the pause of job {job_id} failed; will retry")
                 continue
             print(gpu_jobs.printable(f"[agent] job {job_id} released: {why}"), flush=True)
@@ -1499,9 +1500,10 @@ class Agent:
         print(gpu_jobs.printable(f"[agent] part-time request for {node} refused: {why}"), file=sys.stderr, flush=True)
 
     def _release_in_order(self, held: list[str], jobs: dict[str, gpu_jobs.QueuedJob], errors: list[str],
-                          why: str = "") -> bool:
+                          why: str = "", *, told: bool = True) -> bool:
         """Release one job at a time, best place first, each placed at once: a release starts a scheduling pass, and
-        with the card free the first job released takes it. `why`, when given, goes into each job's history."""
+        with the card free the first job released takes it. `why`, when given, goes into each job's history;
+        `told` False: nothing does."""
         def place_of(job_id: str) -> int:
             job = jobs.get(job_id)
             return levels.priority_for(self._level_of(job), job_id, self.state.base or 0) if job else 0
@@ -1512,7 +1514,8 @@ class Agent:
                 ok = False  # slurm refuses a job it no longer knows, or one not held: the rest still go
                 continue
             try:  # the job's history ends its hold there, so the page stops calling it held for urgent work
-                gpu_jobs.write_event(job_id, gpu_jobs.EventAction.RELEASE, **({"message": why} if why else {}))
+                if told:
+                    gpu_jobs.write_event(job_id, gpu_jobs.EventAction.RELEASE, **({"message": why} if why else {}))
             except OSError as error:
                 errors.append(f"job {job_id}'s history misses its release ({error})")
             if job_id in jobs:

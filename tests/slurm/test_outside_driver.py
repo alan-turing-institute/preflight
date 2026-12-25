@@ -9,9 +9,20 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
+import gpu_jobs
 import pytest
 from outside import book
-from outside.driver import Driver, End, Exit, Rival, Spell, Stopped, Why, reading
+from outside.driver import (
+    SESSION_MARGIN_S,
+    Driver,
+    End,
+    Exit,
+    Rival,
+    Spell,
+    Stopped,
+    Why,
+    reading,
+)
 from outside.provider import (
     Credit,
     NoMachine,
@@ -22,6 +33,7 @@ from outside.provider import (
     Status,
     Unreachable,
     Unreadable,
+    Unsettled,
     Work,
 )
 from site_config import Accelerator, Outside, OutsideKind, Runs
@@ -49,9 +61,9 @@ class Slurm:
     def rivals(self) -> list[Rival]:
         return self.others
 
-    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
+    def park(self, until: float, why: str, *, places: int | None = None, left: object = None) -> bool:
         self.parked.append((until, why))
-        self.places = places
+        self.places, self.alone = places, left
         return self.holds
 
     def let_next(self, places: int) -> None:
@@ -79,7 +91,7 @@ class Slurm:
 class Service:
     """Machines by name. `script` says what each look at one gives, the last answer for ever; an exception is raised."""
 
-    results_while_running, goes_on_alone, parks = True, False, False
+    results_while_running, goes_on_alone = True, False
 
     def __init__(self, *script: object, left: float = 100.0, refuse: dict[str, Exception] | None = None) -> None:
         self.script, self.left, self.refuse = list(script), left, refuse or {}
@@ -455,7 +467,7 @@ QUEUED = Status(Phase.QUEUED)
 class Batch(Service):
     """A service that takes a run whole and starts it when it can: nothing is there before `start`, and nothing comes home before the end."""
 
-    results_while_running, goes_on_alone, parks = False, True, False
+    results_while_running, goes_on_alone = False, True
 
     def open(self, name: str, accelerator: str) -> Service:
         self.seen.append(f"open {name} {accelerator}")
@@ -548,6 +560,9 @@ def test_results_that_do_not_come_home_are_left_where_they_cost_nothing(drive: C
     service, slurm = Batch(UNSTARTED, Status(Phase.ENDED, 0, began=1000.0, over=1010.0)), Slurm()
     service.copies = [NotCopied("disk full")]
     driver = drive(service, slurm, spend=1.0)
+    assert driver.run() == 0 and "disk full" in slurm.parked[-1][1] and slurm.alone is None  # it keeps no core until its time is over
+    driver = drive(service, slurm, spend=1.0, id="later")
+    driver.time[0] = slurm.saved[-1].until + SESSION_MARGIN_S + 1
     assert driver.run() == Exit.NOT_HOME and service.open_now and not slurm.saved[-1].ended  # for the guard
     assert any(".recovered-50" in line for line in driver.said)
 
@@ -606,7 +621,7 @@ def test_a_stop_that_comes_as_the_others_are_told_changes_nothing(drive: Callabl
 
 
 def test_a_machine_that_is_away_keeps_its_run_and_nobody_watches_it(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(RUNNING, Status(Phase.RUNNING, away="asleep")), Slurm()
+    service, slurm = Service(Status(Phase.RUNNING, away="asleep")), Slurm()
     service.goes_on_alone = True
     assert drive(service, slurm).run() == 0
     assert "asleep" in slurm.parked[0][1] and service.open_now and not slurm.saved[-1].ended and "stop" not in service.seen
@@ -617,6 +632,46 @@ def test_results_that_lie_here_already_wait_for_room_and_not_the_driver(drive: C
     service.goes_on_alone, service.copies = True, [NotCopied("disk full")]
     assert drive(service, slurm).run() == 0
     assert "disk full" in slurm.parked[0][1] and service.open_now and not slurm.saved[-1].ended
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_run_that_ends_by_itself_is_not_watched_while_it_works(drive: Callable[..., Driver], whole: bool) -> None:
+    service, slurm = (Batch if whole else Service)(UNSTARTED, RUNNING), Slurm()
+    service.goes_on_alone = True
+    first = drive(service, slurm)
+    assert first.run() == 0 and SITE.sync_every_s <= first.time[0] - 1000.0 < 2 * SITE.sync_every_s  # it may fail at once
+    assert slurm.alone == gpu_jobs.RunThere(slurm.saved[0].begun, True, stays=whole) and service.open_now and "stop" not in service.seen
+    again = drive(service, slurm, id="again")
+    again.time[0] = began = first.time[0] + 1800
+    service.seen.clear()
+    assert again.run() == 0 and again.time[0] == began and "fetch ended=False" in service.seen  # one look, and what is new comes home
+    service.script = [Unreachable("cut")]  # nor does a machine that is silent keep a core here
+    silent = drive(service, slurm, id="silent")
+    silent.time[0] = began
+    assert silent.run() == 0 and silent.time[0] < began + 2 * SITE.sync_every_s and slurm.alone.works and not slurm.saved[0].ended
+    service.script = [ENDED]
+    assert drive(service, slurm, id="end").run() == 0 and slurm.saved[0].ended is End.DONE and not service.open_now
+
+
+def test_a_run_goes_on_being_looked_after_when_slurm_does_not_hold_its_job(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(RUNNING, RUNNING, ENDED), Slurm()
+    service.goes_on_alone, slurm.holds = True, False
+    assert drive(service, slurm).run() == 0 and slurm.saved[0].ended is End.DONE and len(slurm.parked) == 2
+
+
+def test_a_link_cut_while_the_work_is_sent_leaves_no_word_of_a_run(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(UNSTARTED), Slurm()
+    service.goes_on_alone = True
+    service.start = lambda *_, **__: (_ for _ in ()).throw(Unreachable("cut"))
+    driver = drive(service, slurm)
+    assert driver.run() == 0 and slurm.parked and slurm.alone is None and driver.time[0] >= 1000.0 + SITE.sync_every_s  # one failure is not enough
+
+
+def test_an_end_that_is_about_to_be_told_is_waited_for(drive: Callable[..., Driver]) -> None:
+    service, slurm = Batch(RUNNING, *[Unsettled("its files do not show yet")] * 30, ENDED), Slurm()
+    service.open_now, slurm.saved = {"gj-50-0": "T4"}, [Spell("gj-50-0", "T4", 900.0, until=9e4, begun=950.0, queued=True)]
+    service.script = service.script[1:]
+    assert drive(service, slurm).run() == 0 and not slurm.parked and slurm.saved[0].ended is End.DONE  # a held job would begin the wait again
 
 
 def test_the_stop_slurm_sends_a_job_that_holds_itself_does_not_reach_the_machine(drive: Callable[..., Driver]) -> None:

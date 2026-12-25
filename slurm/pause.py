@@ -40,7 +40,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_jobs  # noqa: E402 - path set just above
+import jobs_view
 import pauses
+import site_config
 import submit
 from urgent import elapsed  # noqa: E402
 
@@ -137,8 +139,14 @@ def main() -> int:
         print(f"[pause] job {arguments.job_id} is not in the queue", file=sys.stderr)
         return 1
     pending = job.state == gpu_jobs.State.PENDING
-    steady = job.restarts and not pending
-    if pending:
+    run = jobs_view.run_there(job, gpu_jobs.events(job.job_id))  # it goes on elsewhere while the job here holds itself, and may have begun since the last look
+    steady = job.restarts and (not run.stays if run else not pending)
+    if run and run.stays:
+        loss = "[pause] its run on the other machine goes on to its end, for stopping it would lose all it did; the job finds it when released (slurm/resume.py)"
+    elif run and pending and not steady:
+        within = site_config.guard_every_s(gpu_jobs.load_site().outside) // 60  # the leak guard stops a run that nobody watches
+        loss = f"[pause] its run on the other machine is stopped within {within} minutes and its results come home; it resumes from them when released (slurm/resume.py)"
+    elif pending and not steady:
         loss = "[pause] it is not running, so a pause loses nothing; it waits held until released (slurm/resume.py)"
     elif steady:
         loss = "[pause] a steady job cannot resume: a pause loses everything it has done so far"
@@ -185,7 +193,7 @@ def told(end: pauses.PauseEnd, job_id: str, queue: Sequence[gpu_jobs.QueuedJob])
     line = f"paused; it starts again by itself {end.text()}"
     if not end.work:
         return line
-    waits = [f"{j.job_id} {pauses.work_of(j.name)}" for j in end.unfinished(job_id, queue)]
+    waits = [f"{j.job_id} {pauses.work_of(j.name)}" for j in end.unfinished(job_id, queue, pauses.own_ends(pauses.read(pauses.folder())))]
     if waits:
         return f"{line}; now waiting for {', '.join(waits)}"
     return f"{line}; NOTHING in the queue matches now, so it starts again in {end.settle_s:.0f} s unless some of it is queued by then"

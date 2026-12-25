@@ -123,6 +123,10 @@ def test_a_run_is_one_job_there_and_its_results_log_and_code_come_home(lender: O
     assert f"--local-reason=chosen-by-its-user --project p --gpus 1 --name {NAME}.spark-me -- sh -c " in (home / "asked").read_text()
     lender.close(NAME, "gpu")
     assert lender.names() == [] and lender.attach(NAME, "gpu") is None
+    (home / "sync").rename(home / "away")  # the disk there is not mounted: nothing is known of any run
+    with pytest.raises(Unreadable):
+        lender.attach(NAME, "gpu")
+    (home / "away").rename(home / "sync")
     assert (home / "sync" / "p" / "in" / "x").read_text() == "5"  # the data stays for the next run, which goes on from what came home
     (home / "older").touch()  # its tools know no such option
     again = started(lender, work())

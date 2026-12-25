@@ -32,6 +32,10 @@ class Unreachable(Exception):
     """The machine did not answer; whether it still exists is for its provider to say (`names`)."""
 
 
+class Unsettled(Unreachable):
+    """The run has ended, and what tells how is not all there yet: it is asked again soon, and settled one way or the other after a few minutes."""
+
+
 class NotCopied(Exception):
     """The machine answers, but files did not come home (a full disk here, a file that cannot be written); names the reason."""
 
@@ -151,8 +155,7 @@ class Machine(Protocol):
 
 class Provider(Protocol):
     results_while_running: bool  # False: `fetch` brings nothing before the command has ended
-    goes_on_alone: bool  # a run costs nothing once it has ended, and ends by itself: it may be left unwatched, and its results stay there
-    parks: bool  # ... and it is left unwatched while the command runs too: the job holds itself between two looks and keeps no core here meanwhile
+    goes_on_alone: bool  # a run costs nothing once it has ended, and ends by itself; its results stay there. So nobody watches it: the job holds itself between two looks and keeps no core here
 
     def credit(self) -> Credit: ...
 

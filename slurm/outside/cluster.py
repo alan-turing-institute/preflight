@@ -3,7 +3,7 @@ ours is installed there. A run is one batch job of its own queue, handed in with
 the hours that such a cluster asks for.
 
 Unlike a run at another slurm of ours (`other_slurm.py`) it may wait there for days, and many may be there at once, so the job here holds itself
-between two looks (`Cluster.parks`). All jobs of a login share one look at the queue a minute (`LOOK_EVERY_S`), kept in a file there: centres
+between two looks (`Provider.goes_on_alone`). All jobs of a login share one look at the queue a minute (`LOOK_EVERY_S`), kept in a file there: centres
 forbid asking more often. All else about a run is read from its own folder.
 """
 
@@ -25,7 +25,6 @@ from outside import book
 from outside.other_slurm import (
     CALL_TIMEOUT_S,
     COPY_TIMEOUT_S,
-    OURS,
     STOP_TRAVEL_S,
     OtherSlurm,
     SlurmRun,
@@ -39,6 +38,7 @@ from outside.provider import (
     Status,
     Unreachable,
     Unreadable,
+    Unsettled,
     Work,
 )
 from outside.ssh_machine import CHECK_S, SSH_FAILED, TIME_UP_GRACE_S
@@ -224,7 +224,7 @@ class ClusterRun(SlurmRun):
         """What became of a run that is in the queue no more and left no code."""
         missed_s = self._call(f"cd {shlex.quote(self._state)} && {{ [ -s {MISSED} ] || date +%s > {MISSED}; }} && echo $(( $(date +%s) - $(cat {MISSED}) ))")
         if float(missed_s) < SHOW_S:
-            raise Unreachable("it has left the queue there, and its last files do not show yet")
+            raise Unsettled("it has left the queue there, and its last files do not show yet")
         return self._end(*self._accounted())
 
     def _accounted(self) -> tuple[str, float | None, str]:
@@ -254,7 +254,6 @@ class ClusterRun(SlurmRun):
 
 @dataclass(frozen=True)
 class Cluster(OtherSlurm):
-    parks: bool = True
     terms: site_config.Outside = None  # type: ignore[assignment]  # always given: the table this is made of
     login: Login = None  # type: ignore[assignment]  # always given
 
@@ -317,7 +316,7 @@ class Cluster(OtherSlurm):
 
     def attach(self, name: str, accelerator: str) -> ClusterRun | None:
         try:
-            known = OURS.fullmatch(name) and name in self.names()
+            known = self._has(name)
         except SignedOut:
             known = True  # not known to be gone: its `poll` says that it is out of reach
         return self._run(name, self._folder(), accelerator) if known else None

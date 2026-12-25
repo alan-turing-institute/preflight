@@ -536,6 +536,24 @@ def test_pause_dry_run_acts_on_nothing_and_a_pause_is_recorded(
     assert slurm.calls[-1] == ["scontrol", "uhold", "3"] and actions("3") == ["pause"]
 
 
+@pytest.mark.parametrize("works", [True, False])  # it may have begun since the last look
+@pytest.mark.parametrize(("job_class", "stays", "status", "said"), [
+    ("resume", False, 0, "is stopped within 5 minutes"), ("resume", True, 0, "goes on to its end"),
+    ("restart", False, 1, "pass --lose-progress"), ("restart", True, 0, "goes on to its end")])
+def test_a_pause_says_what_becomes_of_a_run_that_goes_on_elsewhere(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], job_class: str, stays: bool, works: bool,
+                                                                   status: int, said: str) -> None:
+    beat()
+    one = dataclasses.replace(job("4", "cpu", "PENDING"), name=f"p:{job_class}:x", outside="there", user=gpu_jobs.current_user())
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [one])
+    monkeypatch.setattr(pause, "elapsed", lambda _job: "0:00")
+    slurm = FakeSlurm(monkeypatch)
+    gpu_jobs.write_event("4", gpu_jobs.EventAction.PAUSE, run={"since": 1.0, "works": works, "stays": stays})
+    monkeypatch.setattr("sys.argv", ["pause.py", "4", "--until-time", "+1h"])
+    assert pause.main() == status and bool(slurm.calls) is not bool(status)
+    captured = capsys.readouterr()
+    assert said in captured.out + captured.err
+
+
 def test_a_failing_scontrol_prints_slurms_text_and_records_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

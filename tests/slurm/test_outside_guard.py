@@ -3,24 +3,29 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import credit
+import fetch_record
 import gpu_jobs
 import machines
+import pauses
 import pytest
 import site_config
-from outside import balances, book, files, guard, submission
-from outside.driver import End, Spell
+from outside import balances, book, files, guard, slurm_job, submission
+from outside.driver import End, Spell, Why
 from outside.provider import Credit, NotCopied, Phase, Status, Unreadable, Work
+from outside.slurm_job import PARKED, SlurmJob, own_pause
 
 SITE = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0),), unwatched_s=900)
 
 
 class Service:
     def __init__(self, *open_now: str, live: bool = True) -> None:
-        self.open_now, self.goes_on_alone, self.parks, self.seen, self.dead = list(open_now), not live, False, [], False
+        self.open_now, self.goes_on_alone, self.results_while_running, self.seen, self.dead = list(open_now), not live, live, [], False
         self.status = Status(Phase.RUNNING)
 
     def attach(self, name: str, accelerator: str) -> Service | None:
@@ -139,25 +144,111 @@ def test_a_service_that_does_not_answer_is_asked_again_and_a_batch_run_is_left_t
 def test_a_batch_run_of_a_cancelled_job_goes(folder: Path, phase: Phase, cancelled: bool, queue: list, closed: int) -> None:
     batch = Service("gj-7-0", live=False)
     batch.status = Status(phase)
-    given = [guard.step("c", SITE, batch, queue, clock=lambda now=now: now, out=lambda _: None, cancelled=lambda _: cancelled) for now in (1.0, 1000.0)]
-    assert given == [0, closed] and len(batch.open_now) == 1 - closed
+    assert guard.step("c", SITE, batch, queue, clock=lambda: 1.0, out=lambda _: None, cancelled=lambda _: cancelled) == closed  # at the first pass
+    assert len(batch.open_now) == 1 - closed
 
 
-def test_a_job_that_holds_itself_is_let_go_once_its_run_has_ended(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    let_go, own = [], True
-    monkeypatch.setattr(guard, "end_pause", lambda job, where: let_go.append((job, where)) or own)
-    monkeypatch.setattr(guard, "submissions", lambda queue, _name: [(one, folder) for one in queue])
+def held(number: str = "7") -> gpu_jobs.QueuedJob:
+    return dataclasses.replace(job(number, "PENDING"), reason=gpu_jobs.Reason.HELD_REQUEUE.value)
+
+
+@pytest.fixture
+def itself(folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SlurmJob:
+    """Job 7, which holds itself while its run goes on."""
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path / "gj")
+    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda _argv: 0)
+    monkeypatch.setattr(files, "of_job", lambda _: folder)
+    for name in ("requests", "events"):
+        (tmp_path / "gj" / name).mkdir(parents=True)
+    one = SlurmJob("7", folder, "c")
+    assert one.park(9e9, "it runs there", left=gpu_jobs.RunThere(5.0, True, stays=False))
+    return one
+
+
+def test_a_job_that_holds_itself_is_let_go_at_the_first_pass_after_its_run_ended(folder: Path, itself: SlurmJob) -> None:
+    def step(now: float, queue: list) -> int:
+        return guard.step("c", SITE, batch, queue, clock=lambda: now, out=lambda _: None)
+
+    def ends_at() -> int:
+        return pauses.PauseEnd.parse(gpu_jobs.read_json(own_pause("7", folder)[0])).at
+
     batch = Service("gj-7-0", live=False)
-    for now in (1.0, 1000.0):
-        guard.step("c", SITE, batch, [job("7", "PENDING")], clock=lambda now=now: now, out=lambda _: None)
-    assert not let_go  # its run is at work
+    assert [step(now, [held()]) for now in (1.0, 2.0)] == [0, 0] and ends_at() > 8e9  # its run is at work
     batch.status = Status(Phase.ENDED, 4, began=10.0, over=20.0)
-    batch.parks = True  # its own job brings everything home, with its log and what is to be said of the end
-    guard.step("c", SITE, batch, [job("7", "PENDING")], clock=lambda: 2000.0, out=lambda _: None)
-    assert let_go == [("7", folder)] and not batch.seen and not files.spells(folder)[1][0].ended
-    own = False  # paused by hand since: nobody else would fetch them
-    guard.step("c", SITE, batch, [job("7", "PENDING")], clock=lambda: 3000.0, out=lambda _: None)
-    assert batch.seen and files.spells(folder)[1][0].exit == 4
+    assert step(3.0, [held()]) == 0 and ends_at() < 8e9 and not batch.seen  # its own job brings everything home, with its log
+    pauses.disarm("7")  # the agent let it go, and no core is free for it
+    assert step(902.0, [job("7", "PENDING")]) == 0 and not batch.seen  # it has a while to start
+    with fetch_record.alone_in(folder, wait=False):
+        assert step(9000.0, [job("7", "PENDING")]) == 0 and not batch.seen  # it has started since the queue was read
+    step(9300.0, [job("7", "PENDING")])
+    assert step(9300.0 + SITE.unwatched_s, [job("7", "PENDING")]) == 1 and batch.seen and files.spells(folder)[1][0].exit == 4
+
+
+def test_work_that_never_got_there_is_sent_again_and_is_no_lost_machine(folder: Path, itself: SlurmJob) -> None:
+    itself.park(9e9, "the link is down")
+    batch = Service("gj-7-0", live=False)
+    batch.status = Status(Phase.UNSTARTED)
+
+    def step(now: float, one: gpu_jobs.QueuedJob) -> int:
+        return guard.step("c", SITE, batch, [one], clock=lambda: now, out=lambda _: None)
+
+    assert [step(now, held()) for now in (1.0, 1000.0)] == [0, 0] and batch.open_now
+    assert pauses.PauseEnd.parse(gpu_jobs.read_json(own_pause("7", folder)[0])).at < 8e9
+    assert [step(now, held()) for now in (1300.0, 2000.0)] == [0, 1]  # nobody released it: the agent is down
+    assert files.spells(folder)[1][0].ended is End.NOT_OPENED
+
+
+def test_a_pause_the_job_made_itself_is_never_taken_for_one_by_hand(folder: Path, itself: SlurmJob, tmp_path: Path) -> None:
+    (tmp_path / "placed").mkdir()
+    SlurmJob("7", tmp_path / "placed", "", placed=True).park(9e9, "it waits to be given a machine")  # slurm did not say which it drives
+    batch = Service("gj-7-0", live=False)
+    batch.results_while_running = True
+    assert guard.step("c", SITE, batch, [held()], clock=lambda: 1.0, out=lambda _: None) == 0 and not batch.seen
+    pauses.arm("7", pauses.PauseEnd())
+    assert not itself.park(9e9, "it runs there", left=gpu_jobs.RunThere(5.0, True, stays=False)) and pauses.by_hand("7", gpu_jobs.current_user())
+
+
+def test_a_hold_of_its_own_whose_answer_was_lost_is_no_pause(itself: SlurmJob, monkeypatch: pytest.MonkeyPatch) -> None:
+    said = json.dumps({"jobs": [{"job_state": ["PENDING"], "hold": True}]})
+    monkeypatch.setattr(slurm_job.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=said))
+    assert itself.why_stopped() is Why.AGAIN  # its run goes on
+    pauses.arm("7", pauses.PauseEnd())
+    assert itself.why_stopped() is Why.HELD
+
+
+def test_a_job_that_waits_for_anything_but_its_run_is_not_let_go_at_once(folder: Path, itself: SlurmJob) -> None:
+    itself.park(9e9, "its results do not come home")
+    batch = Service("gj-7-0", live=False)
+    batch.status = Status(Phase.ENDED, 0)
+    guard.step("c", SITE, batch, [held()], clock=lambda: 1.0, out=lambda _: None)
+    assert pauses.PauseEnd.parse(gpu_jobs.read_json(own_pause("7", folder)[0])).at > 8e9
+
+
+@pytest.mark.parametrize(("gives", "by", "stopped"), [(True, "me", True), (True, "mallory", False), (False, "me", False)])
+def test_a_pause_by_hand_ends_a_run_that_nobody_watches(folder: Path, itself: SlurmJob, monkeypatch: pytest.MonkeyPatch, gives: bool, by: str, stopped: bool) -> None:
+    batch, home = Service("gj-7-0", live=False), []
+    batch.results_while_running = gives  # else a stop would lose all it did
+    pauses.arm("7", pauses.PauseEnd())
+    owner = gpu_jobs._owner
+    if by != "me":
+        monkeypatch.setattr(gpu_jobs, "_owner", lambda path: owner(path) if str(path) == str(gpu_jobs.read_json(folder / PARKED)["pause"]) else by)
+    assert pauses.newest("7", owner(folder)).user == owner(folder)  # never the record of somebody who may not pause it
+    batch.fetch = lambda *_, **__: home.append(1) if len(batch.seen) > 1 else (_ for _ in ()).throw(NotCopied("cut"))
+
+    def step(now: float) -> int:
+        return guard.step("c", SITE, batch, [held()], clock=lambda: now, out=lambda _: None)
+
+    assert step(1.0) == 0 and batch.open_now and batch.seen == (["stop"] if stopped else [])  # its results did not come: the run is kept
+    batch.seen.append("the link is back")
+    assert step(301.0) == int(stopped) and bool(home) is stopped
+    assert files.spells(folder)[1][0].ended is (End.HELD if stopped else End.OPEN)  # no lost machine: the job goes on from there
+
+
+def test_a_run_looked_at_often_leaves_one_event(itself: SlurmJob) -> None:
+    itself.park(9e9, "no machine is free")
+    for since in (6.0, 7.0):
+        itself.park(9e9, "it runs there", left=gpu_jobs.RunThere(since, True, stays=False))
+    assert [(e.fields["reason"], (e.fields.get("run") or {}).get("since")) for e in gpu_jobs.events("7")] == [("no machine is free", None), ("it runs there", 7.0)]
 
 
 def test_results_a_service_keeps_are_asked_for_again_until_the_work_is_forgotten(folder: Path) -> None:

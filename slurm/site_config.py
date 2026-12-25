@@ -15,7 +15,7 @@ import os
 import pwd
 import re
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime
 from enum import IntEnum, StrEnum
@@ -393,6 +393,11 @@ REMOTE_MAY_BE_EMPTY = frozenset({"submit_command", "data_root", "auth_expired_te
 
 #: Days in the longest month.
 LONGEST_MONTH = 31
+
+
+def guard_every_s(outside: Mapping[str, Outside]) -> int:
+    """How often the leak guard passes: three times within the shortest time a machine may stay unwatched, at most once a minute."""
+    return max(60, min((site.unwatched_s for site in outside.values()), default=Outside.unwatched_s) // 3)
 
 
 class OutsideKind(StrEnum):

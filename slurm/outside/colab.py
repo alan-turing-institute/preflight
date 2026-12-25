@@ -43,7 +43,6 @@ class Colab(OwnTool):
     copy_timeout_s: float = 3600.0
     results_while_running: bool = True
     goes_on_alone: bool = False
-    parks: bool = False
     uncollected_s: float = 3600.0
     idle_stop_s: float = 900.0
 

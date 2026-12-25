@@ -218,7 +218,6 @@ class OtherSlurm:
     busy: Callable[[str], str] = lambda _kind: ""  # why no machine of a kind can be had there now, "" when one can (`sites_view`)
     results_while_running: bool = True
     goes_on_alone: bool = True
-    parks: bool = False
     machine: Callable[..., SlurmRun] = SlurmRun
 
     @property
@@ -248,8 +247,14 @@ class OtherSlurm:
     def names(self, ours: Iterable[str] = ()) -> list[str]:
         return [name for name in self._ask(f"ls {shlex.quote(f'{self.site.root}/{self._runs}')} 2>/dev/null || true").split() if OURS.fullmatch(name)]
 
+    def _has(self, name: str) -> bool:
+        """Whether a run opened earlier still has its folder. The folder of all runs is never deleted: where that is missing, a disk there is away,
+        and nothing is known of the run."""
+        runs = shlex.quote(f"{self.site.root}/{self._runs}")
+        return OURS.fullmatch(name) is not None and self._ask(f"cd {runs} && {{ [ ! -d {name} ] || echo there; }}") != ""
+
     def attach(self, name: str, accelerator: str) -> SlurmRun | None:
-        return self._run(name, self._folder()) if name in self.names() else None
+        return self._run(name, self._folder()) if self._has(name) else None
 
     def open(self, name: str, accelerator: str) -> SlurmRun:
         if why := self.busy(accelerator):

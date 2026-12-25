@@ -685,3 +685,10 @@ def test_a_run_alone_on_the_card_tells_its_busy_share_once_while_it_runs(tmp_pat
     assert run()["percent"] == 40.0 and told == [True]  # noqa: PLR2004
     row["gpu_others"] = 1  # another job is on the card
     assert run() is None and told == [True]
+
+
+def test_the_record_keeps_every_run_here_and_only_the_first_and_newest_look_elsewhere() -> None:
+    legs: list[dict[str, object]] = [{"leg": 0}]
+    for number, there in enumerate(("c", "c", "c", "c", "d", ""), 1):
+        legs = job_wrapper.legs_with(legs, {"leg": number, **({"outside": there} if there else {})})
+    assert [leg["leg"] for leg in legs] == [0, 1, 4, 5, 6]

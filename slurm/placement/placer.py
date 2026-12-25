@@ -12,6 +12,7 @@ ended with its results home, and after a change slurm's queue is read again, and
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import sys
@@ -156,6 +157,7 @@ class Pass:
         names = {name for one in self.placed.values() for name in one.asked.works}
         places.look(self.mine, names, self.now)
         self.free = Now(self.mine, self.queue, self.now, self.placed.values())
+        self.left_alone = {number for number, one in self.placed.items() if self._works_alone(one)}
         self.to_come = sum(self.free.parts(job.gpus, job.shards) for job in self.queue if job.uses_card and (in_line(job) or job.keeps_turn))
         for job in sorted((job for job in self.queue if job.job_id in self.placed or (job.uses_card and (in_line(job) or job.keeps_turn))), key=self._order):
             if job.uses_card and (in_line(job) or job.keeps_turn):
@@ -172,10 +174,20 @@ class Pass:
 
     def _order(self, job: gpu_jobs.QueuedJob) -> tuple[int, bool, int]:
         rank, number = self._place_in_line(job)
-        return rank, job.active, number
+        return rank, job.active or job.job_id in self.left_alone, number
 
     def _place_in_line(self, job: gpu_jobs.QueuedJob) -> tuple[int, int]:
         return -levels.rank(levels.effective(job.level, job.user, self.mine.site.priority_users)), int(job.job_id)
+
+    @staticmethod
+    def _works_alone(one: Placed) -> bool:
+        """Whether the job holds itself while its run works at another machine: it does not wait for one."""
+        folder = files.of_job(one.record)
+        if one.job.active or not one.job.outside or folder is None:
+            return False
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):  # `_place` tells of a record that cannot be read
+            return slurm_job.left_alone(one.job.job_id, folder) and any(spell.begun and not spell.queued and not spell.ended for spell in files.spells(folder)[1])
+        return False
 
     # -- one job ----------------------------------------------------------------------------------------------------------
 
@@ -195,6 +207,10 @@ class Pass:
         if not all_home(works):
             if held and one.job.outside in works and any(spell.queued for spell in works[one.job.outside].open):
                 self._back_from_a_queue(one, works, held)
+            elif held and one.job.job_id in self.left_alone:
+                self._settle(one, waiting_since=0.0)
+                if one.asked.resumes:
+                    self._move(one, works, held)
             return  # its driver goes on with that machine when it starts again
         self._wait(one, works, held)
 
@@ -233,9 +249,9 @@ class Pass:
             return
         self._send(one, works, chosen.to, chosen.kinds, chosen.why, held)
 
-    def _move(self, one: Placed, works: Mapping[str, There]) -> None:
+    def _move(self, one: Placed, works: Mapping[str, There], held: Path | None = None) -> None:
         """A job at work goes to a better machine that no waiting job can use, or home, when that pays. By the timing of GPUs: one that uses none
-        stays, so its machines are not even judged."""
+        stays, so its machines are not even judged. `held`: the pause of one that holds itself while its run works there."""
         site = one.job.outside
         if one.asked.here.cpu_only or (not site and not one.is_here()):
             return  # the second is about to hold itself
@@ -252,7 +268,7 @@ class Pass:
             return
         paid = record.paid_of(one.asked, one.state, self.projects)
         if now_at.place.paid and paid is Paid.NO:
-            self._leave(one, works, None, "it may use no credit any more")
+            self._leave(one, works, None, "it may use no credit any more", held)
             return
         ran, move = rules.ran_there(stays(one, works, self.now)), move_cost(works, self.mine.site.tuning)
         home = rules.home(option.place for option in options)
@@ -262,17 +278,18 @@ class Pass:
             goes_home = now_at.place.paid and option.place == home and rules.goes_home(paid, ran, move)
             if option.place.paid and (not now_at.place.paid or option.left_s <= move or option.shut(paid, option.after_s, moving=True)):
                 continue
-            if not (goes_home or self._faster(one, works, option, now_at, ran, move)):
+            if not (goes_home or self._faster(one, works, option, now_at, ran, move, held)):
                 continue
             self.free.take(option, one.asked.here)
-            self._leave(one, works, option, "home is free" if goes_home else "it is faster, and the move pays for itself")
+            self._leave(one, works, option, "home is free" if goes_home else "it is faster, and the move pays for itself", held)
             return
 
-    def _faster(self, one: Placed, works: Mapping[str, There], there: Option, now_at: Option, ran: float, move: float) -> bool:
+    def _faster(self, one: Placed, works: Mapping[str, There], there: Option, now_at: Option, ran: float, move: float, held: Path | None) -> bool:
         if not rules.pays_to_move(ran, now_at.place, there.place, move, 0.0):  # before the results are looked through
             return False
         brought = Arrivals.of(works[one.job.outside].work).brought() if one.job.outside else None
-        lost = checkpoint_age(one.asked.results, self.now - ran, self.now, brought)
+        seen = min((held / slurm_job.PARKED).stat().st_mtime, self.now) if held else self.now  # what was written there since the last look is not here yet
+        lost = checkpoint_age(one.asked.results, self.now - ran, seen, brought)
         return lost is not None and rules.pays_to_move(ran, now_at.place, there.place, move, lost)
 
     def _terms(self, site: str) -> Outside:
@@ -280,12 +297,14 @@ class Pass:
 
     # -- what is done -----------------------------------------------------------------------------------------------------
 
-    def _leave(self, one: Placed, works: Mapping[str, There], to: Option | None, why: str) -> None:
+    def _leave(self, one: Placed, works: Mapping[str, There], to: Option | None, why: str, held: Path | None) -> None:
         """`to` None: back to the line."""
         site = one.job.outside
         self._say(one, f"leaves for {to.place.title if to else 'the line'}: {why}")
         if site:
             gpu_jobs.write_json(works[site].folder / WISH, {"to": to.kind if to and to.site == site else ""})
+            if held:  # its driver has to run to read that
+                slurm_job.end_pause(one.job.job_id, held)
         elif to:
             SlurmJob(one.job.job_id, one.folder, "", placed=True).park(self.now + LEAVE_WITHIN_S, f"it goes to {to.place.title}")
 

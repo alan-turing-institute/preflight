@@ -326,6 +326,24 @@ def pause_in_force(job_id: str, events: Iterable[Event]) -> Event | None:
     return since[-1] if since and since[-1].action in _PAUSE_ACTIONS else None
 
 
+def run_there(job: QueuedJob, events: Iterable[Event]) -> gpu_jobs.RunThere | None:
+    """The run of a job on another machine, as the job told of it when it last held itself; None for any other job, once somebody paused it, and once
+    it was let go for more than a look (the agent's release says so): the run has then ended, or is about to. The folder of the events is
+    open to everybody: only pauses by the job's own user or an admin count."""
+    if not job.outside:
+        return None
+
+    def counts(event: Event) -> bool:
+        if event.job != job.job_id:
+            return False
+        if event.action == EventAction.RELEASE:
+            return event.actor in {gpu_jobs.SLURM_USER, "root"}
+        return event.action in _PAUSE_ACTIONS and (event.actor == job.user or pauses.is_admin(event.actor, gpu_jobs.load_site()))
+
+    newest = max(filter(counts, events), key=lambda event: event.at, default=None)
+    return gpu_jobs.RunThere.parse(newest.fields.get(gpu_jobs.RUN)) if newest and newest.actor == job.user else None
+
+
 def room_hold(job_id: str, events: Iterable[Event]) -> Event | None:
     """The agent's hold that keeps room for a higher job, while that is the job's newest hold, release or resume."""
     held = [e for e in events if e.job == job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
@@ -435,6 +453,11 @@ def waiting_reason(
     reason = job.reason
     if reason in {Reason.NONE, ""}:
         return ""
+    if job.state == State.PENDING and (run := run_there(job, events)):
+        there = f"its run works on that machine by itself since {_when(int(run.since * 1e9))}" if run.works else "its run waits on that machine and goes on there by itself"
+        end = pauses.PauseEnd.parse(paused.fields.get("until")) if job.held and (paused := pause_in_force(job.job_id, events)) else None
+        looks = f"looks at it {end.text()}, or sooner when it ends" if end else "is about to look at it"
+        return f"{there}; the job here keeps no core meanwhile and {looks}"
     if reason == Reason.DEPENDENCY:
         waits = " and ".join(_describe(dep, queue, records) for dep in job.depends_on)
         begins = job.dependency.startswith("after:")  # it keeps its turn: the first in line for the card goes before it

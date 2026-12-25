@@ -17,9 +17,9 @@ from wsgiref.util import setup_testing_defaults
 
 import gpu_jobs
 import jobs_view
+import pytest
 import site_config
 import specs
-import pytest
 from conftest import SLURM, a_record
 
 sys.path.insert(0, str(SLURM / "ood_app"))
@@ -994,6 +994,35 @@ def test_a_paused_job_says_who_or_what_holds_it() -> None:
     assert cells(row_of(page, "9"))["where"] == "gpu-node-1paused by bob<" and cells(row_of(page, "10"))["where"] == "gpu-node-1held to keep room"
     later = [*events, gpu_jobs.Event("9", gpu_jobs.EventAction.RESUME, "bob<", 3)]
     assert cells(row_of(queue_page(held, events=lambda _j: later), "9"))["where"] == "gpu-node-1paused"  # a pause since released is not this hold
+
+
+def test_a_job_whose_run_goes_on_elsewhere_is_shown_as_running_while_it_holds_itself() -> None:
+    backend = Fake().backend
+    now = backend.now()
+    began = now.timestamp() - 7200
+    one = app.replace(queued("9", "alice"), state="PENDING", reason="job requeued in held state", node="", outside="colab", start=0)
+
+    def look(actor: str = "alice", works: bool = True) -> list[gpu_jobs.Event]:
+        return [gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, actor, 5, {"until": app.pauses.PauseEnd(at=int(now.timestamp()) + 600).saved(),
+                                                                            "run": {"since": began, "works": works, "stays": False}})]
+
+    def row(events: list[gpu_jobs.Event], job: gpu_jobs.QueuedJob = one) -> dict[str, object]:
+        return app._job_rows(app.replace(backend, queue=lambda: [job]), events)[0][0]
+
+    shown = row(look())
+    assert (shown["kind"], shown["started"], shown["elapsed_s"]) == (app.Kind.RUNNING, int(began), 7200)
+    assert "its run works on that machine by itself since" in shown["waiting"] and "paused" not in shown["waiting"]
+    assert row(look(), app.replace(one, reason="Resources"))["kind"] == app.Kind.RUNNING  # let go, and it waits for a core to look with
+    assert row(look(works=False))["kind"] == app.Kind.WAITING
+    assert row(look("mallory"))["kind"] == app.Kind.PAUSED  # everybody may write there
+    by_hand = [*look(), gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, "alice", 6, {})]
+    assert row(by_hand)["kind"] == app.Kind.PAUSED
+    assert row([*look(), gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, "mallory", 6, {})])["kind"] == app.Kind.RUNNING
+    let_go = [*look(), gpu_jobs.Event("9", gpu_jobs.EventAction.RELEASE, "root", 6, {})]
+    assert row(let_go, app.replace(one, reason="Resources"))["kind"] == app.Kind.WAITING  # its run has ended
+    buttons = app._buttons_html(one, False, runs=True)
+    assert 'data-action="pause"' in buttons and 'data-action="resume"' not in buttons
+    assert "Last looked at its run" in app._timeline_html(None, look(), now)
 
 
 def test_only_the_last_few_finished_jobs_are_shown_newest_first() -> None:

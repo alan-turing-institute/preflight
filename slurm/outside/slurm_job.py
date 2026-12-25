@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import subprocess
@@ -30,6 +31,8 @@ OVER = "over.json"
 LEFT = "left.json"
 #: Where `placement` wants the job to go from here.
 WISH = "wish.json"
+#: In `PARKED`: a run of the job goes on without it, so it may be let go as soon as that has ended.
+LEFT_ALONE = "left_alone"
 #: Slurm's stop signal reaches every process of the job, a `squeue` just started too: then it is asked again, this often and this far apart.
 ASKS, ASK_AGAIN_S = 4, 0.5
 
@@ -67,16 +70,22 @@ class SlurmJob:
         found += [Rival(run.work, int(run.job), run.most[0] if run.cap is not None else None, True) for run in _lent_out(self.site)]
         return found + [Rival(work.id, int(files.spells(folder)[0]), None, True) for folder, work in _with_machine(self.site) if folder not in seen]
 
-    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
-        """The record of the pause's end goes first (`pause.py`): a job held without one would stay held."""
+    def park(self, until: float, why: str, *, places: int | None = None, left: gpu_jobs.RunThere | None = None) -> bool:
+        """The record of the pause's end goes first (`pause.py`): a job held without one would stay held. Not over a pause that a person makes at this
+        moment: slurm is about to tell this job of it."""
+        if left and pauses.by_hand(self.id, gpu_jobs.current_user()):
+            return False
         try:
-            record = pauses.arm(self.id, pauses.PauseEnd(at=int(until) + 1))
+            record = pauses.arm(self.id, pauses.PauseEnd(at=int(until) + 1, own=True, look=left is not None))
             waits_for = {"placed": True} if self.placed else {"places": places} if places is not None else {"looks": True}
-            gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), **waits_for})
+            gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), LEFT_ALONE: left is not None, **waits_for})
         except OSError as error:
             print(f"[outside] could not record when to try again: {error}", flush=True)
             return False
-        gpu_jobs.write_event(self.id, gpu_jobs.EventAction.PAUSE, reason=why, until=pauses.PauseEnd(at=int(until) + 1).saved())
+        told = {gpu_jobs.RUN: dataclasses.asdict(left)} if left else {}
+        newest = gpu_jobs.write_event(self.id, gpu_jobs.EventAction.PAUSE, reason=why, until=pauses.PauseEnd(at=int(until) + 1).saved(), **told)
+        if left:  # a long run is looked at hundreds of times, and each page reads every event: the newest look stands for all
+            gpu_jobs.forget_looks(self.id, but=newest)
         return gpu_jobs.run_slurm(["scontrol", "requeuehold", self.id]) == 0
 
     def begin(self) -> None:
@@ -106,14 +115,15 @@ class SlurmJob:
 
     def why_stopped(self) -> Why:
         """Measured on slurm 23.11.4 inside a job that had just been told to stop: cancelled gives CANCELLED; a requeue gives
-        PENDING; a requeue with a hold gives PENDING and `hold` true."""
+        PENDING; a requeue with a hold gives PENDING and `hold` true. A hold of the job's
+        own, whose answer was lost, is no pause: its run goes on."""
         try:
             done = subprocess.run(["scontrol", "show", "job", self.id, "--json"], capture_output=True, text=True, check=False,
                                   timeout=SHOW_TIMEOUT_S)
             job = json.loads(done.stdout)["jobs"][0]
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError):
             return Why.AGAIN
-        return Why.CANCELLED if CANCELLED in (job.get("job_state") or []) else Why.HELD if job.get("hold") is True else Why.AGAIN
+        return Why.CANCELLED if CANCELLED in (job.get("job_state") or []) else Why.HELD if job.get("hold") is True and not left_alone(self.id, self.folder) else Why.AGAIN
 
 
 def was_cancelled(job: str) -> bool:
@@ -159,20 +169,28 @@ def _place(job: gpu_jobs.QueuedJob) -> tuple[int, int]:
 def own_pause(job_id: str, folder: Path) -> tuple[Path, dict[str, object]] | None:
     """The record of the pause a job is in, and what it noted of it, when it made that pause itself: a pause by hand writes a newer record."""
     raw = gpu_jobs.read_json(folder / PARKED) or {}
-    records = sorted(pauses.folder().glob(f"pause-{job_id}-*.json"))  # named by the time they were made
-    return (records[-1], raw) if records and str(records[-1]) == raw.get("pause") else None
+    newest = pauses.newest(job_id, gpu_jobs.current_user())
+    return (newest.path, raw) if newest and str(newest.path) == raw.get("pause") else None
 
 
 def end_pause(job_id: str, folder: Path) -> bool:
-    """End the pause the job made itself, if it is in that one still; whether it is: the agent releases it by the record, in its order, unless something else
+    """End the pause the job made itself, if it is in that one still; whether this call ended it: the agent releases it by the record, in its order, unless something else
     holds the job too. The record keeps its time: of several the agent takes the newest, and a pause by hand made this moment is that."""
+    found, now = own_pause(job_id, folder), int(time.time())
+    end = pauses.PauseEnd.parse(gpu_jobs.read_json(found[0])) if found else None
+    if found is None or end is None or end.at is None or end.at <= now:
+        return False
+    with contextlib.suppress(FileNotFoundError):  # released meanwhile
+        written = found[0].stat()
+        gpu_jobs.write_json(found[0], pauses.PauseEnd(at=now, own=True).saved())
+        os.utime(found[0], ns=(written.st_atime_ns, written.st_mtime_ns))
+    return True
+
+
+def left_alone(job_id: str, folder: Path) -> bool:
+    """Whether the job is in the pause it made because its run goes on without it."""
     found = own_pause(job_id, folder)
-    if found:
-        with contextlib.suppress(FileNotFoundError):  # released meanwhile
-            written = found[0].stat()
-            gpu_jobs.write_json(found[0], pauses.PauseEnd(at=int(time.time())).saved())
-            os.utime(found[0], ns=(written.st_atime_ns, written.st_mtime_ns))
-    return bool(found)
+    return bool(found and found[1].get(LEFT_ALONE))
 
 
 def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> tuple[Path, int | None] | None:

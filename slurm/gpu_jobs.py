@@ -36,8 +36,8 @@ from typing import get_args, get_origin, get_type_hints
 import levels
 import measure
 import site_config
-from levels import Level, level_of  # noqa: F401 - re-exported for the tools
 from host_memory import KB_BYTES, MEMINFO, SLURM_MB, meminfo, meminfo_text, unaccounted  # noqa: F401 - re-exported for the tools
+from levels import Level, level_of  # noqa: F401 - re-exported for the tools
 
 
 def load_site() -> site_config.Site:
@@ -1588,6 +1588,32 @@ def write_event(job_id: str, action: EventAction, **fields: object) -> Path:
     path = STATE_DIR / "events" / f"{job_id}-{at}-{action}.json"
     write_json(path, {"job": job_id, "action": str(action), "at": at, **fields})
     return path
+
+
+#: The field of a job's own pause that tells of its run on another machine (`RunThere`), which goes on without it.
+RUN = "run"
+
+
+@dataclass(frozen=True)
+class RunThere:
+    """What everybody may know of a run on another machine that nobody here watches while its job holds itself."""
+
+    since: float  # when it began to work there, or to wait in that machine's own queue
+    works: bool  # at the last look; False: it waited there, or its machine was away
+    stays: bool  # a pause of the job does not end it: its results come only at its own end
+
+    @classmethod
+    def parse(cls, raw: object) -> RunThere | None:
+        if not isinstance(raw, dict) or not isinstance(raw.get("since"), int | float):
+            return None
+        return cls(float(raw["since"]), raw.get("works") is True, raw.get("stays") is True)
+
+
+def forget_looks(job_id: str, *, but: Path) -> None:
+    """Delete this user's earlier pauses of the job that tell of a run left alone (`RUN`); `but`: the newest."""
+    for path in (STATE_DIR / "events").glob(f"{job_id}-*-{EventAction.PAUSE}.json"):
+        if path != but and RUN in (read_json(path, current_user()) or {}):
+            remove_quietly(path)
 
 
 def _user_name(uid: int) -> str:

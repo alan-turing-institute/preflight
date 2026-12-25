@@ -5,6 +5,9 @@ down. A machine is given back once its job has had no driver running for `grace_
 after a reboot and take its machine up again. A job that is only paused counts as having no driver. When slurm does not
 answer, nothing is given back. Machines opened elsewhere (a browser) are reported, never touched.
 
+A run that goes on alone (`Provider.goes_on_alone`) has no driver most of the time, so it is looked at in every pass: its job is let go once it has
+ended, and it is stopped once its job was cancelled or, where its results can come home then, paused by hand.
+
 What is still on the machine comes home into the result folder while the job is in the queue, which then goes on from it, at once if it held itself. For
 a job that is gone it is `<folder>.recovered-<job>` beside it: the work may have been sent again and be writing there.
 
@@ -22,8 +25,10 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import fetch_record
 import gpu_jobs
 import machines
+import pauses
 from site_config import Outside
 
 from outside import book, files, lent_runs
@@ -44,7 +49,13 @@ from outside.provider import (
     Unreadable,
     Work,
 )
-from outside.slurm_job import end_pause, let_next, submissions, was_cancelled
+from outside.slurm_job import (
+    end_pause,
+    left_alone,
+    let_next,
+    submissions,
+    was_cancelled,
+)
 
 SEEN, ELSEWHERE, LENT_SEEN = "guard.json", "elsewhere.json", "guard-lent.json"
 #: A borrower's job ends by itself when it has used what it may; one that has not so long after is ended by the lender's guard.
@@ -63,11 +74,11 @@ def recovered(work: Work, job: str) -> Work:
     return dataclasses.replace(work, fetch=tuple((inside, f"{here.rstrip('/')}.recovered-{job}") for inside, here in work.fetch))
 
 
-def _save_last(machine: Machine, target: Work, spell: Spell, now: float, keep: Callable[[Spell], None], out: Callable[[str], None]) -> tuple[Spell, bool]:
-    """Stop the command and bring home what it left. The machine's record, with the command's own code if it had ended, and
+def _save_last(machine: Machine, target: Work, spell: Spell, why: End, now: float, keep: Callable[[Spell], None], out: Callable[[str], None]) -> tuple[Spell, bool]:
+    """Stop the command, for `why`, and bring home what it left. The machine's record, with the command's own code if it had ended, and
     whether the results came home."""
     try:
-        spell = told_to_stop(machine, spell, End.GUARD, now, keep)
+        spell = told_to_stop(machine, spell, why, now, keep)
         machine.fetch(target, ended=True)
         with (files.folder_of(target) / f"{spell.name}.log").open("wb") as log:
             log.writelines(rest_of_log(machine, spell.log_offset))
@@ -124,52 +135,71 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
         return 0
     mine = list(submissions(queue, name))
     # by folder: a job that may run on several machines may be at work somewhere else by now, or here
-    places, driven = {folder for _, folder in mine}, {folder for job, folder in mine if job.active}
+    places, driven = {folder: job for job, folder in mine}, {folder for job, folder in mine if job.active}
     unknown, queued = {job.job_id: job.active for job, folder in mine if folder is None}, {job.job_id for job in queue}
     base, now, closed = files.site_dir(name), clock(), 0
     before = _seen(base)
     alone: dict[str, float] = {}
+
+    def looked_after(folder: Path, work: Work, job: str, spell: Spell) -> bool:
+        """One machine whose job has no driver; whether it was given back."""
+        late = now - alone[spell.name] >= site.unwatched_s
+        if not (late or provider.goes_on_alone):
+            return False
+        waiting, home, unsent = places.get(folder), True, False
+        gone = provider.goes_on_alone and waiting is None and job not in queued and cancelled(job)
+        by_hand = waiting is not None and provider.goes_on_alone and provider.results_while_running and waiting.held and pauses.by_hand(job, waiting.user)
+        how = End.HELD if by_hand else End.GUARD
+        machine = provider.attach(spell.name, spell.accelerator)
+        if machine:
+            phase = machine.poll().phase if provider.goes_on_alone else None
+            at_work = phase in (Phase.QUEUED, Phase.RUNNING)
+            if at_work and not (gone or by_hand):
+                if late:
+                    out(f"[guard] {spell.name}: its run ends by itself, and then its results come")
+                return False
+            unsent = phase is Phase.UNSTARTED  # the way there was cut before the work was handed in: the job tries again
+            if waiting and ((phase is Phase.ENDED and left_alone(job, folder)) or (late and (unsent or phase is Phase.ENDED))) and end_pause(job, folder):
+                alone[spell.name] = now  # it has as long to start again as after a reboot, before its results are brought home without it
+                out(f"[guard] {spell.name}: " + ("its work never got there, and its job is let go to send it" if unsent else "its run has ended, and its job is let go to bring the results home"))
+                return False
+            if not (late or gone or by_hand):
+                return False
+            spell, home = _save_last(machine, work if waiting or job in unknown else recovered(work, job), spell, how, now,
+                                     lambda s: files.save_spell(folder, job, s), out)
+            kept = provider.goes_on_alone and not home and (by_hand or not at_work)
+            if kept and now - (spell.over or alone[spell.name]) < site.keep_work_days * DAY_S:
+                return False  # the service keeps them, and an ended run there uses nothing: tried again next time
+        elif not late:
+            return False
+        provider.close(spell.name, spell.accelerator)
+        why = End.NOT_OPENED if not spell.until or unsent else how if machine else End.LOST  # without work there: no loss for the job
+        # an ended command is only done with its results at home
+        spell = dataclasses.replace(spell, ended=End.NOT_HOME if spell.exit is not None and not home else end_of(spell, why))
+        files.save_spell(folder, job, spell)
+        book.write(book.path_of(name), reading(work, job, spell, now if machine else alone[spell.name], site))
+        if waiting:
+            end_pause(job, folder)  # it held itself until the next look: there is nothing more to wait for
+        alone.pop(spell.name)
+        out(f"[guard] {spell.name} of job {job} ({work.project}) {'given back' if machine else 'is gone'}: {spell.ended}")
+        return bool(machine)
+
     for folder, work in files.works(name):
-        job, spells = files.spells(folder)
-        if folder in driven or unknown.get(job):
+        if folder in driven or unknown.get(files.spells(folder)[0]):
             continue
-        for spell in [spell for spell in spells if not spell.ended]:
-            if work.machine_file != site.access.file:  # of another account that has, or had, the same name here: its own pass judges it
-                alone |= {spell.name: before[spell.name]} if spell.name in before else {}
+        with fetch_record.alone_in(folder, wait=False) as free:
+            if not free:  # its driver has started since the queue was read
                 continue
-            alone[spell.name] = before.get(spell.name, now)
-            if now - alone[spell.name] < site.unwatched_s:
-                continue
-            home = True
-            try:
-                machine = provider.attach(spell.name, spell.accelerator)
-                if machine:
-                    at_work = provider.goes_on_alone and machine.poll().phase in (Phase.QUEUED, Phase.RUNNING)
-                    if at_work and (job in queued or not cancelled(job)):
-                        out(f"[guard] {spell.name}: its run ends by itself, and then its results come")
-                        continue
-                    if provider.parks and not at_work and folder in places and end_pause(job, folder):
-                        out(f"[guard] {spell.name}: its run has ended, and its job is let go to bring the results home")
-                        continue
-                    spell, home = _save_last(machine, work if folder in places or job in unknown else recovered(work, job), spell, now,
-                                       lambda s, folder=folder, job=job: files.save_spell(folder, job, s), out)
-                    kept = provider.goes_on_alone and not (home or at_work)
-                    if kept and now - (spell.over or alone[spell.name]) < site.keep_work_days * DAY_S:
-                        continue  # the service keeps them, and an ended run there uses nothing: tried again next time
-                provider.close(spell.name, spell.accelerator)
-            except (Unreachable, Unreadable, Refused) as error:
-                out(f"[guard] {spell.name} could not be given back, tried again next time: {error}")
-                continue
-            why = End.NOT_OPENED if not spell.until else End.GUARD if machine else End.LOST  # without work there: no loss for the job
-            # an ended command is only done with its results at home
-            spell = dataclasses.replace(spell, ended=End.NOT_HOME if spell.exit is not None and not home else end_of(spell, why))
-            files.save_spell(folder, job, spell)
-            book.write(book.path_of(name), reading(work, job, spell, now if machine else alone[spell.name], site))
-            if folder in places:
-                end_pause(job, folder)  # it held itself until the next look: there is nothing more to wait for
-            alone.pop(spell.name)
-            closed += bool(machine)
-            out(f"[guard] {spell.name} of job {job} ({work.project}) {'given back' if machine else 'is gone'}: {spell.ended}")
+            job, spells = files.spells(folder)
+            for spell in [spell for spell in spells if not spell.ended]:
+                if work.machine_file != site.access.file:  # of another account that has, or had, the same name here: its own pass judges it
+                    alone |= {spell.name: before[spell.name]} if spell.name in before else {}
+                    continue
+                alone[spell.name] = before.get(spell.name, now)
+                try:
+                    closed += looked_after(folder, work, job, spell)
+                except (Unreachable, Unreadable, Refused) as error:
+                    out(f"[guard] {spell.name} could not be looked after, tried again next time: {error}")
     if base.is_dir():
         gpu_jobs.write_json(base / SEEN, alone)
         with book.locked(book.path_of(name)):  # each time: also for a driver that ended too suddenly to say so

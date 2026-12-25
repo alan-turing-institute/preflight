@@ -804,6 +804,14 @@ def driven(job_id: str, *, needs_card: bool, partition: str) -> tuple[str, list[
     return found if found and mark in (None, found[0]) else None
 
 
+def legs_with(earlier: list[dict[str, object]], newest: dict[str, object]) -> list[dict[str, object]]:
+    """The runs a job's record keeps. A job looks at a long run on another machine hundreds of times: of looks in a row the first and the newest."""
+    there = newest.get(gpu_jobs.OUTSIDE)
+    looks = earlier[-2:]
+    in_a_row = bool(there) and len(looks) > 1 and all(isinstance(leg, dict) and leg.get(gpu_jobs.OUTSIDE) == there for leg in looks)
+    return [*(earlier[:-1] if in_a_row else earlier), newest]
+
+
 def hold_for_a_machine(job_id: str, folder: Path) -> int:
     from outside.slurm_job import SlurmJob  # noqa: PLC0415  only a placed job needs the outside package
 
@@ -948,7 +956,7 @@ def main() -> int:
                    **({"cores": received} if received else {}), **({gpu_jobs.OUTSIDE: elsewhere} if elsewhere else {}),
                    **({busy.BUSY: figure} if figure else {}), usage=usage_record(usage, report))
     earlier = record.get("legs")
-    legs = [*(earlier if isinstance(earlier, list) else []), outcome]
+    legs = legs_with(earlier if isinstance(earlier, list) else [], outcome)
     best_effort("sidecar", lambda: gpu_jobs.update_sidecar(job_id, legs=legs, last_leg=outcome))
     sent_by = f" sent by {outcome['senders']}" if outcome.get("senders") else ""
     print(f"[job] exit {outcome['exit']}; signals {outcome['signals']}{sent_by}; peak GPU {outcome['peak_gpu_mib']:.0f} MiB",

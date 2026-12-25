@@ -425,6 +425,50 @@ def lend(world: World, **reading: object) -> None:
     specs.load = lambda: kept  # restored with the fixture's own patch
 
 
+def left_alone(world: World, job: str) -> None:
+    """Its driver holds the job while its run works on."""
+    folder = world.folder(job)
+    SlurmJob(job, folder, world.jobs[job].outside, placed=True).park(time.time() + 1800, "x", left=gpu_jobs.RunThere(1.0, True, stays=False))
+    world.change(job, state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE.value, priority=0, start=0)
+
+
+def test_a_job_that_holds_itself_while_its_run_works_moves_like_one_that_is_watched(world: World) -> None:
+    world.gpu_free, world.left["free"] = False, 0.0
+    job = world.hand_in()
+    record.save_state(record.of_job(gpu_jobs.read_sidecar(job)), record.State(waiting_since=world.now - 2 * HOUR_S))
+    world.step()
+    world.at_work(job, "L4", for_s=1000)
+    left_alone(world, job)
+    world.step()
+    assert world.jobs[job].held and world.where(job) == "paid" and not world.state(job).waiting_since  # it does not count as one that waits
+    world.gpu_free = True
+    world.step()
+    assert gpu_jobs.read_json(world.folder(job) / WISH) == {"to": ""} and not world.jobs[job].held  # its driver starts, reads that, and brings it home
+
+
+def test_a_job_whose_run_works_unwatched_takes_no_machine_before_one_that_waits_and_its_checkpoint_ages_from_the_last_look(world: World) -> None:
+    world.gpu_free = False
+    works = world.hand_in()
+    world.at_work(works, "T4", for_s=7200)
+    left_alone(world, works)
+    checkpoint(world, 2500)  # too old for a move, had it been looked at just now
+    parked = world.folder(works) / slurm_job.PARKED
+    os.utime(parked, (world.now - 1800, world.now - 1800))
+    outside = world.site.outside
+    lend(world)
+    world.site = dataclasses.replace(world.site, outside=outside)
+    waits = world.hand_in()
+    world.lent = dataclasses.replace(world.lent, gpus_free=1)
+    world.step()
+    assert world.where(waits) == "lent" and not (world.folder(works) / WISH).exists()  # the one free GPU is for the job that runs nowhere
+    world.lent, world.gpu_free = dataclasses.replace(world.lent, gpus_free=0), True
+    world.step()
+    assert world.where(waits) == "here" and not (world.folder(works) / WISH).exists()  # so it is with the next one
+    del world.jobs[waits]
+    world.step()
+    assert (world.folder(works) / WISH).exists()
+
+
 def by_hand(world: World, job: str) -> None:
     pauses.arm(job, pauses.PauseEnd())
     world.change(job, reason=gpu_jobs.Reason.HELD_USER.value, priority=0)
