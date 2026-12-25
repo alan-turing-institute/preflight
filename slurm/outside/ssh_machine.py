@@ -236,13 +236,9 @@ class SshMachine:
 
         for number, (inside, here) in enumerate(work.fetch):
             folder = f"{self.root}/{inside}"
-            # by the change time, which no program can set: a file sent there may have changed here since
-            written = f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f -cnewer {state}/sent"
-            settled = "" if ended else f" -mmin +{SETTLED_MIN}"
-            new = f"[ ! -f {state}/sent-{number} ] || find . -type f{settled} -print0 | LC_ALL=C sort -z | LC_ALL=C comm -z -13 {state}/sent-{number} -"
-            names = self._call(f"{written}{settled} -print0 && {{ {new}; }} || true")
-            bring(folder, here, b"".join(name + b"\0" for name in dict.fromkeys(names.split(b"\0")) if name))
-            if ended and self._call(f"[ ! -f {shlex.quote(folder)} ] || find {shlex.quote(folder)} -cnewer {state}/sent").strip():  # the job wrote a file of that name
+            written = self._written(folder)
+            bring(folder, here, self._new_in(number, folder, ended=ended))
+            if ended and self._wrote_file(folder):
                 bring(os.path.dirname(folder), str(Path(here).parent), os.fsencode(Path(inside).name) + b"\0")
             if not ended:
                 newer = self._call(f"{written} ! -mmin +{SETTLED_MIN} -print0 > {state}/newer || exit 0; python3 - {state}/newer {state}/aside",
@@ -252,6 +248,23 @@ class SshMachine:
             raise NotCopied("; ".join(failed))
         if ended:
             self._say_left(work)
+
+    def _written(self, folder: str) -> str:
+        """The shell line that finds what changed in a folder there since all was sent. By the change time, which no program can set: a file sent
+        there may have changed here since."""
+        return f"cd {shlex.quote(folder)} 2>/dev/null && find . -type f -cnewer {shlex.quote(self._state)}/sent"
+
+    def _new_in(self, number: int, folder: str, *, ended: bool) -> bytes:
+        """The names of the job's new and changed files in its result folder `number`, each ended by a zero byte."""
+        state, settled = shlex.quote(self._state), "" if ended else f" -mmin +{SETTLED_MIN}"
+        new = f"[ ! -f {state}/sent-{number} ] || find . -type f{settled} -print0 | LC_ALL=C sort -z | LC_ALL=C comm -z -13 {state}/sent-{number} -"
+        names = self._call(f"{self._written(folder)}{settled} -print0 && {{ {new}; }} || true")
+        return b"".join(name + b"\0" for name in dict.fromkeys(names.split(b"\0")) if name)
+
+    def _wrote_file(self, folder: str) -> bool:
+        """Whether the result folder is one file, and the job wrote a file of that name."""
+        line = f"[ ! -f {shlex.quote(folder)} ] || find {shlex.quote(folder)} -cnewer {shlex.quote(self._state)}/sent"
+        return bool(self._call(line).strip())
 
     def _say_left(self, work: Work) -> None:
         """Lines in the job's log on what the command wrote there that does not come home: links, and files outside the result folders."""

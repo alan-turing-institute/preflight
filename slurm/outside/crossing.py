@@ -60,9 +60,9 @@ def _sizes(bucket: Bucket, total: int) -> Iterator[tuple[int, int]]:
 
 
 @contextlib.contextmanager
-def _room(bucket: Bucket, offset: int, size: int, wait_s: float) -> Iterator[_Piece]:
+def _room(bucket: Bucket, offset: int, size: int, wait_s: float, label: str = "") -> Iterator[_Piece]:
     """A reserved piece, dropped on every way out. Another job's piece leaves soon, so `NoRoom` is waited for."""
-    piece = _Piece(f"{uuid.uuid4().hex}", offset, size)
+    piece = _Piece(f"{label}{uuid.uuid4().hex}", offset, size)
     until = bucket.clock() + wait_s
     while True:
         try:
@@ -93,18 +93,19 @@ def _file_digest(path: Path) -> str:
     return found.hexdigest()
 
 
-def send(bucket: Bucket, call: Call, here: Path, there: str, *, python: str = "python3", wait_s: float = WAIT_S) -> None:
-    """Copy the file `here` to `there`; it stands under its name there only once its content is proven."""
+def send(bucket: Bucket, call: Call, here: Path, there: str, *, python: str = "python3", wait_s: float = WAIT_S, label: str = "") -> None:
+    """Copy the file `here` to `there`; it stands under its name there only once its content is proven. The pieces' keys start with `label`,
+    so that what one user of the bucket left can be found."""
     total, whole = here.stat().st_size, _file_digest(here)
     for offset, size in _sizes(bucket, total):
-        with _room(bucket, offset, size, wait_s) as piece:
+        with _room(bucket, offset, size, wait_s, label) as piece:
             digest = bucket.put(piece.key, here, offset, size)
             url = bucket.link(piece.key, "GET", size, uses=TRIES)
             _there(bucket, call, python, do="fetch", path=there, url=url, offset=offset, size=size, sha256=digest)
     _there(bucket, call, python, do="finish", path=there, size=total, sha256=whole)
 
 
-def bring(bucket: Bucket, call: Call, there: str, here: Path, *, python: str = "python3", wait_s: float = WAIT_S) -> None:
+def bring(bucket: Bucket, call: Call, there: str, here: Path, *, python: str = "python3", wait_s: float = WAIT_S, label: str = "") -> None:
     """Copy the file `there` to `here`; `NotCopied` when it changed meanwhile."""
     told = _there(bucket, call, python, do="describe", path=there, piece=int(bucket.storage.piece_max_gb * GB))
     total, whole, digests = told["size"], told["sha256"], told["pieces"]
@@ -113,7 +114,7 @@ def bring(bucket: Bucket, call: Call, there: str, here: Path, *, python: str = "
     try:
         os.close(os.open(part, os.O_WRONLY | os.O_CREAT, 0o666))
         for (offset, size), digest in zip(_sizes(bucket, total), digests, strict=True):
-            with _room(bucket, offset, size, wait_s) as piece:
+            with _room(bucket, offset, size, wait_s, label) as piece:
                 url = bucket.link(piece.key, "PUT", size, uses=TRIES)
                 piece.settled = False
                 try:

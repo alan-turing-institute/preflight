@@ -88,6 +88,7 @@ def add(site: site_config.Site, name: str, found: Machine) -> site_config.Site:
     if name in site.remotes or name in site.outside:
         raise site_config.SiteError(f"the site file already has a machine called {name}: rename yours")
     if isinstance(found, site_config.Remote):
+        site_config.check_storage(name, found, site.storages)
         return dataclasses.replace(site, remotes={**site.remotes, name: found})
     return dataclasses.replace(site, outside={**site.outside, name: found})
 

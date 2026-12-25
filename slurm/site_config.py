@@ -20,10 +20,12 @@ from datetime import date, datetime
 from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import levels
 from access import KEYS as ACCESS_KEYS
 from access import Access
+from outside.provider import Refused
 
 SITE_FILE = Path(os.environ.get("GPUJOBS_SITE", "/etc/gpujobs/site.toml"))
 MB_PER_GB = 1000  # site-file sizes are decimal gigabytes
@@ -92,6 +94,13 @@ class Policy(StrEnum):
 
 SHARDS_FROM_CORES = "cores"  # `shards = "cores"`: one shard per core the node holds for the card
 MAX_SHARDS = 1024  # slurm gres.conf(5): a shard Count is limited in size (currently 1024)
+
+#: The unit of `hold_max_gb` and `piece_max_gb`: services bill decimal gigabytes.
+GB = 10**9
+#: The most one upload request takes, as R2 and S3 state it (5 GiB).
+ONE_REQUEST_MAX = 5 * 2**30
+#: The longest a signed link may be valid (Signature Version 4, query parameters).
+LINK_MAX_S = 604_800
 
 
 class SiteError(Exception):
@@ -271,6 +280,31 @@ class Portal:
 
 
 @dataclass(frozen=True)
+class Storage:
+    name: str
+    endpoint: str
+    bucket: str
+    key_file: str
+    region: str = "auto"
+    hold_max_gb: float = 9.0
+    writes_max: int = 100_000
+    reads_max: int = 1_000_000
+    keep_days: int = 1
+    piece_max_gb: float = 1.0
+    link_s: int = 3600
+
+    def __post_init__(self) -> None:
+        at = urlsplit(self.endpoint)
+        local = at.scheme == "http" and at.hostname in ("127.0.0.1", "localhost")  # it never leaves this machine
+        if not (at.scheme == "https" or local) or not at.netloc or at.path or at.query or "@" in at.netloc:
+            raise Refused(f"storage {self.name}: `endpoint` is an https address without a path, not {self.endpoint!r}")
+        if not 0 < self.piece_max_gb * GB <= min(ONE_REQUEST_MAX, self.hold_max_gb * GB):
+            raise Refused(f"storage {self.name}: `piece_max_gb` is above 0, at most `hold_max_gb` and what one request takes (5 GiB)")
+        if self.keep_days < 1 or not 1 <= self.link_s <= LINK_MAX_S:
+            raise Refused(f"storage {self.name}: `keep_days` is at least 1, and `link_s` from 1 to {LINK_MAX_S}")
+
+
+@dataclass(frozen=True)
 class Remote:
     """Another site this one can send jobs to (`submit.py --site NAME`): its own slurm, reached over ssh."""
 
@@ -293,10 +327,12 @@ class Remote:
     shared_account: bool = False  # several people log in there as one user: only jobs recorded here, or of `my_projects`, are ours
     my_projects: tuple[str, ...] = ()  # projects whose jobs there count as ours, whoever sent them
     access: Access = Access()  # who may use it, and from which projects (`access.py`)
+    storage: str = ""  # a `[storage.NAME]`: what a job needs and writes crosses through it, not through `root`
+    guests: bool = False  # a project `projects` does not name may send a job without a GPU there, leaving nothing behind
 
 
 #: `[remote.NAME]` texts that may be empty (an empty `submit_command` makes the remote fetch-only).
-REMOTE_MAY_BE_EMPTY = frozenset({"submit_command", "data_root", "auth_expired_text", "renew_hint", "setup"})
+REMOTE_MAY_BE_EMPTY = frozenset({"submit_command", "data_root", "auth_expired_text", "renew_hint", "setup", "storage"})
 
 
 #: Days in the longest month.
@@ -482,6 +518,7 @@ class Site:
     node_python: str = "/usr/bin/python3"  # the interpreter a part-time job's wrapper runs with, there
     remotes: dict[str, Remote] = field(default_factory=dict)  # `[remote.NAME]` tables
     outside: dict[str, Outside] = field(default_factory=dict)  # `[outside.NAME]` tables
+    storages: dict[str, Storage] = field(default_factory=dict)  # `[storage.NAME]` tables
     requeue_delay_s: int = 60  # slurm.conf AuthInfo=cred_expire: how long a requeued job waits before it may start again
     sharing_memory_fraction: float | None = None  # a site's own tightening of the share of a node's jobs memory that co-running shard jobs may fill
     cpus_from_history: Policy = Policy.RECOMMEND  # cores for a named CPU-only job without --cpus (D35)
@@ -752,8 +789,13 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
             raise SiteError(f"{where}.fetch_retry_s = {retry!r}; expected a list of whole seconds above 0")
         if not _whole(t["fetch_lost_after_s"]) or t["fetch_lost_after_s"] <= 0:
             raise SiteError(f"{where}.fetch_lost_after_s = {t['fetch_lost_after_s']!r}; expected whole seconds above 0")
-        if not isinstance(t["shared_account"], bool):
-            raise SiteError(f"{where}.shared_account = {t['shared_account']!r}; expected true or false")
+        for key in ("shared_account", "guests"):
+            if not isinstance(t[key], bool):
+                raise SiteError(f"{where}.{key} = {t[key]!r}; expected true or false")
+        if t["guests"] and not t["storage"]:
+            raise SiteError(f"{where}.guests needs `storage`: a guest leaves no folder there, so its files cross through a [storage.NAME]")
+        if t["guests"] and not t["projects"]:
+            raise SiteError(f"{where}.guests needs `projects`: without it every project may use the machine, and none is a guest")
         for key, above_zero in (("fetch_keep_free_gb", False), ("fetch_wait_days", True), ("status_timeout_s", True), ("link_max_mb", False)):
             value = t[key]
             if (isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value)
@@ -877,6 +919,37 @@ def machine_tables(raw: dict[str, Any]) -> tuple[dict[str, Remote], dict[str, Ou
     """The machines of `[remote.*]` and `[outside.*]` tables that stand in a file of their own (`machines.py`)."""
     found = _parse_remotes(raw.get("remote", {}))
     return found, _parse_outside(raw.get("outside", {}), found)
+
+
+def _parse_storages(raw: Any) -> dict[str, Storage]:
+    if not isinstance(raw, dict):
+        raise SiteError(f"site file: [storage] must hold one [storage.NAME] table per bucket; {_HINT}")
+    needed = {"endpoint", "bucket", "key_file"}
+    defaults = {f.name: f.default for f in fields(Storage) if f.name not in needed | {"name"}}
+    found = {}
+    for name, table in raw.items():
+        where = f"site file: storage.{name}"
+        if not _OUTSIDE_NAME.fullmatch(name):
+            raise SiteError(f"{where}: a name is a lower-case letter followed by letters, digits and _")
+        t = _table(table, f"storage.{name}", needed, defaults)
+        for key, value in t.items():
+            if key in needed or isinstance(defaults[key], str):
+                if not _text(value, f"storage.{name}.{key}"):
+                    raise SiteError(f"{where}.{key} is empty")
+            else:
+                _number(value, f"storage.{name}.{key}", whole=isinstance(defaults[key], int))
+        try:
+            found[name] = Storage(name, **t)
+        except Refused as error:
+            raise SiteError(f"site file: {error}") from None
+    return found
+
+
+def check_storage(name: str, found: Remote, storages: dict[str, Storage]) -> None:
+    """A `[remote.NAME]` names a `[storage.NAME]` of the site file, or none."""
+    if found.storage and found.storage not in storages:
+        raise SiteError(f"site file: remote.{name}.storage = {found.storage!r} names no [storage.NAME] table "
+                        f"(known: {', '.join(sorted(storages)) or 'none'})")
 
 
 def _idle_alternative(value: Any, remotes: dict[str, Remote]) -> str:
@@ -1026,6 +1099,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "service": None,
             "remote": {},
             "outside": {},
+            "storage": {},
             "slurm": None,
             "health_check": None,
             "maintenance": None,
@@ -1082,6 +1156,9 @@ def parse(raw: dict[str, Any]) -> Site:
     if not isinstance(p["session_days"], int) or isinstance(p["session_days"], bool) or p["session_days"] < 0:
         raise SiteError(f"site file: portal.session_days = {p['session_days']!r}; expected a whole number of days, 0 or more")
     remotes = _parse_remotes(top["remote"])
+    storages = _parse_storages(top["storage"])
+    for name, found in remotes.items():
+        check_storage(name, found, storages)
     if type(top["shared_state"]) is not bool:
         raise SiteError("site file: shared_state must be true or false")
     if not isinstance(top["node_python"], str) or not top["node_python"].startswith("/"):
@@ -1145,6 +1222,7 @@ def parse(raw: dict[str, Any]) -> Site:
         shared_state=top["shared_state"],
         node_python=top["node_python"],
         remotes=remotes,
+        storages=storages,
         outside=_parse_outside(top["outside"], remotes),
         requeue_delay_s=top["requeue_delay_s"],
         sharing_memory_fraction=None if fraction is None else float(fraction),

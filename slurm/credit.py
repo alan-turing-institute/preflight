@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,7 +27,8 @@ import private_machines
 import site_config
 import sites_view
 from outside import balances, borrowed, guard, lenders, lent_runs
-from outside.provider import Refused, Unreadable
+from outside.bucket import Bucket
+from outside.provider import Refused, Unreachable, Unreadable
 from placement import record as placed
 
 
@@ -46,6 +48,26 @@ def report(mine: machines.Mine, name: str, days: float) -> list[str]:
         lines.append(f"  {a.name}: {a.runs}, {a.memory_gb:g} GB, {a.cores} cores, {a.ram_gb:g} GB beside it; {cost}")
     lines += [f"  used in {days:g} days by {project}: {amount:.2f} {credit.unit}" for project, amount in seen.used.items()]
     return lines
+
+
+#: Above the life of a signed link: a piece older than both has no transfer that could still use it.
+SWEEP_AFTER_S = 600
+
+
+def sweep_storages(storages: Iterable[site_config.Storage]) -> int:
+    """Delete what a broken run left in each storage this user has sent anything through; 1 when one could not be looked at."""
+    failed = 0
+    for storage in storages:
+        bucket = Bucket(storage)
+        if not bucket.record.exists():
+            continue
+        try:
+            for key in bucket.sweep(storage.link_s + SWEEP_AFTER_S):
+                print(f"[guard] storage {storage.name}: deleted the old piece {key}")
+        except (Refused, Unreachable, Unreadable, OSError) as error:
+            print(f"[guard] storage {storage.name}: not swept: {error}", file=sys.stderr)
+            failed = 1
+    return failed
 
 
 def run_guard(site: site_config.Site) -> int:
@@ -81,7 +103,7 @@ def run_guard(site: site_config.Site) -> int:
             print(f"[guard] {name}: {why}" + (f"; nobody looks after {', '.join(still)}, which may be open there" if still else ""), file=sys.stderr)
             failed = 1
     placed.prune(queue, keep_days=site_config.Outside.keep_work_days, now=time.time())
-    return failed
+    return sweep_storages(site.storages.values()) or failed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -114,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
         except (Refused, Unreadable) as error:
             print(f"{name}: {error}", file=sys.stderr)
             failed = 1
+    if arguments.what is None:
+        for line in pool_view.storage_lines(mine.site.storages.values()):
+            print(line)
     return failed
 
 

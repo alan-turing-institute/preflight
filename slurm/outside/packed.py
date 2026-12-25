@@ -25,6 +25,23 @@ NEVER_S = 10**7
 COPIES = 2
 
 
+def add_data(made: tarfile.TarFile, work: Work, project: Path, data: Path, code: Collection[Path]) -> None:
+    """The job's data folders and the folders it takes along, at their places below `project` and `data`."""
+    for name in work.data:
+        _add(made, work.repo / name, project / name, code)  # a data folder may hold code too, and the job runs the copy that was frozen
+    for parent, name in work.data_outside:
+        _add(made, Path(parent, name), data / name)
+    for base, parent, name in work.carried:
+        _add(made, Path(parent, name), project / base / name, code)
+
+
+def add_results(made: tarfile.TarFile, work: Work, project: Path) -> None:
+    """The results of earlier runs, as far as this machine has them."""
+    for inside, here in work.fetch:  # the job finds what it would find here
+        if Path(here).exists():
+            _add(made, Path(here), project / inside)
+
+
 def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPORT_CHECK), texts: Mapping[str, str] = MappingProxyType({})) -> None:
     """Everything the run needs in one file: the project, its data, `tools` in their folder, and `texts`, files by name."""
     project, data = Path(kaggle_run.PROJECT), Path(kaggle_run.DATA)
@@ -33,19 +50,12 @@ def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPOR
     with tarfile.open(target, "w") as made:
         for name in work.files:
             made.add(work.code / name, project / name)
-        for name in work.data:
-            _add(made, work.repo / name, project / name, code)  # a data folder may hold code too, and the job runs the copy that was frozen
-        for parent, name in work.data_outside:
-            _add(made, Path(parent, name), data / name)
-        for base, parent, name in work.carried:
-            _add(made, Path(parent, name), project / base / name, code)
+        add_data(made, work, project, data, code)
         for inside in work.made_first():
             entry = tarfile.TarInfo(str(project / inside))
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             made.addfile(entry)
-        for inside, here in work.fetch:  # the job finds what it would find here
-            if Path(here).exists():
-                _add(made, Path(here), project / inside)
+        add_results(made, work, project)
         for tool in tools:
             made.add(tool, Path(kaggle_run.TOOLS) / tool.name)
         for name, text in texts.items():

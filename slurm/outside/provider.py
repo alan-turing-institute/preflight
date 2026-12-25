@@ -114,6 +114,7 @@ class Work:
     leaves_free: int = 0  # of the places the account has, so many are kept for others
     carried: tuple[tuple[str, str, str], ...] = ()  # further folders it only reads (`carried.py`): (folder of the project there, parent here, name below both)
     placed: bool = False  # it may also run elsewhere (`placement`): what this machine cannot do sends the job back to the line, and does not end it
+    guest: bool = False  # its project is not one that machine takes as its own: nothing of the run may stay there
 
     def at(self, project: str, data: str) -> Work:
         """The work as this machine runs it: `PROJECT` and `DATA` are these folders."""

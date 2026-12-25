@@ -37,18 +37,13 @@ from xml.etree import ElementTree
 
 import fetch_record
 import gpu_jobs
+from site_config import GB, Storage
 
 from outside import book, borrowed
 from outside.provider import NotCopied, Refused, Unreachable
 
 #: Where a Cloudflare API token of one user says its own id, which is its access key id (developers.cloudflare.com/r2/api/tokens).
 VERIFY_URL = "https://api.cloudflare.com/client/v4/user/tokens/verify"
-#: The unit of `hold_max_gb` and `piece_max_gb`: services bill decimal gigabytes.
-GB = 10**9
-#: The most one upload request takes, as R2 and S3 state it (5 GiB).
-ONE_REQUEST_MAX = 5 * 2**30
-#: The longest a signed link may be valid (Signature Version 4, query parameters).
-LINK_MAX_S = 604_800
 #: How often a request is sent before the service counts as unreachable, and the growing waits between.
 TRIES = 3
 WAITS_S = (1.0, 4.0)
@@ -81,31 +76,6 @@ class Cost(StrEnum):
     WRITE = "writes"  # writing and listing (Class A)
     READ = "reads"  # reading (Class B)
     FREE = "free"
-
-
-@dataclass(frozen=True)
-class Storage:
-    name: str
-    endpoint: str
-    bucket: str
-    key_file: str
-    region: str = "auto"
-    hold_max_gb: float = 9.0
-    writes_max: int = 100_000
-    reads_max: int = 1_000_000
-    keep_days: int = 1
-    piece_max_gb: float = 1.0
-    link_s: int = 3600
-
-    def __post_init__(self) -> None:
-        at = urlsplit(self.endpoint)
-        local = at.scheme == "http" and at.hostname in ("127.0.0.1", "localhost")  # it never leaves this machine
-        if not (at.scheme == "https" or local) or not at.netloc or at.path or at.query or "@" in at.netloc:
-            raise Refused(f"storage {self.name}: `endpoint` is an https address without a path, not {self.endpoint!r}")
-        if not 0 < self.piece_max_gb * GB <= min(ONE_REQUEST_MAX, self.hold_max_gb * GB):
-            raise Refused(f"storage {self.name}: `piece_max_gb` is above 0, at most `hold_max_gb` and what one request takes (5 GiB)")
-        if self.keep_days < 1 or not 1 <= self.link_s <= LINK_MAX_S:
-            raise Refused(f"storage {self.name}: `keep_days` is at least 1, and `link_s` from 1 to {LINK_MAX_S}")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -610,6 +580,10 @@ class Bucket:
         if free:
             with self._locked():
                 self._save(self._load(self.record).without(self.storage.bucket, key))
+
+    def keys_held(self, prefix: str) -> list[str]:
+        """The keys in the bucket that start with `prefix`, as the service lists them."""
+        return [one.key for one in self._objects(self.storage.bucket, locked=False) if one.key.startswith(prefix)]
 
     def sweep(self, older_than_s: float) -> list[str]:
         """Delete what a broken run left in the bucket; the keys."""

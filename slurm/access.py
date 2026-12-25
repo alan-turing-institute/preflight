@@ -64,9 +64,13 @@ class Access:
         """Why this user's job may not go there, "" when it may. `place` is where the project's code is."""
         if not self.admits(user):
             return f"{machine} is not open to {user}" + (f": ask {self.owner}, whose machine it is" if self.owner else ": ask an admin")
-        if not self.projects or project in self.projects:
-            return ""
-        folders = [Path(entry).expanduser().resolve() for entry in self.projects if _is_folder(entry)]
-        if folders and any(checkout.is_relative_to(folder) for checkout in _checkouts(place) for folder in folders):
+        if self.takes(project, place):
             return ""
         return f"{machine} takes only jobs of {', '.join(self.projects)}; project {project} in {place} is none of them"
+
+    def takes(self, project: str, place: Path) -> bool:
+        """Whether the machine takes jobs of this project as its own, whoever sends them."""
+        if not self.projects or project in self.projects:
+            return True
+        folders = [Path(entry).expanduser().resolve() for entry in self.projects if _is_folder(entry)]
+        return bool(folders) and any(checkout.is_relative_to(folder) for checkout in _checkouts(place) for folder in folders)

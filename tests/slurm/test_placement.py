@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import json
 import os
@@ -17,6 +18,7 @@ import jobs_view
 import machines
 import pauses
 import pytest
+import remote
 import site_config
 import sites_view
 import slurm_release
@@ -29,7 +31,7 @@ from outside.driver import End, Spell
 from outside.lenders import ANY_GPU, CORES
 from outside.provider import Credit
 from outside.slurm_job import WISH, SlurmJob
-from placement import placer, record
+from placement import hand_in, placer, record
 from placement.placer import Pass
 from placement.rules import HOUR_S, Paid
 
@@ -419,6 +421,42 @@ def test_a_job_without_a_gpu_goes_elsewhere_only_for_room_and_stays_there(world:
     world.cores_free, world.gpu_free = True, True
     world.step()
     assert not (world.folder(stays) / WISH).exists() and cores(world, away) == "here"  # one at work stays, one that waits still comes back
+
+
+def closed_to_us(world: World, **changed: object) -> None:
+    """The other slurm is for another project only, and takes guests."""
+    lend(world, cpus=20, cpus_free=20)
+    there = dataclasses.replace(world.site.remotes["lent"], access=site_config.Access(owner="ann", projects=("its-own",)), guests=True, storage="mine")
+    world.site = dataclasses.replace(world.site, remotes={"lent": dataclasses.replace(there, **changed)})
+    world.cores_free = False
+
+
+@pytest.mark.parametrize(("job_class", "changed", "guest"), [("resume", {}, True), ("restart", {}, False), ("resume", {"guests": False}, False)])
+def test_a_project_the_machine_is_not_for_goes_there_only_as_a_guest(world: World, job_class: str, changed: dict[str, object], guest: bool,
+                                                                     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    closed_to_us(world, **changed)
+    checks_under: list[list[str]] = []
+    forwarded = remote.forwarded
+    monkeypatch.setattr(remote, "forwarded", lambda asked, env=(): (checks_under.append(list(env)), forwarded(asked, env))[1])
+    job = world.hand_in("--data-env", "DATA_ROOT", gpu=False, job_class=job_class)
+    assert (cores(world, job) == "lent") is guest and ("as a guest" in capsys.readouterr().out) is guest
+    if guest:
+        work = files.load_work(world.folder(job) / "work.json")
+        assert work.guest and ["env", "DATA_ROOT=@DATA@"] in checks_under  # its data lands in the run's own folder
+
+
+def test_who_is_a_guest(world: World, tmp_path: Path) -> None:
+    closed_to_us(world)
+    there, asked = world.site.remotes["lent"], argparse.Namespace(gpus=0, job_class="resume", project="p")
+    assert hand_in._guest(asked, there, ME, tmp_path)
+    for changed, other in (({"gpus": 1}, there), ({"project": "its-own"}, there), ({}, dataclasses.replace(there, access=dataclasses.replace(there.access, users=("sam",))))):
+        assert not hand_in._guest(argparse.Namespace(**{**vars(asked), **changed}), other, ME, tmp_path), changed
+
+
+def test_a_setup_line_without_a_gpu_is_for_a_machine_that_takes_guests(world: World) -> None:
+    closed_to_us(world, guests=False, access=site_config.Access())
+    with pytest.raises(submit.Refused, match="takes guests"):
+        world.hand_in("--setup", "true", gpu=False)
 
 
 def test_a_job_without_a_gpu_that_can_run_nowhere_now_holds_itself_until_it_can(world: World) -> None:
