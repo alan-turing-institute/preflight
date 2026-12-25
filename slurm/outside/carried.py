@@ -109,7 +109,8 @@ class Places:
         return next((_joined(name, real.relative_to(folder)) for folder, name in self.real if real.is_relative_to(folder)), None)
 
     def _goes(self, inside: Path) -> bool:
-        return any(inside.is_relative_to(name) for name in self.sent)
+        """Whether a place of the repository goes, or something below it."""
+        return any(inside.is_relative_to(name) or Path(name).is_relative_to(inside) for name in self.sent)
 
     def _led_out(self, path: Path) -> bool:
         """Whether a path of the repository leads out of it, through a link."""
@@ -170,17 +171,14 @@ class Places:
         for text in texts:
             for word in (_path_in(text, self.workdir)[1], *_PATH.findall(text)):
                 path = self._in_repo(word)
-                if path is not None and ("/" in word or path.is_file()) and not self._partly_sent(path):
+                if path is not None and ("/" in word or path.is_file()) and not self._goes(path.relative_to(self.repo)):
                     found[str(path)] = None
         return list(found)
 
     def folders_named(self, texts: Iterable[str]) -> list[str]:
         """The folders of the repository that do not go and whose name stands in the command as a word: it may mean one, or something else (`train`)."""
         paths = {word: self._in_repo(word) for text in texts if "/" not in (word := _path_in(text, self.workdir)[1])}
-        return [word for word, path in paths.items() if path is not None and path.is_dir() and path != self.repo and not self._partly_sent(path)]
-
-    def _partly_sent(self, path: Path) -> bool:
-        return any(path.is_relative_to(self.repo / name) or (self.repo / name).is_relative_to(path) for name in self.sent)
+        return [word for word, path in paths.items() if path is not None and path.is_dir() and path != self.repo and not self._goes(path.relative_to(self.repo))]
 
     def _in_repo(self, word: str) -> Path | None:
         """The file or folder of the repository a word names, None when it names none."""

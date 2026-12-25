@@ -127,7 +127,7 @@ def test_a_run_from_the_pack_to_its_results_at_home(service: Service, work: Work
     assert (out / "step").read_text() == "8" and (out / "deep" / "new").read_text() == "new"
     assert (out / "same").read_text() == "8" and (out / "now" / "kept").read_text() == "kept"  # a second name of a file, a folder renamed
     assert (out / "old").read_text() == "changed here since"  # what was only sent there never comes back
-    assert not (out / "link").exists() and not (out / packed.PARTS).exists() and not (service.base / "there" / "project" / "out" / packed.PARTS).exists()
+    assert not (out / "link").exists() and [path.name for path in (out / packed.PARTS).iterdir()] == ["half"] and not (service.base / "there" / "project" / "out" / packed.PARTS).exists()
     assert not list(work.code.parent.glob("to-kaggle-*"))  # nothing of the packing stays
 
 
