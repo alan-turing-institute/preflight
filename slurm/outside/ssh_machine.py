@@ -23,6 +23,7 @@ from pathlib import Path
 import gpu_jobs
 import remote
 
+from outside import packages
 from outside.arrivals import ASIDE as ASIDE_HERE
 from outside.arrivals import PARTS, SHOWN, Arrivals
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
@@ -163,6 +164,8 @@ class SshMachine:
             if work.setup:
                 limited = shlex.join(["timeout", f"{self.copy_timeout_s:.0f}", "sh", "-c", work.setup])  # ended there, not only given up here
                 self._call(f"cd {shlex.quote(self.root)} && {limited}", timeout=self.copy_timeout_s + self.call_timeout_s)
+            if work.packages:
+                self._add_packages(work)
             if check:
                 self._call(check)
             self._check_imports(work)
@@ -173,6 +176,13 @@ class SshMachine:
             raise Unreachable(str(error)) from None
         except (remote.RemoteRefused, NotCopied) as error:
             raise Refused(str(error)) from None
+
+    def _add_packages(self, work: Work) -> None:
+        """What the machine lacks of the packages the code imports."""
+        line = packages.line(work.python, work.packages)
+        said = self._call(f"cd {shlex.quote(self._inside(work))} && {{ {line}; }}", timeout=packages.ADD_S + self.call_timeout_s, stdin=packages.THERE.read_bytes())
+        if text := said.decode(errors="replace").strip():
+            self.out(f"[outside] {text}")
 
     def _send_code(self, work: Work) -> None:
         remote.sync(self.there, self.root, work.code, list(work.files), [])
@@ -196,7 +206,7 @@ class SshMachine:
         state = shlex.quote(self._state)
         self._call(end.ready)
         given = json.dumps({"ends_in_s": max(until - time.time(), 0) + SELF_END_AFTER_S, "copy_s": self.copy_timeout_s, "unseen_s": end.unseen_s,
-                            "start_s": max(end.unseen_s, self.copy_timeout_s + 3 * self.call_timeout_s),  # the set-up, then two checks
+                            "start_s": max(end.unseen_s, self.copy_timeout_s + packages.ADD_S + 4 * self.call_timeout_s),  # the set-up, the packages, then two checks
                             "idle_s": end.idle_s if end.use else 0, "use": end.use, "give_back": end.go})
         self._call(f"mkdir -p {state} && cat > {state}/warden.py", stdin=WARDEN.read_bytes())
         # one at a time: a start that is tried again brings its own

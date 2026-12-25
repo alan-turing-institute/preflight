@@ -65,6 +65,11 @@ def sends_whole(kind: OutsideKind) -> bool:
     return kind is OutsideKind.KAGGLE and not Kaggle.results_while_running
 
 
+def new_each_time(kind: OutsideKind) -> bool:
+    """Whether every job gets a machine nobody used before and nobody uses after: packages may be added to its Python."""
+    return kind in (OutsideKind.COLAB, OutsideKind.KAGGLE)
+
+
 def by_name_only(site: Outside, kind: str) -> bool:
     """Whether a placed job goes to this kind of machine only when it names it: on somebody else's cluster, unless the table calls the kind `cheap`."""
     return site.kind is OutsideKind.CLUSTER and kind not in site.cheap

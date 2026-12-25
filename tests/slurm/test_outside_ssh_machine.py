@@ -19,7 +19,7 @@ import site_config
 import submit
 from conftest import with_folders_from_here
 from outside import arrivals as arrivals_module
-from outside import packed, ssh_machine, submission
+from outside import packages, packed, ssh_machine, submission
 from outside.arrivals import Arrivals
 from outside.carried import landing, sent_whole
 from outside.provider import (
@@ -185,6 +185,15 @@ def test_a_failed_setup_a_wrong_import_and_a_dead_machine_are_told_apart(machine
             ask()
 
 
+def test_missing_packages_are_seen_to_before_the_check_that_needs_them(machine: SshMachine, work: Work, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    told = []
+    asked = replace(work, packages=(("zz_no_such", "zz-no-such==1"),), check="false")
+    with pytest.raises(Refused, match="false"):  # the check decides, not the package
+        replace(machine, out=told.append).start(asked, **PLAIN)
+    assert len(told) == 1 and told[0].startswith("[outside] not added: zz-no-such==1 (")
+
+
 def test_code_that_cannot_load_there_is_refused_before_the_data_goes(machine: SshMachine, work: Work) -> None:
     wrong = replace(work, setup="", names=("not_sent",))
     with pytest.raises(Refused, match="not_sent -> not found"):
@@ -229,7 +238,7 @@ def test_a_paid_machine_is_ready_to_end_itself_before_any_work_and_stops_an_unus
     (long_ago / "started").touch()
     os.utime(long_ago / "started", (1000, 1000))
     told = Warden.of(Path(shutil.copy(there.parent / "warden.json", long_ago)))  # whenever it starts, the end counts from `started`
-    assert told.ends_at - 1000 == pytest.approx(600 + SELF_END_AFTER_S, abs=60) and (told.copy_s, told.start_s, told.unseen_s) == (20, 80, 5)
+    assert told.ends_at - 1000 == pytest.approx(600 + SELF_END_AFTER_S, abs=60) and (told.copy_s, told.start_s, told.unseen_s) == (20, 20 + packages.ADD_S + 4 * 20, 5)
     assert wait(paid) == Status(Phase.ENDED, 143, idle=True) and not gone.exists()
     until = time.monotonic() + 15
     while not gone.exists() and time.monotonic() < until:  # nobody looks in any more

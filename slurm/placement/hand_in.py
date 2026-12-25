@@ -406,6 +406,8 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     if waits and arguments.gpus and runs == (Runs.CUDA,) and not arguments.only:
         lines += another_gpu(mine, arguments.project, sent.plan.repo, asked.total_gb, queue, now)
     guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]
+    if any(lenders.new_each_time(lenders.terms(there[each]).kind) for each in works):
+        lines += submission.only_here(arguments, sent)
     lines = [*places.table(options, paid, choice.to), *guests, *lines, choice.why]
     return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
 

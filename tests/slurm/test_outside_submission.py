@@ -94,6 +94,20 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
     assert len(queued) == 1 and (tmp_path / "guard").exists() and "timer did not start (no user systemd)" in capsys.readouterr().err
 
 
+def test_a_service_gets_the_packages_the_code_imports_and_the_submitter_hears_of_those_it_cannot_have(
+    send: Callable[..., str], repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    works = []
+    monkeypatch.setattr(submission, "freeze", works.append)
+    monkeypatch.setattr(submission.packages, "of", lambda *asked: submission.packages.Packages((("a", "a==1"),), ("mine",)))
+    real = submission.work_of
+    monkeypatch.setattr(submission, "work_of", lambda *given, **more: works.append(real(*given, **more)) or works[-1])
+    send("--dry-run")
+    assert works[0].packages == (("a", "a==1"),) and "mine: installed here from a folder" in capsys.readouterr().out
+    send("--dry-run", "--setup", "pip install mine")
+    assert "mine: installed" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("swap", "extra", "message"), [
     ({"--accel": None}, [], "name one or more of T4, L4, G4"),
     ({"--accel": "A100"}, [], "name one or more of T4, L4, G4"),
