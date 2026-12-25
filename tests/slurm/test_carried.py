@@ -37,8 +37,8 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
         assert known.translate(word) == expected
     for word in (f"{here}/cache/results2", f"{here}/repo/../cache/results2", f"x={here}/sets/other", f"{Path.home()}/no-such-folder/out.csv"):
         (tmp_path / "sets" / "other").mkdir(exist_ok=True)
-        with pytest.raises(Refused, match="is not sent there: name its folder with --fetch-back"):
-            known.translate(word)
+        with pytest.raises(Refused, match="not sent there: name each folder with --fetch-back"):
+            known.refuse_left([f"{here}/repo/x", word])
     assert carried.outside_folders([f"--out={here}/cache/results2", f"{here}/repo/x", "/s0/", "/usr/bin/env"], known.repo) == [f"{here}/cache/results2"]
 
 

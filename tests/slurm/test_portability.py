@@ -140,6 +140,7 @@ def test_named_paths_take_the_workdir_program_repo_and_path_arguments(tmp_path: 
         (["env", "A.B=1", ".venv/bin/python3=1", "/bin/bash"], 3),  # env sets any word holding '=', as coreutils does
         (["env", "A=1", "env", "B=2", "/p/python"], 4),  # an env run by env is read through
         (["env", "-", "-u", "X", "py"], 2),  # a lone dash ends env's options: it runs a program named -u
+        (["timeout", "-k", "5", "--signal=INT", "-s9", "20m", "env", "A=1", "py"], 8),
         (["./env", "x"], 0),  # a file of the job's own named env is its program
     ],
 )
@@ -152,7 +153,7 @@ def test_the_program_is_the_word_after_env_its_options_and_assignments(command: 
     [(["env", "-S", "python x.py"], "-S"), (["env", "--split-string=py x"], "--split-string"), (["env", "-iS", "py"], "-S"),
      (["env", "-C", "/w", "py"], "another folder"), (["env", "--chdir=/w", "py"], "--chdir"), (["env", "-0", "py"], "-0"),
      (["env", "env", "-S", "py x"], "-S"), (["env", "A=1"], "names no program"), (["env", "-u"], "names no program"),
-     ([], "empty")],
+     (["timeout", "5"], "names no program"), (["timeout", "--what", "5", "py"], "--what"), ([], "empty")],
 )
 def test_a_command_whose_program_cannot_be_told_is_refused_with_the_remedy(command: list[str], shown: str) -> None:
     with pytest.raises(ValueError, match="first word") as refused:

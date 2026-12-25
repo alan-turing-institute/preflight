@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Which word of a job's command is the program it runs: the first, unless the command starts with `env`.
+"""Which word of a job's command is the program it runs: the first, unless the command starts with `env` or `timeout`.
 
     slurm/command_words.py -- WORD...     # prints the program's index, or exits 2 with the reason
 
@@ -16,7 +16,7 @@ options); a lone `-` is `-i` and also ends the options; then every word holding 
 anywhere, not for a shell name), and the next word is the program, itself perhaps an env again. Refused, naming the
 remedy: `-S`/`--split-string` (it makes more words out of one), `-C`/`--chdir` (the program and its files are then found
 from another folder than the one a check looks in), `-0`/`--null` (env refuses it with a command), and any option not
-listed. Only `env` on PATH, `/usr/bin/env` and `/bin/env` count as env: a file of the job's own named env is its program.
+listed. `timeout [OPTION]... DURATION COMMAND` (coreutils timeout(1)) is read past in the same way. Only `env` on PATH, `/usr/bin/env` and `/bin/env` count as env: a file of the job's own named env is its program.
 """
 
 from __future__ import annotations
@@ -27,6 +27,9 @@ from dataclasses import dataclass
 
 #: The words that run the system's env; any other path ending in `env` is a file of the job's own.
 SYSTEM_ENV = frozenset({"env", "/usr/bin/env", "/bin/env"})
+SYSTEM_TIMEOUT = frozenset({"timeout", "/usr/bin/timeout", "/bin/timeout"})
+_TIMEOUT_FLAGS = frozenset({"--foreground", "--preserve-status", "--verbose", "-f", "-p", "-v"})
+_TIMEOUT_VALUES = {"-k": "--kill-after", "-s": "--signal"}
 #: env's short options that take no argument, the one whose argument is the rest of the word or the next word, and the
 #: one that empties the environment.
 _SHORT_FLAGS = frozenset("iv")
@@ -94,11 +97,32 @@ def _word(command: Sequence[str], at: int) -> str:
     return command[at] if at < len(command) else ""
 
 
+def _after_timeout(command: Sequence[str]) -> int:
+    """The index of the word after `timeout`, its options and its duration."""
+    at = 1
+    while at < len(command) and command[at].startswith("-"):
+        word = command[at]
+        at += 1
+        if word == "--":
+            break
+        if word in _TIMEOUT_VALUES or word in _TIMEOUT_VALUES.values():
+            at += 1
+        elif word not in _TIMEOUT_FLAGS and word[:2] not in _TIMEOUT_VALUES and word.partition("=")[0] not in _TIMEOUT_VALUES.values():
+            raise ValueError(f"timeout option {word!r} is not one a check can read past; leave it out, or give the program as the first word")
+    if at + 1 >= len(command):
+        raise ValueError(f"{' '.join(command)!r} names no program after timeout; give the program as its first word")
+    return at + 1
+
+
 def read(command: Sequence[str]) -> EnvWords:
     """What `command`'s leading env, if any, does (several envs in a row are read through). Raises ValueError naming the
     word and the remedy when the program cannot be told."""
     if not command:
         raise ValueError("the command is empty; give the program as its first word")
+    if command[0] in SYSTEM_TIMEOUT:
+        at = _after_timeout(command)
+        inner = read(command[at:])
+        return EnvWords(at + inner.program, inner.assignments, inner.path_changed)
     if command[0] not in SYSTEM_ENV:
         return EnvWords(0)
     at, changed = 1, False

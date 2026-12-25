@@ -679,7 +679,7 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     left_out = submit.submit([*words, "--name", "left-out", "--fetch-back", str(far / "mine"), "--", *command, str(far / "theirs")])
     assert world.where(left_out) == "here"  # it names a folder that is not sent
     asked = record.load_asked(record.of_job(gpu_jobs.read_sidecar(left_out)))
-    assert set(asked.out) == {"paid", "free"} and "theirs, which is not sent there" in asked.out["free"]
+    assert set(asked.out) == {"paid", "free"} and "theirs, not sent there" in asked.out["free"]
 
 
 @pytest.mark.parametrize(("policy", "extra", "busy_here", "said"), [

@@ -75,19 +75,17 @@ class Places:
         return None
 
     def translate(self, text: str) -> str:
-        """`text` with every path of this machine as it is there; `Refused` for one that is not sent."""
+        """`text` with every path of this machine as it is there; one that is not sent stays as it is (`refuse_left`)."""
         return _PATH.sub(lambda found: self._one(found[0]), text)
 
     def _one(self, word: str) -> str:
-        path = Path(os.path.normpath(word))
-        if path.is_relative_to(ONLY_HERE):
-            return word
-        there = self.there(path)
-        if there is not None:
-            return there + ("/" if word.endswith("/") else "")
-        if _missing(path):
-            raise Refused(f"the command names {word}, which is not sent there: name its folder with --fetch-back (the job writes it) or --data (it only reads it)")
-        return word
+        there = None if (path := Path(os.path.normpath(word))).is_relative_to(ONLY_HERE) else self.there(path)
+        return word if there is None else there + ("/" if word.endswith("/") else "")
+
+    def refuse_left(self, texts: Iterable[str]) -> None:
+        """Refuse a command that names paths of this machine which are not sent; all of them at once."""
+        if left := [path for path in outside_folders(texts, self.repo) if self.there(Path(path)) is None]:
+            raise Refused(f"the command names {', '.join(left)}, not sent there: name each folder with --fetch-back (the job writes it) or --data (it only reads it)")
 
 
 def _joined(mark: str, rest: Path) -> str:

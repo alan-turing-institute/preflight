@@ -123,16 +123,19 @@ def _words_of(check: str) -> list[str]:
         return []
 
 
+def _program(arguments: argparse.Namespace) -> int:
+    try:
+        return command_words.program_index(arguments.command)
+    except ValueError as error:
+        raise Refused(str(error)) from None
+
+
 def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.Places]:
     """What the job takes along, folders outside its repository included, and what its command may call them there."""
     repo, workdir = arguments.repo.resolve(), arguments.workdir.resolve()
     entry, search, packages = arguments.entry, list(arguments.search), []
     if not entry:
-        try:
-            at = command_words.program_index(arguments.command)
-        except ValueError as error:
-            raise Refused(str(error)) from None
-        found = carried.entry_of(arguments.command, at, workdir, [*(repo / root for root in search), repo / "src"])
+        found = carried.entry_of(arguments.command, _program(arguments), workdir, [*(repo / root for root in search), repo / "src"])
         if found is None or not found[0].resolve().is_relative_to(repo):
             raise Refused(f"which script of {repo} the command runs is not clear: name it with --entry (its imports decide which files are sent)")
         entry = str(found[0].resolve().relative_to(repo))
@@ -206,6 +209,9 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     submission.refuse_private_parcel(terms, name, arguments.project, sent)
     if isinstance(there, Remote) and not there.data_root and (sent.plan.outside or arguments.data_env):
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
+    at = _program(arguments)  # its Python is another there
+    program = arguments.command[at]
+    places_.refuse_left([*arguments.command[:at], *arguments.command[at + 1:], *(word for word in _words_of(arguments.check or "") if word != program)])
     words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate)
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
