@@ -653,6 +653,9 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
             print(gpu_jobs.printable(f"[submit] part_time: {exc}; this job stays on the full machines"))
             return None
         named = []  # vouched for: the paths are not checked
+    top = Path(arguments.repo or arguments.workdir).resolve()  # what is in the repository goes with it
+    carried = [Path(os.path.normpath(top / Path(given).expanduser())) for given in (*(arguments.data or ()), *(arguments.fetch_back or ()))]
+    named += [portability.Need(portability.Role.FILE, str(path)) for path in carried if not path.resolve().is_relative_to(top)]
     decision = portability.decide(
         nodes, cpus=arguments.cpus, memory_mb=memory_mb, check_paths=not arguments.anywhere, python=site.node_python,
         needs=[*named, portability.Need(portability.Role.TOOLS, str(HERE.resolve()))],  # the script runs the wrapper from here
@@ -1105,7 +1108,8 @@ def submit(argv: list[str]) -> str:
     )
     queue = gpu_jobs.read_queue()  # once: the places, room, device and chain lines all describe the same moment
     fill = () if outside else fill_request(partition, site)
-    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX), arguments.gpus, packing.shards, bool(fill)), named=named,
+    # a shape names a figure for memory: where the job names none, the one slurm would give it
+    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX) if mem or arguments.gpus else site.default_mem_mb, arguments.gpus, packing.shards, bool(fill)), named=named,
                    bound=bool(bound), excluded=excluded, log=log, mem=mem, named_cpus=named_cpus, queue=queue) if placing else None
     if outside:  # never requeued to make room: the machine there goes on meanwhile
         partition = gpu_jobs.Partition.CPU

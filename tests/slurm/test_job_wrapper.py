@@ -654,10 +654,14 @@ def test_a_placed_job_without_a_gpu_drives_the_machine_its_record_names_or_holds
 ])
 def test_what_a_placed_job_does_without_a_gpu(monkeypatch: pytest.MonkeyPatch, mark: dict[str, object] | None, named: str | None, needs_card: bool, expected: str | None) -> None:
     shown = [] if mark is None else [gpu_jobs.QueuedJob("80", "cpu", "RUNNING", "None", "p:resume:x", **mark)]
-    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: shown or None)
+    answers = iter([None] * (job_wrapper.MARK_ASKS - 1))  # slurm's controller is away for a while
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: next(answers, shown or None))
+    monkeypatch.setattr(job_wrapper.time, "sleep", lambda _s: None)
     monkeypatch.setattr(job_wrapper, "machine_elsewhere", lambda _job: (named, ["drive"]) if named else None)
-    found = job_wrapper.driven("80", needs_card=needs_card)
+    found = job_wrapper.driven("80", needs_card=needs_card, partition="cpu")
     assert found == {None: None, "here": ("", [])}.get(expected, (expected, ["drive"]))
+    if not needs_card:  # no driver starts in these: slurm need not be asked, which a lent machine may be unable to do
+        assert {job_wrapper.driven("80", needs_card=False, partition=name)[0] for name in ("part_time", "cpu_fill")} == {""}
 
 
 def test_a_run_alone_on_the_card_tells_its_busy_share_once_while_it_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

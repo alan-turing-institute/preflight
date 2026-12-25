@@ -831,13 +831,13 @@ def _level_beneficiaries(
     here: list[QueuedJob], rules: RoomRules, given_up: frozenset[str], held_below: int | None,
 ) -> list[tuple[QueuedJob, Level]]:
     """The waiting jobs a higher level may make room for (plan D59, Decision 3), best first: waiting for `Resources`, no
-    GPU or shards, listing `cpu` or `cpu_fill`, not driving an outside machine (its core only waits: no work here makes
-    way for that), not given up, a memory ask known, above 0 and within the node's, and not
+    GPU or shards, listing `cpu` or `cpu_fill`, neither driving an outside machine nor waiting to be given one (its core
+    only waits: no work here makes way for that), not given up, a memory ask known, above 0 and within the node's, and not
     below `held_below` (such a job is held, not helped: Decision 7). The lowest level is left out: nothing runs below
     it."""
     ranked = [
         (j, levels.effective(j.level, j.user, rules.floors)) for j in here
-        if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and not j.outside and j.job_id not in given_up
+        if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and not (j.outside or j.nowhere) and j.job_id not in given_up
         and PAUSABLE_PARTITIONS & j.partitions and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
     ]
     return sorted((r for r in ranked if levels.has_lower(r[1]) and (held_below is None or levels.rank(r[1]) >= held_below)),

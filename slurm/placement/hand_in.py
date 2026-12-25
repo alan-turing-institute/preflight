@@ -327,7 +327,8 @@ def _must_ask(mine: machines.Mine, options: Sequence[Option], works: Mapping[str
 def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, name: str | None, bound: bool, excluded: Sequence[str], log: Path, mem: str | None,
             named_cpus: int | None, queue: Sequence[gpu_jobs.QueuedJob] | None, now: float, seconds: Callable[[str], float]) -> Handed:
     """Judge every machine and choose the first; writes nothing. `name`: the one its earlier runs are known by, None without `--name`.
-    `named_cpus`: the cores its user asked for: another machine has its own default."""
+    `named_cpus`: the cores its user asked for: another machine has its own default, but a job without a GPU is judged by its cores and
+    memory here, so it asks for those there too."""
     if queue is None:
         raise Refused("slurm does not answer, so nothing is known of what is free")
     if why := too_old():
@@ -342,7 +343,8 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     named, spends, pythons = _named(arguments, there, paid), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
-    there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus})
+    there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
+    mem = mem if arguments.gpus or mem else f"{here.mem_mb}M"
     (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
     works, out = {}, {}
     held = unfit(Path(here) for _, here in sent.folders)

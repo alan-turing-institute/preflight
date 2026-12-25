@@ -155,7 +155,7 @@ class Pass:
         """Every job that wants a GPU, a higher level first, then those that run nowhere, then the lower number."""
         names = {name for one in self.placed.values() for name in one.asked.works}
         places.look(self.mine, names, self.now)
-        self.free = Now(self.mine, self.queue, self.now)
+        self.free = Now(self.mine, self.queue, self.now, self.placed.values())
         self.to_come = sum(self.free.parts(job.gpus, job.shards) for job in self.queue if job.uses_card and (in_line(job) or job.keeps_turn))
         for job in sorted((job for job in self.queue if job.job_id in self.placed or (job.uses_card and (in_line(job) or job.keeps_turn))), key=self._order):
             if job.uses_card and (in_line(job) or job.keeps_turn):
@@ -234,7 +234,8 @@ class Pass:
         self._send(one, works, chosen.to, chosen.kinds, chosen.why, held)
 
     def _move(self, one: Placed, works: Mapping[str, There]) -> None:
-        """A job at work goes to a better machine that no waiting job can use, or home, when that pays. By the timing of GPUs: one that uses none stays."""
+        """A job at work goes to a better machine that no waiting job can use, or home, when that pays. By the timing of GPUs: one that uses none
+        stays, so its machines are not even judged."""
         site = one.job.outside
         if one.asked.here.cpu_only or (not site and not one.is_here()):
             return  # the second is about to hold itself

@@ -125,8 +125,8 @@ class World:
         self.jobs[str(self.number)] = gpu_jobs.QueuedJob(str(self.number), "normal", "PENDING", reason, "q:resume:other", user="sam", priority=9, gpus=gpus)
         return str(self.number)
 
-    def hand_in(self, *extra: str, spend: str = "5", job_class: str = "resume", cpus: str = "4", gpu: bool = True) -> str:
-        argv = ["--project", "p", "--what", "w", "--class", job_class, *(["--resume-ok"] if job_class == "resume" else []), *(["--gpu", "--spend", spend] if gpu else []), "--mem", "10G", "--repo", str(self.repo),
+    def hand_in(self, *extra: str, spend: str = "5", job_class: str = "resume", cpus: str = "4", gpu: bool = True, mem: str = "10G") -> str:
+        argv = ["--project", "p", "--what", "w", "--class", job_class, *(["--resume-ok"] if job_class == "resume" else []), *(["--gpu", "--spend", spend] if gpu else []), *(["--mem", mem] if mem else []), "--repo", str(self.repo),
                 "--entry", "run.py", "--workdir", str(self.repo), "--fetch-back", "results", "--no-check", "x", *(["--cpus", cpus] if cpus else []), "--name", f"j{self.number}"]
         return submit.submit([*argv, *extra, "--", "python", "run.py"])
 
@@ -440,6 +440,64 @@ def test_a_job_without_a_gpu_that_can_run_nowhere_now_holds_itself_until_it_can(
 def test_a_job_without_a_gpu_has_no_word_on_gpus_and_credit(world: World, extra: tuple[str, ...]) -> None:
     with pytest.raises(submit.Refused, match="for a job with a GPU|one GPU or none"):
         world.hand_in(*extra, gpu=False)
+
+
+def test_a_job_without_a_gpu_that_names_no_size_asks_for_slurms_default_everywhere(world: World) -> None:
+    lend(world, cpus=20, cpus_free=20)
+    world.cores_free = False
+    job = world.hand_in(gpu=False, mem="", cpus="")
+    here = record.load_asked(record.of_job(gpu_jobs.read_sidecar(job))).here
+    assert here.mem_mb == world.site.default_mem_mb > 0  # 0 would be the whole machine
+    asks = files.load_work(world.folder(job) / "work.json").asks
+    assert cores(world, job) == "lent" and asks[asks.index("--cpus") + 1] == str(here.cpus) and asks[asks.index("--mem") + 1] == f"{here.mem_mb}M"
+
+
+def test_a_job_whose_files_are_still_copied_counts_where_it_goes(world: World) -> None:
+    lend(world, cpus=20, cpus_free=4)
+    world.cores_free = False
+    first = world.hand_in(gpu=False)
+    world.start(first)
+    folder = world.folder(first)
+    opened = Spell("gj-x-0", CORES, world.now, until=9e12)
+    files.save_spells(folder, first, [opened])
+    world.lent = dataclasses.replace(world.lent, at=world.now + 60)  # read since: nothing of ours is in its queue yet
+    second = world.hand_in(gpu=False)
+    assert (cores(world, first), cores(world, second)) == ("lent", "here")
+    files.save_spells(folder, first, [dataclasses.replace(opened, begun=world.now + 30)])
+    world.step()
+    assert cores(world, second) == "lent"  # the reading shows the first at work, and what it has left free
+
+
+def test_a_node_that_slurm_bars_from_the_job_is_no_room_here(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    lend(world, cpus=20, cpus_free=20)
+    monkeypatch.setattr(jobs_view, "rooms_now", lambda *_: lambda need: [] if "n1" in need.excluded and need.cpus > 1 else world.rooms()(need))
+    job = world.hand_in(gpu=False)
+    world.step()
+    assert cores(world, job) == "here"
+    world.change(job, excluded="n1")  # what the node's own check does once the job was refused at its start there
+    world.step()
+    assert cores(world, job) == "lent"
+
+
+def test_the_way_back_to_its_own_shape_asks_for_the_fast_cores_again() -> None:
+    own = record.Shape("cpu_fill,part_time", 4, 10_240, fills=True)
+    assert f"TresPerNode=gres/{site_config.FILL_GRES_REQUEST}" in own.words() and "TresPerNode=" in record.DRIVER.words("lent")
+
+
+def test_a_lent_machine_is_asked_for_the_folders_a_job_names(world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    lent = dataclasses.replace(world.site.nodes[0], name="n2", gpus=(), part_time=True, address="n2")
+    world.site = dataclasses.replace(world.site, nodes=(*world.site.nodes, lent))
+    judged: list[str] = []
+
+    def decide(_nodes: object, *, needs: list[submit.portability.Need], **_more: object) -> submit.portability.Decision:
+        judged.extend(need.path for need in needs if need.role is submit.portability.Role.FILE)
+        return submit.portability.Decision((submit.portability.Verdict("n2", "x"),), ())
+
+    monkeypatch.setattr(submit.portability, "decide", decide)
+    for name in ("in", "out"):
+        (tmp_path / "far" / name).mkdir(parents=True)
+    world.hand_in("--data", str(tmp_path / "far" / "in"), "--fetch-back", str(tmp_path / "far" / "out"), gpu=False)
+    assert {str(tmp_path / "far" / "in"), str(tmp_path / "far" / "out")} <= set(judged) and not any(path.endswith("results") for path in judged)
 
 
 def test_a_job_that_finds_no_core_to_drive_with_takes_our_free_gpu(world: World) -> None:

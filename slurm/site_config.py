@@ -509,12 +509,21 @@ class Site:
         return any(node.shards for node in self.nodes)
 
     @property
+    def default_mem_mb(self) -> int:
+        """What slurm gives a job that names no memory (`DefMemPerNode`): within the smallest node, for more would refuse such jobs."""
+        return min(DEF_MEM_MB, *(node.jobs_mb for node in self.nodes))
+
+    @property
     def part_time_nodes(self) -> tuple[Node, ...]:
         return tuple(n for n in self.nodes if n.part_time)
 
     @property
     def full_nodes(self) -> tuple[Node, ...]:
         return tuple(n for n in self.nodes if not n.part_time)
+
+
+#: Slurm's default memory for a job that names none, before `Site.default_mem_mb` fits it to the nodes.
+DEF_MEM_MB = 16384
 
 
 def with_remote(site: Site, name: str, there: Remote) -> Site:

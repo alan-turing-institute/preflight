@@ -1002,6 +1002,7 @@ def test_a_higher_level_pauses_the_fewest_lower_jobs_fast_cores_first_and_never_
     assert (room.suspend, room.helping, room.level, room.requeue) == (("4",), "9", NORMAL, ())  # fast, then the newest
     assert room_for([*full[:3], dataclasses.replace(full[3], outside="c"), wait]).suspend == ("2",)  # drives a machine elsewhere
     assert room_for([*full, dataclasses.replace(wait, outside="c")]) == gpu_jobs.Room()  # such a job only looks on: no work makes way for it
+    assert room_for([*full, dataclasses.replace(wait, nowhere=True)]) == gpu_jobs.Room()  # and this one would only hold itself
     plain = dataclasses.replace(NODE8, fast_cpus=None)  # alike cores: socket 1 is not "fast", nothing to prefer
     assert [gpu_jobs.fast_cores_held(j, plain) for j in full] == [0, 0, 0, 0] and gpu_jobs.fast_cores_held(full[1], NODE8) == 2
     wide = lq("9", NORMAL, state="PENDING", cpus=4, reason="Resources")

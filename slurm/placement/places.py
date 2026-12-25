@@ -26,7 +26,7 @@ from outside.slurm_job import LEFT, SlurmJob
 from site_config import Outside, Remote, Runs
 
 from placement import rules
-from placement.record import CODE, DRIVER, Asked, Shape, folder_of, queued
+from placement.record import CODE, DRIVER, Asked, Placed, Shape, folder_of, queued
 from placement.rules import HOUR_S, Network, Paid, Place
 
 UNKNOWN_MEMORY = "how much memory it needs is not known: say --mem, or --card-gb for the GPU's part"
@@ -90,8 +90,9 @@ def look(mine: machines.Mine, names: Iterable[str], now: float) -> None:
 class Now:
     """The machines at one moment, less what was given out since."""
 
-    def __init__(self, mine: machines.Mine, queue: Sequence[gpu_jobs.QueuedJob], now: float) -> None:
-        self.mine, self.queue, self.now = mine, queue, now
+    def __init__(self, mine: machines.Mine, queue: Sequence[gpu_jobs.QueuedJob], now: float, placed: Iterable[Placed] | None = None) -> None:
+        """`placed`: `queued(queue)`, from one who has read it already."""
+        self.mine, self.queue, self.now, self._placed = mine, queue, now, placed
         self.records = specs.load()
         self.rooms = jobs_view.rooms_now({job.job_id: job for job in queue}, mine.site)
         self.before_here = 0  # GPUs here (`parts`) that jobs before this one in the line wait for
@@ -112,6 +113,7 @@ class Now:
     def options(self, asked: Asked, works: Mapping[str, Work], job: str = "", *, elsewhere_before: bool = False, drives: bool = False) -> list[Option]:
         """Every place for the job, the fastest first. `elsewhere_before`: it has run on another machine, from the frozen copy. `drives`: it
         has its core here for that already."""
+        asked = replace(asked, excluded=self._barred(asked, job))
         found = [self._here(asked, elsewhere_before=elsewhere_before)]
         for name, why in asked.out.items():
             there = {**self.mine.site.remotes, **self.mine.site.outside}.get(name)
@@ -131,6 +133,11 @@ class Now:
             found = [replace(option, busy=option.busy or none) if option.site else option for option in found]
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
         return sorted(found, key=lambda option: (bool(option.place.out), order[option.place.name]))
+
+    def _barred(self, asked: Asked, job: str) -> tuple[str, ...]:
+        """The nodes here that the job must not start on: as handed in, and as slurm has it now (a node that refused it is added there)."""
+        shown = next((one.excluded for one in self.queue if one.job_id == job), "")
+        return tuple(sorted({*asked.excluded, *(gpu_jobs.hostnames(shown) or ())}))
 
     def _no_core(self, asked: Asked) -> str:
         """Why the job could not drive a machine elsewhere now, "" when it could or slurm does not say."""
@@ -203,7 +210,7 @@ class Now:
 
     @cached_property
     def _shapes(self) -> dict[str, Shape]:
-        return {one.job.job_id: one.asked.here for one in queued(self.queue)}
+        return {one.job.job_id: one.asked.here for one in (queued(self.queue) if self._placed is None else self._placed)}
 
     def _on_their_way(self, name: str, read_at: float, but: str) -> list[Shape | None]:
         return [self._shapes.get(other.job_id) for other, folder in slurm_job.submissions(self.queue, name) if other.job_id != but and self._not_counted_yet(folder, read_at)]
@@ -213,9 +220,9 @@ class Now:
 
     @staticmethod
     def _not_counted_yet(folder: Path | None, read_at: float) -> bool:
-        """Whether a job of ours goes there that its last reading cannot show."""
+        """Whether a job of ours goes there that its last reading cannot show: while its files are copied it is in no queue there."""
         last = files.spells(folder)[1][-1:] if folder else []
-        return not last or (not last[0].ended and max(last[0].opened_at, last[0].begun) > read_at) or (bool(last[0].ended) and not (folder / slurm_job.PARKED).exists())
+        return not last or (not last[0].ended and (not last[0].begun or last[0].begun > read_at)) or (bool(last[0].ended) and not (folder / slurm_job.PARKED).exists())
 
     def _service(self, name: str, there: Outside, asked: Asked, work: Work, job: str, left: str) -> list[Option]:
         good = sites_view.saved(name, sites_view.identity(there)).good
