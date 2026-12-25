@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import gzip
 import json
 import math
@@ -30,8 +29,9 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -143,6 +143,7 @@ class Reading:
     all_closed: bool
     jobs: tuple[Job, ...]
     accounts: tuple[str, ...] = ()  # those this login may use through that site (`--site NAME/ACCOUNT`), a line each, as its own tools say it
+    waiting_cores: int = 0  # of `waiting_others`, those that only lack cores or memory (`_wants_cores`)
 
 
 @dataclass(frozen=True)
@@ -381,7 +382,7 @@ def read(name: str, there: site_config.Remote, before: Reading | None, tuning: s
         mem_mb=has["mem_mb"], mem_free_mb=has["mem_mb"] - has["mem_used_mb"] if usable else 0,
         **(_made_of(parts, nodes, now) if asks else {key: getattr(before, key) for key in ("cards", "facts", "torch_package", "facts_at")}),
         all_closed=not usable,
-        waiting_others=sum(job.waiting for job in others), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
+        waiting_others=sum(job.waiting for job in others), waiting_cores=sum(map(_wants_cores, others)), closed=tuple(str(n["name"]) for n in nodes if n not in usable),
         jobs=(*ours, *ended),
         accounts=tuple(parts["accounts"][1].splitlines()) if "accounts" in parts and not parts["accounts"][0] else ())
 
@@ -464,17 +465,9 @@ def _balance(name: str, there: site_config.Outside, now: float) -> Balance:
         raise NoAnswer(str(error)) from None
 
 
-@contextlib.contextmanager
-def _alone(*, wait: bool) -> Iterator[bool]:
+def _alone(*, wait: bool) -> AbstractContextManager[bool]:
     """Whether this is the only refresh of this user now; with `wait`, once it is."""
-    _folder().mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
-    with (_folder() / ".lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
+    return fetch_record.alone_in(_folder(), wait=wait)
 
 
 def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool = False, clock: Callable[[], float] = time.time,
@@ -505,8 +498,15 @@ def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool
             return dict(zip(wanted, pool.map(one, wanted), strict=True))
 
 
-def busy(name: str, there: site_config.Remote, *, run: Runner = subprocess.run) -> str:
-    """Why no GPU can be had at that slurm at once, "" when one can: one is free, and nobody waits there. Asked again when the last answer is old."""
+def _wants_cores(job: gpu_jobs.QueuedJob | Job) -> bool:
+    """It could start now if there were cores or memory for it: it needs no GPU, and waits neither for another job nor for a person."""
+    return (job.state == gpu_jobs.State.PENDING and not (job.gpus or job.shards) and job.reason != gpu_jobs.Reason.DEPENDENCY
+            and job.reason not in gpu_jobs.HELD_REASONS)
+
+
+def busy(name: str, there: site_config.Remote, *, gpu: bool = True, run: Runner = subprocess.run) -> str:
+    """Why no GPU can be had at that slurm at once, "" when one can: one is free, and nobody waits there. Without `gpu`, the same of a core.
+    Asked again when the last answer is old."""
     tuning, now = gpu_jobs.TUNING, time.time()
     view = saved(name, identity(there))
     if now - view.at >= every_s(tuning, there):
@@ -514,9 +514,12 @@ def busy(name: str, there: site_config.Remote, *, run: Runner = subprocess.run) 
     if view.failure or not isinstance(view.good, Reading):
         return f"no answer: {view.failure.why}" if view.failure else "it was never read"
     good = view.good
-    if not good.gpus_free:
-        return "closed" if good.all_closed else "all its GPUs are in use"
-    waiting = good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)
+    if not (good.gpus_free if gpu else good.cpus_free):
+        return "closed" if good.all_closed else f"all its {'GPUs' if gpu else 'cores'} are in use"
+    if gpu:
+        waiting = good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)
+    else:
+        waiting = good.waiting_cores + sum(map(_wants_cores, good.jobs))
     return f"{jobs_view.counted(waiting, 'job')} already waiting there" if waiting else ""
 
 

@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import json
 import shutil
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,11 +36,17 @@ class Shape:
     mem_mb: int  # slurm MB; 0: the whole node
     gpus: int = 0
     shards: int = 0  # it has this share of the one GPU
+    fills: bool = False  # it asks for the resource that puts it on the fast cores first (`fill_fast_cores`)
+
+    @property
+    def cpu_only(self) -> bool:
+        return not (self.gpus or self.shards)
 
     def words(self, site: str = "") -> list[str]:
-        """What `scontrol update` is told to give a waiting job this shape; `site`: the machine it will drive."""
+        """What `scontrol update` is told to give a waiting job this shape; `site`: the machine it will drive, or `NOWHERE`."""
+        tres = gpu_jobs.card_tres(self.gpus, self.shards) or (f"gres/{site_config.FILL_GRES_REQUEST}" if self.fills else "")
         return [f"Partition={self.partition}", f"NumCPUs={self.cpus}", f"CPUsPerTask={self.cpus}", f"MinMemoryNode={self.mem_mb}",
-                f"TresPerNode={gpu_jobs.card_tres(self.gpus, self.shards)}", f"Extra={site_config.outside_mark(site) if site else ''}"]
+                f"TresPerNode={tres}", f"Extra={site_config.outside_mark(site) if site else ''}"]
 
 
 #: What a placed job asks for while it drives a machine, or waits to be given one.
@@ -144,17 +150,9 @@ def paid_of(asked: Asked, state: State, of_projects: Mapping[str, str]) -> Paid:
     return Paid(state.paid or of_projects.get(asked.project, Paid.DEFAULT))
 
 
-@contextlib.contextmanager
-def alone(*, wait: bool) -> Iterator[bool]:
+def alone(*, wait: bool) -> AbstractContextManager[bool]:
     """Whether no other process of this user places jobs now; with `wait`, once none does."""
-    base().mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
-    with (base() / ".lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
+    return fetch_record.alone_in(base(), wait=wait)
 
 
 @dataclass(frozen=True)
@@ -166,6 +164,12 @@ class Placed:
     folder: Path
     asked: Asked
     state: State = field(default_factory=State)
+
+    def is_here(self, job: gpu_jobs.QueuedJob | None = None) -> bool:
+        """Whether slurm has the job, or `job`, a later look at it, in the shape in which it runs on this slurm's own machines. Without a GPU to
+        tell by, only the mark does; one with a GPU was perhaps handed in by older tools, which left no mark on a job that has no machine."""
+        job = job or self.job
+        return not (job.outside or job.nowhere) if self.asked.here.cpu_only else job.uses_card
 
 
 def queued(queue: Sequence[gpu_jobs.QueuedJob]) -> list[Placed]:

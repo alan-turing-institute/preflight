@@ -39,8 +39,8 @@ sbatch script whose only line runs this wrapper. In order:
    state folder and requeues the job. A job cannot bar a node from itself while it runs (slurm: "Job is no longer
    pending execution", measured 2026-10-31), so `node_check.py` (root) reads the event and, once the job waits again,
    sets its `ExcNodeList` if the event's owner is the job's owner. LAUNCH_REFUSALS_LIMIT refusals in a row fail the job.
-8. A PLACED job (`--placed DIR`, `placement/`) may run on another machine. What slurm gave it decides: with a GPU all of the above;
-   without one the wrapper runs the driver of the machine the job's record names, and none of the card, lease and code checks, for the
+8. A PLACED job (`--placed DIR`, `placement/`) may run on another machine. What slurm gave it decides: with a GPU, or for a job that needs
+   none without a mark of another machine, all of the above; else the wrapper runs the driver of the machine the job's record names, and none of the card, lease and code checks, for the
    work runs there from its frozen copy. Without a machine in the record the job holds itself until `placement` gives it one.
 """
 
@@ -124,6 +124,9 @@ LAUNCH_REFUSALS_LIMIT = 3
 
 #: `submit.py` writes a job's record once sbatch has given its number, and the job may start before that.
 RECORD_WAIT_S = 10.0
+#: How often, and how many seconds apart, slurm is asked for a placed job's mark before the job holds itself: a controller that restarts
+#: is back within the minute.
+MARK_ASKS, MARK_EVERY_S = 7, 10.0
 
 
 def foreign_gpu_processes(own_pids: set[int], output: str | None = None) -> list[tuple[int, str]] | None:
@@ -770,11 +773,29 @@ def machine_elsewhere(job_id: str, *, wait_s: float = RECORD_WAIT_S, sleep: Call
     return None
 
 
-def drives(job_id: str, site: str) -> bool:
-    """Whether slurm marks the job for that machine too, or does not say: `placement` writes the record first, and by the mark the machine's guard
-    knows that somebody watches it."""
-    shown = next((job for job in gpu_jobs.read_queue() or [] if job.job_id == job_id), None)
-    return shown is None or shown.outside == site
+def marked_for(job_id: str) -> str | None:
+    """The machine slurm's mark on a placed job names: "" for none, `NOWHERE` while it has none yet; None when slurm does not say."""
+    for left in reversed(range(MARK_ASKS)):
+        shown = next((job for job in gpu_jobs.read_queue() or [] if job.job_id == job_id), None)
+        if shown is not None:
+            return site_config.NOWHERE if shown.nowhere else shown.outside
+        if left:
+            time.sleep(MARK_EVERY_S)
+    return None
+
+
+def driven(job_id: str, *, needs_card: bool, partition: str) -> tuple[str, list[str]] | None:
+    """The machine a placed job without a GPU is to drive now, and the command for that; None when it is to hold itself, ("", []) when it runs
+    here. Slurm's mark and the job's record must agree: `placement` writes the record first, and by the mark the machine's guard knows that
+    somebody watches it. A job that needs no GPU runs here only when slurm says that it has no mark: it is not guessed, or it might run twice.
+    Its `partition` says it alone where a driver never starts: on a lent machine a hold would be written where nobody here reads it."""
+    if not needs_card and partition not in ("", gpu_jobs.Partition.CPU):  # `placement.record.DRIVER`'s partition
+        return "", []
+    mark = marked_for(job_id)
+    if not needs_card and mark == "":
+        return "", []
+    found = machine_elsewhere(job_id) if mark != site_config.NOWHERE and (needs_card or mark is not None) else None
+    return found if found and mark in (None, found[0]) else None
 
 
 def hold_for_a_machine(job_id: str, folder: Path) -> int:
@@ -814,11 +835,12 @@ def main() -> int:
     restart = int(os.environ.get("SLURM_RESTART_COUNT", "0") or 0)
     elsewhere = ""  # the machine this start drives
     if arguments.placed and not holds_gpu(os.environ):
-        if (found := machine_elsewhere(job_id)) is None or not drives(job_id, found[0]):
+        if (found := driven(job_id, needs_card=arguments.needs_card, partition=os.environ.get("SLURM_JOB_PARTITION", ""))) is None:
             return hold_for_a_machine(job_id, arguments.placed)
-        elsewhere, command = found
-        arguments.needs_lease = arguments.needs_card = False
-        arguments.manifest = None
+        if found[0]:
+            elsewhere, command = found
+            arguments.needs_lease = arguments.needs_card = False
+            arguments.manifest = arguments.require = None
     print(f"[job] {job_id} leg {restart}: {' '.join(command)}", flush=True)
     if arguments.max_jobs > 1:
         print(f"[job] DECLARED SHARING: up to {arguments.max_jobs} GPU jobs on the card", flush=True)

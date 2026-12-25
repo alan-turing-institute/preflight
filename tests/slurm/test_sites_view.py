@@ -82,6 +82,22 @@ def test_on_a_shared_account_only_what_we_sent_or_named_is_ours(there: There) ->
     assert {job.job for job in read(there).jobs if not job.over} == {"1", "2", "3", "4"}  # an account of our own: all of its jobs
 
 
+def test_only_a_job_that_lacks_nothing_but_cores_or_memory_stands_before_ours(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
+    def waits(number: int, reason: str, gpus: int = 0) -> dict:
+        return queued(number, "p:resume:x", "PENDING", "other", gpus) | {"state_reason": reason, "tres_per_node": f"gres/gpu:{gpus}" if gpus else ""}
+
+    there.jobs = [waits(1, "Resources", gpus=1), waits(2, "Dependency"), waits(3, "JobHeldUser")]
+    assert (read(there).waiting_others, read(there).waiting_cores) == (2, 0)  # for a GPU, for another job, for a person
+    there.jobs += [waits(4, "Resources"), waits(5, "Priority")]
+    seen = read(there, SHARED)
+    assert (seen.waiting_others, seen.waiting_cores) == (4, 2)
+    ours = sites_view.Job("9", "p:resume:y", "PENDING", "Priority")
+    for reading, gpu, said in ((seen, False, "2 jobs already"), (dataclasses.replace(seen, waiting_cores=0), False, ""), (dataclasses.replace(seen, waiting_cores=0, jobs=(ours,)), False, "1 job already"),
+                               (dataclasses.replace(seen, waiting_cores=0), True, "4 jobs already")):
+        monkeypatch.setattr(sites_view, "saved", lambda *_a, reading=reading: View(dataclasses.replace(reading, at=sites_view.time.time())))
+        assert sites_view.busy("far", THERE, gpu=gpu).startswith(said) and bool(said) == bool(sites_view.busy("far", THERE, gpu=gpu))
+
+
 def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_path: Path) -> None:
     read(there)
     assert "sacct" not in there.asked[-1]  # nothing was sent: `sacct -j ''` is never run

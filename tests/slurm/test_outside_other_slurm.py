@@ -134,7 +134,7 @@ def test_a_run_is_one_job_there_and_its_results_log_and_code_come_home(lender: O
 
 def test_nothing_waits_in_somebody_elses_queue(lender: OtherSlurm, home: Path, work: Callable[..., Work], monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(NoMachine, match="all in use"):
-        replace(lender, busy=lambda: "all in use").open(NAME, "gpu")
+        replace(lender, busy={"gpu": "all in use"}.get).open(NAME, "gpu")
     assert lender.names() == []
     (home / "full").touch()
     monkeypatch.setattr(other_slurm, "LOOK_S", 0.01)
@@ -248,6 +248,8 @@ def test_a_run_goes_on_there_while_that_slurm_does_not_answer(lender: OtherSlurm
 
 def test_over_a_link_with_a_limit_only_the_end_comes_home_and_too_much_stays_there(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:
     limited = replace(lender, site=replace(lender.site, link_max_mb=0.001))
+    often, rarely = lenders.terms(lender.site), lenders.terms(limited.site)
+    assert often.poll_every_s <= 30 < rarely.poll_every_s <= rarely.sync_every_s  # results wait here for nobody: a job's end is seen soon, but over a link that costs
     line = "mkdir out; echo small > out/small; [ -e in/big ] && head -c 2000 /dev/zero > out/big; true"
     run = started(limited, work("sh", "-c", line))
     ended(run)

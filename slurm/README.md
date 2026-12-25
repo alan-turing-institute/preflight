@@ -44,7 +44,7 @@ What else the same command can do, each set out in section 7:
 | You want | Add to `gpujobs-submit` |
 |---|---|
 | Several copies of one job to share a card (the site must enable `shards`) | measure once with `gpujobs-sharing measure`, then submit as usual; `--max-jobs N` sets the number |
-| A CPU-only job to run on a spare machine as well (a "part-time" machine, if the site lists one) | nothing for a `resume` job the machine can run; `--anywhere` if you vouch for it |
+| A CPU-only job to run on a spare machine as well (a "part-time" machine, if the site lists one) | nothing for a `resume` job the machine can run; `--anywhere` if you vouch for it. For another slurm of yours too: `--fetch-back DIR` |
 | A small CPU stand-in for a background service | `--service` |
 | A job on another site's slurm | `--site NAME` (the site file's `[remote.NAME]`); `--fetch-back DIR` brings a folder of it home when it ends. A GPU job that would wait here is refused while the site's `idle_alternative` is idle (`--local-reason 'why'` keeps it here) |
 | A job on a machine a service lends, such as Google Colab or Kaggle | `--site NAME --accel KIND --spend N --fetch-back DIR` (the site file's `[outside.NAME]`); `gpujobs-credit` shows what is left |
@@ -259,7 +259,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `cpus_from_history` | `recommend` | Cores for a CPU-only job given `--name` and no `--cpus` (section 7). `off`: nothing. `recommend`: `submit` prints the cores the job's 3 newest completed runs (`[tuning] history_runs`) of the same `project:class:name` justify and asks as before. `enforce`: it asks for them. The figure is their highest average cores in use (core time over wall time, from `sacct`) times 1.25 (`[tuning] cores_margin`), rounded up, from 1 to the cores the job may have. |
 | `memory_from_size` | `recommend` | Memory for a job given `--size COUNT UNIT` and no `--mem` (section 7, "Memory from a declared size"). `off`: nothing. `recommend`: `submit` prints the memory the project's earlier runs of that unit justify and asks as before. `enforce`: it asks for the larger of that figure and the name's own measured one, except a figure as large as the whole box, which is printed and never applied. |
 | `sharing_from_history` | `recommend` | Only for cards with `shards`: the share of the card a job with one GPU asks for, from how busy its program kept the card in earlier runs (section 7, "Sharing the card by busy time"). `off`: nothing. `recommend`: `submit` prints it and asks for the whole card. `enforce`: it asks for the share. Install the new tools before adding it. |
-| `say_where` | `off` | A job with one GPU that would wait here, and could run on another machine of its user, names its results folder or says why it stays (section 7, "The best machine by default"). `off`: nothing. `recommend`: it is told so and queued. `enforce`: it is refused. Install the new tools before adding it. |
+| `say_where` | `off` | A job with one GPU that would wait here, and could run on another machine of its user, names its results folder or says why it stays; one without a GPU is only advised (section 7, "The best machine by default"). `off`: nothing. `recommend`: it is told so and queued. `enforce`: it is refused. Install the new tools before adding it. |
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
 | `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`; what its machine is made of only every `facts_every_s`) and how many days a job sent to one is shown (`sent_days`), how often what is left on an account is asked (`credit_every_s`) and written down (`balance_record_s`) and over how many days its use is counted (`credit_use_days`), after how many times that pace a reading counts as old (`stale_after`), how many days before its `ends` date a machine is marked (`ends_warn_days`), when a run's busy share of the card is known (`busy_after_s`, `busy_skip_s`), the pause rule's search bound `room_search_sets`, for a job that may move between machines what a move takes (`move_cost_s`, used until the job has made such a copy and set-up itself) and when its owner is asked about credit (`credit_ask_share`, `credit_ask_days`, `credit_rate_days`), and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
@@ -1068,8 +1068,8 @@ A `[remote.NAME]` whose `submit_command` is `""` is a remote this site only fetc
 
 ### A job for the best machine that is free
 
-A job with one GPU that names its results folder and no `--site` starts on the best machine that can take it, this one or
-another of yours, and may move while it runs. It stays one job here, with one number and one log. This needs slurm 26.11 or newer here (23.11 keeps
+A job with one GPU or none that names its results folder and no `--site` starts on the best machine that can take it, this
+one or another of yours. It stays one job here, with one number and one log. This needs slurm 26.11 or newer here (23.11 keeps
 the GPU of a job that is to run elsewhere); with an older one, name the machine with `--site`.
 
     gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --name train1 --gpu --mem 24G \
@@ -1082,7 +1082,7 @@ Your code is frozen when the job is queued, and each other machine gets that cop
 | What is sent | How it is named |
 |---|---|
 | the code | `--repo` (default: the git checkout of `--workdir`) and `--entry` (default: the script or `-m` module in the command), with all it imports |
-| settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a tracked file the command names goes by itself |
+| settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a tracked file the command names goes by itself. A folder of settings that only the program's code names, such as Hydra's `conf`, is not found by itself: name it here |
 | data | `--data DIR`, inside the repository or not. With `--data-base` or `--data-env` it goes to the machine's own data folder, as for another site |
 | earlier results | the `--fetch-back` folder itself, with what is in it, for a `restart` job too. It may be a folder or one file, and lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from (a Python environment, `.git`), or one with source files: another machine writes into it. No `--data` or other `--fetch-back` folder may lie in it, nor it in one. One that holds a link which leads nowhere there, or a checkout below it, keeps the job here |
 
@@ -1110,16 +1110,22 @@ this machine which is not sent, a file of the repository that git does not track
 | `--card-gb GB` | the GPU memory it needs (default: as measured in earlier runs under `--name`, else all of `--mem`) |
 | `--runs KIND[,KIND]` | what its code can run on (default `cuda`) |
 | `--wait-first TIME` | wait up to this long, such as `2h`, for the fastest machine that can take it before it goes to another |
-| `--setup 'CMD'`, `--remote-python NAME=PATH` | what a fresh machine needs first, and the Python to use on the machine `NAME` |
+| `--setup 'CMD'`, `--remote-python NAME=PATH` | what a fresh machine needs first, and the Python to use on the machine `NAME` (`~/...`: in the home folder there; no `$VARIABLE`) |
 
-It is refused without exactly one GPU, and with `--service`, `--anywhere`, `--node`, `--size`, `--max-jobs` above 1,
+It is refused with two GPUs or more, and with `--service`, `--anywhere`, `--node`, `--size`, `--max-jobs` above 1,
 `--fetch-to` or the other `--fetch-*` options.
 
-**Where it goes.** The machines are ranked by the speed measured on each (the Specifications page); no run time is ever
+**Without a GPU.** A job without `--gpu` starts here whenever there is room. It goes to another slurm of yours only while it
+would wait here, that slurm has the cores and the memory free and no job waits there for cores or memory; one core and about 1 GB must still be free
+here for the job that drives it. It is handed in there at the lowest level and never moves once it has begun. Services that
+lend machines are not used for it, so `--paid`, `--paid-why`, `--spend`, `--accel`, `--card-gb`, `--runs`, `--network` and
+`--setup` are refused. `--data`, `--also`, `--same-home`, `--after`, `--wait-first` and `--check` work as for a job with a GPU.
+
+**Where it goes.** For a job with a GPU, the machines are ranked by the speed measured on each (the Specifications page); no run time is ever
 estimated. A job starts at once on the fastest one that is free, one without a price before one with. Jobs that are waiting
 come first. A job that only one machine can take keeps its turn there: no job behind it in the line starts in its place.
 
-**Moving.** A `resume` job that is running moves to a faster machine that is free and that no waiting job can use, when the
+**Moving.** A `resume` job with a GPU that is running moves to a faster machine that is free and that no waiting job can use, when the
 time it has run where it is, run again there, would save more than the move costs: the copy and set-up, and the work
 since its last checkpoint. It goes on from the results that came home, so write checkpoints into that folder. A job on a
 machine that costs credit goes home once the machine without a price is free and it has run longer than the move costs.
@@ -1157,14 +1163,20 @@ piece is done, and cannot use a ninth. Hand in one small `resume` job for each p
 `--project` for all and names such as `fit-001`. Each starts as soon as one core is free anywhere it may run, and a job that needs one piece waits for that
 piece alone (`--after`). Pieces of a few seconds go together, a few minutes of work to a job.
 
+With many more pieces than this machine has cores, hand in the rest as jobs of 4 to 8 cores with `--fetch-back`, each running that many pieces
+beside each other: one core free here is enough to drive such a job on another slurm of yours. A single-core job gains nothing by going, since
+driving it takes a core here too, so it goes there only when something else, such as memory, is short here.
+
 ### The best machine by default
 
 With `say_where = "enforce"` in the site file, a job with one GPU that would wait here says one of two things: where its results go
 (`--fetch-back`), and then it starts on the best machine that is free, or why it must run here (`--local-reason 'why'`, kept in its
 record and shown on its page). One that says neither is refused, with the folders its own command names outside the repository. That data or
 earlier results lie on this machine is no reason: `--data` sends them. `recommend` prints the same as a warning and queues the job
-here. A job with `--after` gets one line of advice and no more. Not concerned: a job that starts here at once, one with `--site`, `--node`, `--service` or `--max-jobs` above 1, urgent work, and a user
-who has no other machine with a GPU for that project.
+here. A job with `--after` gets one line of advice and no more. A job without a GPU is never refused: one that would wait here, or
+has `--after`, and names no results folder gets a line of advice under either setting. Not concerned: a job that starts here at once,
+one with `--site`, `--node`, `--service`, `--anywhere`, `--local-reason` or `--max-jobs` above 1, urgent work, and a user who has no
+other machine for that project (for a job with a GPU, none with a GPU).
 
 ### Running a job on an outside machine (Colab, Kaggle, a laptop that accepts no logins)
 

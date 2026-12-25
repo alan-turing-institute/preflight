@@ -283,7 +283,7 @@ def placement(mine: machines.Mine, job: gpu_jobs.QueuedJob, record: Mapping[str,
     if not (state.why or state.ask or state.paid_why):
         return None
     there = {**mine.site.remotes, **mine.site.outside}.get(job.outside)
-    running_here = job.state == gpu_jobs.State.RUNNING and job.uses_card
+    running_here = job.state == gpu_jobs.State.RUNNING and not job.outside and not job.nowhere
     where = (there.access.title or job.outside) if there else job.outside or ("this machine" if running_here else "no machine yet")
     return Placement(where, state.why, state.ask, state.paid_why)
 

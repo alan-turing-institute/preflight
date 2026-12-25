@@ -1,4 +1,4 @@
-"""`submit.py --gpu --fetch-back OUT` without `--site`: a job for the best machine that can take it. What is asked is frozen, each machine
+"""`submit.py --fetch-back OUT` without `--site`: a job for the best machine that can take it. What is asked is frozen, each machine
 this user may use is judged, and the job is queued in the shape its first place needs; from then on `placer.py` looks after it.
 """
 
@@ -57,11 +57,15 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--wait-first", default="0", metavar="TIME", help="wait up to this long for the fastest machine that can take the job, before it goes to another (2h)")
 
 
-def given_only_here(arguments: argparse.Namespace) -> list[str]:
+#: Those of the options above that a job without a GPU has too.
+FOR_ANY = frozenset({"--wait-first", "--same-home"})
+
+
+def given_only_here(arguments: argparse.Namespace) -> dict[str, object]:
     """The options above that were given."""
     said = {"--paid": arguments.paid, "--paid-why": arguments.paid_why, "--network": arguments.network is not Network.LARGE, "--card-gb": arguments.card_gb,
             "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home}
-    return [flag for flag, value in said.items() if value]
+    return {flag: value for flag, value in said.items() if value}
 
 
 @dataclass(frozen=True)
@@ -83,6 +87,11 @@ class Handed:
     @property
     def shape(self) -> Shape:
         return self.asked.here if self.choice.to and not self.site else DRIVER
+
+    @property
+    def mark(self) -> str:
+        """The name in slurm's mark on the job (`site_config.outside_mark`), "" for a job that starts here."""
+        return self.site if self.choice.to else site_config.NOWHERE
 
     def fields(self) -> dict[str, object]:
         """What the job's own record says of it."""
@@ -107,8 +116,11 @@ def refuse(arguments: argparse.Namespace) -> None:
         if getattr(arguments, dest, None):
             raise Refused(f"{flag} does not go with --fetch-back without --site: the job runs on the best machine that can take it, and its "
                           "results come home to their own folder all the time. Name one with --site, or leave the option out")
-    if arguments.gpus != 1:
-        raise Refused("--fetch-back without --site is for a job with one GPU (--gpu): one without a GPU, or with several, runs here or at the --site it names")
+    if arguments.gpus > 1:
+        raise Refused("--fetch-back without --site is for a job with one GPU or none: one with several runs here or at the --site it names")
+    given = {**given_only_here(arguments), "--accel": arguments.accel, "--spend": arguments.spend, "--setup": arguments.setup}
+    if not arguments.gpus and (odd := [flag for flag, value in given.items() if value and flag not in FOR_ANY]):
+        raise Refused(f"{', '.join(odd)}: for a job with a GPU. One without (no --gpu) goes only to another slurm of yours, when it would wait here")
     if arguments.max_jobs and arguments.max_jobs > 1:
         raise Refused("--max-jobs: a job that may run on several machines has a whole GPU on each")
     if arguments.card_gb is not None and not 0 < arguments.card_gb < float("inf"):
@@ -251,6 +263,8 @@ def _pythons(given: Sequence[str], known: Sequence[str]) -> dict[str, str]:
         name, _, path = text.partition("=")
         if not path or name not in known:
             raise Refused(f"--remote-python {text}: NAME=PATH, with NAME one of {', '.join(known) or 'your machines (there are none)'}")
+        if "$" in path:  # quoted on its way there
+            raise Refused(f"--remote-python {text}: no variable is filled in there; write the whole path, or ~/... for a file in the home folder there")
         found[name] = path
     return found
 
@@ -269,11 +283,12 @@ def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine],
 def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | None) -> tuple[str, ...]:
     """The options for the other slurm's own `submit.py`: this job's, less what holds only here."""
     env = ["env", f"{arguments.data_env}={there.data_root}"] if arguments.data_env else []
-    its_own = argparse.Namespace(**{**vars(arguments), "after": [], "max_jobs": None, "check": check, "mem": mem, "size": None})
+    level = arguments.level if arguments.gpus else gpu_jobs.Level.LOW  # there it takes only what nobody else waits for
+    its_own = argparse.Namespace(**{**vars(arguments), "after": [], "max_jobs": None, "check": check, "mem": mem, "size": None, "level": level})
     return tuple(remote.forwarded(its_own, env))
 
 
-def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, held: str) -> Work:
+def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, runs: Sequence[Runs], held: str) -> Work:
     """The job's work at one machine (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go there."""
     terms = lenders.terms(there)
     if why := there.access.refusal(name, gpu_jobs.current_user(), arguments.project, sent.plan.repo):
@@ -289,7 +304,7 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
                                   home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
-                              kinds=tuple(kind.name for kind in terms.accelerators), spend=spend, check="" if asks else words.check, asks=asks, placed=True)
+                              kinds=tuple(kind.name for kind in terms.accelerators if kind.runs in runs), spend=spend, check="" if asks else words.check, asks=asks, placed=True)
 
 
 def _must_ask(mine: machines.Mine, options: Sequence[Option], works: Mapping[str, Work], project: str, queue: Sequence[gpu_jobs.QueuedJob], now: float) -> str:
@@ -314,7 +329,8 @@ def _must_ask(mine: machines.Mine, options: Sequence[Option], works: Mapping[str
 def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, name: str | None, bound: bool, excluded: Sequence[str], log: Path, mem: str | None,
             named_cpus: int | None, queue: Sequence[gpu_jobs.QueuedJob] | None, now: float, seconds: Callable[[str], float]) -> Handed:
     """Judge every machine and choose the first; writes nothing. `name`: the one its earlier runs are known by, None without `--name`.
-    `named_cpus`: the cores its user asked for: another machine has its own default."""
+    `named_cpus`: the cores its user asked for: another machine has its own default, but a job without a GPU is judged by its cores and
+    memory here, so it asks for those there too."""
     if queue is None:
         raise Refused("slurm does not answer, so nothing is known of what is free")
     if why := too_old():
@@ -322,18 +338,21 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     user, site = gpu_jobs.current_user(), mine.site
     there = {each: found for each, found in {**site.remotes, **site.outside}.items()
              if found.access.admits(user) and each not in mine.leaving and (not isinstance(found, Remote) or found.submit_command)}
-    runs, paid = _runs(arguments.runs), arguments.paid or Paid.DEFAULT
+    runs, paid = _runs(arguments.runs) if arguments.gpus else (Runs.CPU,), arguments.paid or Paid.DEFAULT
+    if not arguments.gpus:  # a service's machines are for jobs with a GPU
+        there = {each: found for each, found in there.items() if isinstance(found, Remote)}
     there = {each: found for each, found in there.items() if any(kind.runs in runs for kind in lenders.terms(found).accelerators)}
     named, spends, pythons = _named(arguments, there, paid), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
-    there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus})
+    there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
+    mem = mem if arguments.gpus or mem else f"{here.mem_mb}M"
     (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
     works, out = {}, {}
     held = unfit(Path(here) for _, here in sent.folders)
     for each, found in there.items():
         try:
-            works[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, held=held)
+            works[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, runs=runs, held=held)
         except Refused as error:
             out[each] = str(error)
     card_gb, other_gb = places.needs(name, here.mem_mb or None, arguments.card_gb)
@@ -369,17 +388,18 @@ def too_old() -> str:
     return "" if version[:2] >= site_config.RESHAPES else f"slurm {slurm_release.text_of(version)} here cannot take a waiting job's GPU request away, {slurm_release.text_of((*site_config.RESHAPES, 0))} can"
 
 
-def others(mine: machines.Mine, project: str, place: Path) -> list[str]:
-    """The user's other machines with an NVIDIA GPU that take jobs of this project; none where a job cannot change machines."""
+def others(mine: machines.Mine, project: str, place: Path, *, gpu: bool = True) -> list[str]:
+    """The user's other machines with an NVIDIA GPU, or without `gpu` those that take a job without one, that take jobs of this project; none
+    where a job cannot change machines."""
     user, site = gpu_jobs.current_user(), mine.site
-    lent = {name: there for name, there in site.outside.items() if any(kind.runs is Runs.CUDA for kind in there.accelerators) and project not in there.projects_refused}
+    lent = {name: there for name, there in site.outside.items() if gpu and any(kind.runs is Runs.CUDA for kind in there.accelerators) and project not in there.projects_refused}
     slurms = {name: there for name, there in site.remotes.items() if there.submit_command}
     found = [name for name, there in {**slurms, **lent}.items() if name not in mine.leaving and not there.access.refusal(name, user, project, place)]
     return found if found and not too_old() else []
 
 
 def where_else(site: site_config.Site, others: Sequence[str]) -> str:
-    """The line for an ordinary GPU job that will wait, here or for another job: how it could run on another machine; "" for a user who has none."""
+    """The line for an ordinary job that will wait, here or for another job: how it could run on another machine; "" for a user who has none."""
     if not others:
         return ""
     pays = [name for name in others if name in site.outside and site.outside[name].cheap]

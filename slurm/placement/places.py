@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import filecmp
 import math
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 
 import gpu_jobs
@@ -25,7 +26,7 @@ from outside.slurm_job import LEFT, SlurmJob
 from site_config import Outside, Remote, Runs
 
 from placement import rules
-from placement.record import CODE, DRIVER, Asked, Shape, folder_of
+from placement.record import CODE, DRIVER, Asked, Placed, Shape, folder_of, queued
 from placement.rules import HOUR_S, Network, Paid, Place
 
 UNKNOWN_MEMORY = "how much memory it needs is not known: say --mem, or --card-gb for the GPU's part"
@@ -89,13 +90,14 @@ def look(mine: machines.Mine, names: Iterable[str], now: float) -> None:
 class Now:
     """The machines at one moment, less what was given out since."""
 
-    def __init__(self, mine: machines.Mine, queue: Sequence[gpu_jobs.QueuedJob], now: float) -> None:
-        self.mine, self.queue, self.now = mine, queue, now
+    def __init__(self, mine: machines.Mine, queue: Sequence[gpu_jobs.QueuedJob], now: float, placed: Iterable[Placed] | None = None) -> None:
+        """`placed`: `queued(queue)`, from one who has read it already."""
+        self.mine, self.queue, self.now, self._placed = mine, queue, now, placed
         self.records = specs.load()
         self.rooms = jobs_view.rooms_now({job.job_id: job for job in queue}, mine.site)
         self.before_here = 0  # GPUs here (`parts`) that jobs before this one in the line wait for
         self.still_to_come = 0  # and, while a job that runs elsewhere is judged, those that jobs behind it wait for: slurm gives them to these
-        self.given: Counter[str] = Counter()
+        self.given: defaultdict[str, list[Shape]] = defaultdict(list)  # to each site, the jobs of this pass
 
     def parts(self, gpus: int, shards: int) -> int:
         """How much of the GPUs here a job has: in parts of a card where the site cuts its cards into them, else in GPUs."""
@@ -104,13 +106,14 @@ class Now:
 
     def take(self, option: Option, here: Shape) -> None:
         if option.site:
-            self.given[option.site] += 1
+            self.given[option.site].append(here)
         else:
             self.before_here += self.parts(here.gpus, here.shards)
 
     def options(self, asked: Asked, works: Mapping[str, Work], job: str = "", *, elsewhere_before: bool = False, drives: bool = False) -> list[Option]:
         """Every place for the job, the fastest first. `elsewhere_before`: it has run on another machine, from the frozen copy. `drives`: it
         has its core here for that already."""
+        asked = replace(asked, excluded=self._barred(asked, job))
         found = [self._here(asked, elsewhere_before=elsewhere_before)]
         for name, why in asked.out.items():
             there = {**self.mine.site.remotes, **self.mine.site.outside}.get(name)
@@ -131,30 +134,42 @@ class Now:
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
         return sorted(found, key=lambda option: (bool(option.place.out), order[option.place.name]))
 
+    def _barred(self, asked: Asked, job: str) -> tuple[str, ...]:
+        """The nodes here that the job must not start on: as handed in, and as slurm has it now (a node that refused it is added there)."""
+        shown = next((one.excluded for one in self.queue if one.job_id == job), "")
+        return tuple(sorted({*asked.excluded, *(gpu_jobs.hostnames(shown) or ())}))
+
     def _no_core(self, asked: Asked) -> str:
         """Why the job could not drive a machine elsewhere now, "" when it could or slurm does not say."""
         need = jobs_view.Need(DRIVER.mem_mb, DRIVER.cpus, partitions=DRIVER.partition, excluded=frozenset(asked.excluded))
         return "no core is free here for the job that drives it" if self.rooms and all(room.lacks for room in self.rooms(need)) else ""
 
     def _ms(self, asked: Asked, name: str, machine: site_config.Node | machines.Machine, kind: str = "", known: specs.Facts | None = None) -> float | None:
+        """None for a job without a GPU: what is timed is a GPU's work, and such a job goes elsewhere only for room."""
+        if asked.here.cpu_only:
+            return None
         on = specs.figures(self.records, specs.key(name, machine, kind), specs.identity(name, machine, kind), known).gpu
         if on is None or on.gpu is None:
             return None
         return on.gpu.small_ms if asked.network is Network.SMALL else on.gpu.large_ms
 
     def _here(self, asked: Asked, *, elsewhere_before: bool) -> Option:
-        node = site_config.gpu_node(self.mine.site)
+        node, cpu_only = site_config.gpu_node(self.mine.site), asked.here.cpu_only
+        if node is None and cpu_only:
+            node = next(iter(self.mine.site.full_nodes), None)
         if node is None:
             return Option(Place("", "this machine", out="it has no GPU for jobs"))
         changed = code_changed(asked) if elsewhere_before else ""
-        place = Place("", node.access.title or node.name, self._ms(asked, node.name, node),
+        place = Place("", "this cluster" if cpu_only and len(self.mine.site.nodes) > 1 else node.access.title or node.name, self._ms(asked, node.name, node),
                       out=f"{changed} was changed here since the job was handed in, and it has run elsewhere from the old copy" if changed else
-                      "" if Runs.CUDA in asked.runs else "its code does not run on an NVIDIA GPU")
+                      "" if cpu_only or Runs.CUDA in asked.runs else "its code does not run on an NVIDIA GPU")
         if self.rooms is None:
             return Option(place, busy="slurm does not say what is free")
         shards = asked.here.shards
         need = jobs_view.Need(asked.here.mem_mb, asked.here.cpus, 0 if shards else asked.here.gpus, shards, asked.bound, asked.here.partition, frozenset(asked.excluded))
         rooms = self.rooms(need)
+        if cpu_only and any(not room.lacks for room in rooms):
+            return Option(place)
         wants, before = self.parts(asked.here.gpus, shards), self.before_here + self.still_to_come
         if any(not room.lacks and (room.free_shards if node.gpus[0].shards else room.free_gpus) - before >= wants for room in rooms):
             return Option(place)
@@ -166,27 +181,48 @@ class Now:
         good = sites_view.saved(name, sites_view.identity(there)).good
         good = good if isinstance(good, sites_view.Reading) else None
         cards = good.cards or (good.facts.cards if good.facts else ()) if good else ()
-        out = left or ("" if Runs.CUDA in asked.runs else "its code does not run on an NVIDIA GPU")
-        if good and not out:
+        here, kind = asked.here, lenders.CORES if asked.here.cpu_only else lenders.ANY_GPU
+        out = left or ("" if here.cpu_only or Runs.CUDA in asked.runs else "its code does not run on an NVIDIA GPU")
+        if good and not out and here.cpu_only:
+            out = f"it needs {here.cpus} cores, and that machine has {good.cpus}" if here.cpus > good.cpus else "" if here.mem_mb <= good.mem_mb else (
+                f"it needs {here.mem_mb / site_config.SLURM_MB_PER_GB:.0f} GB of memory, and that machine has {good.mem_mb / site_config.SLURM_MB_PER_GB:.0f}")
+        elif good and not out:
             out = ("it has no GPU for jobs" if not good.gpus else "how much memory its GPU has is not known" if not cards
                    else short_of_memory(asked, cards[0].memory_gb, good.mem_mb / site_config.SLURM_MB_PER_GB))
         place = Place(name, there.access.title or name, self._ms(asked, name, there, known=good.facts if good else None), out=out)
-        busy = "" if out else self._refused(name, lenders.ANY_GPU, lenders.terms(there)) or sites_view.busy(name, there)
-        if not busy and good and (asked.here.mem_mb or good.mem_mb) > good.mem_free_mb:  # its own queue would take the job, and not start it
-            busy = f"only {good.mem_free_mb / site_config.SLURM_MB_PER_GB:.0f} GB of its memory is free"
+        busy = "" if out else self._refused(name, kind, lenders.terms(there)) or sites_view.busy(name, there, gpu=not here.cpu_only)
         if not busy and good:
-            coming = sum(self._not_counted_yet(folder, good.at) for other, folder in slurm_job.submissions(self.queue, name) if other.job_id != job) + self.given[name]
-            busy = "" if good.gpus_free > coming else "other jobs of yours are on their way there"
-        return Option(place, name, lenders.ANY_GPU, busy)
+            busy = self._too_full(here, good, [*self._on_their_way(name, good.at, job), *self.given[name]])
+        return Option(place, name, kind, busy)
+
+    @staticmethod
+    def _too_full(here: Shape, good: sites_view.Reading, coming: Sequence[Shape | None]) -> str:
+        """Why that slurm's queue would take the job and not start it. `coming`: jobs of ours its last reading cannot show, None for one that says
+        nothing of itself."""
+        free_mb = good.mem_free_mb - sum(shape.mem_mb or good.mem_mb for shape in coming if shape)
+        if here.cpu_only and here.cpus > (free := good.cpus_free - sum(shape.cpus for shape in coming if shape)):
+            return f"only {max(free, 0)} of its cores are free"
+        if (here.mem_mb or good.mem_mb) > free_mb:
+            return f"only {max(free_mb, 0) / site_config.SLURM_MB_PER_GB:.0f} GB of its memory is free"
+        if not here.cpu_only and good.gpus_free <= sum(shape is None or not shape.cpu_only for shape in coming):
+            return "other jobs of yours are on their way there"
+        return ""
+
+    @cached_property
+    def _shapes(self) -> dict[str, Shape]:
+        return {one.job.job_id: one.asked.here for one in (queued(self.queue) if self._placed is None else self._placed)}
+
+    def _on_their_way(self, name: str, read_at: float, but: str) -> list[Shape | None]:
+        return [self._shapes.get(other.job_id) for other, folder in slurm_job.submissions(self.queue, name) if other.job_id != but and self._not_counted_yet(folder, read_at)]
 
     def _refused(self, name: str, kind: str, terms: Outside) -> str:
         return "none was free there a while ago" if files.refusals(name).get(kind, -math.inf) + terms.retry_no_machine_s > self.now else ""
 
     @staticmethod
     def _not_counted_yet(folder: Path | None, read_at: float) -> bool:
-        """Whether a job of ours goes there that its last reading cannot show."""
+        """Whether a job of ours goes there that its last reading cannot show: while its files are copied it is in no queue there."""
         last = files.spells(folder)[1][-1:] if folder else []
-        return not last or (not last[0].ended and max(last[0].opened_at, last[0].begun) > read_at) or (bool(last[0].ended) and not (folder / slurm_job.PARKED).exists())
+        return not last or (not last[0].ended and (not last[0].begun or last[0].begun > read_at)) or (bool(last[0].ended) and not (folder / slurm_job.PARKED).exists())
 
     def _service(self, name: str, there: Outside, asked: Asked, work: Work, job: str, left: str) -> list[Option]:
         good = sites_view.saved(name, sites_view.identity(there)).good
@@ -214,7 +250,7 @@ class Now:
         if credit is None:
             return "what is left there has not been read yet", False
         try:
-            taken = slurm_job.places_taken(name, self.queue, job) + self.given[name]
+            taken = slurm_job.places_taken(name, self.queue, job) + len(self.given[name])
             promised = book.promised(book.read(book.path_of(name)).values(),
                                      {r.work: r.spend for r in SlurmJob(job or "0", folder, name).rivals(list(self.queue)) if r.spend is not None})
         except Unreadable as error:

@@ -1,7 +1,7 @@
 """Another slurm (`[remote.NAME]`) as a lender of machines: a run there is one job in that site's own queue, handed in with its own
 `submit.py`, so its card, its cores and its people's turns are that slurm's to give.
 
-Nothing of ours waits in somebody else's queue: a machine is only taken while a GPU is free there and nobody waits, and a job that has
+Nothing of ours waits in somebody else's queue: a machine is only taken while a GPU, or a core for a job without one, is free there and nobody waits, and a job that has
 not started soon after it was handed in is taken back. Each run has a folder of its own there; data from inside the project goes once to
 the project's folder and is linked from it. Over a link with a limit (`link_max_mb`) results come home at the end of a run only.
 """
@@ -188,7 +188,7 @@ class SlurmRun(SshMachine):
 class OtherSlurm:
     site: site_config.Remote
     whose: str  # this installation and user: whose runs these are
-    busy: Callable[[], str] = lambda: ""  # why no GPU can be had there now, "" when one can (`sites_view`)
+    busy: Callable[[str], str] = lambda _kind: ""  # why no machine of a kind can be had there now, "" when one can (`sites_view`)
     results_while_running: bool = True
     goes_on_alone: bool = True
     machine: Callable[..., SlurmRun] = SlurmRun
@@ -224,7 +224,7 @@ class OtherSlurm:
         return self._run(name, self._folder()) if name in self.names() else None
 
     def open(self, name: str, accelerator: str) -> SlurmRun:
-        if why := self.busy():
+        if why := self.busy(accelerator):
             raise NoMachine(why)
         run = self._run(name, self._folder())
         self._ask(f"mkdir -p {shlex.quote(run.root)}")
