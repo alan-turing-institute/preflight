@@ -40,6 +40,8 @@ GUEST_ENV = {"XDG_CACHE_HOME": "cache", "XDG_DATA_HOME": "data", "XDG_CONFIG_HOM
 TMP_DIR = ".tmp"
 #: A pack and what it unpacks to stand side by side until the pack is deleted.
 ROOM_TIMES = 2
+#: Run in the containers' own namespace, with their folder: only the mount below it is let go, never one of the account's own containers.
+EMPTY_STORE = 'umount "$1"/store/overlay 2>/dev/null; rm -rf "$1"'
 #: The folder of that site's `submit.py` that holds its batch scripts.
 SCRIPTS = "scripts"
 
@@ -223,7 +225,8 @@ class StoredRun(SlurmRun):
         state, containers = shlex.quote(self._state), shlex.quote(f"{self._home_dir}/containers")
         pieces = sum(map(int, self._call(f"cat {state}/pieces 2>/dev/null || true").split()))
         # in the containers' own user namespace, for their files belong to other users of it; with the guest's folders, or podman makes its own
-        had = self._call(f"[ -e {containers} ] || exit 0; {self._export}podman unshare rm -rf {containers} && [ ! -e {containers} ] && echo made",
+        # podman keeps the store mounted there on itself, and makes its empty folders again when it ends: these go with the run's folder
+        had = self._call(f"[ -e {containers} ] || exit 0; {self._export}podman unshare sh -c {shlex.quote(EMPTY_STORE)} sh {containers} && echo made",
                          timeout=self.copy_timeout_s).strip()
         script = self._remove_script(state)
         root = shlex.quote(self.root)

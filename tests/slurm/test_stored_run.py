@@ -32,8 +32,12 @@ SCRIPTED = SUBMIT.replace('[ "$1" = --name ] && name=$2;', '[ "$1" = --name ] &&
     's="$HOME/state/scripts/$name-20300101-120000.sbatch"; : > "$s"; printf %s "$s" > "$HOME/script_of/$n";').replace(
     '( setsid "$@" &', '( setsid env -u TMPDIR -u XDG_CACHE_HOME "$@" > "${log:-/dev/null}" 2>&1 &')  # a slurm that hands on none of them
 SAYS_SCRIPT = SQUEUE.replace('for f in', 'case "$*" in *%o*) cat "$HOME/script_of/$(echo "$*" | sed "s/.*-j \\([0-9]*\\).*/\\1/")"; exit;; esac\nfor f in')
-#: Each fails while the file of its name is in the login's home.
-PODMAN = '#!/bin/sh\n[ -e "$HOME/podman-fails" ] && exit 1\nshift; exec "$@"\n'
+#: Each fails while the file of its name is in the login's home. Podman makes the empty folders of its store again when it ends.
+PODMAN = """#!/bin/sh
+[ -e "$HOME/podman-fails" ] && exit 1
+shift; "$@"; code=$?
+mkdir -p "$(sed -n 's/^graphroot = "\\(.*\\)"/\\1/p' "$CONTAINERS_STORAGE_CONF")/overlay"; exit $code
+"""
 TAR = '#!/bin/sh\ncase "$*" in *-xf*) [ -e "$HOME/unpack-fails" ] && exit 2;; *--files-from*) [ -e "$HOME/changes" ] && exit 1;; esac\nexec {tar} "$@"\n'
 DF = '#!/bin/sh\n[ -e "$HOME/no-room" ] && {{ echo head; echo "x 0 0 1 0% /"; exit; }}\nexec {df} "$@"\n'
 #: A job that writes wherever a program would keep something.
