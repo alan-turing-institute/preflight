@@ -7,17 +7,20 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import layouts
 import render
 import slurm_build
 
 import components
 
 NAME = "slurm"
+#: The one component a `mode = "user"` install has (components.load): the others install under /opt, /etc and /usr/local as root.
+USER_MODE = True
 PACKAGES = ["slurm-wlm", "slurmdbd", "mariadb-server", "munge"]
 #: What the site file's `[slurm]` table replaces: slurm itself comes from `slurm_build`, these two from the distro.
 DISTRO_ONLY = ["mariadb-server", "munge"]
@@ -40,7 +43,8 @@ def enabled(site) -> bool:
 
 
 def files(site) -> dict[str, render.FileSpec]:
-    return render.render(site, NAME, extra={"slurm_conf": components.slurm_conf_extra(site)})
+    extra = {"slurm_conf": components.slurm_conf_extra(site)}
+    return layouts.layout_for(site).files(site, extra)
 
 
 def packages(site) -> list[str]:
@@ -369,17 +373,51 @@ def set_partitions(states: dict[str, str]) -> list[str]:
     return failed
 
 
+#: why a node is drained during an upgrade. A new controller keeps a node's drain but not a partition's state, which it takes
+#: from slurm.conf (slurmctld(8), -r and -R): with closed partitions alone the first waiting job could start as soon as the
+#: new daemons are up, before the upgrade has checked the queue and finished
+DRAIN_REASON = "slurm upgrade: opened again when it ends"
+#: the parts of `sinfo`'s node states that already keep jobs away (a person's drain, a node that is down): never touched
+SHUT = ("drain", "down", "fail", "maint")
+
+
+def resume_commands(nodes: Sequence[str]) -> list[list[str]]:
+    return [["scontrol", "update", f"NodeName={node}", "State=RESUME"] for node in nodes]
+
+
+def reopen_nodes(nodes: Sequence[str]) -> None:
+    """Open the nodes that `drain_open_nodes` drained; say which command to run by hand where that fails."""
+    if failed := [" ".join(c) for c in resume_commands(nodes) if components.run(c).returncode != 0]:
+        print("could not open every node again; run by hand:\n  " + "\n  ".join(failed), flush=True)
+
+
+def drain_open_nodes() -> list[str]:
+    """Drain every node that could start a job and return them, to be opened when the upgrade is over; raise `SystemExit`,
+    with every node as it was, when one cannot be drained."""
+    listed = components.run(["sinfo", "-N", "-h", "-o", "%N %T"])
+    if listed.returncode != 0:
+        raise SystemExit(f"`sinfo` failed ({listed.returncode}): {(listed.stderr or '').strip()}")
+    states = dict(line.split(maxsplit=1) for line in (listed.stdout or "").splitlines() if line.strip())
+    drained: list[str] = []
+    for node in (n for n, state in states.items() if not any(shut in state.lower() for shut in SHUT)):
+        if components.run(["scontrol", "update", f"NodeName={node}", "State=DRAIN", f"Reason={DRAIN_REASON}"]).returncode != 0:
+            reopen_nodes(drained)
+            raise SystemExit(f"could not drain node {node}: a waiting job could start in the middle of the upgrade")
+        drained.append(node)
+    return drained
+
+
 def queue_busy() -> bool:
     done = components.run(ACTIVE_JOBS)
     return done.returncode != 0 or bool((done.stdout or "").strip())
 
 
-def resume_unchanged(states: dict[str, str], stopped: bool) -> None:
+def resume_unchanged(states: dict[str, str], stopped: bool, systemctl: Sequence[str] = ("systemctl",)) -> None:
     """Back from a refusal or a failure before any package changed: start what was stopped (`stopped`), reopen the
-    partitions."""
+    partitions. `systemctl` is the service manager's command (user mode: `systemctl --user`)."""
     if stopped:
         for unit in DAEMONS:
-            components.run(["systemctl", "start", unit])
+            components.run([*systemctl, "start", unit])
         await_answers(["sinfo", "-h"])
     if failed := set_partitions(states):
         raise SystemExit("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
@@ -394,17 +432,20 @@ class ConversionUnfinished(Exception):
         self.pid, self.log = pid, log
 
 
-def convert_accounting(user: str, log: Path) -> None:
+def convert_accounting(user: str, log: Path, command: list[str] | None = None, status: list[str] | None = None) -> None:
     """Run the new slurmdbd in the foreground until it answers (its first start converts the database), then stop it
     and hand over to the service. A slurmdbd that exits first is a failure; one that is still running when the wait
     ends or breaks is never signalled (stopping a converting database server risks the database): it raises
-    `ConversionUnfinished`. It runs in its own session, writing `log`, so closing the terminal does not end it."""
-    state = components.run(["systemctl", "is-active", "slurmdbd"])
+    `ConversionUnfinished`. It runs in its own session, writing `log`, so closing the terminal does not end it.
+
+    `command` is the foreground slurmdbd's argv (default: as `user` through sudo) and `status` the argv that tells whether
+    the slurmdbd service runs (default: the system service); a user-mode install gives both, since it has no sudo."""
+    state = components.run(status or ["systemctl", "is-active", "slurmdbd"])
     if (state.stdout or "").strip() != "inactive":
         raise SystemExit(f"the slurmdbd service is {(state.stdout or '').strip() or 'not inactive'} before the conversion: "
                          "it must be stopped, or two slurmdbd would work on one database")
     with log.open("ab") as out:
-        proc = components.popen(["sudo", "-u", user, "slurmdbd", "-D", "-vvv"], stdout=out, stderr=subprocess.STDOUT,
+        proc = components.popen(command or ["sudo", "-u", user, "slurmdbd", "-D", "-vvv"], stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True)
     try:
         components.wait_for_accounting(sleep, CONVERSION_WAIT_S, CONVERSION_POLL_S, lambda: proc.poll() is None)
@@ -417,9 +458,14 @@ def convert_accounting(user: str, log: Path) -> None:
 
 
 def await_answers(command: list[str]) -> None:
+    """Until `command` succeeds, for `ANSWER_WAIT_S` seconds by the clock: a client of a controller that is down can itself
+    take many seconds to give up (sinfo retries its connection), so counting attempts alone would wait for many minutes."""
+    deadline = time.monotonic() + ANSWER_WAIT_S
     for _ in range(ANSWER_WAIT_S):
         if components.run(command).returncode == 0:
             return
+        if time.monotonic() >= deadline:
+            break
         sleep(1)
     raise SystemExit(f"{' '.join(command)} did not succeed within {ANSWER_WAIT_S} s")
 

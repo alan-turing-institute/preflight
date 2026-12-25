@@ -70,7 +70,13 @@ def outbound_filter_lines(networks: Iterable[str]) -> str:
     return f"IPAddressDeny={' '.join(PRIVATE_NETWORKS)}\nIPAddressAllow={' '.join(['localhost', *networks])}\n"
 
 
-def _template(component: str, name: str) -> Template:
+def accounting_wait_line(port: int) -> str:
+    """The line of slurmctld's unit that holds its start until slurmdbd answers on `port` (why: `AFTER_ACCOUNTING`'s template)."""
+    return (f"ExecStartPre=-/usr/bin/timeout {ACCOUNTING_WAIT_S} /bin/bash -c "
+            f"'until (: < /dev/tcp/localhost/{port}) 2>/dev/null; do sleep 0.5; done'\n")
+
+
+def template(component: str, name: str) -> Template:
     return Template((TEMPLATES / component / name).read_text())
 
 
@@ -164,8 +170,20 @@ CORE_KINDS_DROPIN = "/etc/systemd/system/slurmd.service.d/20-core-kinds.conf"
 BYTES_PER_SLURM_MB = 2**20
 
 
+HWLOC_WORD_BITS = 32  # a fact of hwloc's text format: a cpuset is written as 32-bit words, most significant first, joined by commas
+
+
 def _mask(cpus: list[int]) -> str:
-    return hex(sum(1 << cpu for cpu in cpus))
+    """A cpuset as hwloc reads it: comma-joined 32-bit hex words. One long hex number is mis-read from the 65th CPU on (measured
+    on a 96-CPU node: CPUs 64-71 all became CPU 71)."""
+    value = sum(1 << cpu for cpu in cpus)
+    words = []
+    while value:
+        words.append(value & (2**HWLOC_WORD_BITS - 1))
+        value >>= HWLOC_WORD_BITS
+    if not words:
+        return "0x0"
+    return ",".join([f"0x{words[-1]:x}", *(f"0x{word:08x}" for word in reversed(words[:-1]))])
 
 
 def core_kinds_xml(node: Node) -> str:
@@ -290,10 +308,11 @@ def job_containers_epilog() -> str:
     return (TEMPLATES / "slurm" / "job-containers-epilog.sh").read_text()
 
 
-def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
+def slurm_values(site: Site, extra: dict[str, str], layout) -> dict[str, str]:
+    """Every placeholder of `templates/slurm/` for `site`: what is the same in both install modes, then the layout's own."""
     names = [n.name for n in site.full_nodes]  # slurmctld and the partitions' Nodes: full nodes; part-time ones have theirs
     extra_conf = extra.get("slurm_conf", "")
-    values = {
+    return {
         "site_name": site.name,
         "head_node": names[0],
         "cluster_name": site.cluster_name,
@@ -318,16 +337,27 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         "part_time_partition": _part_time_partition(site),
         "extra_slurm_conf": extra_conf if not extra_conf or extra_conf.endswith("\n") else extra_conf + "\n",
         "job_containers_epilog": JOB_CONTAINERS_EPILOG_NAME,
+        **layout.slurm_values(site),
     }
+
+
+def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
+    import layouts  # here, not at the top: the agent's installed copy of this file has no layouts.py beside it
+
+    layout = layouts.layout_for(site)
+    if layout.user_mode:
+        raise ValueError(f"render.render writes a root install's files, and this site's mode is {site.mode!r}: "
+                         "user_mode.files renders the user-space install")
+    values = slurm_values(site, extra, layout)
     out = {
-        "/etc/slurm/slurm.conf": FileSpec(_template("slurm", "slurm.conf").substitute(values), FILE_MODE, "root"),
-        "/etc/slurm/cgroup.conf": FileSpec(_template("slurm", "cgroup.conf").substitute(values), FILE_MODE, "root"),
-        "/etc/slurm/gres.conf": FileSpec(_template("slurm", "gres.conf").substitute(values), FILE_MODE, "root"),
+        "/etc/slurm/slurm.conf": FileSpec(template("slurm", "slurm.conf").substitute(values), FILE_MODE, "root"),
+        "/etc/slurm/cgroup.conf": FileSpec(template("slurm", "cgroup.conf").substitute(values), FILE_MODE, "root"),
+        "/etc/slurm/gres.conf": FileSpec(template("slurm", "gres.conf").substitute(values), FILE_MODE, "root"),
         "/etc/slurm/slurmdbd.conf": FileSpec(
-            _template("slurm", "slurmdbd.conf").substitute(values), SECRET_MODE, SLURM_USER
+            template("slurm", "slurmdbd.conf").substitute(values), SECRET_MODE, SLURM_USER
         ),
         "/etc/mysql/mariadb.conf.d/90-slurm.cnf": FileSpec(
-            _template("slurm", "mariadb-slurm.cnf").substitute(values), FILE_MODE, "root"
+            template("slurm", "mariadb-slurm.cnf").substitute(values), FILE_MODE, "root"
         ),
         JOB_CONTAINERS_EPILOG: FileSpec(job_containers_epilog(), EXEC_MODE, "root"),
     }
@@ -340,8 +370,9 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
     if site.part_time_nodes:  # owned by SlurmUser: the agent, which runs as it, rewrites the file in place
         out[PART_TIME_CONF_PATH] = FileSpec(part_time_nodes_conf(site), FILE_MODE, SLURM_USER)
     out[f"/etc/systemd/system/slurmctld.service.d/{AFTER_ACCOUNTING}"] = FileSpec(
-        _template("slurm", AFTER_ACCOUNTING).substitute(accounting_port=ACCOUNTING_PORT, accounting_wait_s=ACCOUNTING_WAIT_S), FILE_MODE, "root")
-    dropin = _template("slurm", DROPIN).substitute(values)
+        template("slurm", AFTER_ACCOUNTING).substitute(
+            wait_line=accounting_wait_line(ACCOUNTING_PORT), accounting_wait_s=ACCOUNTING_WAIT_S), FILE_MODE, "root")
+    dropin = template("slurm", DROPIN).substitute(values)
     for unit in UNITS:
         out[f"/etc/systemd/system/{unit}.service.d/{DROPIN}"] = FileSpec(dropin, FILE_MODE, "root")
     return out

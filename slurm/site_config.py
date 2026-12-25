@@ -41,6 +41,9 @@ FILL_GRES = "nic"
 #: What each fill job asks for: one of the node's slots (`fill_slots`). Each slot is used up while its job holds it, paused
 #: ones included (slurm suspends cores only); `no_consume` did not lift that for this resource (container run 4264).
 FILL_GRES_REQUEST = f"{FILL_GRES}:1"
+#: A user-mode port: unprivileged ports start here (ip(7): ports below 1024 need root); 65535 is the largest port.
+MIN_USER_PORT = 1024
+MAX_PORT = 65535
 
 
 def cpu_ids(spec: str) -> list[int]:
@@ -90,6 +93,57 @@ class Policy(StrEnum):
     OFF = "off"  # do nothing: no query, no line
     RECOMMEND = "recommend"  # print what it would do; act as before
     ENFORCE = "enforce"  # do it (or refuse)
+
+
+class InstallMode(StrEnum):
+    """Who installs the job layer and where it lives: `system` is the root install under /etc, /var and systemd; `user` is
+    an account without admin rights, everything under its own folders and systemd user units (README, "Installing without
+    admin rights")."""
+
+    SYSTEM = "system"
+    USER = "user"
+
+
+class ContainerRuntime(StrEnum):
+    """The rootless container runtime a user-mode install builds slurm in and runs its accounting database with."""
+
+    PODMAN = "podman"
+    DOCKER = "docker"
+
+
+class UserAuth(StrEnum):
+    """`[user] auth`: slurm's own credentials need no daemon. munge needs a root-owned socket, so it is only here to be
+    refused by name when a site asks for it."""
+
+    SLURM = "slurm"
+    MUNGE = "munge"
+
+
+@dataclass(frozen=True)
+class UserMode:
+    """`[user]`: the settings of a `mode = "user"` install. Each default is the value proven by hand on gpu-node-1
+    (10 Dec 2026). Account, uid and home name whoever runs the installer when left out; a site file states them to be
+    rendered on another machine."""
+
+    account: str = ""  # the account slurm and its database run as; "" = the account running the installer
+    uid: int = 0  # its numeric id (the runtime folder is /run/user/<uid>); 0 = the running account's
+    home: str = ""  # its home folder; "" = the running account's
+    root: str = ""  # one folder holding slurm's prefix, settings, state, spool and logs; "" = <home>/slurm
+    ctld_port: int = 16817  # off slurm's own 6817-6819 so a system slurm installed later does not clash
+    slurmd_port: int = 16818
+    dbd_port: int = 16819
+    db_port: int = 13306  # the accounting database's published port, on 127.0.0.1 only
+    container_runtime: ContainerRuntime = ContainerRuntime.PODMAN
+    shell_env_file: str = ""  # sourced by the account's shell to find slurm; "" = <home>/.bashrc.d/slurm.sh
+    auth: UserAuth = UserAuth.SLURM
+    build_image: str = "docker.io/library/almalinux:9"  # the container slurm is compiled in: the host's own OS family
+    db_image: str = "docker.io/library/mariadb:11"
+    # slurm's accounting guide (doc/html/accounting.shtml): buffer pool at least 4 GiB, log file 25% of it, lock wait 900 s
+    db_buffer_pool: str = "4G"
+    db_log_file: str = "1G"
+    db_lock_wait_s: int = 900
+    bundle_libraries: tuple[str, ...] = ()  # more library files (globs) to copy beside slurm; the ones slurm needs are derived
+    build_jobs: int = 0  # `make -j`; 0 = the machine's core count
 
 
 SHARDS_FROM_CORES = "cores"  # `shards = "cores"`: one shard per core the node holds for the card
@@ -536,6 +590,8 @@ class Site:
     priority_users: dict[str, levels.Level] = field(default_factory=dict)  # Unix user -> the lowest level their jobs count at
     refuse_jobs: tuple[RefusedJobs, ...] = ()  # kinds of job a site does not queue, by project and the job's own words
     gpu_check_hint: CheckHint | None = None  # a line for a GPU job whose --check leaves out the site's own test; None = no line
+    mode: InstallMode = InstallMode.SYSTEM  # who installs: root (`system`) or an account without admin rights (`user`)
+    user: UserMode = field(default_factory=UserMode)  # `[user]`: the user-mode settings (used only with mode = "user")
 
     @property
     def cpu_job_cap(self) -> int | None:
@@ -558,6 +614,32 @@ class Site:
     @property
     def full_nodes(self) -> tuple[Node, ...]:
         return tuple(n for n in self.nodes if not n.part_time)
+
+    # What the install mode means for the tools that run after the install. The tools are copied to the machine without
+    # `slurm/install/layouts.py`, so these four facts are read here, from the site file the tools already load, and nowhere
+    # else: no tool compares the mode itself.
+    @property
+    def admin_command_prefix(self) -> list[str]:
+        """The prefix of a command that changes slurm's own state: `sudo` for a root install, none where the account that
+        runs the tools is slurm's own SlurmUser (a user-mode install)."""
+        return [] if self.mode is InstallMode.USER else ["sudo"]
+
+    @property
+    def job_container_runtime(self) -> ContainerRuntime:
+        """The runtime of the containers a job starts: docker on a root install, the account's own (`[user]
+        container_runtime`) in user mode, where rootless containers belong to that account alone."""
+        return self.user.container_runtime if self.mode is InstallMode.USER else ContainerRuntime.DOCKER
+
+    @property
+    def places_jobs(self) -> bool:
+        """Whether the timer that gives a job its machine (`placement/placer.py`) is installed: it needs root's unit folder."""
+        return self.mode is not InstallMode.USER
+
+    @property
+    def cooperative_gpus(self) -> bool:
+        """Whether a job's cards are only what slurm puts in its environment (a user-mode install has no cgroup device fencing),
+        so work on a card the job was not given is told by comparing cards, not by the job's cgroup."""
+        return self.mode is InstallMode.USER
 
 
 #: Slurm's default memory for a job that names none, before `Site.default_mem_mb` fits it to the nodes.
@@ -1084,6 +1166,36 @@ def _parse_slurm(raw: Any) -> tuple[tuple[str, str] | None, tuple[tuple[str, str
     return target, tuple(pairs)
 
 
+def _parse_user(raw: Any) -> UserMode:
+    defaults = {f.name: f.default for f in fields(UserMode)}
+    t = _table(raw, "user", set(), defaults)
+    for key in ("account", "home", "root", "shell_env_file", "build_image", "db_image", "db_buffer_pool", "db_log_file"):
+        if not isinstance(t[key], str):
+            raise SiteError(f"site file: user.{key} = {t[key]!r}; expected a string")
+    for key in ("home", "root", "shell_env_file"):
+        if t[key] and not t[key].startswith("/"):
+            raise SiteError(f"site file: user.{key} = {t[key]!r}; expected an absolute path (or leave it out)")
+    ports = {key: t[key] for key in ("ctld_port", "slurmd_port", "dbd_port", "db_port")}
+    for key, port in ports.items():
+        if type(port) is not int or not MIN_USER_PORT <= port <= MAX_PORT:
+            raise SiteError(f"site file: user.{key} = {port!r}; expected a port from {MIN_USER_PORT} to {MAX_PORT} "
+                            "(below that needs root)")
+    if len(set(ports.values())) != len(ports):
+        raise SiteError(f"site file: [user] ports must differ from each other, got {ports}")
+    for key in ("uid", "db_lock_wait_s", "build_jobs"):
+        if type(t[key]) is not int or t[key] < 0:
+            raise SiteError(f"site file: user.{key} = {t[key]!r}; expected a whole number, 0 or more")
+    bundle = t["bundle_libraries"]
+    if not isinstance(bundle, list | tuple) or not all(isinstance(b, str) and b for b in bundle):
+        raise SiteError("site file: user.bundle_libraries must be a list of library file names (globs allowed), in addition to the ones the build derives")
+    return UserMode(
+        t["account"], t["uid"], t["home"], t["root"], t["ctld_port"], t["slurmd_port"], t["dbd_port"], t["db_port"],
+        _enum(ContainerRuntime, t["container_runtime"], "user.container_runtime"), t["shell_env_file"],
+        _enum(UserAuth, t["auth"], "user.auth"), t["build_image"], t["db_image"], t["db_buffer_pool"], t["db_log_file"],
+        t["db_lock_wait_s"], tuple(bundle), t["build_jobs"],
+    )
+
+
 def parse(raw: dict[str, Any]) -> Site:
     top = _table(
         raw,
@@ -1124,7 +1236,9 @@ def parse(raw: dict[str, Any]) -> Site:
             "gpu_check_hint": None,
             "hostguard": False,
             "dgx_gate": False,
-            "constrain_devices": True,
+            "mode": InstallMode.SYSTEM.value,
+            "user": {},
+            "constrain_devices": None,  # None: on in system mode (a job sees only its GPUs), off in user mode (no cgroups)
             "job_swap_percent": None,
             "metrics": {},
             "portal": {},
@@ -1180,6 +1294,11 @@ def parse(raw: dict[str, Any]) -> Site:
     fill_fast = _fill_fast_cores(top["fill_fast_cores"], nodes)
     floors = _parse_priority_users(top["priority_users"])
     slurm = _parse_slurm(top["slurm"]) if top["slurm"] is not None else (None, ())
+    mode = _enum(InstallMode, top["mode"], "mode")
+    if mode is InstallMode.USER and slurm[0] is None:
+        raise SiteError('site file: mode = "user" builds slurm from its tarball: add a [slurm] table with version and sha256')
+    if mode is InstallMode.USER and sum(not n.part_time for n in nodes) != 1:
+        raise SiteError('site file: mode = "user" runs one machine: list exactly one node that is not part_time')
     return Site(
         name=top["name"],
         cluster_name=top["cluster_name"] or top["name"],
@@ -1218,7 +1337,7 @@ def parse(raw: dict[str, Any]) -> Site:
         maintenance=_parse_maintenance(top["maintenance"]) if top["maintenance"] is not None else None,
         self_update=_parse_self_update(top["self_update"]) if top["self_update"] is not None else None,
         slurm_release=_parse_slurm_release(top["slurm_release"]) if top["slurm_release"] is not None else None,
-        constrain_devices=top["constrain_devices"],
+        constrain_devices=mode is InstallMode.SYSTEM if top["constrain_devices"] is None else top["constrain_devices"],
         job_swap_percent=None if swap is None else float(swap),
         shared_state=top["shared_state"],
         node_python=top["node_python"],
@@ -1240,6 +1359,8 @@ def parse(raw: dict[str, Any]) -> Site:
         priority_users=floors,
         refuse_jobs=_parse_refuse_jobs(top["refuse_jobs"]),
         gpu_check_hint=_parse_check_hint(top["gpu_check_hint"]),
+        mode=mode,
+        user=_parse_user(top["user"]),
     )
 
 

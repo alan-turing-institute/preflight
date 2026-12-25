@@ -1,0 +1,15 @@
+[Unit]
+Description=Slurm node daemon (user space)
+After=slurmctld.service
+Wants=slurmctld.service
+
+[Service]
+Environment=LD_LIBRARY_PATH=/home/slurm-user/slurm/deps
+Environment=SLURM_SACK_SOCKET=/run/user/1009/slurm/sack.socket
+
+ExecStart=/home/slurm-user/slurm/26.05.6/sbin/slurmd -D -s
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -7,6 +7,7 @@
     sudo install.py part-time add NODE          # on the controller: check user ids, copy the munge key to a part-time machine
     sudo install.py apply --part-time NODE --controller ADDR --slurm-uid U --slurm-gid G --i-accept-cluster-trust
     sudo install.py upgrade-slurm               # step the running slurm up to the site file's [slurm] release
+    install.py upgrade-slurm [--backup-dir D]   # user mode: the same, as the account (backup, switch, restore on failure)
     sudo install.py user add|remove USER          # let USER submit (slurm accounting: the site's account)
     sudo install.py admin add|remove USER
     sudo install.py user check USER               # changes nothing: PASS/FAIL lines on whether USER can submit
@@ -58,6 +59,9 @@ import render  # noqa: E402
 import site_config  # noqa: E402
 from site_config import UpgradeExit  # noqa: E402
 import slurm_build  # noqa: E402
+import layouts  # noqa: E402
+import user_mode  # noqa: E402
+import user_upgrade  # noqa: E402
 from install_earlyoom import differing, install  # noqa: E402
 
 #: slurmdbd's output while it converts the accounting database, kept beside the backup
@@ -304,7 +308,65 @@ def platform_warnings(site, os_release: Path = OS_RELEASE) -> list[str]:
     return out + core_kind_warnings(site)
 
 
+def _secret_problems(root: Path, layout: layouts.Layout) -> list[str]:
+    """The credential key and the database password, which no render can compare (they are made by `apply`): present and
+    readable by the account only."""
+    out = []
+    for path in (layout.secrets[layouts.SLURM_KEY], layout.secrets[layouts.DB_PASS]):
+        dest = _under(root, str(path))
+        if not dest.exists():
+            out.append(f"{dest} (missing: `apply` makes it)")
+        elif stat.S_IMODE(dest.stat().st_mode) != user_mode.SECRET_MODE:
+            out.append(f"{dest} (mode {stat.S_IMODE(dest.stat().st_mode):04o}, want {user_mode.SECRET_MODE:04o})")
+    return out
+
+
+def cmd_check_user(site, args, modules) -> int:
+    """`check` for a user-mode site: the installed files against the rendered ones (the database password as `apply` made it)."""
+    layout = layouts.layout_for(site)
+    extra = {"slurm_conf": components.slurm_conf_extra(site)}
+    password_file = layout.secrets[layouts.DB_PASS]
+    password = password_file.read_text() if password_file.exists() else None
+    files = {**_all(modules, site, "files"), **user_mode.files(site, extra, db_password=password)}
+    files[str(layout.etc / layouts.SITE_COPY)] = render.FileSpec(components.SITE_PATH.read_text(), render.FILE_MODE, layout.slurm_user)
+    with tempfile.TemporaryDirectory() as tmp:
+        diff = differing(args.root, Path(tmp), _stage(files, Path(tmp)))
+    diff += _wrong_mode_or_owner(args.root, files, check_owner=True)
+    diff += _secret_problems(args.root, layout)
+    for d in diff:
+        print(f"DIFFERS  {d}")
+    if not diff:
+        print("ok       installed files match the rendered ones")
+    built = layout.prefix.exists()
+    missing = user_mode.host_inventory(site, layout, extra=extra) if built else [f"{layout.prefix} (slurm is not built: run `apply`)"]
+    for m in missing:
+        print(f"MISSING  {m}")
+    if not missing:
+        print("ok       every daemon, client and plugin is built and loads on this host")
+    return 1 if diff or missing else 0
+
+
+def cmd_check_image(site, args, modules) -> int:
+    """`check-image IMAGE`: every library the installed slurm lacks inside a job image that calls slurm, all together."""
+    if not components.in_user_mode(site):
+        print("REFUSED: check-image is for a user-mode install (mode = \"user\")", file=sys.stderr)
+        return 1
+    layout = layouts.layout_for(site)
+    try:
+        problems = user_mode.image_inventory(site, layout, args.image, extra={"slurm_conf": components.slurm_conf_extra(site)})
+    except ValueError as error:
+        print(f"REFUSED: {error}", file=sys.stderr)
+        return 1
+    for problem in problems:
+        print(f"MISSING  {problem}")
+    if not problems:
+        print(f"ok       every slurm file loads inside {args.image}")
+    return 1 if problems else 0
+
+
 def cmd_check(site, args, modules) -> int:
+    if components.in_user_mode(site):
+        return cmd_check_user(site, args, modules)
     _warn_portal_secrets(site, modules)
     for warning in platform_warnings(site):
         print(f"WARNING  {warning}")
@@ -341,7 +403,29 @@ def apt_install_commands(modules, site) -> list[list[str]]:
     return [["apt-get", "install", "-y", *flags, *dict.fromkeys(packages)] for flags, packages in groups.items()]
 
 
+def site_copy(layout) -> dict:
+    """The site file's copy kept beside the settings, which later commands read."""
+    return {str(layout.etc / layouts.SITE_COPY): render.FileSpec(components.SITE_PATH.read_text(), render.FILE_MODE, layout.slurm_user)}
+
+
+def cmd_apply_user(site, args, modules) -> int:
+    """`apply` for a user-mode site: as the account, no sudo, apt or dnf; everything is checked before anything is touched."""
+    asked = [m for m in (getattr(args, "components", None) or []) if m not in {mod.NAME for mod in modules}]
+    if asked:
+        print(f"REFUSED: component(s) {', '.join(asked)} install under /opt, /etc or /usr/local as root; user mode installs "
+              "slurm only (the tools run from a checkout with GPUJOBS_SITE set)", file=sys.stderr)
+        return 1
+    if left := components.skipped_in_user_mode(site):
+        print(f"note: user mode installs the slurm component only; not installed: {', '.join(left)}", file=sys.stderr)
+    layout = layouts.layout_for(site)
+    copy = site_copy(layout)
+    return user_mode.apply(site, lambda rendered: write_files(args.root, {**rendered, **copy}, None),
+                           extra={"slurm_conf": components.slurm_conf_extra(site)}, smoke_after=args.smoke)
+
+
 def cmd_apply(site, args, modules, chown: Chown | None = _chown) -> int:
+    if components.in_user_mode(site):
+        return cmd_apply_user(site, args, modules)
     for warning in platform_warnings(site):
         print(f"WARNING: {warning}", file=sys.stderr)
     refusals = [*kernel_refusals(), *platform_refusals(site, modules), *(r for m in modules for r in m.refusals(site))]
@@ -413,15 +497,25 @@ def cmd_part_time(site, args, modules) -> int:
 BUILD_ERRORS = (slurm_build.SlurmBuildError, subprocess.CalledProcessError, OSError)
 
 
+def cmd_upgrade_user(site, args) -> int:
+    """`upgrade-slurm` for a user-mode site: user_upgrade.py has the order; this gives it the installer's file writer."""
+    layout = layouts.layout_for(site)
+    copy = site_copy(layout)
+    return user_upgrade.upgrade(site, lambda rendered: write_files(args.root, {**rendered, **copy}, None),
+                                backup_dir=args.backup_dir, extra={"slurm_conf": components.slurm_conf_extra(site)})
+
+
 def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
     """Step a running slurm up to the site's `[slurm]` release, through each of its `steps` first (plan A5, A6.1).
 
-    Builds every release first (a failed build leaves slurm untouched), closes the partitions and checks the queue
-    again, stops the controller and nodes, backs up, then for each release installs it (no daemon starts by itself),
+    Builds every release first (a failed build leaves slurm untouched), closes the partitions, checks the queue
+    again and drains the open nodes (so no waiting job starts before the end), stops the controller and nodes, backs up, then for each release installs it (no daemon starts by itself),
     converts the accounting database with a foreground slurmdbd and checks the history is intact. A failure before any
     package changed puts slurm back as it was; later ones print the commands that restore the backup (a downgrade is
     not supported once a newer daemon has started). Ends with an `apply`, so the settings files are the release's.
     """
+    if components.in_user_mode(site):
+        return cmd_upgrade_user(site, args)
     previous, running = slurm_component.running_version()
     if refusals := slurm_component.upgrade_refusals(site, running):
         for r in refusals:
@@ -439,11 +533,13 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
     states = slurm_component.partition_states()
     stopped = installing = False
     version, folder = "", None
+    drained: list[str] = []
     try:
         if failed := slurm_component.set_partitions(dict.fromkeys(states, slurm_component.INACTIVE)):  # nothing new can be queued
             raise SystemExit("could not close every partition; run by hand:\n" + "\n".join(f"  {c}" for c in failed))
         if slurm_component.queue_busy():
             raise SystemExit("jobs were queued after the first check; nothing was changed")
+        drained = slurm_component.drain_open_nodes()
         _run_all(slurm_component.stop_daemons()[:1])
         stopped = True
         folder = slurm_component.backup(state_save)
@@ -461,10 +557,11 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
             if lost := before - slurm_component.history(window):
                 raise SystemExit(f"sacct no longer lists {len(lost)} job(s) it listed before: {', '.join(sorted(lost)[:5])}")
     except slurm_component.ConversionUnfinished as error:
-        reopen = "\n".join(f"  scontrol update PartitionName={name} State={state}" for name, state in states.items())
+        reopen = "\n".join([*(f"  scontrol update PartitionName={name} State={state}" for name, state in states.items()),
+                            *(f"  {' '.join(c)}" for c in slurm_component.resume_commands(drained))])
         print(f"UPGRADE STOPPED at slurm {version}: {error}\nThe backup is {folder}. Do not stop that slurmdbd or restore "
               f"while it runs. Once it answers, stop it (kill {error.pid}), then as root:\n  systemctl start slurmdbd slurmctld "
-              f"slurmd\nand reopen the partitions, which the upgrade closed:\n{reopen}\nthen tell the part-time machines: "
+              f"slurmd\nand reopen the partitions and nodes, which the upgrade closed:\n{reopen}\nthen tell the part-time machines: "
               f"{' '.join(slurm_component.RECONFIGURE)}", file=sys.stderr)
         return UpgradeExit.CONVERSION_RUNNING
     except (SystemExit, *BUILD_ERRORS) as error:
@@ -472,6 +569,7 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
             print(f"UPGRADE REFUSED: {error}", file=sys.stderr)
             try:
                 slurm_component.resume_unchanged(states, stopped)
+                slurm_component.reopen_nodes(drained)
             except SystemExit as again:
                 print(again, file=sys.stderr)
             else:
@@ -480,11 +578,17 @@ def cmd_upgrade(site, args, modules, chown: Chown | None = _chown) -> int:
         print(f"UPGRADE FAILED at slurm {version}: {error}", file=sys.stderr)
         print(f"Nothing further was done. To go back, as root:\n"
               f"{slurm_component.restore_text(folder, state_save, previous, manager, states)}", file=sys.stderr)
+        if drained:
+            print("The upgrade drained these nodes; once slurm runs again, open them:\n"
+                  + "\n".join(f"  {' '.join(c)}" for c in slurm_component.resume_commands(drained)), file=sys.stderr)
         return UpgradeExit.FAILED_AFTER_CHANGE
     if failed := slurm_component.set_partitions(states):
-        print("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in failed), file=sys.stderr)
+        by_hand = [*failed, *map(" ".join, slurm_component.resume_commands(drained))]
+        print("could not reopen the partitions; run by hand:\n" + "\n".join(f"  {c}" for c in by_hand), file=sys.stderr)
         return UpgradeExit.FAILED_AFTER_CHANGE
-    return UpgradeExit.DONE if cmd_apply(site, args, modules, chown) == 0 else UpgradeExit.FAILED_AFTER_CHANGE
+    applied = cmd_apply(site, args, modules, chown)  # it refuses while a job runs, so the nodes open after it
+    slurm_component.reopen_nodes(drained)
+    return UpgradeExit.DONE if applied == 0 else UpgradeExit.FAILED_AFTER_CHANGE
 
 
 def cmd_user(site, args, modules) -> int:
@@ -811,12 +915,17 @@ def parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("detect", parents=[shared])
     sub.add_parser("check", parents=[shared])
-    sub.add_parser("upgrade-slurm", parents=[shared])
+    sub.add_parser("check-image", parents=[shared]).add_argument("image", help="a job image that calls slurm, e.g. docker.io/library/ubuntu:24.04")
+    upgrade = sub.add_parser("upgrade-slurm", parents=[shared])
+    upgrade.add_argument("--backup-dir", type=Path, default=None,
+                         help="user mode: the folder the backup goes under (default: <the install's root>/backup)")
     sub.add_parser("render", parents=[shared]).add_argument("--out", type=Path, required=True)
     apply = sub.add_parser("apply", parents=[shared])
     apply.add_argument("--component", action="append", choices=components.ORDER, dest="components")
     apply.add_argument("--replace-existing-slurm", action="store_true",
                        help="take over a slurm this installer did not set up (its settings files are replaced)")
+    apply.add_argument("--smoke", action="store_true",
+                       help="user mode: after starting, submit one-GPU jobs (one more than the GPUs) and check they run and are accounted")
     apply.add_argument("--part-time", metavar="NODE", help="join this machine as that part-time node of the site file")
     apply.add_argument("--i-accept-cluster-trust", action="store_true", dest="accept_cluster_trust")
     apply.add_argument("--controller", help="with --part-time: the controller's address (slurmd's --conf-server, the firewall)")
@@ -843,6 +952,7 @@ def parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "render": cmd_render,
     "check": cmd_check,
+    "check-image": cmd_check_image,
     "user": cmd_user,
     "admin": cmd_admin,
     "service": cmd_service,

@@ -19,6 +19,7 @@ import gpu_jobs
 import job_wrapper
 import memory_guard
 import pytest
+import site_config
 
 WRAPPER = Path(job_wrapper.__file__)
 
@@ -149,6 +150,9 @@ def test_footprint_counts_the_runs_containers_gpu_and_host_memory(tmp_path: Path
     assert job_wrapper.pass_term("5", 100.0, run=lambda argv, **_k: calls.append(argv)) == ["a" * 64]
     assert calls == [["docker", "kill", "--signal", "TERM", "a" * 64]]  # not the one that is not running
     assert job_wrapper.pass_term("5", 100.0, run=lambda argv, **_k: calls.append(argv), told=frozenset({"a" * 64})) == []
+    monkeypatch.setattr(job_wrapper.gpu_jobs, "container_runtime", lambda: site_config.ContainerRuntime.PODMAN)
+    job_wrapper.pass_term("5", 100.0, run=lambda argv, **_k: calls.append(argv))
+    assert calls[-1][:2] == ["podman", "kill"]  # an install without admin rights: docker knows none of its containers
     # after slurm's SIGTERM the wrapper waits while they stop; slurm's SIGKILL at KillWait's end bounds it
     views = [run_containers, run_containers, []]
     monkeypatch.setattr(job_wrapper, "job_containers", lambda job_id, since: views.pop(0))

@@ -1,0 +1,15 @@
+[Unit]
+Description=Slurm accounting daemon (user space)
+After=gpujobs-mariadb.service sackd.service
+Wants=gpujobs-mariadb.service sackd.service
+
+[Service]
+Environment=LD_LIBRARY_PATH=/home/slurm-user/slurm/deps
+Environment=SLURM_SACK_SOCKET=/run/user/1009/slurm/sack.socket
+
+ExecStart=/home/slurm-user/slurm/26.05.6/sbin/slurmdbd -D -s
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -33,7 +33,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
               sharing_from_history: site_config.Policy = site_config.Policy.OFF,
               require_check: site_config.Policy = site_config.Policy.OFF, idle_alternative: str = "", part_time_group: str = "",
               remotes: dict | None = None, fill_fast_cores: bool = False, refuse_jobs: tuple = (),
-              gpu_check_hint: site_config.CheckHint | None = None) -> None:
+              gpu_check_hint: site_config.CheckHint | None = None, places_jobs: bool = True) -> None:
     """`load` returns just the fields submit.py reads."""
     for node in nodes:
         if isinstance(node, SimpleNamespace):
@@ -45,7 +45,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            idle_alternative=idle_alternative, say_where=site_config.Policy.OFF, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
                            fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs,
-                           gpu_check_hint=gpu_check_hint, outside={}, unified_memory=True)
+                           gpu_check_hint=gpu_check_hint, outside={}, unified_memory=True, places_jobs=places_jobs)
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 
@@ -294,6 +294,10 @@ def test_fetch_back_goes_with_a_site_and_its_record_is_printed_before_the_remote
         submit.submit([*RESUME, "--site", "turing", "--fetch-exclude", "*.ckpt", "--", "x"])
     with pytest.raises(submit.Refused, match="go with --fetch-back"):  # an option with a default, given alone
         submit.submit([*RESUME, "--site", "turing", "--fetch-on", "finished", "--", "x"])
+    fake_site(monkeypatch, lease=None, dgx_gate=False, places_jobs=False)
+    with pytest.raises(submit.Refused, match="made without admin rights"):  # no timer there would ever start it elsewhere
+        submit.submit([*RESUME, "--gpu", "--mem", "1G", "--fetch-back", "out", "--", "x"])
+    fake_site(monkeypatch, lease=None, dgx_gate=False)
     monkeypatch.setattr(submit.remote, "pick", lambda *_a: site_config.Remote("box", "sync"))
     monkeypatch.setattr(submit.remote, "fetch_pairs", lambda arguments, _r: [("sync/p/out", "/home/u/p/out")])
     monkeypatch.setattr(submit.remote, "submit", lambda *_a, **_k: "[submit] job 7\n7")

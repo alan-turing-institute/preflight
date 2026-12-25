@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-import importlib
+import importlib.util
 import itertools
 import json
 import math
@@ -11,6 +11,7 @@ import os
 import pwd
 import signal
 import subprocess
+import sys
 import time
 import types
 from collections.abc import Callable, Iterator
@@ -412,27 +413,34 @@ def test_state_dir_resolution_env_over_site_file_and_no_fallback(tmp_path: Path,
     )
     for var in ("SLURM_GPU_STATE_DIR", "GPU_LEASE_DIR"):
         monkeypatch.delenv(var, raising=False)
-    try:
-        monkeypatch.setattr(site_config, "SITE_FILE", tmp_path / "absent.toml")
-        with pytest.raises(SystemExit, match=r"^\[gpujobs\] REFUSED: no site file at"):  # a message, not a traceback
-            importlib.reload(gpu_jobs)
-        monkeypatch.setenv("SLURM_GPU_STATE_DIR", str(tmp_path / "s"))
-        monkeypatch.setenv("GPU_LEASE_DIR", str(tmp_path / "l"))
-        with pytest.raises(SystemExit):  # both directories given still needs the site file
-            importlib.reload(gpu_jobs)
-        for var in ("SLURM_GPU_STATE_DIR", "GPU_LEASE_DIR"):
-            monkeypatch.delenv(var)
-        monkeypatch.setattr(site_config, "SITE_FILE", site)
-        reloaded = importlib.reload(gpu_jobs)
-        assert (reloaded.STATE_DIR, reloaded.LEASE_DIR) == (tmp_path / "site-state", None)  # no [lease]: no lease dir
-        assert not reloaded.slurm_lease_admitted() and urgent.other_leases() == []  # and nothing reads one
-        monkeypatch.setenv("GPU_LEASE_DIR", str(tmp_path / "env-lease"))
-        assert importlib.reload(gpu_jobs).LEASE_DIR == tmp_path / "env-lease"
-        monkeypatch.setenv("SLURM_GPU_STATE_DIR", str(tmp_path / "env-state"))
-        assert importlib.reload(gpu_jobs).STATE_DIR == tmp_path / "env-state"
-    finally:
-        monkeypatch.undo()
-        importlib.reload(gpu_jobs)
+
+    def loaded() -> types.ModuleType:
+        """The module as a new process would load it, under a name of its own: a reload would put new classes into the one the other
+        tests and `app.py` share, and four tests of the page failed whenever they ran after this one."""
+        spec = importlib.util.spec_from_file_location("gpu_jobs_loaded_again", gpu_jobs.__file__)
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)  # dataclasses look their module up here
+        spec.loader.exec_module(module)
+        return module
+
+    monkeypatch.setattr(site_config, "SITE_FILE", tmp_path / "absent.toml")
+    with pytest.raises(SystemExit, match=r"^\[gpujobs\] REFUSED: no site file at"):  # a message, not a traceback
+        loaded()
+    monkeypatch.setenv("SLURM_GPU_STATE_DIR", str(tmp_path / "s"))
+    monkeypatch.setenv("GPU_LEASE_DIR", str(tmp_path / "l"))
+    with pytest.raises(SystemExit):  # both directories given still needs the site file
+        loaded()
+    for var in ("SLURM_GPU_STATE_DIR", "GPU_LEASE_DIR"):
+        monkeypatch.delenv(var)
+    monkeypatch.setattr(site_config, "SITE_FILE", site)
+    reloaded = loaded()
+    monkeypatch.setattr(urgent, "gpu_jobs", reloaded)
+    assert (reloaded.STATE_DIR, reloaded.LEASE_DIR) == (tmp_path / "site-state", None)  # no [lease]: no lease dir
+    assert not reloaded.slurm_lease_admitted() and urgent.other_leases() == []  # and nothing reads one
+    monkeypatch.setenv("GPU_LEASE_DIR", str(tmp_path / "env-lease"))
+    assert loaded().LEASE_DIR == tmp_path / "env-lease"
+    monkeypatch.setenv("SLURM_GPU_STATE_DIR", str(tmp_path / "env-state"))
+    assert loaded().STATE_DIR == tmp_path / "env-state"
 
 
 @pytest.mark.parametrize(("out", "found"), [("40\n60.5\n", [40.0, 60.5]), ("40\n[N/A]\n", None), ("", None)])

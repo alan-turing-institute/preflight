@@ -1226,6 +1226,9 @@ def submit(argv: list[str]) -> str:
 def place(arguments: argparse.Namespace, site: site_config.Site, here: placement_record.Shape, *, queue: list[gpu_jobs.QueuedJob] | None, named: str | None,
           **more: object) -> hand_in.Handed:
     """Judge every machine for a job that may run on several, and print the table."""
+    if not site.places_jobs:
+        raise Refused("--fetch-back without --site: this install, made without admin rights, has nothing that moves a job between machines. "
+                      "Name the machine with --site, or leave --fetch-back out to run here")
     if arguments.job_class == gpu_jobs.JobClass.RESUME and not arguments.resume_ok:
         raise Refused("a resume job needs --resume-ok: running its command again must continue from its latest checkpoint")
     try:

@@ -129,9 +129,13 @@ RECORD_WAIT_S = 10.0
 MARK_ASKS, MARK_EVERY_S = 7, 10.0
 
 
-def foreign_gpu_processes(own_pids: set[int], output: str | None = None) -> list[tuple[int, str]] | None:
+def foreign_gpu_processes(own_pids: set[int], output: str | None = None,
+                          held_uuids: set[str] | None = None) -> list[tuple[int, str]] | None:
     """(pid, gpu uuid) of every compute process on this job's GPUs that is not in `own_pids`; None when nvidia-smi
-    does not answer (missing, hung or failing), so the caller cannot mistake an unknown card for a free one."""
+    does not answer (missing, hung or failing), so the caller cannot mistake an unknown card for a free one.
+
+    Under cgroup device fencing nvidia-smi shows only this job's GPUs. Without it (a user-mode install) `held_uuids`, the
+    GPUs of CUDA_VISIBLE_DEVICES, limits the look to them, so another job's card is not this job's."""
     if output is None:
         output = gpu_jobs.nvidia_smi("--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader", timeout=30)
         if output is None:
@@ -140,14 +144,15 @@ def foreign_gpu_processes(own_pids: set[int], output: str | None = None) -> list
     for line in output.splitlines():
         pid, _, uuid = line.partition(",")
         try:
-            if int(pid) not in own_pids:
+            if int(pid) not in own_pids and (held_uuids is None or uuid.strip() in held_uuids):
                 found.append((int(pid), uuid.strip()))
         except ValueError:
             continue
     return found
 
 
-def card_is_free(own_pids: set[int], max_jobs: int = 1, shard_job: bool = False) -> tuple[bool, str]:
+def card_is_free(own_pids: set[int], max_jobs: int = 1, shard_job: bool = False,
+                 held_uuids: set[str] | None = None) -> tuple[bool, str]:
     """Free when no compute process outside this job's cgroup is on its GPUs; declared sharing skips the check.
 
     A shard job (slurm sets SLURM_SHARDS_ON_NODE) shares the card with other slurm jobs by design, so it refuses only
@@ -165,7 +170,7 @@ def card_is_free(own_pids: set[int], max_jobs: int = 1, shard_job: bool = False)
             f"pid {s.pid}" + (f" ({s.why})" if s.why else "") for s in stray)
     if max_jobs > 1:
         return True, ""
-    foreign = foreign_gpu_processes(own_pids)
+    foreign = foreign_gpu_processes(own_pids) if held_uuids is None else foreign_gpu_processes(own_pids, held_uuids=held_uuids)
     if foreign is None:  # as dgx/assert_gpu_free.py did: occupancy unknown is not free
         return False, "nvidia-smi did not answer, so the card's occupancy is unknown"
     if not foreign:
@@ -247,8 +252,9 @@ def docker_answers(job_id: str, since: float) -> bool:
     answer; a user without access to docker's socket is simply not using it."""
     if job_containers(job_id, since=since) is not None:
         return True
-    if shutil.which("docker") and any(os.access(sock, os.R_OK | os.W_OK) for sock in DOCKER_SOCKETS):
-        print("[job] docker did not answer: this run's containers are not counted or signalled", file=sys.stderr, flush=True)
+    runtime = gpu_jobs.container_runtime()  # the account's own podman has no socket to ask about
+    if shutil.which(runtime) and (runtime is not site_config.ContainerRuntime.DOCKER or any(os.access(sock, os.R_OK | os.W_OK) for sock in DOCKER_SOCKETS)):
+        print(f"[job] {runtime} did not answer: this run's containers are not counted or signalled", file=sys.stderr, flush=True)
     return False
 
 
@@ -261,7 +267,7 @@ def pass_term(job_id: str, since: float, run: Callable[..., subprocess.Completed
     containers = [c for c in job_containers(job_id, since=since, run=run) or [] if c.cgroup and c.id not in told]  # running
     if containers:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            run(["docker", "kill", "--signal", "TERM", *(c.id for c in containers)], capture_output=True, text=True,
+            run([gpu_jobs.container_runtime(), "kill", "--signal", "TERM", *(c.id for c in containers)], capture_output=True, text=True,
                 timeout=DOCKER_TIMEOUT_S, check=False)
         for c in containers:
             print(f"[job] passed SIGTERM to container {c.short}", file=sys.stderr, flush=True)
@@ -847,6 +853,12 @@ def main() -> int:
 
     site = gpu_jobs.load_site()
     cgroup = job_cgroup()
+    held = None
+    if cgroup is None:  # no slurm cgroup: a user-mode install, or cgroups off (README, "Installing without admin rights")
+        held = gpu_jobs.held_gpu_uuids(os.environ)
+        print("[job] no slurm cgroup for this job: its memory is not measured and nothing fences its GPUs; the card check "
+              + ("looks at the GPUs in CUDA_VISIBLE_DEVICES only" if held else "looks at every GPU (CUDA_VISIBLE_DEVICES names none)"),
+              flush=True)
     if arguments.needs_lease or arguments.needs_card:
         source = gpu_jobs.lease_source()
         if arguments.needs_lease and site.lease is not None:
@@ -858,7 +870,7 @@ def main() -> int:
             poll_s=arguments.poll,
             card_free=(
                 (lambda: card_is_free(cgroup_pids(cgroup) if cgroup else {os.getpid()}, arguments.max_jobs,
-                                      shard_job=SHARDS_ENV in os.environ))
+                                      shard_job=SHARDS_ENV in os.environ, held_uuids=held))
                 if arguments.needs_card
                 else lambda: (True, "")
             ),

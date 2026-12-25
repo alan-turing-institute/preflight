@@ -398,6 +398,9 @@ PARTITIONS = ("PartitionName=gpu AllowGroups=ALL Default=YES MaxTime=UNLIMITED P
               "PartitionName=cpu AllowGroups=ALL Default=NO MaxTime=UNLIMITED PreemptMode=OFF State=DRAIN TotalCPUs=20\n")
 
 
+OPEN_NODE = "scontrol update NodeName=gpu-1 State=RESUME"
+
+
 class UpgradeFake(Fake):
     """A running slurm 23.11.4 with job 7 in its history and two partitions; `fail` is an argv prefix whose command
     exits 1, `late_job` makes the second `squeue` find a job, `slow_dbd` a slurmdbd that never answers."""
@@ -410,7 +413,7 @@ class UpgradeFake(Fake):
 
     def __call__(self, argv):
         installed = any(c[:2] == ["apt-get", "install"] for c in self.calls)
-        out = {"sinfo -V": self.version, "sacct": "" if self.lose_history and installed else "7\n",
+        out = {"sinfo -V": self.version, "sinfo -N": "gpu-1 idle\ngpu-2 drained\n", "sacct": "" if self.lose_history and installed else "7\n",
                "scontrol show config": "StateSaveLocation = /var/spool/slurmctld\nSlurmUser = slurm(64030)\n",
                "scontrol show partition": PARTITIONS}
         text = " ".join(argv)
@@ -482,11 +485,12 @@ def test_upgrade_slurm_backs_up_then_steps_through_each_release(upgrade, capsys)
         " ".join(slurm_component.ACTIVE_JOBS),  # the first no-running-jobs check, then both releases are built, all before anything stops
         "build 25.05.9", "build 26.05.5",
         *close, " ".join(slurm_component.ACTIVE_JOBS),  # no partition takes a job, then the jobs are checked again
+        f"scontrol update NodeName=gpu-1 State=DRAIN Reason={slurm_component.DRAIN_REASON}",  # gpu-2 is somebody else's drain
         "systemctl stop slurmctld slurmd", dump, state, conf, "systemctl stop slurmdbd",  # slurmdbd only after the dump
         *(c.format(deb=f"{tmp}/slurm-smd_25.05.9.deb") for c in step),
         "systemctl stop slurmctld slurmd", "systemctl stop slurmdbd",
         *(c.format(deb=f"{tmp}/slurm-smd_26.05.5.deb") for c in step),
-        *reopen, "apply"]
+        *reopen, "apply", OPEN_NODE]  # apply refuses while a job runs, so no node opens before it has ended
     # every sacct listing covers the same absolute seven days
     windows = {tuple(c[c.index("-S") + 1:c.index("-S") + 2] + c[c.index("-E") + 1:c.index("-E") + 2]) for c in fake.calls if c[0] == "sacct"}
     (start, end), = windows
@@ -537,7 +541,7 @@ def test_a_failed_step_prints_the_restore_commands_and_goes_no_further(upgrade, 
     at = -1
     for needle in ("systemctl stop slurmctld slurmd slurmdbd", "exit 101", "--allow-downgrades slurm-wlm", "rm -f /usr/sbin/policy-rc.d",
                    "systemctl stop slurmctld slurmd slurmdbd", "DROP DATABASE", "tar -xzf", "systemctl restart slurmdbd slurmctld slurmd",
-                   "scontrol update PartitionName=gpu State=UP"):
+                   "scontrol update PartitionName=gpu State=UP", OPEN_NODE):
         at = err.index(needle, at + 1)
     # SchedMD's packages come back from this system release's build in the cache, only the ones the upgrade installs,
     # with the lock the upgrade put on the new ones lifted first and put back on the old ones after
@@ -572,7 +576,8 @@ def test_a_failure_before_any_package_changes_puts_slurm_back(upgrade, capsys, w
     calls = [" ".join(c) for c in fake.calls]
     assert not any(c.startswith("apt-get") for c in calls) and "apply" not in calls
     assert calls.index("scontrol update PartitionName=gpu State=INACTIVE") < calls.index("scontrol update PartitionName=gpu State=UP")
-    assert calls[-2:] == ["scontrol update PartitionName=gpu State=UP", "scontrol update PartitionName=cpu State=DRAIN"]
+    assert [c for c in calls if c.startswith("scontrol update")][2 + reopened:] == [
+        "scontrol update PartitionName=gpu State=UP", "scontrol update PartitionName=cpu State=DRAIN", *([OPEN_NODE] if reopened else [])]
     assert ("systemctl start slurmctld" in calls) is reopened  # stopped only when the queue check passed
 
 
