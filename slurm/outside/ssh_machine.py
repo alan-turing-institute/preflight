@@ -141,8 +141,10 @@ class SshMachine:
         """The shell line that runs the command, `under` another when given, and keeps its process and its code."""
         env = ["env", f"{work.data_env}={self.there.data_root}"] if work.data_env else []
         state = shlex.quote(self._state)
-        # `exit` appears whole (written beside, then renamed), by a shell that no stop reaches: `timeout` makes a group of its own
-        return (f"cd {shlex.quote(self._inside(work))} && {{ {shlex.join([*under, *env, *work.command])} & echo $! > {state}/pid; wait $!; }}; "
+        # `exit` appears whole (written beside, then renamed), by a shell that no stop reaches: `timeout` makes a group of its own. A shell that
+        # traps a stop leaves `wait` at once with a code that is not the command's, and waits on
+        return (f"cd {shlex.quote(self._inside(work))} && {{ {shlex.join([*under, *env, *work.command])} & p=$!; echo $p > {state}/pid; wait $p; c=$?; "
+                f"while kill -0 $p 2>/dev/null; do wait $p; c=$?; done; (exit $c); }}; "
                 f"echo $? > {state}/exit.new; mv {state}/exit.new {state}/exit")
 
     def _prepare(self, work: Work, check: str) -> None:

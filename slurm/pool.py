@@ -4,6 +4,7 @@
     gpujobs-pool list [--now]
     gpujobs-pool add NAME --kind slurm --host H --shared-account yes|no [--root DIR] [--setup LINE] ...
     gpujobs-pool add NAME --kind colab --refuse-repo TEXT ... | --refuse-none [--tool PATH] [--env-file PATH] ...
+    gpujobs-pool add NAME --kind cluster --host H --root /DIR [--account A] [--budget N --since DATE] ...   # a slurm that somebody else runs
     ssh HOST gpujobs-pool worker | python3 - install --host HOST --name NAME      # on a machine that accepts no logins: it adds itself
     gpujobs-pool test NAME
     gpujobs-pool measure NAME [--accel KIND] [--level L]
@@ -23,18 +24,18 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import re
 import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+import tomllib
+from collections.abc import Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 from pathlib import Path
-
-import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -54,7 +55,7 @@ import sites_view
 import specs
 from access import Access
 from jobs_view import counted
-from outside import borrowed, guard, lenders
+from outside import book, borrowed, cluster, guard, lenders
 from outside.provider import Refused as ServiceRefused
 from outside.provider import Unreadable
 from placement import record as placed_record
@@ -118,7 +119,7 @@ def listing(mine: machines.Mine, user: str, *, now: bool) -> Iterator[str]:
                 use = use if machine.submit_command else "takes no jobs from here: results are fetched"
                 use = "\n    ".join([use, *(gpu_jobs.printable(f"through it, --site {name}/{line}") for line in getattr(seen.good, "accounts", ()))])
             else:
-                what = f"a service, {machine.kind}"
+                what = f"a slurm cluster somebody else runs, over ssh to {machine.cluster.login.host}" if machine.cluster else f"a service, {machine.kind}"
                 use = (f"{len(guard.left_open(name, machine.access.file))} of {counted(machine.max_open, 'machine')} open for your jobs; "
                        f"kinds: {', '.join(a.name for a in machine.accelerators)}; {use}")
         yield f"{name}{f' ({machine.access.title})' if machine.access.title else ''}: {what} ({_owns(machine.access)}); {lend.said(mine.lent[name]) if name in mine.lent else _who(site, machine)}{_leaves(mine, name)}\n    {use}"
@@ -148,27 +149,37 @@ def _leaves(mine: machines.Mine, name: str) -> str:
 # -- test ---------------------------------------------------------------------------------------------------------------
 
 
-def _test_slurm(name: str, there: Remote, site: site_config.Site, run: sites_view.Runner) -> Iterator[Finding]:
+def _test_login(there: Remote, run: sites_view.Runner, asks: str = "true") -> Generator[Finding, None, dict[str, str] | None]:
+    """Whether the login, its setup and slurm answer; returns what was told by word, `folder` when it may write there, and what the line `asks` adds. None: no answer."""
     folder = f'f={shlex.quote(there.root)}; while [ ! -e "$f" ]; do f=$(dirname "$f"); done; [ -d "$f" ] && [ -w "$f" ] && echo folder'
-    asked = remote.there_line(there.setup, f'echo "setup $?"; echo "version $(sinfo -V)"; {there.submit_command or "false"} --help 2>/dev/null | '
-                                           f"grep -q -- --check && echo check; {folder}; true")
+    asked = remote.there_line(there.setup, f'echo "setup $?"; echo "version $(sinfo -V)"; {folder}; {asks}; true')
     try:
         done = run([*remote.shared_ssh(), there.host, asked], capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                    timeout=there.status_timeout_s)
     except subprocess.TimeoutExpired:
         yield Finding(False, f"ssh {there.host} did not answer within {there.status_timeout_s:g} s")
-        return
+        return None
     said = " ".join(done.stderr.split())[-sites_view.ERROR_TAIL_CHARS:]
     if done.returncode:
         yield Finding(False, f"ssh {there.host} failed: {said or done.returncode}. Try `ssh -o BatchMode=yes {there.host} true` until it works without a question")
-        return
-    lines = done.stdout.splitlines()
-    told = dict(line.partition(" ")[::2] for line in lines)
+        return None
+    told = dict(line.partition(" ")[::2] for line in done.stdout.splitlines())
     yield Finding(True, f"ssh {there.host} answers")
     if there.setup:
         yield Finding(told.get("setup") == "0", f"setup ended with {told.get('setup')}" + ("" if told.get("setup") == "0" else
                       f" (this may be harmless: look whether the lines below are good): {said}"))
     yield Finding(bool(told.get("version")), told.get("version") or "no slurm on the path there: give a --setup line that puts it there")
+    return told
+
+
+def _test_folder(there: Remote, told: Mapping[str, str]) -> Finding:
+    return Finding("folder" in told, f"code goes to {there.root}" + ("" if "folder" in told else ", which this login may not write: choose another --root"))
+
+
+def _test_slurm(name: str, there: Remote, site: site_config.Site, run: sites_view.Runner) -> Iterator[Finding]:
+    told = yield from _test_login(there, run, f"{there.submit_command or 'false'} --help 2>/dev/null | grep -q -- --check && echo check")
+    if told is None:
+        return
     try:
         seen = sites_view.read(name, there, None, site.tuning, now=0.0, run=run)
         yield Finding(True, f"{counted(seen.gpus, 'GPU')}, {counted(seen.cpus, 'core')}; you are {seen.login} there")
@@ -177,7 +188,33 @@ def _test_slurm(name: str, there: Remote, site: site_config.Site, run: sites_vie
     if there.submit_command:
         yield Finding("check" in told, f"`{there.submit_command}` " + ("takes jobs" if "check" in told else
                       "does not run there, or is too old to know --check: install these tools there, or name them with --submit-command"))
-    yield Finding("folder" in told, f"code goes to {there.root}" + ("" if "folder" in told else ", which this login may not write: choose another --root"))
+    yield _test_folder(there, told)
+
+
+def _test_cluster(name: str, there: site_config.Outside, run: sites_view.Runner) -> Iterator[Finding]:
+    """`sbatch --test-only` queues nothing: it says when such a job would start, or why it is refused."""
+    login = there.cluster.login
+    provider = lenders.lender(name, there)
+    provider.login.works()  # one that was just renewed is tried at once
+    told = yield from _test_login(login, run)
+    if told is None:
+        return
+    yield _test_folder(login, told)
+    for kind in there.accelerators:
+        line = shlex.join(["sbatch", "--test-only", "--time=1", *cluster.asks(there, kind), "--wrap=true"])
+        try:
+            done = run([*remote.shared_ssh(), login.host, remote.there_line(login.setup, line)], capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                       timeout=login.status_timeout_s)
+        except subprocess.TimeoutExpired:
+            yield Finding(False, f"{kind.name}: slurm there did not say within {login.status_timeout_s:g} s whether it takes such a job")
+            continue
+        starts = re.search(r"to start at (\S+)", done.stderr)
+        yield Finding(not done.returncode, f"{kind.name}: slurm there takes such a job" + (f", and expects to start it at {starts[1]}" if starts else "") if not done.returncode
+                      else f"{kind.name}: slurm there refuses such a job: {' '.join(done.stderr.split())[-sites_view.ERROR_TAIL_CHARS:]}")
+    try:
+        yield Finding(True, provider.credit().said)
+    except Unreadable as error:
+        yield Finding(False, f"what is left cannot be read: {error}")
 
 
 def _test_service(name: str, there: site_config.Outside) -> Iterator[Finding]:
@@ -198,7 +235,7 @@ def _test_service(name: str, there: site_config.Outside) -> Iterator[Finding]:
 
 def test(name: str, found: machines.Machine, site: site_config.Site, run: sites_view.Runner = subprocess.run) -> bool:
     """Try the machine and print each finding; whether all are good."""
-    findings = _test_slurm(name, found, site, run) if isinstance(found, Remote) else _test_service(name, found)
+    findings = _test_slurm(name, found, site, run) if isinstance(found, Remote) else _test_cluster(name, found, run) if found.cluster else _test_service(name, found)
     good = True
     for finding in findings:
         good &= finding.good
@@ -319,7 +356,77 @@ def _set(words: list[str]) -> dict[str, object]:
     return found
 
 
-def values_of(arguments: argparse.Namespace) -> dict[str, object]:
+#: What a cluster's budget is counted in, and what an hour on one of a node's `n` GPUs takes of it.
+UNITS: Mapping[str, Callable[[int], float]] = {"node hours": lambda n: 1 / n, "GPU hours": lambda _: 1.0}
+#: The columns of a partition that `kinds_there` reads, one line each: its name, its GPUs, a node's cores and memory, its longest time, and its name marked when it is the default.
+SINFO = "sinfo -h -e -o '%R|%G|%c|%m|%l|%P'"
+_GRES, _LONGEST = re.compile(r"\bgpu:(?:([^:,(]+):)?(\d+)"), re.compile(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)")
+#: The longest job where the cluster sets no limit: a week.
+NO_LIMIT_H = 168.0
+
+
+def _hours(limit: str) -> float:
+    """A time limit as sinfo prints it: [days-][hours:]minutes:seconds, or a word for none."""
+    found = _LONGEST.fullmatch(limit)
+    if not found:
+        return NO_LIMIT_H
+    days, hours, minutes, seconds = (int(part or 0) for part in found.groups())
+    return days * 24 + hours + minutes / 60 + seconds / book.HOUR_S
+
+
+def kinds_there(host: str, setup: str, rate: Callable[[int], float] | None, run: sites_view.Runner) -> tuple[list[dict[str, object]], float]:
+    """The kinds of machine a cluster offers, one GPU with its share of a node each, and the longest a job may take on all of them."""
+    remedy = "give the kinds yourself: --set 'accelerators=[{name = \"a100\", runs = \"cuda\", cores = 16, ram_gb = 120, options = [\"--partition=gpu\"]}]'"
+    try:
+        done = run([*remote.shared_ssh(), host, remote.there_line(setup, SINFO)], capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                   timeout=Remote.status_timeout_s)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"ssh {host} did not answer within {Remote.status_timeout_s:g} s") from None
+    if done.returncode:
+        raise Refused(f"ssh {host} could not list what the cluster offers: {' '.join(done.stderr.split())[-sites_view.ERROR_TAIL_CHARS:]}. Try `ssh {host} sinfo`, or {remedy}")
+    rows = [(line.split("|") + [""] * 6)[:6] for line in done.stdout.splitlines()]
+    # the same nodes in several partitions are one kind: in the default one, else where a job may take longest, and not where jobs are only tried out
+    rows.sort(key=lambda row: (not row[5].endswith("*"), -_hours(row[4])))
+    kinds: dict[str, dict[str, object]] = {}
+    longest, known = NO_LIMIT_H, set()
+    for partition, gres, cores, memory, limit, marked in rows:
+        if not (cards := _GRES.search(gres)) or (nodes := (cards[0], cores, memory)) in known:
+            continue
+        known.add(nodes)
+        each, name = int(cards[2]), (cards[1] or "gpu").lower()
+        name = name if name not in kinds else f"{name}-{partition}"
+        if name in kinds:  # a partition of several sorts of nodes: the first stands for it
+            continue
+        share_gb = int(memory.rstrip("+")) * gpu_jobs.SLURM_MB / gpu_jobs.GB / each
+        kinds[name] = {"name": name, "runs": str(site_config.Runs.CUDA), "cores": max(int(cores.rstrip("+")) // each, 1), "ram_gb": math.floor(share_gb * 10) / 10,
+                       **({"rate": rate(each)} if rate else {}), **({"options": words} if (words := [*([] if marked.endswith("*") else [f"--partition={partition}"]), *([f"--gres=gpu:{cards[1]}:1"] if cards[1] else [])]) else {})}
+        longest = min(longest, _hours(limit))
+    if not kinds:
+        raise Refused(f"slurm at {host} lists no GPU: {remedy}")
+    return list(kinds.values()), longest
+
+
+def _refusals(a: argparse.Namespace) -> list[str]:
+    if not a.refuse_repo and not a.refuse_none:
+        said = _asked(None, "--refuse-repo TEXT, or --refuse-none", "code or data that must never go there: texts of git remotes or paths, "
+                      "separated by commas, or `none`")
+        return [] if said == "none" else [text.strip() for text in said.split(",") if text.strip()]
+    return a.refuse_repo
+
+
+def _cluster_of(a: argparse.Namespace, run: sites_view.Runner) -> dict[str, object]:
+    """The table of a cluster that somebody else runs. What it offers is read there, unless --set says it."""
+    login = {"host": _asked(a.host, "--host", "how ssh reaches it (an alias of ~/.ssh/config, or user@machine)"),
+             "root": _asked(a.root, "--root", "an absolute folder there for code and results, on its large disk")}
+    own = {"setup": a.setup, "account": a.account, "options": a.sbatch_option, "data_root": a.data_root, "link_max_mb": a.link_max_mb,
+           "budget": a.budget, "since": a.since, "unit": a.unit if a.budget else "", "renew_hint": a.renew_hint}
+    table: dict[str, object] = {"kind": a.kind, "repos_refused": _refusals(a), "cluster": login | {key: value for key, value in own.items() if value}}
+    if "accelerators" not in _set(a.set):
+        table["accelerators"], table["session_max_h"] = kinds_there(login["host"], a.setup, UNITS[a.unit] if a.budget else None, run)
+    return table
+
+
+def values_of(arguments: argparse.Namespace, run: sites_view.Runner = subprocess.run) -> dict[str, object]:
     """The table of the new machine, from the options and, on a terminal, the answers."""
     a = arguments
     if a.kind == OutsideKind.PULL:
@@ -341,12 +448,10 @@ def values_of(arguments: argparse.Namespace) -> dict[str, object]:
         table |= {"shared_account": True} if shared == "yes" else {}
         given = {"setup": a.setup, "submit_command": a.submit_command, "status_command": a.status_command, "data_root": a.data_root,
                  "link_max_mb": a.link_max_mb, "my_projects": a.my_project, "my_folders": a.my_folder}
+    elif a.kind == OutsideKind.CLUSTER:
+        table, given = _cluster_of(a, run), {"max_open": a.max_open}
     else:
-        if not a.refuse_repo and not a.refuse_none:
-            said = _asked(None, "--refuse-repo TEXT, or --refuse-none", "code or data that must never go there: texts of git remotes or paths, "
-                          "separated by commas, or `none`")
-            a.refuse_repo = [] if said == "none" else [text.strip() for text in said.split(",") if text.strip()]
-        table = {"kind": a.kind, "repos_refused": a.refuse_repo, "tool": _asked(a.tool, "--tool", "the service's own command", f"~/.local/bin/{a.kind}")}
+        table = {"kind": a.kind, "repos_refused": _refusals(a), "tool": _asked(a.tool, "--tool", "the service's own command", f"~/.local/bin/{a.kind}")}
         renews = _asked(a.renews_day, "--renews-day", "on which day of the month does its credit renew? 1 to 31; just Enter when you do not know, or it does not", "0")
         if not renews.isdecimal():
             raise Refused(f"--renews-day {renews}: the day of the month, 1 to 31, or 0 for not known")
@@ -374,7 +479,7 @@ def add(arguments: argparse.Namespace, mine: machines.Mine, user: str, run: site
         raise Refused(f"you have a machine called {name} already: change {path}, or `gpujobs-pool remove {name}` first")
     if still := guard.left_open(name, str(path)):  # the guard would ask the new account about it, hear of none, and look no more
         raise Refused(f"{', '.join(still)} may still be open under an account of yours that was called {name}: choose another name")
-    table, section = values_of(arguments), "remote" if arguments.kind == SLURM else "outside"
+    table, section = values_of(arguments, run), "remote" if arguments.kind == SLURM else "outside"
     try:
         content = machines.text(section, name, table)
         found = machines.machine(tomllib.loads(content), path, user)
@@ -521,25 +626,31 @@ def parser() -> argparse.ArgumentParser:
     show.add_argument("--accounts", action="store_true", help="only the accounts, a line each, for a pool elsewhere that sends jobs through this one")
     new = sub.add_parser("add", help="add a machine or an account of your own")
     new.add_argument("name", metavar="NAME")
-    new.add_argument("--kind", required=True, choices=[SLURM, *OutsideKind], help="slurm: another slurm over ssh; else the service")
+    new.add_argument("--kind", required=True, choices=[SLURM, *OutsideKind], help="slurm: another slurm over ssh that has these tools; cluster: a slurm somebody else runs; else the service")
     new.add_argument("--title", default="", metavar="TEXT", help="what the pages call it (default: NAME)")
-    new.add_argument("--host", default=None, help="slurm: how ssh reaches it")
-    new.add_argument("--root", default=None, metavar="DIR", help="slurm: the folder there for code and results (default gpujobs-sync)")
+    new.add_argument("--host", default=None, help="slurm, cluster: how ssh reaches it")
+    new.add_argument("--root", default=None, metavar="DIR", help="slurm, cluster: the folder there for code and results (slurm: default gpujobs-sync; cluster: absolute)")
     new.add_argument("--shared-account", default=None, metavar="yes|no", help="slurm: whether several people log in there as one user")
     new.add_argument("--my-project", action="append", default=[], metavar="P", help="slurm, shared account: a project whose jobs there count as yours")
     new.add_argument("--my-folder", action="append", default=[], metavar="PATH", help="slurm, shared account: a folder there; the jobs that run in it count as yours")
-    new.add_argument("--setup", default="", metavar="LINE", help="slurm: a shell line to run there before its own commands")
+    new.add_argument("--setup", default="", metavar="LINE", help="slurm, cluster: a shell line to run there before its own commands")
     new.add_argument("--submit-command", default="", metavar="TEXT", help="slurm: these tools' submit command there")
     new.add_argument("--status-command", default="", metavar="TEXT", help="slurm: these tools' status command there")
-    new.add_argument("--data-root", default="", metavar="DIR", help="slurm: absolute folder there for data from outside the repository")
-    new.add_argument("--link-max-mb", type=float, default=0.0, metavar="N", help="slurm: the most one submission may send over a link that costs")
+    new.add_argument("--data-root", default="", metavar="DIR", help="slurm, cluster: absolute folder there for data from outside the repository")
+    new.add_argument("--link-max-mb", type=float, default=0.0, metavar="N", help="slurm, cluster: the most one submission may send over a link that costs")
+    new.add_argument("--account", default="", metavar="A", help="cluster: the account its jobs are charged to (sbatch --account)")
+    new.add_argument("--sbatch-option", action="append", default=[], metavar="WORD", help="cluster: a further word for every sbatch, such as --sbatch-option=--qos=long (repeatable)")
+    new.add_argument("--budget", type=float, default=0.0, metavar="N", help="cluster: how much your allocation holds, in --unit; its use is counted from --since (default: none)")
+    new.add_argument("--since", type=date.fromisoformat, default=None, metavar="YYYY-MM-DD", help="cluster: the day the allocation began")
+    new.add_argument("--unit", choices=list(UNITS), default=next(iter(UNITS)), help="cluster: what --budget counts (default: node hours)")
+    new.add_argument("--renew-hint", default="", metavar="TEXT", help="cluster: the command that renews a login that expires; a job that waits for it shows it")
     new.add_argument("--tool", default=None, metavar="PATH", help="a service: its own command")
     new.add_argument("--env-file", default="", metavar="PATH", help="a service: your settings for that command")
-    new.add_argument("--max-open", type=int, default=0, metavar="N", help="a service: machines your jobs may have open at once (default 1)")
+    new.add_argument("--max-open", type=int, default=0, metavar="N", help="a service, cluster: machines your jobs may have open at once (default: a service 1, a cluster 10, those in its queue counted)")
     new.add_argument("--renews-day", default=None, metavar="N", help="a service: the day of the month its credit renews; shown with it (0: not known)")
     new.add_argument("--use-up-days", type=int, default=0, metavar="N", help="a service whose unused credit is lost when it renews: so many days before, jobs use it as if it cost nothing")
-    new.add_argument("--refuse-repo", action="append", default=[], metavar="TEXT", help="a service: code or data whose git remote or path holds this never goes there")
-    new.add_argument("--refuse-none", action="store_true", help="a service: any code may go there")
+    new.add_argument("--refuse-repo", action="append", default=[], metavar="TEXT", help="a service, cluster: code or data whose git remote or path holds this never goes there")
+    new.add_argument("--refuse-none", action="store_true", help="a service, cluster: any code may go there")
     new.add_argument("--project", action="append", default=[], metavar="P", help="only jobs of this project, a name or a folder, may use it (repeatable)")
     new.add_argument("--ends", type=date.fromisoformat, default=None, metavar="YYYY-MM-DD", help="the day it goes; shown with it")
     new.add_argument("--torch-python", default="", metavar="PATH", help="the Python there that has PyTorch, to time the machine with (default: found by "

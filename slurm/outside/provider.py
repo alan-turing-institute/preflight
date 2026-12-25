@@ -152,6 +152,7 @@ class Machine(Protocol):
 class Provider(Protocol):
     results_while_running: bool  # False: `fetch` brings nothing before the command has ended
     goes_on_alone: bool  # a run costs nothing once it has ended, and ends by itself: it may be left unwatched, and its results stay there
+    parks: bool  # ... and it is left unwatched while the command runs too: the job holds itself between two looks and keeps no core here meanwhile
 
     def credit(self) -> Credit: ...
 

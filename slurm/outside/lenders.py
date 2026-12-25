@@ -9,8 +9,9 @@ from pathlib import Path
 import gpu_jobs
 from site_config import Accelerator, Outside, OutsideKind, Remote, Runs
 
-from outside import borrowed, spool
+from outside import borrowed, files, spool
 from outside.bucket import Bucket
+from outside.cluster import Cluster, Login
 from outside.colab import Colab
 from outside.kaggle import Kaggle
 from outside.lent import LentColab, Loan
@@ -46,6 +47,11 @@ def sends_whole(kind: OutsideKind) -> bool:
     return kind is OutsideKind.KAGGLE and not Kaggle.results_while_running
 
 
+def by_name_only(site: Outside, kind: str) -> bool:
+    """Whether a placed job goes to this kind of machine only when it names it: on somebody else's cluster, unless the table calls the kind `cheap`."""
+    return site.kind is OutsideKind.CLUSTER and kind not in site.cheap
+
+
 def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
     """`work`: what it is asked for, when a machine may be opened; a lent account's owner is told its cap."""
     if owner := borrowed.owner_of(site.access.file):
@@ -56,8 +62,10 @@ def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
         return Kaggle.of(site.tool, site.env_file, hours=Kaggle.hours_of(site.accelerators), idle_stop_s=site.idle_stop_s)
     if site.kind is OutsideKind.PULL:
         return Pull(spool.of(name), site.sync_every_s)
+    whose = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{gpu_jobs.load_site().cluster_name}-{gpu_jobs.current_user()}")
+    if site.kind is OutsideKind.CLUSTER and site.cluster:
+        return Cluster(site.cluster.login, whose, terms=site, login=Login(site.cluster.login, files.site_dir(name) / "signed-out"))
     if site.kind is OutsideKind.SLURM and site.slurm:
-        whose = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{gpu_jobs.load_site().cluster_name}-{gpu_jobs.current_user()}")
         machine = SlurmRun
         if site.slurm.storage:  # its data and results cross through object storage
             machine = functools.partial(StoredRun, bucket=Bucket(gpu_jobs.load_site().storages[site.slurm.storage]), where=name)

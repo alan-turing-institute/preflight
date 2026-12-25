@@ -403,7 +403,7 @@ def _folder() -> Path:
 
 def identity(there: machines.Machine) -> str:
     """What a reading is kept under beside the name, which may be given to another machine or account later."""
-    return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file, *filter(None, [borrowed.owner_of(there.access.file)])))
+    return there.host if isinstance(there, site_config.Remote) else " ".join((there.kind, there.tool, there.env_file, *filter(None, [there.cluster and there.cluster.login.host, borrowed.owner_of(there.access.file)])))
 
 
 def unit(name: str, there: machines.Machine) -> str:

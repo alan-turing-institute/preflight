@@ -590,6 +590,9 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     free = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, machines=(app.replace(machines[0], state=view.State.FREE, label="GPU free"),))))
     assert "a GB10 on box; Lent &lt;it&gt; opens" in free
     given = app.replace(account, name="gift", offers=(view.Offer("T4x2", "cuda", 16, 4, 33, 1.0, False, count=2),), credit=app.pool_view.Credit(29.0, "hours", 0, free=True))
+    theirs = app.replace(account, name="hpc", kind="cluster", renews=None)
+    page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(theirs,))))
+    assert "takes a job into its own queue (" in page and "its own queue decides when" in page and "Jobs there now" in page and "Credit renews" not in page and "opens" not in page[page.index("h-account-hpc"):]
     endless = app.replace(given, name="open", credit=app.pool_view.Credit(float("inf"), "hours", 0, free=True))
     page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(given, endless))))
     gift, unlimited = page[page.index("h-account-gift"):page.index("h-account-open")], page[page.index("h-account-open"):]

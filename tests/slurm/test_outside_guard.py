@@ -20,7 +20,7 @@ SITE = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerat
 
 class Service:
     def __init__(self, *open_now: str, live: bool = True) -> None:
-        self.open_now, self.goes_on_alone, self.seen, self.dead = list(open_now), not live, [], False
+        self.open_now, self.goes_on_alone, self.parks, self.seen, self.dead = list(open_now), not live, False, [], False
         self.status = Status(Phase.RUNNING)
 
     def attach(self, name: str, accelerator: str) -> Service | None:
@@ -141,6 +141,23 @@ def test_a_batch_run_of_a_cancelled_job_goes(folder: Path, phase: Phase, cancell
     batch.status = Status(phase)
     given = [guard.step("c", SITE, batch, queue, clock=lambda now=now: now, out=lambda _: None, cancelled=lambda _: cancelled) for now in (1.0, 1000.0)]
     assert given == [0, closed] and len(batch.open_now) == 1 - closed
+
+
+def test_a_job_that_holds_itself_is_let_go_once_its_run_has_ended(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    let_go, own = [], True
+    monkeypatch.setattr(guard, "end_pause", lambda job, where: let_go.append((job, where)) or own)
+    monkeypatch.setattr(guard, "submissions", lambda queue, _name: [(one, folder) for one in queue])
+    batch = Service("gj-7-0", live=False)
+    for now in (1.0, 1000.0):
+        guard.step("c", SITE, batch, [job("7", "PENDING")], clock=lambda now=now: now, out=lambda _: None)
+    assert not let_go  # its run is at work
+    batch.status = Status(Phase.ENDED, 4, began=10.0, over=20.0)
+    batch.parks = True  # its own job brings everything home, with its log and what is to be said of the end
+    guard.step("c", SITE, batch, [job("7", "PENDING")], clock=lambda: 2000.0, out=lambda _: None)
+    assert let_go == [("7", folder)] and not batch.seen and not files.spells(folder)[1][0].ended
+    own = False  # paused by hand since: nobody else would fetch them
+    guard.step("c", SITE, batch, [job("7", "PENDING")], clock=lambda: 3000.0, out=lambda _: None)
+    assert batch.seen and files.spells(folder)[1][0].exit == 4
 
 
 def test_results_a_service_keeps_are_asked_for_again_until_the_work_is_forgotten(folder: Path) -> None:

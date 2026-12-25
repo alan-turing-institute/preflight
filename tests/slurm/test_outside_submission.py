@@ -275,6 +275,14 @@ def test_one_place_goes_to_the_highest_level_first_and_a_hand_pause_stays(tmp_pa
     holder.keep([Spell("gj-70-0", "T4", 0.0, ended=End.DONE)])
     holder.let_next(2)
     assert woken() == ["71", "73"]  # one place for the two, so the second is not sent to be refused
+    # one that only waits for its next look is let go by its run's end, not by a place
+    looks = add("74", "RUNNING")
+    assert looks.park(9e9, "its run is at work")
+    queue["74"], records = replace(queue["74"], state="PENDING", reason="JobHeldUser"), {"74": next(iter(pauses.folder().glob("pause-74-*")))}
+    holder.let_next(9)
+    assert not woken() and slurm_job.end_pause("74", folders["74"]) and woken() == ["74"]
+    pauses.arm("74", pauses.PauseEnd())  # its owner paused it since
+    assert not slurm_job.end_pause("74", folders["74"])
 
 
 def test_a_driver_waits_while_its_machines_settings_cannot_be_read(tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

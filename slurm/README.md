@@ -78,7 +78,8 @@ Add each user with `install.py ... user add USER`, and administrators with `admi
   itself. On a machine that already runs a slurm someone else set up (its `/etc/slurm/slurm.conf` lacks this
   installer's "Rendered from the site file" line), `apply` refuses rather than replace their settings; taking it
   over needs `apply --replace-existing-slurm`, after backing up `/etc/slurm`. Installing only this layer on top of
-  someone else's slurm is not supported.
+  someone else's slurm is not supported. To send jobs from here to a cluster that others run, nothing is installed
+  there: section 7, "Running a job on somebody else's cluster".
 - **An NVIDIA driver** that provides `nvidia-smi` (hardware detection uses it).
 - **Internet access during the install.** Packages come from apt. The metrics and portal components also add
   Grafana's and Open OnDemand's apt repositories and download exporters and Jobstats files from GitHub. Every
@@ -268,7 +269,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
 | `priority_users` | `{}` | Table `[priority_users]`, `unix_user = "level"`: the lowest level (`low`, `normal` or `high`) that user's jobs count at for placing, for the pause rule and for resuming. A job counts at the higher of its own level and its user's. Delete the line to remove the exception. The key is a Unix login name (lower case letters, digits, `_` and `-`, at most 32 characters; the account is not checked), the value one of the three levels. |
 | `refuse_jobs` | none | `[[refuse_jobs]]` tables: kinds of job this site does not queue. `submit` (with `--site` too) and `urgent` refuse a job of one of `projects` whose `--name` or `--what` matches `pattern`, and show `message`. `pattern` is a regular expression, upper and lower case alike. The optional `allow` is another: a `--what` that matches it is queued all the same, and a line says so. A rule sees only the job's own words, so the same job described differently passes. Install the new tools before adding a table: an older copy refuses a key it does not know. |
-| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle` or `pull`), `max_open` (machines the jobs of one user may have open at once, 1: each user has an account of their own), `renews_day` (0: the day of the month its credit renews; 31 is the last day of any month), `use_up_days` (0: so many days before it, jobs use what is left as if it cost nothing, where it would be lost; section 7), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `cheap` (none: the kinds that cost credit and that a job may use without naming them; each is one of this table's accelerators), `paid_after_s` (3600: how long such a job waits before it may), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `uncollected_s` (3600: how long a machine whose job has ended waits for its results to be collected before it ends itself), `idle_stop_s` (900: how long a job may leave its GPU unused before it is stopped; 0: never), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). The keys of who may use it: "Who may use a machine" below. `[[outside.NAME.accelerators]]` tables say which kinds of machine to offer; without one, those measured for its `kind` (`slurm/outside/catalogue.toml`). Each: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `count` (1: how many GPUs of that memory a machine has), `rate` (units an hour; required with `spend_required`, since `--spend` is counted by it) and `check` (a shell line that must succeed there before the job starts). A new table or another value counts at once: slurm's own settings do not change. A user may add one of their own (section 7, "Your own machines"). |
+| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle`, `pull`, or `cluster`, a slurm somebody else runs, whose `[outside.NAME.cluster]` table is in `site.example.toml`; its `max_open` is 10, its `poll_every_s` 120, and `spend_required` holds only with a budget), `max_open` (machines the jobs of one user may have open at once, 1: each user has an account of their own), `renews_day` (0: the day of the month its credit renews; 31 is the last day of any month), `use_up_days` (0: so many days before it, jobs use what is left as if it cost nothing, where it would be lost; section 7), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `cheap` (none: the kinds that cost credit and that a job may use without naming them; each is one of this table's accelerators), `paid_after_s` (3600: how long such a job waits before it may), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `uncollected_s` (3600: how long a machine whose job has ended waits for its results to be collected before it ends itself), `idle_stop_s` (900: how long a job may leave its GPU unused before it is stopped; 0: never), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). The keys of who may use it: "Who may use a machine" below. `[[outside.NAME.accelerators]]` tables say which kinds of machine to offer; without one, those measured for its `kind` (`slurm/outside/catalogue.toml`). Each: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `count` (1: how many GPUs of that memory a machine has), `rate` (units an hour; required with `spend_required`, since `--spend` is counted by it) and `check` (a shell line that must succeed there before the job starts; not for a cluster, whose kinds may have `options`, words for `sbatch`). A new table or another value counts at once: slurm's own settings do not change. A user may add one of their own (section 7, "Your own machines"). |
 | `gpu_check_hint` | absent | Table with `pattern` (a regular expression, upper and lower case alike) and `message`. A GPU job whose `--check` command does not match `pattern`, or that has none, is shown `message` as a note by `submit` and `urgent`; it is queued all the same. For a site with its own test that GPU jobs should pass, such as one of a model's settings. Not shown for a `--site` job. |
 | `mode` | `system` | `system`: the root install this README describes. `user`: slurm for an account without admin rights, built and run under that account's own folders (section 10). Needs `[slurm]`, exactly one node and `[user]` settings left at their defaults or set; in user mode `constrain_devices` defaults to `false`. |
 | `user` | all defaults | Table, used only with `mode = "user"` (section 10). |
@@ -1222,6 +1223,38 @@ has `--after`, and names no results folder gets a line of advice under either se
 one with `--site`, `--node`, `--service`, `--anywhere`, `--local-reason` or `--max-jobs` above 1, urgent work, and a user who has no
 other machine for that project (for a job with a GPU, none with a GPU).
 
+### Running a job on somebody else's cluster (a university's, a national one)
+
+A slurm cluster that others run needs nothing of ours installed: `ssh`, `rsync` and `python3` on its login machine are enough. Add it once, as yourself:
+
+    gpujobs-pool add hpc --kind cluster --host hpc-login --root /scratch/proj/me/gpujobs --account proj \
+        --budget 500 --since 2027-01-31 --renew-hint 'renew-login' --refuse-none
+
+`--host` is a name that `ssh` reaches without a question (`ssh -o BatchMode=yes hpc-login true`). `--root` is an absolute folder on its large
+disk. `add` asks that slurm which GPUs it has, takes one GPU with its share of a node's cores and memory as one kind of machine, and has
+`sbatch --test-only` say whether such a job would be taken, which queues nothing. It shows the table before it saves it; correct it in the file
+where the centre's own rules differ, and add `memory_gb`, the GPU's own memory, which slurm does not tell. Then:
+
+    gpujobs-submit --project myproj --what 'train there' --class resume --resume-ok --name train1 \
+        --site hpc --accel h200 --spend 5 --repo ~/myproj --entry train.py --data data/small \
+        --setup 'uv sync -q --frozen' --fetch-back runs/train1 --check 'python train.py --dry-run' -- python train.py
+
+It is a job for an outside machine like those of the next section, whose options and rules hold, with these differences:
+
+- **Its queue.** The job is one batch job there and may wait for days. The job here holds itself between two looks (`retry_no_machine_s`, half an
+  hour), also while the command runs, and keeps no core. Results come home at each look; the leak guard sees the end within
+  about 20 minutes and lets the job go on, which then brings the rest.
+  All your jobs together ask that queue once a minute at most, and once more when a job is handed in or stopped.
+- **Its time limit.** Each batch job asks for what is left of `--spend`, or for the longest it may (`session_max_h`). A `resume` job that is
+  not done by then is handed in again and goes on from its results; a `restart` job fails.
+- **The budget** is yours to say: `--budget`, in node hours or GPU hours (`--unit`), and the day it began. What slurm there has counted since for that account,
+  other people's jobs included where it shows them, is taken from it. Where the centre has a command that prints what is left, name it with `left_command`. With no budget no `--spend` is asked for.
+- **Only by name.** No job goes there by itself: it names the cluster with `--site`, or the kind with `--accel`. To let jobs choose it, list the kind under `cheap`.
+- **A login that expires.** The jobs wait and name the command that renews it (`renew_hint`). A refused login is tried again after ten minutes, one try
+  for all jobs, since centres shut out a login that goes on failing; `gpujobs-pool test hpc` tries at once. A run there goes on meanwhile.
+- **On the login machine** run only the copy, `--setup` and a check that the imports are found. A `--check` that must run there runs at the start of the job.
+- An unused GPU is not noticed there (`idle_stop_s` does nothing).
+
 ### Running a job on an outside machine (Colab, Kaggle, a laptop that accepts no logins)
 
 A site file may also name machines that belong to no slurm: a service that lends them, such as Google Colab
@@ -1425,6 +1458,7 @@ their own Colab or Kaggle account, or a machine that accepts no logins and fetch
     gpujobs-pool add lab --kind slurm --host lab-login --shared-account no --project ~/myproj
     gpujobs-pool add mycolab --kind colab --env-file ~/.config/colab-pool/env --refuse-none
     gpujobs-pool add mykaggle --kind kaggle --max-open 2 --refuse-none
+    gpujobs-pool add hpc --kind cluster --host hpc-login --root /scratch/proj/me/gpujobs --account proj --refuse-none   # a slurm somebody else runs
     gpujobs-pool test lab                 # is everything there that a job needs?
     gpujobs-pool measure lab              # time it again for the Specifications page; `add` does it once by itself
     gpujobs-pool remove lab               # no new job from now on; it goes once its last job has ended

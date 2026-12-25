@@ -104,17 +104,36 @@ class SlurmRun(SshMachine):
             self._call(f"python3 -c {shlex.quote(ONLY_THESE)} {target}", stdin=standing, timeout=self.copy_timeout_s)
 
     def start(self, work: Work, *, check: str, until: float) -> None:
-        """`until` is for machines that cost credit: none does here."""
         work = work.at(self.root, self.there.data_root)
         if not self._number():  # else handed in by a try whose answer was lost
             self._prepare(work, check)
             state = shlex.quote(self._state)
-            line = shlex.join([*work.asks, *self._submit_words(), "--name", self._job_name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
             self._call(f"rm -f {state}/exit {state}/pid; {self._note_there(work)}")
-            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {remote.chosen_by_its_user(self.site.submit_command)} {line}) || "
-                        f"{{ code=$?; [ $code = {SSH_FAILED} ] || rm -f {state}/sent; exit $code; }}; "  # refused: then nothing was handed in
-                        f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)
+            self._hand_in(work, until)
         self._handed_in()
+        self._await_start()
+
+    def _hand_in(self, work: Work, until: float) -> None:
+        state = shlex.quote(self._state)
+        self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self._submit_line(work, until)}) || "
+                    f"{{ code=$?; [ $code = {SSH_FAILED} ] || rm -f {state}/sent; exit $code; }}; "  # refused: then nothing was handed in
+                    f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)
+
+    def _submit_line(self, work: Work, until: float) -> str:  # `until` is for machines that cost credit: none does here
+        """The shell line that hands the job in there and prints its number last."""
+        state = shlex.quote(self._state)
+        line = shlex.join([*work.asks, *self._submit_words(), "--name", self._job_name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
+        return f"{self.site.submit_command} {remote.chosen_by_its_user(self.site.submit_command)} {line}"
+
+    def _states(self) -> str:
+        """The shell line that prints the number and the state of each job there."""
+        return "squeue -h -o '%i %T'"
+
+    def _named(self) -> str:
+        """... and the number and the name."""
+        return "squeue -h -o '%i %j'"
+
+    def _await_start(self) -> None:
         given = self.clock()
         while self._waits():
             if self.clock() - given > START_WITHIN_S:
@@ -138,7 +157,7 @@ class SlurmRun(SshMachine):
     def _number(self) -> str:
         """The run's job there, "" when it was not handed in. By its name when the number was lost with the connection."""
         state = shlex.quote(self._state)
-        found = self._slurm(f"cat {state}/job 2>/dev/null || {{ [ ! -e {state}/sent ] || squeue -h -o '%i %j'; }}").strip()
+        found = self._slurm(f"cat {state}/job 2>/dev/null || {{ [ ! -e {state}/sent ] || {self._named()}; }}").strip()
         if gpu_jobs.JOB_ID.fullmatch(found):
             return found
         number = next((number for number, _, name in (line.partition(" ") for line in found.splitlines()) if name.rpartition(":")[2] == self._job_name), "")
@@ -150,13 +169,13 @@ class SlurmRun(SshMachine):
         state = shlex.quote(self._state)
         # the code is looked for again after the queue: the job may end between the two
         said = self._slurm(f"code() {{ cat {state}/exit 2>/dev/null; }}; code && exit; n=$(cat {state}/job 2>/dev/null) || {{ echo {Phase.UNSTARTED}; exit; }}; "
-                           f"all=$(squeue -h -o '%i %T') || exit; at=$(printf '%s\\n' \"$all\" | awk -v n=\"$n\" '$1 == n {{ print $2 }}'); "
+                           f"all=$({self._states()}) || exit; at=$(printf '%s\\n' \"$all\" | awk -v n=\"$n\" '$1 == n {{ print $2 }}'); "
                            f"[ -n \"$at\" ] && echo \"$at\" || code || echo {GONE}").strip()
         if said == Phase.UNSTARTED:
             return Status(Phase.UNSTARTED)
         if said == GONE:
             return Status(Phase.ENDED, why="its job there ended without a word of its own: it was cancelled there, or the machine went down")
-        if said in set(gpu_jobs.State):
+        if said.isupper():  # slurm's word for a job it still has, also one that `gpu_jobs.State` does not list (`man squeue`)
             return Status(Phase.QUEUED if said == gpu_jobs.State.PENDING else Phase.RUNNING)
         return Status(Phase.ENDED, int(said) if said.isdigit() else None)
 
@@ -182,7 +201,7 @@ class SlurmRun(SshMachine):
 
     def _cancel(self) -> None:
         if number := self._number():
-            self._slurm(f"scancel {number} || {{ all=$(squeue -h -o %i) && ! printf '%s\\n' \"$all\" | grep -qx {number}; }}")
+            self._slurm(f"scancel {number} || {{ all=$({self._named()}) && ! printf '%s\\n' \"$all\" | grep -q '^{number} '; }}")
 
     def remove(self) -> None:
         """Take the job out of the queue there, and the run's folder with it."""
@@ -199,6 +218,7 @@ class OtherSlurm:
     busy: Callable[[str], str] = lambda _kind: ""  # why no machine of a kind can be had there now, "" when one can (`sites_view`)
     results_while_running: bool = True
     goes_on_alone: bool = True
+    parks: bool = False
     machine: Callable[..., SlurmRun] = SlurmRun
 
     @property

@@ -181,6 +181,11 @@ class Account:
     open_lent: int = 0  # machines open for people the account is lent to; each takes a place too
 
     @property
+    def queues(self) -> bool:
+        """Whether it is somebody else's cluster: a job waits for its turn there, and its hours do not renew."""
+        return self.kind == site_config.OutsideKind.CLUSTER
+
+    @property
     def free(self) -> bool:
         """Whether the service gives its hours for nothing."""
         return self.credit is not None and self.credit.free

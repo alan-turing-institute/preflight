@@ -160,6 +160,7 @@ class Kaggle(OwnTool):
     idle_stop_s: float = 900.0
     results_while_running: bool = False
     goes_on_alone: bool = True
+    parks: bool = False
 
     @staticmethod
     def hours_of(accelerators: Iterable[Accelerator]) -> str:

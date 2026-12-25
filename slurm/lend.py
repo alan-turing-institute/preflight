@@ -31,6 +31,7 @@ SOCKET_UNIT = "gpujobs-lend.socket"
 Run = Callable[..., subprocess.CompletedProcess]
 #: Why an account or a machine of these kinds stays with its owner; those that can be lent are `borrowed.KINDS`.
 STAYS = {OutsideKind.PULL: "a job there runs as you, on your own computer, and could read everything you can",
+         OutsideKind.CLUSTER: "a login and its hours belong to the person its centre gave them to; ask the centre to add the other one",
          OutsideKind.KAGGLE: "each run there holds a token of your account, with which it can read your private data and start runs in your name"}
 #: What the entry of another slurm needs beside its host, as the options of `gpujobs-pool add`.
 ENTRY = {"--root": "root", "--setup": "setup", "--submit-command": "submit_command", "--status-command": "status_command", "--data-root": "data_root"}

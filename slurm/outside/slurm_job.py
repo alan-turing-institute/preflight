@@ -71,10 +71,8 @@ class SlurmJob:
         """The record of the pause's end goes first (`pause.py`): a job held without one would stay held."""
         try:
             record = pauses.arm(self.id, pauses.PauseEnd(at=int(until) + 1))
-            if self.placed:
-                gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), "placed": True})
-            elif places is not None:
-                gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), "places": places})
+            waits_for = {"placed": True} if self.placed else {"places": places} if places is not None else {"looks": True}
+            gpu_jobs.write_json(self.folder / PARKED, {"pause": str(record), **waits_for})
         except OSError as error:
             print(f"[outside] could not record when to try again: {error}", flush=True)
             return False
@@ -165,14 +163,16 @@ def own_pause(job_id: str, folder: Path) -> tuple[Path, dict[str, object]] | Non
     return (records[-1], raw) if records and str(records[-1]) == raw.get("pause") else None
 
 
-def end_pause(job_id: str, folder: Path) -> None:
-    """End the pause the job made itself, if it is in that one still: the agent releases it by the record, in its order, unless something else
+def end_pause(job_id: str, folder: Path) -> bool:
+    """End the pause the job made itself, if it is in that one still; whether it is: the agent releases it by the record, in its order, unless something else
     holds the job too. The record keeps its time: of several the agent takes the newest, and a pause by hand made this moment is that."""
-    if found := own_pause(job_id, folder):
+    found = own_pause(job_id, folder)
+    if found:
         with contextlib.suppress(FileNotFoundError):  # released meanwhile
             written = found[0].stat()
             gpu_jobs.write_json(found[0], pauses.PauseEnd(at=int(time.time())).saved())
             os.utime(found[0], ns=(written.st_atime_ns, written.st_mtime_ns))
+    return bool(found)
 
 
 def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> tuple[Path, int | None] | None:
@@ -180,7 +180,7 @@ def _waits(job: gpu_jobs.QueuedJob, folder: Path) -> tuple[Path, int | None] | N
     not told). None when the job is not (or no longer) in that pause: one who pauses it by hand writes a newer record, one who
     resumes it removes this."""
     found = own_pause(job.job_id, folder)
-    if found is None or found[1].get("placed"):
+    if found is None or found[1].get("placed") or found[1].get("looks"):  # it waits for `placement`, or only for its next look
         return None
     places = found[1].get("places")
     return found[0], places if isinstance(places, int) else None

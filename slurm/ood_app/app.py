@@ -2711,7 +2711,7 @@ def _free_now(pool: pool_view.Pool) -> str:
     """The first thing a visitor wants to know: where a job could start now."""
     able = [m for m in pool.machines if m.state in {pool_view.State.FREE, pool_view.State.BUSY}]
     gpus = [m.label.replace("GPU free", f"a {m.gpu or 'GPU'}") + f" on {m.terms.title}" for m in able if m.gpus and m.state is pool_view.State.FREE]
-    lent = [f"{a.terms.title} opens a machine ({', '.join(o.name for o in sorted(a.offers, key=lambda o: o.rate))}) when a job asks for one, {'at no cost' if a.free else 'and uses credit'}"
+    lent = [f"{a.terms.title} {'takes a job into its own queue' if a.queues else 'opens a machine'} ({', '.join(o.name for o in sorted(a.offers, key=lambda o: o.rate))}) when a job asks for one, {'at no cost' if a.free else 'and uses credit'}"
             for a in pool.accounts if a.left and a.now[0] is pool_view.State.FREE]
     cores = [f"{m.cores_free} on {m.terms.title}" for m in sorted(able, key=lambda m: -m.cores_free) if m.cores_free]
     lines = [("GPUs", "; ".join([", ".join(gpus) or "none on the machines at no cost", *lent])),
@@ -2761,7 +2761,7 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
     free = a.left
 
     def offer(o: pool_view.Offer) -> str:
-        cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'from our price list, not measured yet'})</span>" if o.rate and not a.free else "free of charge"
+        cost = f"{o.rate:g} {esc(unit_name)} an hour <span class=\"small muted\">({'measured by a job' if o.measured else 'as its centre charges' if a.queues else 'from our price list, not measured yet'})</span>" if o.rate and not a.free else "free of charge"
         lasts = "no limit" if a.endless or not o.rate else "not known" if free is None else _hours_left(free / o.rate)
         size = f"{f'{o.count} × ' if o.count > 1 else ''}{o.memory_gb:g} GB" if o.memory_gb else "—"
         return (
@@ -2780,8 +2780,8 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
     facts = [
         *([("Now", credit.note, "")] if credit and credit.note and not stale else []),
         ("Credit left", "no limit" if a.endless else f"{credit.left:.1f} {unit_name}" if credit else "not known", "" if a.endless else promised),
-        *([] if a.endless else [("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else ""))]),
-        ("Machines open now", str(a.open_here + a.open_lent), f"at most {a.places} at once" + (f"; {a.open_lent} of them for people you lend the account to" if a.open_lent else "")),
+        *([] if a.endless or a.queues else [("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else ""))]),
+        ("Jobs there now" if a.queues else "Machines open now", str(a.open_here + a.open_lent), f"at most {a.places} at once" + (f"; {a.open_lent} of them for people you lend the account to" if a.open_lent else "")),
         (f"Used in the last {a.days:g} days", f"{sum(a.used.values()):.1f} {unit_name}", used),
     ]
     shown = "".join(f'<div class="pt-fact"><span class="meta">{esc(label)}</span><b class="num">{esc(value)}</b>'
@@ -2790,13 +2790,13 @@ def _account_card(a: pool_view.Account, first: SpecRow | None, viewer: str, warn
     heading = f"h-account-{esc(a.name)}"
     return (
         f'<section id="{esc(a.name)}" class="card{" stale" if stale else ""}"{SOON if a.old or not (a.read_at or a.failure) else ""} aria-labelledby="{heading}"><div class="card-head"><h2 id="{heading}">{'Lent for nothing' if a.free else 'Paid with credit'}: {esc(a.terms.title)}</h2>'
-        f'<span class="meta">a machine opens when a job asks for one{" · " + asked if asked else ""}</span></div>'
+        f'<span class="meta">{"a job goes there when it names it, and waits in the queue there" if a.queues else "a machine opens when a job asks for one"}{" · " + asked if asked else ""}</span></div>'
         + (f'<p class="notice err">{_ticks(a.failure)}</p>' if a.failure else "")
         + f'<div class="card-body account"><div class="pt-facts">{shown}<div class="pt-fact"><span class="meta">Who may use it</span>'
         f'<div class="who-may">{_who(a.terms, viewer)}{_going(a.terms, warn_days, now.date())}</div></div></div>'
         + _spending(a, unit_name, root) +
-        '<p class="muted small">The service may have no machine of a kind free. The job then waits and asks again by itself. '
-        f'Credit is counted in the service\'s own {esc(unit_name)}; <code>--spend N</code> is the most of them the job may use. '
+        f'<p class="muted small">{"This cluster belongs to somebody else, and its own queue decides when a job starts." if a.queues else "The service may have no machine of a kind free. The job then waits and asks again by itself."} '
+        f'Credit is counted in {"its" if a.queues else "the service\'s"} own {esc(unit_name)}; <code>--spend N</code> is the most of them the job may use. '
         'Credit lasts: what is left and not promised to queued jobs, divided by the cost an hour, if spent on that kind alone.</p></div>'
         + _scrolling(f"Kinds of machine at {a.terms.title}", f'<table class="stack">{head}<tbody>{"".join(map(offer, sorted(a.offers, key=lambda o: o.rate)))}</tbody></table>') + "</section>")
 

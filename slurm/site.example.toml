@@ -203,6 +203,35 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # ram_gb = 12
 # memory_gb = 15
 # rate = 1.3                   # units an hour, until the account book has measured it
+#
+# A slurm cluster that somebody else runs, such as a national one (README, section 7, "Running a job on somebody else's cluster"):
+# [outside.hpc]
+# kind = "cluster"
+# repos_refused = []
+# session_max_h = 24           # the longest job it allows
+# max_open = 10                # jobs of one user there at once, those that wait in its queue counted
+# [outside.hpc.cluster]
+# host = "hpc-login"           # how ssh reaches it, without a question
+# root = "/scratch/proj/me/gpujobs"   # an absolute folder there for code and results
+# setup = "module load slurm"  # a line run before its own commands and in each job ("" = none)
+# account = "proj"             # sbatch --account ("" = the login's own)
+# options = ["--qos=long"]     # further words for every sbatch
+# budget = 500                 # what the allocation holds; 0 = there is none, and no --spend is asked for
+# since = 2027-01-31           # the day it began: what slurm there counted from then on is used
+# unit = "node hours"          # what the budget, and each kind's rate, count
+# left_command = ""            # a line there that prints what is left, one number; it goes before `budget`
+# renew_hint = "renew-login"   # what to run when the login has expired: jobs that wait for it show it
+# auth_expired_text = "Permission denied"   # what ssh says then
+# data_root = "/scratch/proj/me/data"       # for --data folders from outside the repository (default: `data` in `root`)
+# link_max_mb = 0              # the most one job may send, or bring home, over the link; 0 = no limit
+# [[outside.hpc.accelerators]] # one GPU with its share of a node
+# name = "h200"
+# runs = "cuda"
+# cores = 72
+# ram_gb = 115
+# memory_gb = 96
+# rate = 0.25                  # of the budget's unit an hour: a quarter of a node
+# options = ["--partition=gpu"]   # further words for the sbatch of this kind
 
 # Optional. Users whose jobs count at least at a level, for placing and the pause rule: `unix_user = "level"` (low, normal
 # or high). A job counts at the higher of its own level and its user's. Delete the line to remove the exception.

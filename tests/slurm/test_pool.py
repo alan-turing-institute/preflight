@@ -298,3 +298,48 @@ def test_paid_of_a_project_takes_the_place_of_what_its_jobs_had(monkeypatch: pyt
     assert record.projects() == {"a": Paid.NOW}
     assert record.load_state(folders["7"]) == record.State(paid_why="a talk")
     assert record.load_state(folders["8"]) == record.State(paid="no", ask="it is a lot")
+
+
+SINFO = """workq|gpu:h200:4(S:0-3)|288|460000|1-00:00:00|workq*
+cpu|(null)|128|512000|2-00:00:00|cpu
+big|gpu:h200:8|64+|512000+|12:30:00|big
+old|gpu:2|64|256000|infinite|old
+debug|gpu:h200:8|64+|512000+|30:00|debug
+"""
+CLUSTER = ["add", "hpc", "--kind", "cluster", "--host", "box", "--root", "/big/me", "--refuse-none", "--yes"]
+
+
+def test_a_cluster_is_added_with_the_kinds_its_slurm_lists(home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    answer = subprocess.CompletedProcess([], 0, SINFO, "")
+    monkeypatch.setattr(pool.add, "__defaults__", (lambda *_a, **_k: answer,))
+    answer.returncode, answer.stderr = 255, "no route"
+    assert pool.main(CLUSTER) == 1 and "no route" in capsys.readouterr().err and not machines.path_of("hpc").exists()
+    answer.returncode = 0
+    assert pool.main([*CLUSTER, "--account", "proj", "--budget", "50", "--since", "2027-01-31", "--sbatch-option=--qos=x", "--max-open", "4"]) == 0
+    found = machines.own(gpu_jobs.load_site()).site.outside["hpc"]
+    assert [(k.name, k.cores, k.ram_gb, k.rate, k.options) for k in found.accelerators] == [
+        ("h200", 72, 120.5, 0.25, ("--gres=gpu:h200:1",)), ("gpu", 32, 134.2, 0.5, ("--partition=old",)), ("h200-big", 8, 67.1, 0.125, ("--partition=big", "--gres=gpu:h200:1"))]
+    assert (found.session_max_h, found.max_open, found.spend_required) == (12.5, 4, True)
+    assert (found.cluster.account, found.cluster.options, found.cluster.unit, str(found.cluster.since)) == ("proj", ("--qos=x",), "node hours", "2027-01-31")
+
+
+def test_a_test_of_a_cluster_asks_its_slurm_whether_it_would_take_each_kind(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    taken = ("case \"$*\" in *--test-only*--partition=good*) echo 'sbatch: Job 7 to start at 2027-02-01T10:00:00 using 8 processors' >&2;; "
+             "*) echo 'allocation failure: Invalid account' >&2; exit 1;; esac")
+    for name, body in (("sinfo", "echo slurm 25.11.2"), ("sbatch", taken)):
+        (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tools / name).chmod(0o755)
+
+    def run(argv: list[str], **kw: object) -> subprocess.CompletedProcess:
+        return subprocess.run(["sh", "-c", argv[-1]], env={"PATH": f"{tools}:/usr/bin:/bin"}, check=False, **{k: v for k, v in kw.items() if k != "check"})
+
+    login = site_config.Remote("box", str(tmp_path / "big"))
+    kinds = tuple(site_config.Accelerator(name, site_config.Runs.CUDA, 8, 60.0, options=(f"--partition={name}",)) for name in ("good", "bad"))
+    there = site_config.Outside(site_config.OutsideKind.CLUSTER, kinds, spend_required=False, cluster=site_config.Cluster(login))
+    monkeypatch.setattr(pool.lenders, "lender", lambda *_: SimpleNamespace(credit=lambda: Credit(5.0, "node hours", 0), login=SimpleNamespace(works=lambda: None)))
+    assert not REAL_TEST("hpc", there, gpu_jobs.load_site(), run)
+    said = capsys.readouterr().out
+    assert "ok good: slurm there takes such a job, and expects to start it at 2027-02-01T10:00:00" in said and "NOT ok bad: slurm there refuses such a job: allocation failure: Invalid account" in said
+    assert "5.00 node hours left" in said and said.count("NOT ok") == 1

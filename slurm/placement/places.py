@@ -255,6 +255,7 @@ class Now:
                           0.0 if free_credit or lapses else price, credit.unit if credit else "", kind.name in there.cheap,
                           kind.name in asked.named, there.session_max_h * HOUR_S)
             why = out or ("" if kind.runs in asked.runs else f"its code does not run on {kind.runs}") or short_of_memory(asked, kind.memory_gb or None, kind.ram_gb)
+            why = why or (f"only for a job that names it: --accel {kind.name}" if not place.named and lenders.by_name_only(there, kind.name) else "")
             why = why or ("" if asked.resumes else rules.cut_off(place, price, mine))
             left_s = max(mine, 0.0) / place.price * HOUR_S if place.paid and mine is not None else math.inf
             found.append(Option(replace(place, out=why), name, kind.name, busy or self._refused(name, kind.name, there), last, there.paid_after_s, left_s, lapses))

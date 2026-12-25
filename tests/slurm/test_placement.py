@@ -294,6 +294,14 @@ def test_a_service_that_gives_its_hours_for_nothing_needs_no_spend(world: World)
     assert world.where(world.hand_in(spend="")) == "free"
 
 
+def test_somebody_elses_cluster_takes_a_job_only_by_name_unless_its_table_says_so(world: World) -> None:
+    world.gpu_free, theirs = False, dataclasses.replace(FREE, kind=site_config.OutsideKind.CLUSTER, max_open=9)
+    world.site = dataclasses.replace(world.site, outside={"free": theirs})
+    assert world.where(world.hand_in()) != "free" and world.where(world.hand_in("--accel", "T4")) == "free"
+    world.site = dataclasses.replace(world.site, outside={"free": dataclasses.replace(theirs, cheap=("T4",))})
+    assert world.where(world.hand_in()) == "free"
+
+
 def test_an_accounts_only_place_is_not_kept_for_later(world: World) -> None:
     world.gpu_free, world.left["free"] = False, 0.0
     world.site = dataclasses.replace(world.site, outside={**world.site.outside, "paid": dataclasses.replace(PAID, max_open=1)})

@@ -401,6 +401,7 @@ class OutsideKind(StrEnum):
     COLAB = "colab"  # Google Colab, over ssh through its own command line
     KAGGLE = "kaggle"  # Kaggle: a run is pushed whole and its files come back when it ends
     PULL = "pull"  # a machine that accepts no logins: its own worker fetches jobs and brings results
+    CLUSTER = "cluster"  # a slurm cluster somebody else runs: plain batch jobs in its own queue
     SLURM = "slurm"  # another slurm, as one of the machines a job may run on (`outside/lenders.py` makes it of a [remote.NAME])
 
 
@@ -426,6 +427,26 @@ class Accelerator:
     count: int = 1  # accelerators in the machine, each with that memory
     rate: float = 0.0  # of the service's unit an hour, until the account book has measured it; 0 = costs nothing (only without `spend_required`)
     check: str = ""  # a shell line that must succeed there before the job's command: that it is the machine asked for
+    options: tuple[str, ...] = ()  # on a cluster: further words for the `sbatch` of a job of this kind, such as its partition
+
+
+#: On somebody else's cluster a run is looked at no more often than this: centres forbid it.
+CLUSTER_POLL_LEAST_S = 60
+#: What a cluster's table means where it says nothing, if not what any other `Outside` does: its own queue sorts out many jobs at once.
+CLUSTER_DEFAULTS = {"poll_every_s": 120, "max_open": 10}
+
+
+@dataclass(frozen=True)
+class Cluster:
+    """`[outside.NAME.cluster]`: how a slurm cluster that somebody else runs is reached, and what a job there is charged to."""
+
+    login: Remote  # its keys `host`, `root`, `setup`, `data_root`, `link_max_mb`, `auth_expired_text` and `renew_hint` are those of a [remote.NAME]
+    account: str = ""  # `sbatch --account`; "": the login's own
+    options: tuple[str, ...] = ()  # further words for every `sbatch`, such as a quality of service or a reservation
+    budget: float = 0.0  # what the allocation holds, in `unit`; 0: there is none, and jobs use the cluster freely
+    since: date | None = None  # the day it began: what slurm there counted from then on is used
+    unit: str = "hours"  # what `budget` and each kind's `rate` an hour are counted in
+    left_command: str = ""  # a shell line there that prints how much is left, one number; it goes before `budget`
 
 
 @dataclass(frozen=True)
@@ -459,6 +480,7 @@ class Outside:
     env_file: str = ""  # `NAME=value` lines set for it, each user's (`~` allowed); never a key or an account name in this file
     access: Access = Access()  # who may use it, and from which projects (`access.py`)
     slurm: Remote | None = None  # the other slurm a table of `kind = "slurm"` stands for; no key of a table
+    cluster: Cluster | None = None  # for `kind = "cluster"`
 
     def accelerator(self, name: str) -> Accelerator | None:
         return next((a for a in self.accelerators if a.name == name), None)
@@ -947,8 +969,11 @@ def _number(value: Any, where: str, *, whole: bool = False, zero: bool = False) 
     return value
 
 
+_FOR_SBATCH = "words for sbatch, such as --partition=gpu"
+
+
 def _parse_accelerator(raw: Any, where: str) -> Accelerator:
-    a = _table(raw, where, {"name", "runs", "cores", "ram_gb"}, {"memory_gb": 0.0, "count": 1, "rate": 0.0, "check": ""})
+    a = _table(raw, where, {"name", "runs", "cores", "ram_gb"}, {"memory_gb": 0.0, "count": 1, "rate": 0.0, "check": "", "options": []})
     name = _text(a["name"], f"{where}.name")
     if not name or "," in name:  # `--accel A,B` splits at the comma
         raise SiteError(f"site file: {where}.name = {name!r}; expected a name without a comma")
@@ -958,13 +983,36 @@ def _parse_accelerator(raw: Any, where: str) -> Accelerator:
         memory_gb=float(_number(a["memory_gb"], f"{where}.memory_gb", zero=True)),
         count=int(_number(a["count"], f"{where}.count", whole=True)),
         rate=float(_number(a["rate"], f"{where}.rate", zero=True)), check=_text(a["check"], f"{where}.check"),
+        options=_names(a["options"], f"{where}.options", _FOR_SBATCH),
     )
+
+
+#: The keys of a [remote.NAME] that say how a login is reached.
+_SSH_REFUSED = "Permission denied"  # what OpenSSH says of a login the other side does not take, an expired certificate among them
+_LOGIN_KEYS = ("setup", "data_root", "link_max_mb", "auth_expired_text", "renew_hint")
+
+
+def _parse_cluster(raw: Any, where: str) -> Cluster:
+    own = {f.name: f.default for f in fields(Cluster) if f.name != "login"}
+    t = _table(raw, where, {"host", "root"}, own | {f.name: f.default for f in fields(Remote) if f.name in _LOGIN_KEYS} | {"auth_expired_text": _SSH_REFUSED})
+    login = _parse_remotes({where: {key: t[key] for key in ("host", "root", *_LOGIN_KEYS)}})[where]
+    if not login.root.startswith("/"):  # a run's folder is known then without asking, also while the login is expired
+        raise SiteError(f"site file: {where}.root = {login.root!r}; expected an absolute folder there, such as /scratch/me/gpujobs")
+    if t["since"] is not None and (not isinstance(t["since"], date) or isinstance(t["since"], datetime)):
+        raise SiteError(f"site file: {where}.since = {t['since']!r}; expected a date without quotes, such as 2027-01-31")
+    if t["budget"] and not t["since"] and not t["left_command"]:
+        raise SiteError(f"site file: {where}.budget needs since: the day the allocation began, from which its use is counted")
+    if not t["unit"]:
+        raise SiteError(f"site file: {where}.unit is empty: say what the budget is counted in, such as \"node hours\"")
+    return Cluster(login, _text(t["account"], f"{where}.account"), _names(t["options"], f"{where}.options", _FOR_SBATCH),
+                   float(_number(t["budget"], f"{where}.budget", zero=True)), t["since"], _text(t["unit"], f"{where}.unit"), _text(t["left_command"], f"{where}.left_command"))
 
 
 def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
     if not isinstance(raw, dict):
         raise SiteError(f"site file: [outside] must hold one [outside.NAME] table per site; {_HINT}")
     defaults = {f.name: f.default for f in fields(Outside) if f.name not in {"kind", "accelerators", "access", "repos_refused", "slurm"}} | ACCESS_KEYS
+    defaults |= dict.fromkeys((*CLUSTER_DEFAULTS, "spend_required"))  # what they are depends on the kind
     found = {}
     for name, table in raw.items():
         where = f"outside.{name}"
@@ -976,11 +1024,22 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         kind = _enum(OutsideKind, t["kind"], f"{where}.kind")
         if kind is OutsideKind.SLURM:
             raise SiteError(f"site file: {where}.kind = {kind.value!r}: another slurm is a [remote.{name}] table")
+        if (kind is OutsideKind.CLUSTER) is not (t["cluster"] is not None):
+            raise SiteError(f"site file: [{where}.cluster] goes with kind = \"cluster\", and that kind needs it: at least its host and root")
+        cluster = _parse_cluster(t["cluster"], f"{where}.cluster") if t["cluster"] is not None else None
+        t |= {key: value if cluster else getattr(Outside, key) for key, value in CLUSTER_DEFAULTS.items() if t[key] is None}
+        if t["spend_required"] is None:
+            t["spend_required"] = not cluster or bool(cluster.budget or cluster.left_command)
+        if cluster and isinstance(t["poll_every_s"], int) and t["poll_every_s"] < CLUSTER_POLL_LEAST_S:
+            raise SiteError(f"site file: {where}.poll_every_s = {t['poll_every_s']}: at least {CLUSTER_POLL_LEAST_S} on a cluster, whose people forbid asking more often")
         if t["accelerators"] is None:
             t["accelerators"] = _catalogue().get(kind)
         if not isinstance(t["accelerators"], list) or not t["accelerators"]:
             raise SiteError(f"site file: {where}.accelerators: at least one [[{where}.accelerators]] table ({CATALOGUE.name} lists none for {kind})")
         accelerators = tuple(_parse_accelerator(a, f"{where}.accelerators[{i}]") for i, a in enumerate(t["accelerators"]))
+        if odd := next((a.name for a in accelerators if (a.check if cluster else a.options)), ""):
+            raise SiteError(f"site file: {where}.accelerators: {odd}: " + ("check does not go with a cluster: its slurm gives what is asked for" if cluster
+                            else "options are words for the sbatch of a cluster"))
         if len({a.name for a in accelerators}) < len(accelerators):
             raise SiteError(f"site file: {where}.accelerators: two share a name")
         refused = {key: _names(t[key], f"{where}.{key}", what)
@@ -1003,7 +1062,7 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
             raise SiteError(f"site file: {where}.use_up_days needs renews_day: the day of the month by which the credit is to be used")
         whole["idle_stop_s"] = int(_number(t["idle_stop_s"], f"{where}.idle_stop_s", whole=True, zero=True))
         found[name] = Outside(
-            kind=kind, accelerators=accelerators, access=_access(t, where), **refused,
+            kind=kind, accelerators=accelerators, access=_access(t, where), cluster=cluster, **refused,
             session_max_h=float(_number(t["session_max_h"], f"{where}.session_max_h")), spend_required=t["spend_required"],
             tool=_text(t["tool"], f"{where}.tool"), env_file=_text(t["env_file"], f"{where}.env_file"), **whole,
         )

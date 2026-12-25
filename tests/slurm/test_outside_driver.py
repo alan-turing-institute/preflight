@@ -79,7 +79,7 @@ class Slurm:
 class Service:
     """Machines by name. `script` says what each look at one gives, the last answer for ever; an exception is raised."""
 
-    results_while_running, goes_on_alone = True, False
+    results_while_running, goes_on_alone, parks = True, False, False
 
     def __init__(self, *script: object, left: float = 100.0, refuse: dict[str, Exception] | None = None) -> None:
         self.script, self.left, self.refuse = list(script), left, refuse or {}
@@ -455,7 +455,7 @@ QUEUED = Status(Phase.QUEUED)
 class Batch(Service):
     """A service that takes a run whole and starts it when it can: nothing is there before `start`, and nothing comes home before the end."""
 
-    results_while_running, goes_on_alone = False, True
+    results_while_running, goes_on_alone, parks = False, True, False
 
     def open(self, name: str, accelerator: str) -> Service:
         self.seen.append(f"open {name} {accelerator}")
@@ -477,6 +477,12 @@ def test_the_time_in_a_services_own_queue_costs_nothing_and_is_not_the_runs(driv
     assert (spell.opened_at, spell.over, spell.ended) == (1100.0, 1160.0, End.DONE) and entry.used == pytest.approx(1.25 * 60 / 3600)
     assert spell.until == pytest.approx(1100 + 3600 / 1.25, abs=SITE.poll_every_s)  # all of the time its spend allows, from its own start
     assert service.seen[-2:] == ["fetch ended=True", "close gj-50-0"]
+
+
+def test_a_run_that_had_begun_before_the_last_look_told_so_counts_from_its_start(drive: Callable[..., Driver], tmp_path: Path) -> None:
+    over = Status(Phase.ENDED, 0, began=1030.0, over=1110.0)
+    drive(Batch(UNSTARTED, QUEUED, QUEUED, over), slurm := Slurm()).run()  # looked at at 1000 and 1060: an old answer, or a login that had expired
+    assert slurm.saved[0].opened_at == 1030.0 and next(iter(book.read(tmp_path / "book.jsonl").values())).used == pytest.approx(1.25 * 80 / 3600)
 
 
 def test_a_long_wait_in_that_queue_keeps_no_core_and_the_run_is_found_again(drive: Callable[..., Driver], tmp_path: Path) -> None:

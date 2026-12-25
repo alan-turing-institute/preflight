@@ -5,7 +5,7 @@ down. A machine is given back once its job has had no driver running for `grace_
 after a reboot and take its machine up again. A job that is only paused counts as having no driver. When slurm does not
 answer, nothing is given back. Machines opened elsewhere (a browser) are reported, never touched.
 
-What is still on the machine comes home into the result folder while the job is in the queue, which then goes on from it. For
+What is still on the machine comes home into the result folder while the job is in the queue, which then goes on from it, at once if it held itself. For
 a job that is gone it is `<folder>.recovered-<job>` beside it: the work may have been sent again and be writing there.
 
 It also deletes what old submissions left on this machine (`prune`), and `switch_on` starts its timer.
@@ -44,7 +44,7 @@ from outside.provider import (
     Unreadable,
     Work,
 )
-from outside.slurm_job import let_next, submissions, was_cancelled
+from outside.slurm_job import end_pause, let_next, submissions, was_cancelled
 
 SEEN, ELSEWHERE, LENT_SEEN = "guard.json", "elsewhere.json", "guard-lent.json"
 #: A borrower's job ends by itself when it has used what it may; one that has not so long after is ended by the lender's guard.
@@ -148,6 +148,9 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
                     if at_work and (job in queued or not cancelled(job)):
                         out(f"[guard] {spell.name}: its run ends by itself, and then its results come")
                         continue
+                    if provider.parks and not at_work and folder in places and end_pause(job, folder):
+                        out(f"[guard] {spell.name}: its run has ended, and its job is let go to bring the results home")
+                        continue
                     spell, home = _save_last(machine, work if folder in places or job in unknown else recovered(work, job), spell, now,
                                        lambda s, folder=folder, job=job: files.save_spell(folder, job, s), out)
                     kept = provider.goes_on_alone and not (home or at_work)
@@ -162,6 +165,8 @@ def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.
             spell = dataclasses.replace(spell, ended=End.NOT_HOME if spell.exit is not None and not home else end_of(spell, why))
             files.save_spell(folder, job, spell)
             book.write(book.path_of(name), reading(work, job, spell, now if machine else alone[spell.name], site))
+            if folder in places:
+                end_pause(job, folder)  # it held itself until the next look: there is nothing more to wait for
             alone.pop(spell.name)
             closed += bool(machine)
             out(f"[guard] {spell.name} of job {job} ({work.project}) {'given back' if machine else 'is gone'}: {spell.ended}")

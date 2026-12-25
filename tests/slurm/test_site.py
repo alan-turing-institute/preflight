@@ -101,6 +101,35 @@ def test_outside_machines_default_to_none_and_are_read(tmp_path: Path) -> None:
     assert free.accelerator("T4").rate == 0
 
 
+CLUSTER = "[outside.c]\nkind = 'cluster'\nrepos_refused = []\n"
+TABLE = "[outside.c.cluster]\nhost = 'h'\nroot = '/big'\n"
+
+
+def test_a_cluster_somebody_else_runs_is_read_with_what_goes_without_saying(tmp_path: Path) -> None:
+    free = gpujobs_site.load(write(tmp_path, MINIMAL + CLUSTER + T4 + "options = ['--partition=x']\n" + TABLE)).outside["c"]
+    assert (free.spend_required, free.max_open, free.poll_every_s, free.accelerators[0].options) == (False, 10, 120, ("--partition=x",))
+    assert (free.cluster.login.host, free.cluster.login.root, free.cluster.login.auth_expired_text) == ("h", "/big", "Permission denied")
+    budget = "budget = 5\nsince = 2027-01-31\n"
+    paid = gpujobs_site.load(write(tmp_path, MINIMAL + CLUSTER + "max_open = 3\n" + T4 + RATE + TABLE + budget)).outside["c"]
+    assert paid.spend_required and paid.max_open == 3 and (paid.cluster.budget, str(paid.cluster.since)) == (5.0, "2027-01-31")
+    assert gpujobs_site.load(write(tmp_path, MINIMAL + OUTSIDE + T4 + RATE)).outside["c"].max_open == 1
+
+
+@pytest.mark.parametrize(("text", "said"), [
+    (CLUSTER + T4, "needs it"),
+    (OUTSIDE + T4 + RATE + TABLE, "goes with kind"),
+    (CLUSTER + T4 + TABLE.replace("/big", "big"), "absolute folder"),
+    (CLUSTER + T4 + RATE + TABLE + "budget = 5\n", "needs since"),
+    (CLUSTER + T4 + TABLE + "budget = 5\nsince = 2027-01-31\n", "without a rate"),
+    (CLUSTER + "poll_every_s = 30\n" + T4 + TABLE, "at least 60"),
+    (CLUSTER + T4 + "check = 'true'\n" + TABLE, "check does not go"),
+    (OUTSIDE + T4 + RATE + "options = ['--x']\n", "options are words"),
+])
+def test_a_clusters_table_with_a_mistake_is_refused(tmp_path: Path, text: str, said: str) -> None:
+    with pytest.raises(gpujobs_site.SiteError, match=said):
+        gpujobs_site.load(write(tmp_path, MINIMAL + text))
+
+
 def test_fixture_site_file_loads(tmp_path: Path) -> None:
     site = gpujobs_site.load(ROOT / "tests/slurm/fixtures/site.toml")
     assert (site.name, site.cluster_name, site.account) == ("gpu-node-1", "spark", "local") and site.unified_memory and site.hostguard and site.dgx_gate
