@@ -19,7 +19,6 @@
   --bar-ink: #e5e7eb;
   --bar-muted: #9ca3af;
   --track: #e8eaee;
-  --used: #475569;
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 1px rgba(15, 23, 42, 0.03);
   --good: #0a7d0a;   --good-bg: #e6f4e6;
   --warn: #8a5a00;   --warn-bg: #fdf3dc;
@@ -46,7 +45,6 @@
     --accent-ink: #86b6ef;
     --bar: #05070a;
     --track: #262b31;
-    --used: #9aa5b4;
     --shadow: none;
     --good: #4cc94c;   --good-bg: rgba(12, 163, 12, 0.16);
     --warn: #f2c14e;   --warn-bg: rgba(250, 178, 25, 0.14);
@@ -165,10 +163,10 @@ table.machines.no-gpu th:nth-child(4) { width: auto; }
   table.machines.many tr.idle td.res svg, table.machines.many tr.idle td.gpu .blocks span { display: none; }
 }
 table.machines tr.silent td { padding-top: 3px; padding-bottom: 3px; }
-table.jobs th:nth-child(1) { width: 40%; }
-table.jobs th:nth-child(2) { width: 30%; }
-table.jobs th:nth-child(3) { width: 9%; }
-table.jobs th:nth-child(4) { width: 10%; }
+table.jobs th:nth-child(1) { width: 38%; }
+table.jobs th:nth-child(2) { width: 25%; }
+table.jobs th:nth-child(3) { width: 13%; }
+table.jobs th:nth-child(4) { width: 12%; }
 tr.part th { font-size: 12.5px; font-weight: 650; color: var(--ink-2); padding-top: 2px; padding-bottom: 1px; text-transform: none; letter-spacing: 0; }
 tr.part th .meta { color: var(--muted); font-weight: 400; margin-left: 4px; }
 table.machines .badge { margin-left: 4px; }
@@ -202,7 +200,6 @@ svg.block { width: 13px; height: 13px; flex: none; }
 .res .track { fill: var(--track); }
 .res .fill { fill: var(--accent); }
 .res .fill.warn { fill: #fab219; }
-.res .fill.used { fill: var(--used); }
 .res .other { fill: var(--idle); }
 .res .mark { fill: var(--ink); }
 .res span { font-size: 12.5px; color: var(--ink-2); }
@@ -216,6 +213,7 @@ table.jobs .sub > * { margin-right: 6px; }
 table.jobs .what { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 table.jobs td.where > div:first-child { margin-top: 0; }
 table.jobs td.num.res { white-space: normal; }
+table.jobs .does { color: var(--muted); }
 tr.group summary { cursor: pointer; }
 details.filters[open] { flex-basis: 100%; }
 details.filters > summary { padding: 5px 14px; font-size: 13px; }

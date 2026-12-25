@@ -590,13 +590,13 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     table = page[page.index('id="h-pool"'):page.index('id="h-queue"')]
     ours, far, there, colab = table.split('<td class="lead"')[1:]
     assert "0 of 0" not in table  # a figure nobody has is not shown
-    assert "Our DGX" in ours and "13 of 20 held · 49% busy" in ours and "39.0 of 120.0 GB held" in ours  # their use is not measured: a mark, no third part
+    assert "Our DGX" in ours and "13 of 20 cores held, 49% really busy" in ours and "39.0 of 120.0 GB held" in ours  # their use is not measured: a mark, no third part
     assert ours.index('href="/r/job/7"') < ours.index('href="/r/job/9"') and "/job/8" not in ours  # the GPU's first; not the one that only drives the Mac
     assert "p: &lt;there&gt;" in far and "no answer: our job is there" in far and "<summary>why</summary><p><code>x</code></p>" in far
     assert "by others" not in far and "A100" not in far  # one line for a machine that does not answer, the reason behind a click
     assert "Mac &lt;b&gt;" in there and 'href="/r/job/8"' in there and 'href="/r/machines#mac"' in there
     assert "who may use them, and what they cost →" in page
-    assert "Opens for a job" in colab and "1 machine open<" in colab and "credit left: 100.0 units, renews 30 Oct<" in colab and "T4 or A100<" in colab and "1 for people you lend the account to" in colab
+    assert "Opens for a job" in colab and "1 machine open, credit left: 100.0 units, renews 30 Oct<" in colab and "T4 or A100<" in colab and "1 for people you lend the account to" in colab
     said = page[page.index('class="summary"'):page.index('id="h-pool"')]
     assert 'job/7">train</a> <span class="jobid">#7</span></span> is on our GPU, ' in said and '<a href="#jobs-running">1</a> job runs on processor cores.' in said
     assert '<a href="#jobs-running">1</a> job runs on other machines.' in said
@@ -839,3 +839,8 @@ def test_only_the_last_few_finished_jobs_are_shown_failed_ones_first() -> None:
     recent = page[page.index('id="h-recent"'):].split("</section>")[0]
     assert recent.count('class="lead"') == app.RECENT_ROWS and recent.index(">run99</a>") < recent.index(">run20</a>")
     assert f"{len(finished)} finished in the last 24 hours, 1 failed" in said(page)
+
+
+@pytest.mark.parametrize(("code", "words"), [("0:0", ""), ("5:0", "exit code 5"), ("0:9", "ended by signal 9"), ("0:125", "")])
+def test_how_a_job_ended_in_words(code: str, words: str) -> None:
+    assert app._exit_words(code) == words  # 125 is slurm's mark for out of memory, which the state says already

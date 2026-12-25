@@ -555,11 +555,17 @@ def _waits_cell(waits_on: list[dict[str, str]], root: str, job_id: str = "") -> 
     return f'<div class="why">waits for:</div><ul class="waits">{items}</ul>'
 
 
+#: The signal slurm shows of a job that ran out of memory: its SIG_OOM, 253, less the bit for a core dump (128).
+OOM_SIGNAL = "125"
+
+
 def _exit_words(exit_code: str) -> str:
-    """sacct's `code:signal` in words, '' for a clean exit: '1:0' is 'exit 1', '0:9' is 'signal 9'."""
+    """sacct's `code:signal` in words, '' for a clean exit: '1:0' is 'exit code 1', '0:9' is 'ended by signal 9'."""
     code, _, signal = exit_code.partition(":")
-    words = [f"exit {code}"] if code not in {"", "0"} else []
-    words += [f"signal {signal}"] if signal not in {"", "0"} else []
+    if signal == OOM_SIGNAL:
+        return ""  # slurm's mark for a job that ran out of memory, which its state says in words
+    words = [f"exit code {code}"] if code not in {"", "0"} else []
+    words += [f"ended by signal {signal}"] if signal not in {"", "0"} else []
     return ", ".join(words)
 
 
@@ -1113,7 +1119,7 @@ def _gauge(total: float, held: float, words: Callable[[float, float], str], used
 
 
 def _core_words(held: float, total: float) -> str:
-    return f"{held:.0f} of {total:.0f} held"
+    return f"{held:.0f} of {total:.0f} cores held"
 
 
 def _memory_words(held: float, total: float) -> str:
@@ -1193,7 +1199,7 @@ def _account_line(a: pool_view.Account, there: list[dict[str, object]], root: st
     left = f"credit left: {a.left:.1f} {a.credit.unit}{f', renews {a.renews:%-d %b}' if a.renews else ''}" if a.left is not None and not a.endless and a.credit else ""
     opened = f"{jobs_view.counted(a.open_here + a.open_lent, 'machine')} open" if a.open_here + a.open_lent else ""
     return Line(
-        Group.SERVICES, a.name, a.terms.title, state, label, a.failure or opened, under_html=_under(esc(left)),
+        Group.SERVICES, a.name, a.terms.title, state, label, ", ".join(filter(None, (a.failure or opened, left))),
         gpu=" or ".join(filter(None, (", ".join([*kinds][:-1]), *[*kinds][-1:]))), jobs_html=_named(there, root),
         also_html=_under(f"{a.open_lent} for people you lend the account to" if a.open_lent else ""),
         ours_there=bool(there or a.open_here or a.open_lent))
@@ -1269,9 +1275,9 @@ def _gauge_cell(gauge: Gauge | None, label: str) -> str:
         return f'<td class="res none" data-k="{label}">{_NOTHING}</td>'
     words = gauge.words
     if gauge.other is not None and gauge.other >= OTHERS_SAID * gauge.total:
-        words += f" · {gauge.other / gauge.total:.0%} other"
+        words += f", {gauge.other / gauge.total:.0%} used by others"
     elif gauge.busy is not None:
-        words += f" · {gauge.busy / gauge.total:.0%} busy"
+        words += f", {gauge.busy / gauge.total:.0%} really busy"
     held, other, busy = (None if v is None or not gauge.total else v / gauge.total for v in (gauge.held, gauge.other, gauge.busy))
     return (f'<td class="res" data-k="{label}">{_bar(held, warns=False, other=other, mark=busy)}'
             f'<span class="num">{esc(words)}</span></td>')
@@ -1399,9 +1405,9 @@ def _cores_used(r: jobs_view.HistoryRow) -> str:
 QUEUE_COLUMNS = (
     Column("Job", "", "job", lambda r: str(r["short"]).casefold()),
     Column("Where, or why it waits", "", "state", lambda r: (str(r["place"]), str(r["waiting"]))),
-    Column("For", "num", "running", lambda r: _num(r["elapsed_s"]) if r["kind"] == Kind.RUNNING else -_num(r["submitted"]) if r["submitted"] else None),
-    Column("Cores", "res", "cores", lambda r: _num(r["cpus"])),  # what it asked for: every job has that
-    Column("Memory", "res", "memory", lambda r: _num(r["mem_mb"])),
+    Column("Runs or waits for", "num", "running", lambda r: _num(r["elapsed_s"]) if r["kind"] == Kind.RUNNING else -_num(r["submitted"]) if r["submitted"] else None),
+    Column("Cores: used of asked", "res", "cores", lambda r: _num(r["cpus"])),  # what it asked for: every job has that
+    Column("Memory: used of asked", "res", "memory", lambda r: _num(r["mem_mb"])),
 )
 QUEUE_VIEW = TableView(
     QUEUE_COLUMNS,
@@ -1439,7 +1445,8 @@ def _why_waits(r: Mapping[str, object], wait: Wait, root: str) -> str:
 
 def _where_cell(r: Mapping[str, object], cores_free: int | None, root: str) -> str:
     if r["kind"] == Kind.RUNNING:
-        said = f"<div>{esc(r['place'] or r['node'])}</div>" + ('<div class="why">shares a GPU</div>' if r["shards"] else "")
+        on = "shares a GPU" if r["shards"] else "on the GPU" if r["gpus"] else "" if r["outside"] else "on processor cores"
+        said = f"<div>{esc(r['place'] or r['node'])}</div>" + (f'<div class="why">{on}</div>' if on else "")
     else:
         label = f"<div>{esc(r['state_label'])}</div>" if r["kind"] == Kind.PAUSED else ""
         said = label + _why_waits(r, _wait_of(r, cores_free), root) + (f'<div class="why">meant for {esc(r["place"])}</div>' if r["place"] else "")
@@ -1451,8 +1458,8 @@ def _used_cell(label: str, used: float | None, asked: float | None, words: Calla
                warns: bool) -> str:
     """What a job asked for, as a small bar filled by what it uses, where that is measured."""
     if used is None or not asked:
-        return f'<td class="num res" data-k="{label}"><span class="num">{esc(alone)}</span></td>'
-    return (f'<td class="num res" data-k="{label}">{_bar(used / asked, "fill used", warns=warns)}'
+        return f'<td class="num res" data-k="{label}"><span class="num">{esc(alone)} asked</span></td>'
+    return (f'<td class="num res" data-k="{label}">{_bar(used / asked, warns=warns)}'
             f'<span class="num">{esc(words(used, asked))}</span></td>')
 
 
@@ -1467,13 +1474,13 @@ def _sub_line(r: Mapping[str, object], viewer: str) -> str:
 
 def _for_cell(r: Mapping[str, object], now: datetime) -> str:
     if r["kind"] == Kind.RUNNING:
-        return f'<td class="num for">{esc(_duration(r["elapsed_s"]))}</td>'  # type: ignore[arg-type]
+        return f'<td class="num for"><span class="does">runs </span>{esc(_duration(r["elapsed_s"]))}</td>'  # type: ignore[arg-type]
     submitted = int(r["submitted"])  # type: ignore[call-overload]
     if not submitted:
         return f'<td class="num for">{_NOTHING}</td>'
     queued = datetime.fromtimestamp(submitted)  # noqa: DTZ006 - local, as the rest of the page
     return (f'<td class="num for" title="Queued {esc(_clock(queued, now))}. A requeued job counts from when it went back into the queue">'
-            f'{esc(_duration(max(0, int((now - queued).total_seconds()))))}</td>')
+            f'<span class="does">waits </span>{esc(_duration(max(0, int((now - queued).total_seconds()))))}</td>')
 
 
 def _job_row(r: Mapping[str, object], root: str, now: datetime, viewer: str, cores_free: int | None) -> str:
