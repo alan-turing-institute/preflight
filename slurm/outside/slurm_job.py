@@ -47,6 +47,11 @@ class SlurmJob:
     def spells(self) -> list[Spell]:
         return files.spells(self.folder)[1]
 
+    def next_number(self) -> int:
+        """A machine that could not be closed keeps its name at the service: the guard of its site would take a later one of that name for it."""
+        had = [spell for site in files.sites() for folder, _ in files.works(site) for job, spells in [files.spells(folder)] if job == self.id for spell in spells]
+        return max((int(spell.name.rpartition("-")[2]) + 1 for spell in had), default=0)
+
     def keep(self, spells: list[Spell]) -> None:
         files.save_spells(self.folder, self.id, spells)
 

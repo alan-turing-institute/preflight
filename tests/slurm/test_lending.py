@@ -587,7 +587,7 @@ def test_a_machine_whose_opening_was_cut_short_is_found_or_forgotten(world: Simp
 def test_a_borrowers_machine_is_no_stranger_to_the_lender(world: SimpleNamespace) -> None:
     world.at().open("gj-7-0", "T4")
     provider = SimpleNamespace(names=lambda _: ["gj-7-0", ""], close=None)
-    assert guard.strangers("lab", provider) == [""]
+    assert guard.strangers("lab", (), provider) == [""]
 
 
 # -- the commands -------------------------------------------------------------------------------------------------------

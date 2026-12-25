@@ -317,11 +317,13 @@ class Elsewhere:
     since: dict[str, float]  # name ("" for one opened in a browser) -> when a pass first saw it
 
 
-def sweep(site: str, provider: Provider, now: float, out: Callable[[str], None] = print) -> None:
+def sweep(site: str, beside: Collection[str], provider: Provider, now: float, out: Callable[[str], None] = print) -> None:
     """Close what is still open under a name whose record says it ended (an opening whose answer came too late, a closing the
-    service forgot), and write down for the jobs page, which must not wait for the service, what nobody here looks after."""
-    names = provider.names(_opened(site))
-    mine = _opened(site)  # read again after the asking: a job may have opened one under that name meanwhile
+    service forgot), and write down for the jobs page, which must not wait for the service, what nobody here looks after.
+    `beside`: the other tables of the account (`lenders.beside`), whose runs the service lists too; a job sent to one after another may have the same
+    name at each."""
+    names = provider.names(_opened(site, *beside))
+    mine = _opened(site, *beside)  # read again after the asking: a job may have opened one under that name meanwhile
     for name in {n for n in names if n in mine and mine[n].ended}:
         provider.close(name, mine[name].accelerator)
         out(f"[guard] {name} was still open at {site} although its job had given it up: closed")
@@ -338,14 +340,15 @@ def elsewhere(site: str) -> Elsewhere | None:
         return None
 
 
-def _opened(site: str) -> dict[str, Spell]:
-    """Every machine a submission still on this machine opened there, by name. The name holds a job's number, which slurm may give
+def _opened(*sites: str) -> dict[str, Spell]:
+    """Every machine a submission still on this machine opened at these tables of one account, by name. The name holds a job's number, which slurm may give
     out again: then the one that is open counts."""
-    spells = [spell for folder, _ in files.works(site) for spell in files.spells(folder)[1]] + [run.spell for run in lent_runs.every(site)]
+    spells = [spell for site in sites for folder, _ in files.works(site) for spell in files.spells(folder)[1]]
+    spells += [run.spell for site in sites for run in lent_runs.every(site)]
     return {spell.name: spell for spell in sorted(spells, key=lambda spell: not spell.ended)}
 
 
-def strangers(site: str, provider: Provider) -> list[str]:
+def strangers(site: str, beside: Collection[str], provider: Provider) -> list[str]:
     """Open machines of the account that no submission here knows, by the name they have ("" for one opened elsewhere)."""
-    mine = _opened(site)
+    mine = _opened(site, *beside)
     return [name for name in provider.names(mine) if name not in mine]

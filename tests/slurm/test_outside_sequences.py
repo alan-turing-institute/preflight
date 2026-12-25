@@ -118,6 +118,9 @@ class Slurm:
     def __init__(self, folder: Path) -> None:
         self.folder, self.why, self.parked, self.holds = folder, Why.AGAIN, False, 0
 
+    def next_number(self) -> int:
+        return len(self.spells())
+
     def spells(self) -> list[Spell]:
         return files.spells(self.folder)[1]
 

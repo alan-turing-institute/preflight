@@ -223,6 +223,9 @@ class Job(Protocol):
 
     def spells(self) -> list[Spell]: ...
 
+    def next_number(self) -> int:
+        """For the name of its next machine: above that of each it had, at any site, for two sites may be one account."""
+
     def keep(self, spells: list[Spell]) -> None:
         """Save the machines of this job; raises OSError when it cannot (then no machine is opened)."""
 
@@ -478,7 +481,7 @@ class Driver:
 
     def _new_spell(self) -> Spell:
         first = self.work.accelerators[0]
-        return Spell(f"gj-{self.job.id}-{len(self.job.spells())}", first, self.clock(), self._listed_rate(first))
+        return Spell(f"gj-{self.job.id}-{self.job.next_number()}", first, self.clock(), self._listed_rate(first))
 
     def _closed(self, spell: Spell) -> bool:
         """Close a kind that was not lent, in case its answer was wrong. The record stays open, and with it this job's place: no

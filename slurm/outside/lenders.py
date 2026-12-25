@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 import gpu_jobs
@@ -35,6 +36,23 @@ def terms(there: Remote | Outside) -> Outside:
     pace = int(tuning.sites_metered_every_s) if there.link_max_mb else Outside.poll_every_s
     return Outside(OutsideKind.SLURM, (Accelerator(ANY_GPU, Runs.CUDA, cores=0, ram_gb=0.0), Accelerator(CORES, Runs.CPU, cores=0, ram_gb=0.0)), max_open=NO_LIMIT, session_max_h=YEARS_H, spend_required=False,
                    poll_every_s=min(pace, Outside.sync_every_s), sync_every_s=max(pace, Outside.sync_every_s), access=there.access, slurm=there)
+
+
+def _account(name: str, there: Remote | Outside) -> tuple[str, ...]:
+    """What two tables have in common when each one's `Provider.names` lists the runs of both: the service with one sign-in, or one folder at a slurm.
+    A machine that calls here, and a lent account, is one of its own."""
+    site = terms(there)
+    if site.kind is OutsideKind.PULL or borrowed.owner_of(site.access.file):
+        return (site.kind, name)
+    if slurm := site.slurm or (site.cluster and site.cluster.login):
+        return (slurm.host, slurm.root)
+    return (site.kind, *(str(Path(path).expanduser()) if path else "" for path in (site.tool, site.env_file)))
+
+
+def beside(name: str, there: Remote | Outside, sites: Mapping[str, Remote | Outside]) -> tuple[str, ...]:
+    """The other tables of `sites` that name the account of this one, such as one for each kind of hour at Kaggle."""
+    mine = _account(name, there)
+    return tuple(other for other, table in sites.items() if other != name and _account(other, table) == mine)
 
 
 def away(name: str, site: Outside, now: float) -> str:
