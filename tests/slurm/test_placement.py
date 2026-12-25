@@ -761,7 +761,7 @@ def test_the_owner_is_asked_before_much_of_the_credit_goes(world: World, capsys:
 
 @pytest.mark.parametrize(("extra", "word"), [
     (("--paid", "now"), "--paid-why"), (("--accel", "A100"), "--paid-why"), (("--accel", "H100"), "your machines have"), (("--gpus", "2"), "not allowed"),
-    (("--fetch-to", "/x"), "--fetch-to does not go"), (("--runs", "abacus"), "--runs"), (("--spend", "nowhere=3"), "your machines are"), (("--remote-python", "python3"), "NAME=PATH"),
+    (("--fetch-to", "/x"), "--fetch-to does not go"), (("--runs", "abacus"), "--runs"), (("--spend", "nowhere=3"), "your machines are"), (("--remote-python", "python3"), "NAME=PATH"), (("--remote-python", "paid=$HOME/env/bin/python"), "no variable is filled in"),
     (("--data", "sets", "--fetch-back", "sets/out"), "lie in each other"), (("--data", "sets/out", "--fetch-back", "sets"), "lie in each other"),
     (("--data", "sets/env", "--data-base", "REPO/sets", "--fetch-back", "sets/out"), "sets lie in each other, and the data"), (("--fetch-back", ".git/hooks"), "programs are started"), (("--fetch-back", "sets/env/lib"), "programs are started"),
 ])

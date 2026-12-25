@@ -1132,7 +1132,7 @@ this machine which is not sent, a file of the repository that git does not track
 | `--card-gb GB` | the GPU memory it needs (default: as measured in earlier runs under `--name`, else all of `--mem`) |
 | `--runs KIND[,KIND]` | what its code can run on (default `cuda`) |
 | `--wait-first TIME` | wait up to this long, such as `2h`, for the fastest machine that can take it before it goes to another |
-| `--setup 'CMD'`, `--remote-python NAME=PATH` | what a fresh machine needs first, and the Python to use on the machine `NAME` |
+| `--setup 'CMD'`, `--remote-python NAME=PATH` | what a fresh machine needs first, and the Python to use on the machine `NAME` (`~/...`: in the home folder there; no `$VARIABLE`) |
 
 It is refused with two GPUs or more, and with `--service`, `--anywhere`, `--node`, `--size`, `--max-jobs` above 1,
 `--fetch-to` or the other `--fetch-*` options.

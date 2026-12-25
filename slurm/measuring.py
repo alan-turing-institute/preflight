@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import os
 import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -340,17 +340,9 @@ def order(target: Target, site: site_config.Site, *, level: str) -> tuple[UnderW
         return start(target, site, time.time(), level=level), True
 
 
-@contextlib.contextmanager
-def alone(*, wait: bool) -> Iterator[bool]:
+def alone(*, wait: bool) -> AbstractContextManager[bool]:
     """Whether no other process of this user queues timings now; with `wait`, once none does."""
-    _folder().mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
-    with (_folder() / ".lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
+    return fetch_record.alone_in(_folder(), wait=wait)
 
 
 def settle(mine: machines.Mine, now: float, run: Runner = subprocess.run) -> Iterator[str]:

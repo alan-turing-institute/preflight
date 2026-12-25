@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import json
 import shutil
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -150,17 +150,9 @@ def paid_of(asked: Asked, state: State, of_projects: Mapping[str, str]) -> Paid:
     return Paid(state.paid or of_projects.get(asked.project, Paid.DEFAULT))
 
 
-@contextlib.contextmanager
-def alone(*, wait: bool) -> Iterator[bool]:
+def alone(*, wait: bool) -> AbstractContextManager[bool]:
     """Whether no other process of this user places jobs now; with `wait`, once none does."""
-    base().mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
-    with (base() / ".lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
+    return fetch_record.alone_in(base(), wait=wait)
 
 
 @dataclass(frozen=True)
