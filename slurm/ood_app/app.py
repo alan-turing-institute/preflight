@@ -49,7 +49,7 @@ import site_config
 import sites_view
 import specs
 import usage
-from outside import borrowed, guard
+from outside import borrowed, guard, other_slurm
 from gpu_jobs import QueuedJob
 
 APP_DIR = Path(__file__).resolve().parent
@@ -67,8 +67,6 @@ PROJECTS_DEFAULT_DAYS = 7
 PRESET_DAYS = (7, 30, 90)
 HISTORY_PAGE = 50
 RECENT_ROWS = 10  # the queue page's last finished jobs; History has them all
-#: More waiting jobs than this behind one and the same job stand together under it, closed.
-GROUP_OVER = 3
 #: A restart planned within this long is told at the top of the queue page, a later one below the jobs.
 RESTART_NEAR = timedelta(days=1)
 #: What others use of a machine, as a share of it, from which its bar says so in words; less than a twentieth is no news.
@@ -227,7 +225,6 @@ class OtherSite:
     """Another slurm this one sends jobs to, as last read."""
 
     name: str
-    line: str  # how busy it is, and when that was read
     jobs: tuple[sites_view.Job, ...] = ()  # ours there
 
 
@@ -238,9 +235,8 @@ def _other_sites() -> list[OtherSite]:
         return []
     with contextlib.suppress(OSError):  # the page is worth more than a fresh figure
         sites_view.start_refresh(site)
-    views = [(name, there, sites_view.saved(name, there.host)) for name, there in sites_view.viewed(site).items()]
-    return [OtherSite(name, "; ".join(filter(None, (sites_view.describe(view), there.access.end))), view.good.jobs if view.good else ())
-            for name, there, view in views]
+    views = [(name, sites_view.saved(name, there.host)) for name, there in sites_view.viewed(site).items()]
+    return [OtherSite(name, view.good.jobs if view.good else ()) for name, view in views]
 
 
 def _pool() -> pool_view.Pool | None:
@@ -395,11 +391,15 @@ def _records(backend: Backend, queue: list[QueuedJob]) -> dict[str, Mapping[str,
 
 
 def job_rows(backend: Backend) -> list[dict[str, object]]:
-    """One dict per unfinished job, the shape the table and `api/jobs` share."""
+    """One dict per unfinished job, the shape the queue page and `api/jobs` share."""
+    return [row for row, _job, _record in _job_rows(backend, backend.events(None))]
+
+
+def _job_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[tuple[dict[str, object], QueuedJob, Mapping[str, object]]]:
+    """Each unfinished job's dict, with slurm's row and the job's record it was made from."""
     queue = backend.queue() or []
     by_id = {j.job_id: j for j in queue}
     records = _records(backend, queue)
-    events = backend.events(None)
     elapsed = backend.elapsed()
     site = backend.site()
     titles, seen_as = _titles(backend.pool_site() or site), _seen_as(backend)
@@ -409,7 +409,7 @@ def job_rows(backend: Backend) -> list[dict[str, object]]:
         kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None)
         outside = seen_as(job.user, job.outside)
         live = backend.live_memory(job.job_id) if kind == Kind.RUNNING else {}
-        rows.append(
+        rows.append((
             {
                 "id": job.job_id,
                 "short": _short(job.name),
@@ -445,8 +445,7 @@ def job_rows(backend: Backend) -> list[dict[str, object]]:
                 "outside": outside,  # the machine it drives, when that is not of this slurm
                 "place": _place(job.node, outside, titles) if job.node else "",
                 "accelerator": ", ".join(jobs_view.accelerators(record)) if job.outside else "",
-            }
-        )
+            }, job, record))
     return rows
 
 
@@ -540,19 +539,13 @@ def _waits_on(job: gpu_jobs.QueuedJob, by_id: dict[str, gpu_jobs.QueuedJob],
 
 
 #: Jobs waited on listed open in the State cell; a longer list folds behind one line to click.
-WAITS_SHOWN = 3
-
-
 def _waits_cell(waits_on: list[dict[str, str]], root: str, job_id: str = "") -> str:
-    """The jobs waited on, one line each: its name linked to its page and `#id`, its description on hover; more than
-    WAITS_SHOWN fold behind "waits for N jobs"."""
-    items = "".join(
-        f'<li><a href="{root}job/{esc(d["id"])}" title="{esc(d["what"])}">{esc(d["short"] or "job " + d["id"])}</a> <span class="jobid">#{esc(d["id"])}</span></li>'
-        for d in waits_on
-    )
-    if len(waits_on) > WAITS_SHOWN:
-        return f'<details class="waits" data-key="waits-{esc(job_id)}"><summary class="why">waits for {len(waits_on)} jobs</summary><ul class="waits">{items}</ul></details>'
-    return f'<div class="why">waits for:</div><ul class="waits">{items}</ul>'
+    """The jobs waited on: "after" the one, linked to its page; more than one fold behind "after N jobs"."""
+    links = [(f'<a href="{root}job/{esc(d["id"])}">{esc(d["short"] or "job " + d["id"])}</a>', d["id"]) for d in waits_on]
+    if len(links) == 1:
+        return f"after {links[0][0]}"
+    items = "".join(f'<li>{link} <span class="jobid">#{esc(other)}</span></li>' for link, other in links)
+    return f'<details class="waits" data-key="waits-{esc(job_id)}"><summary>after {len(links)} jobs</summary><ul class="waits">{items}</ul></details>'
 
 
 #: The signal slurm shows of a job that ran out of memory: its SIG_OOM, 253, less the bit for a core dump (128).
@@ -861,7 +854,8 @@ class Wait(StrEnum):
 
 
 def _wait_of(r: Mapping[str, object], cores_free: int | None) -> Wait:
-    """`cores_free`: the most cores any machine of this slurm has left; None when slurm has not said."""
+    """`cores_free`: the most cores any machine of this slurm has left; None when slurm has not said. It says nothing of
+    a job at another slurm (`elsewhere`), so what such a job is short of is not guessed."""
     reason = str(r["reason"])
     if reason == gpu_jobs.Reason.DEPENDENCY:
         return Wait.JOB
@@ -870,6 +864,8 @@ def _wait_of(r: Mapping[str, object], cores_free: int | None) -> Wait:
     if reason == gpu_jobs.Reason.RESOURCES:
         if r["gpus"] or r["shards"]:
             return Wait.GPU
+        if r.get("elsewhere"):
+            return Wait.OTHER
         return Wait.CORES if cores_free is not None and int(r["cpus"]) > cores_free else Wait.MEMORY  # type: ignore[call-overload]
     return Wait.MACHINE if "DOWN" in reason or reason == "ReqNodeNotAvail" else Wait.OTHER
 
@@ -878,9 +874,10 @@ def _count_link(number: int, part: Kind) -> str:
     return f'<a href="#jobs-{part}">{number}</a>'
 
 
-def _summary(rows: list[dict[str, object]], held_by: Sequence[Card], blocked: bool, cores_free: int | None, finished: Sequence[jobs_view.HistoryRow],
+def _summary(rows: list[dict[str, object]], held_by: Sequence[Card], blocked: bool, cores_free: int | None, finished: Sequence[str],
              root: str) -> str:
-    """The queue in two or three sentences: what runs where, what waits and why, what is paused."""
+    """The queue in two or three sentences: what runs where, what waits and why, what is paused. `finished`: the slurm
+    state of each job that ended in the last 24 hours."""
     running = [r for r in rows if r["kind"] == Kind.RUNNING]
     waiting = [r for r in rows if r["kind"] == Kind.WAITING]
     paused = sum(r["kind"] == Kind.PAUSED for r in rows)
@@ -925,7 +922,7 @@ def _summary(rows: list[dict[str, object]], held_by: Sequence[Card], blocked: bo
         said.append("Nothing waits.")
     if paused:
         said.append(f"{_count_link(paused, Kind.PAUSED)} {'is' if paused == 1 else 'are'} paused.")
-    failed = sum(1 for r in finished if _result(r.state)[0] in BAD_RESULTS)
+    failed = sum(1 for state in finished if _result(state)[0] in BAD_RESULTS)
     ended = f"{len(finished)} finished in the last 24 hours, {failed or 'none'} failed" if finished else "No job finished in the last 24 hours"
     return (f'<section class="summary" aria-label="The queue now"><p>{" ".join(said)} '
             f'<a class="ended" href="{root}{Tab.HISTORY}">{ended} · History →</a></p></section>')
@@ -945,53 +942,6 @@ def _elsewhere_card(backend: Backend) -> str:
         lines += [f"{site}: {names}, seen since {datetime.fromtimestamp(min(seen.since.values())):%d %b %H:%M}, "
                   f"last looked at {datetime.fromtimestamp(seen.at):%d %b %H:%M}. Close what you do not use: it costs credit."] if seen.since else []
     return _alert_card("Open on your account, outside this pool", lines)
-
-
-OTHER_SITES_HEAD = "".join(f"<th{f' class={css!r}' if css else ''}>{label}</th>" for label, css in (
-    ("Job", ""), ("Machine", ""), ("Project", ""), ("State", ""), ("GPUs", "num hide-sm"), ("Queued at", "num hide-sm"), ("Started", "num"), ("Ended", "num")))
-
-
-def _other_sites_card(backend: Backend, now: datetime) -> str:
-    """How busy the other slurm sites are, and our jobs there: running, waiting, then ended. A job there has no page here."""
-    sites = backend.other_sites()
-    if not sites:
-        return ""
-
-    def clock(at: float) -> str:
-        return esc(_clock(datetime.fromtimestamp(at) if at else None, now))
-
-    def shown(job: sites_view.Job) -> tuple[str, str]:
-        if job.state == sites_view.GONE:
-            return Kind.OTHER, "Ended, how is not known"
-        return _result(job.state) if job.over else _queue_state(job)
-
-    titles = _titles(backend.pool_site() or backend.site())
-    order = [Kind.RUNNING, Kind.WAITING, Kind.PAUSED]
-    jobs = [(titles.get(site.name, site.name), job, *shown(job)) for site in sites for job in site.jobs]
-    jobs.sort(key=lambda row: (len(order) if row[1].over else order.index(row[2]), -(row[1].ended or row[1].submitted)))
-    def table(part: Sequence[tuple[str, sites_view.Job, str, str]]) -> str:
-        rows = "".join(
-            "<tr>"
-            f'<td class="lead"><span class="title" title="{esc(job.what)}">{esc(_short(job.name))}</span> <span class="jobid">#{esc(job.job)}</span></td>'
-            f'<td class="inline">{esc(site)}{_node_line(job.node)}</td>'
-            f'<td class="inline">{_project(jobs_view.project_of(job.name))}</td>'
-            f'<td class="inline state">{_badge(kind, label)}</td>'
-            f'<td class="num hide-sm">{esc(job.gpus)}</td>'
-            f'<td class="num hide-sm">{clock(job.submitted)}</td>'
-            f'<td class="num inline" data-k="started">{clock(job.started)}</td>'
-            f'<td class="num inline" data-k="ended">{clock(job.ended)}</td>'
-            "</tr>"
-            for site, job, kind, label in part)
-        return f'<div class="table-wrap"><table class="stack"><thead><tr>{OTHER_SITES_HEAD}</tr></thead><tbody>{rows}</tbody></table></div>'
-
-    active, ended = [row for row in jobs if not row[1].over], [row for row in jobs if row[1].over]
-    lines = "".join(f"<p><strong>{esc(titles.get(site.name, site.name))}</strong> {esc(site.line)}</p>" for site in sites)
-    now_there = table(active) if active else '<div class="empty">None of our jobs is there now.</div>'
-    # What is over, and each site's own line, wait behind one click: the machines above already say how busy they are.
-    behind = (f'<details class="filters" data-key="other-sites"><summary>{f"{len(ended)} ended, and " if ended else ""}'
-              f'what each of those machines says</summary><div class="sites">{lines}</div>{table(ended) if ended else ""}</details>')
-    return ('<section class="card" aria-labelledby="h-sites"><div class="card-head"><h2 id="h-sites">Our jobs on other machines</h2></div>'
-            f'{now_there}{behind}</section>')
 
 
 def _alert_card(label: str, texts: list[str]) -> str:
@@ -1402,13 +1352,53 @@ def _cores_used(r: jobs_view.HistoryRow) -> str:
     return _lines(("avg", f"{r.cpu_s / r.elapsed_s:.1f}"), ("asked", str(r.cpus)))
 
 
+@dataclass(frozen=True)
+class Figure:
+    """What a job asked for or used of one thing, in words; `share`: how much of what it asked it uses, drawn as a bar."""
+
+    words: str = "—"
+    share: float | None = None
+    warns: bool = True
+
+
+@dataclass(frozen=True)
+class JobLine:
+    """One row of "Jobs" or of "Last finished". A queued job's two moments are when it was queued and when it started; a
+    finished one's, when it started and when it ended."""
+
+    job: str
+    name_html: str
+    kind: str
+    badge: str
+    project: str
+    runs_on: str
+    where_html: str
+    first: datetime | None
+    second: datetime | None
+    run_for: int | None
+    cores: Figure
+    memory: Figure
+    level: str = ""
+    badge_title: str = ""
+    where_title: str = ""
+    exit_words: str = ""
+    waited: int | None = None  # seconds it has waited, when it has not started: told in place of the start and the run time
+
+
 QUEUE_COLUMNS = (
-    Column("Job", "", "job", lambda r: str(r["short"]).casefold()),
-    Column("Where, or why it waits", "", "state", lambda r: (str(r["place"]), str(r["waiting"]))),
-    Column("Runs or waits", "num", "running", lambda r: _num(r["elapsed_s"]) if r["kind"] == Kind.RUNNING else -_num(r["submitted"]) if r["submitted"] else None),
-    Column("Cores used", "res", "cores", lambda r: _num(r["cpus"])),  # what it asked for: every job has that
-    Column("Memory used", "res", "memory", lambda r: _num(r["mem_mb"])),
+    Column("State", "state", "state", lambda r: str(r["state_label"])),
+    Column("Job", "job", "job", lambda r: str(r["short"]).casefold()),
+    Column("Project", "pj", "project", lambda r: str(r["project"]).casefold()),
+    Column("Runs on", "runs", "runs", lambda r: str(r["runs_on"])),
+    Column("Machine, or why it waits", "where", "where", lambda r: (str(r["place"]), str(r["waiting"]))),
+    Column("Queued", "num queued", "queued", lambda r: _num(r["submitted"]) if r["submitted"] else None),
+    Column("Started", "num started", "started", lambda r: _num(r["started"]) if r["started"] else None),
+    Column("Run for", "num took", "running", lambda r: _num(r["elapsed_s"]) if r["started"] else None),
+    Column("Cores used", "res cores", "cores", lambda r: _num(r["cores"])),  # what it asked for: every job has that
+    Column("Memory used", "res memory", "memory", lambda r: _num(r["memory_mb"])),
 )
+#: "Last finished" has the same columns; these, by their key, tell of what is over.
+FINISHED_HEADS = {"queued": "Started", "started": "Ended", "cores": "Cores, average", "memory": "Memory, peak"}
 QUEUE_VIEW = TableView(
     QUEUE_COLUMNS,
     (Filter("project", "Project", "Every project", lambda r: str(r["project"])),
@@ -1420,119 +1410,228 @@ QUEUE_VIEW = TableView(
 )
 #: The table's three parts, in the order shown.
 PARTS = ((Kind.RUNNING, "Running"), (Kind.WAITING, "Waiting"), (Kind.PAUSED, "Paused"))
-#: What a job's description carries that only its own page needs: the sheet it came from, paths, and the label before its purpose.
-_DROPPED = re.compile(r"\bsheet:\s*\S+|(?<![\w./])~?/[\w.~-]+(?:/[\w.~-]*)+|(?<!\S)[\w.-]+(?:/[\w.-]+){2,}/?|\bdecides:\s*")
-#: A level that only orders the line as usual, so its row does not name it.
-USUAL_LEVEL = "normal"
+#: The one level a row names: the others only order the line as usual, or behind it.
+NAMED_LEVEL = "high"
+#: What a waiting job waits for, in the words of its row.
+WAIT_WORDS = {Wait.JOB: "after another job", Wait.GPU: "needs a free GPU", Wait.CORES: "needs free cores", Wait.MEMORY: "needs free memory",
+              Wait.MACHINE: "needs a machine that can take it", Wait.TURN: "next in line"}
 
 
-def _purpose(what: str, short: str) -> str:
-    """What a job is for, in one line: without its own name at the start, paths, sheets and labels."""
-    text = " ".join(_DROPPED.sub("", what.removeprefix(f"{short}:")).split())
-    return re.sub(r"\s*[;,](?=\s*[;,.)]|$)", "", text).strip(" ;,:")
+def _short_clock(moment: datetime | None, now: datetime) -> str:
+    """'08:20' today, '24 Dec 20:46' any other day."""
+    if moment is None:
+        return "—"
+    return f"{moment:%H:%M}" if moment.date() == now.date() else f"{moment.day} {moment:%b %H:%M}"
 
 
-def _why_waits(r: Mapping[str, object], wait: Wait, root: str) -> str:
-    """Why a job is not running, in words a newcomer understands; the jobs it waits for by name."""
-    if r.get("waits_on"):
+def _at(epoch: float) -> datetime | None:
+    """slurm's time as this page's; 0 is slurm's "not yet"."""
+    return datetime.fromtimestamp(epoch) if epoch else None  # noqa: DTZ006 - local, as the rest of the page
+
+
+def _runs_on(gpus: int, shards: int) -> str:
+    if shards:
+        return "part of a GPU"
+    return "CPU" if not gpus else "GPU" if gpus == 1 else f"{gpus} GPUs"
+
+
+#: What another slurm is asked for when a job wants its processors alone.
+PROCESSORS_ASKED = "cores"
+
+
+def _driven_on(record: Mapping[str, object], site: site_config.Site | None) -> str:
+    """What a job that drives a machine elsewhere computes on there; the job here is only its small driver."""
+    there = record.get(gpu_jobs.OUTSIDE)
+    catalogue = site.outside.get(str(there.get("site"))) if site is not None and isinstance(there, Mapping) else None
+    processors = {a.name for a in catalogue.accelerators if a.runs == site_config.Runs.CPU} if catalogue else set()
+    return "GPU" if record.get("gpu") or set(jobs_view.accelerators(record)) - processors - {PROCESSORS_ASKED} else "CPU"
+
+
+def _paused_words(job: QueuedJob | sites_view.Job, events: Sequence[gpu_jobs.Event]) -> str:
+    """Who or what holds a paused job, in a few words; when it goes on is on its own page."""
+    job_id = job.job_id if isinstance(job, QueuedJob) else job.job
+    if job.state == gpu_jobs.State.SUSPENDED:
+        return "makes way for higher work"
+    if job.reason in {gpu_jobs.Reason.HELD_REQUEUE, gpu_jobs.Reason.HELD_ADMIN} and jobs_view.room_hold(job_id, events):
+        return "held to keep room"
+    if job.reason in {gpu_jobs.Reason.HELD_USER, gpu_jobs.Reason.HELD_REQUEUE}:
+        pause = jobs_view.pause_in_force(job_id, events)
+        return f"paused by {pause.actor}" if pause else "paused"
+    return "held for urgent work" if jobs_view.urgent_hold(job_id, events) else "held by an admin"
+
+
+def _queue_rows(backend: Backend, events: list[gpu_jobs.Event], now: datetime) -> list[dict[str, object]]:
+    """The queue page's jobs: this slurm's, then ours at other slurms, one dict each of one shape."""
+    site = backend.site()
+    rows = []
+    for row, job, record in _job_rows(backend, events):
+        driving = bool(job.outside) or (gpu_jobs.OUTSIDE in record and gpu_jobs.PLACED not in record)
+        sized = not driving or gpu_jobs.PLACED in record  # else the record and slurm tell of the driver only
+        rows.append({**row, "started": job.start, "elsewhere": False, "driving": driving,
+                     "runs_on": _driven_on(record, site) if driving else _runs_on(job.gpus, job.shards),
+                     "cores": None if driving else job.cpus,
+                     "memory_mb": row["mem_mb"] if not driving else gpu_jobs.mem_mb_or_none(record.get("mem")) if sized else None,
+                     "paused_words": _paused_words(job, events) if row["kind"] == Kind.PAUSED else ""})
+    return rows
+
+
+def _our_jobs_elsewhere(backend: Backend) -> list[tuple[str, sites_view.Job]]:
+    """Ours at the other slurms, each with its machine's name. A job there that only helps a job of this queue drive that
+    machine is left out: the job here tells of it."""
+    return [(site.name, job) for site in backend.other_sites() for job in site.jobs
+            if not other_slurm.OURS.fullmatch(job.name.rpartition(":")[2].partition(".")[0])]
+
+
+def _elsewhere_rows(there: Sequence[tuple[str, sites_view.Job]], titles: Mapping[str, str], now: datetime) -> list[dict[str, object]]:
+    rows = []
+    for name, job in there:
+        if job.over:
+            continue
+        kind, label = _queue_state(job)
+        project = jobs_view.project_of(job.name)
+        started = job.started if job.state in gpu_jobs.ACTIVE_STATES else 0
+        rows.append({
+            "id": job.job, "short": _short(job.name), "kind": kind, "state_label": label, "state": job.state, "reason": job.reason,
+            "name": job.name, "description": job.what, "project": project, "user": "", "level": "",
+            "class": job.name.split(":")[1] if project != jobs_view.OTHER_PROJECT else "",
+            "node": job.node, "place": titles.get(name, name), "outside": name, "elsewhere": True, "driving": False,
+            "submitted": int(job.submitted), "started": started, "elapsed_s": max(0, int(now.timestamp() - started)) if started else None,
+            "waiting": "", "waits_on": [], "gpus": job.gpus, "shards": job.shards, "cpus": job.cpus,
+            "runs_on": _runs_on(job.gpus, job.shards), "cores": job.cpus, "mem_mb": None, "memory_mb": None,
+            "paused_words": _paused_words(job, ()) if kind == Kind.PAUSED else "",
+        })
+    return rows
+
+
+def _why_waits(r: Mapping[str, object], root: str, cores_free: int | None) -> str:
+    """Why a waiting job is not running, in a few words; the jobs it waits for by name."""
+    if r["waits_on"]:
         return _waits_cell(r["waits_on"], root, str(r["id"]))  # type: ignore[arg-type]
-    plain = {Wait.GPU: "waits for a free GPU", Wait.CORES: "waits for free processor cores", Wait.MEMORY: "waits for free memory",
-             Wait.MACHINE: "waits for a machine that can take it"}
-    text = plain.get(wait) if r["kind"] == Kind.WAITING else None
-    text = text or _why(str(r["waiting"]))
-    return f'<div class="why">{esc(text)}</div>' if text else ""
+    wait = _wait_of(r, cores_free)
+    if wait in WAIT_WORDS:
+        return WAIT_WORDS[wait]
+    if r["elsewhere"] and r["reason"] == gpu_jobs.Reason.RESOURCES:
+        return "needs free cores or memory"
+    return esc(re.split(r";| \(", _why(str(r["waiting"])))[0])
 
 
-def _where_cell(r: Mapping[str, object], cores_free: int | None, root: str) -> str:
+def _where(r: Mapping[str, object], root: str, cores_free: int | None) -> tuple[str, str]:
+    """The machine a job is on, or why it is on none; and what the cell says on hover."""
+    place = str(r["place"])
     if r["kind"] == Kind.RUNNING:
-        on = "shares a GPU" if r["shards"] else "on the GPU" if r["gpus"] else "" if r["outside"] else "on processor cores"
-        said = f"<div>{esc(r['place'] or r['node'])}</div>" + (f'<div class="why">{on}</div>' if on else "")
+        return esc(place or r["node"]), ""
+    full = _why(str(r["waiting"]))
+    if r["kind"] == Kind.PAUSED:
+        said = esc(r["paused_words"])
+        full = full or ("keeps its memory, and resumes by itself" if r["state"] == gpu_jobs.State.SUSPENDED else "")
+        return said + (f" · {esc(place)}" if place else ""), full
+    said = _why_waits(r, root, cores_free)
+    if place:
+        said += f"{' ' if said else ''}at {esc(place)}"
+    return said, full
+
+
+def _line(r: Mapping[str, object], root: str, now: datetime, cores_free: int | None) -> JobLine:
+    """An unfinished job as its row of "Jobs"."""
+    running, submitted, started = r["kind"] == Kind.RUNNING, _at(r["submitted"]), _at(r["started"])  # type: ignore[arg-type]
+    asked, used = r["cores"], r.get("cores_now") if running else None
+    if asked is None:
+        cores = Figure()
+    elif used is not None and asked:
+        cores = Figure(f"{used:.1f} of {asked}", used / asked, warns=False)  # type: ignore[operator]
     else:
-        label = f"<div>{esc(r['state_label'])}</div>" if r["kind"] == Kind.PAUSED else ""
-        said = label + _why_waits(r, _wait_of(r, cores_free), root) + (f'<div class="why">meant for {esc(r["place"])}</div>' if r["place"] else "")
-    stays = f'<div class="why">stays here: {esc(r["stays_here"])}</div>' if r.get("stays_here") else ""
-    return f'<td class="where">{said}{stays}</td>'
+        cores = Figure(f"{asked} asked")
+    mb, held = r["memory_mb"], r.get("mem_used") if running and not r["driving"] else None
+    if mb is None:
+        memory = Figure()
+    elif held is not None and mb:
+        whole = mb * 1024**2  # type: ignore[operator]  # slurm's "MB" is 2^20 bytes
+        memory = Figure(_of(held, whole), held / whole)  # type: ignore[arg-type, operator]
+    else:
+        memory = Figure(f"{_asked_memory(mb)} asked")  # type: ignore[arg-type]
+    name = (f'<span class="title">{esc(r["short"])}</span> <span class="jobid">#{esc(r["id"])}</span>' if r["elsewhere"]
+            else _job_link(root, str(r["id"]), str(r["short"]), ""))
+    kind, label = str(r["kind"]), str(r["state_label"])
+    badge = ("Suspended" if r["state"] == gpu_jobs.State.SUSPENDED else "Paused") if kind == Kind.PAUSED else label
+    where, title = _where(r, root, cores_free)
+    waited = None if running or started else max(0, int((now - submitted).total_seconds())) if submitted else None
+    return JobLine(str(r["id"]), name, kind, badge, str(r["project"]), str(r["runs_on"]), where, submitted, started,
+                   r["elapsed_s"] if started else None, cores, memory, str(r["level"]),  # type: ignore[arg-type]
+                   "" if badge == label else label, title, waited=waited)
 
 
-def _used_cell(label: str, used: float | None, asked: float | None, words: Callable[[float, float], str], alone: str, *,
-               warns: bool) -> str:
-    """What a job asked for, as a small bar filled by what it uses, where that is measured."""
-    if used is None or not asked:
-        return f'<td class="num res" data-k="{label}"><span class="num">{esc(alone)} asked</span></td>'
-    return (f'<td class="num res" data-k="{label}">{_bar(used / asked, warns=warns)}'
-            f'<span class="num">{esc(words(used, asked))}</span></td>')
+def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: Told, titles: Mapping[str, str]) -> JobLine:
+    """A job of this slurm that is over, as its row of "Last finished"."""
+    kind, label = _result(r.state)
+    record = backend.record(r.job_id, user=r.user) or {}
+    there = bool(jobs_view.ran_outside(record)) and gpu_jobs.PLACED not in record
+    shards = int(str(record.get("shards") or 0))
+    cores = memory = Figure()
+    if not there:
+        if r.cpus is not None:
+            used = r.cpu_s / r.elapsed_s if r.start and r.cpu_s is not None and r.elapsed_s else None
+            cores = Figure(f"{r.cpus} asked") if used is None or not r.cpus else Figure(f"{used:.1f} of {r.cpus}", used / r.cpus, warns=False)
+        if r.req_mem_bytes:
+            memory = (Figure(_of(r.max_rss_bytes, r.req_mem_bytes), r.max_rss_bytes / r.req_mem_bytes) if r.start and r.max_rss_bytes
+                      else Figure(f"{_size(r.req_mem_bytes)} asked"))
+    return JobLine(r.job_id, _job_link(root, r.job_id, _short(r.name), ""), kind, label, r.project,
+                   _driven_on(record, backend.site()) if there else _runs_on(r.gpus, shards),
+                   esc(_place(r.node, told.outside, titles)) if r.node else "—", r.start, r.end, r.elapsed_s if r.start else None,
+                   cores, memory, exit_words=_exit_words(r.exit_code) if kind != Kind.CANCELLED else "")
 
 
-def _sub_line(r: Mapping[str, object], viewer: str) -> str:
-    level = str(r["level"])
-    return (f'<div class="sub">{_project(str(r["project"]))}'
-            + (f' <span class="muted">{esc(r["user"])}</span>' if r["user"] != viewer else "")
-            + (f" {_level_pill(level)}" if level != USUAL_LEVEL else "")
-            + (f' <span class="why">{esc(r["gives_way"])}</span>' if r.get("gives_way") else "")
-            + "</div>")
+def _elsewhere_line(name: str, job: sites_view.Job, titles: Mapping[str, str]) -> JobLine:
+    """A job at another slurm that is over, as its row of "Last finished"; it has no page here."""
+    gone = job.state == sites_view.GONE
+    kind, label = (Kind.OTHER, "Ended") if gone else _result(job.state)
+    started, ended = _at(job.started), _at(job.ended)
+    took = job.elapsed_s or (job.ended - job.started if job.ended and job.started else 0)
+    return JobLine(job.job, f'<span class="title">{esc(_short(job.name))}</span> <span class="jobid">#{esc(job.job)}</span>', kind, label,
+                   jobs_view.project_of(job.name), _runs_on(job.gpus, job.shards), esc(titles.get(name, name)), started, ended,
+                   int(took) if took else None, Figure(f"{job.cpus} asked"), Figure(),
+                   badge_title="how is not known" if gone else "")
 
 
-def _for_cell(r: Mapping[str, object], now: datetime) -> str:
-    if r["kind"] == Kind.RUNNING:
-        return f'<td class="num for"><span class="does">runs </span>{esc(_duration(r["elapsed_s"]))}</td>'  # type: ignore[arg-type]
-    submitted = int(r["submitted"])  # type: ignore[call-overload]
-    if not submitted:
-        return f'<td class="num for">{_NOTHING}</td>'
-    queued = datetime.fromtimestamp(submitted)  # noqa: DTZ006 - local, as the rest of the page
-    return (f'<td class="num for" title="Queued {esc(_clock(queued, now))}. A requeued job counts from when it went back into the queue">'
-            f'<span class="does">{"waits" if r["kind"] == Kind.WAITING else "queued"} </span>{esc(_duration(max(0, int((now - queued).total_seconds()))))}</td>')
+def _figure_cell(css: str, label: str, figure: Figure) -> str:
+    bar = "" if figure.share is None else _bar(figure.share, warns=figure.warns)
+    return f'<td class="num res {css}" data-k="{label}">{bar}<span class="num">{esc(figure.words)}</span></td>'
 
 
-def _job_row(r: Mapping[str, object], root: str, now: datetime, viewer: str, cores_free: int | None) -> str:
-    purpose = _purpose(str(r["description"]), str(r["short"]))
-    running = r["kind"] == Kind.RUNNING
-    asked_mb = r["mem_mb"]
-    used_cores = r.get("cores_now") if running else None
-    used_mem = r.get("mem_used") if running else None
-    cores = _used_cell("cores", used_cores, float(r["cpus"]), lambda u, a: f"{u:.1f} of {a:.0f}",  # type: ignore[arg-type]
-                       jobs_view.counted(int(r["cpus"]), "core"), warns=False)  # type: ignore[call-overload]
-    memory = _used_cell("memory", used_mem, asked_mb * 1024**2 if asked_mb else None, _of, _asked_memory(asked_mb),  # type: ignore[operator, arg-type]
-                        warns=True)
-    return (f'<tr><td class="lead">{_job_link(root, str(r["id"]), str(r["short"]), "")}{_sub_line(r, viewer)}'
-            + (f'<div class="what">{esc(purpose)}</div>' if purpose else "") + "</td>"
-            + _where_cell(r, cores_free, root) + _for_cell(r, now) + cores + memory + "</tr>")
+def _job_row(line: JobLine, now: datetime, labels: Mapping[str, str]) -> str:
+    """A row of either table, its cells in the order of QUEUE_COLUMNS; `labels`: its headings, by their key."""
+    def moment(css: str, key: str, at: datetime | None) -> str:
+        full = f' title="{esc(_clock(at, now))}"' if at else ""
+        return f'<td class="num {css}" data-k="{labels[key].lower()}"{full}>{esc(_short_clock(at, now))}</td>'
 
+    def hover(text: str) -> str:
+        return f' title="{esc(text)}"' if text else ""
 
-def _group_row(waited: Mapping[str, str], waiters: Sequence[Mapping[str, object]], root: str) -> str:
-    """Jobs that all wait for one and the same job, together and closed."""
-    items = "".join(f"<li>{_job_link(root, str(r['id']), str(r['short']), str(r['description']))} {_project(str(r['project']))}</li>"
-                    for r in waiters)
-    return (f'<tr class="group"><td colspan="5"><details data-key="waiters-{esc(waited["id"])}"><summary>{len(waiters)} jobs wait for '
-            f'<strong>{esc(waited["short"])}</strong> <span class="jobid">#{esc(waited["id"])}</span> to finish</summary>'
-            f'<p>{_job_link(root, waited["id"], waited["short"], waited["what"])}</p><ul class="waits">{items}</ul></details></td></tr>')
+    code = f'<div class="exit-bad small">{esc(line.exit_words)}</div>' if line.exit_words else ""
+    pill = f" {_level_pill(line.level)}" if line.level == NAMED_LEVEL else ""
+    times = (moment("started", "started", line.second) + f'<td class="num took">{esc(_duration(line.run_for))}</td>' if line.waited is None
+             else f'<td class="num waited" colspan="2">waiting {esc(_duration(line.waited))}</td>')
+    return (f'<tr class="job {line.kind}"><td class="state"{hover(line.badge_title)}>{_badge(line.kind, line.badge)}{code}</td>'
+            f'<td class="lead">{line.name_html}{pill}</td><td class="pj">{_project(line.project)}</td>'
+            f'<td class="runs">{esc(line.runs_on)}</td><td class="where"{hover(line.where_title)}>{line.where_html}</td>'
+            f"{moment('queued', 'queued', line.first)}{times}"
+            f"{_figure_cell('cores', 'cores', line.cores)}{_figure_cell('memory', 'memory', line.memory)}</tr>")
 
 
 def _queue_table(rows: list[dict[str, object]], root: str, now: datetime, query: Mapping[str, list[str]] | None = None,
-                 every: int | None = None, viewer: str = "", cores_free: int | None = None) -> str:
+                 every: int | None = None, cores_free: int | None = None) -> str:
     """The queue's table of `rows` (already filtered and ordered) in three parts; `every`: how many jobs are queued in all."""
     if not rows:
         return (NO_MATCH if every
                 else '<div class="empty"><strong>Nothing queued</strong>A job submitted with slurm/submit.py appears here.</div>')
+    labels = {c.key: c.label for c in QUEUE_COLUMNS}
     parts = []
     for kind, title in PARTS:
         mine = [r for r in rows if r["kind"] == kind]
         if not mine:
             continue
-        behind: dict[str, list[dict[str, object]]] = {}
-        for r in mine:
-            waits = r.get("waits_on") or []
-            if kind == Kind.WAITING and len(waits) == 1:  # type: ignore[arg-type]
-                behind.setdefault(str(waits[0]["id"]), []).append(r)  # type: ignore[index]
-        body = []
-        for r in mine:
-            waits = r.get("waits_on") or []
-            together = behind.get(str(waits[0]["id"]), []) if len(waits) == 1 else []  # type: ignore[arg-type, index]
-            if len(together) <= GROUP_OVER:
-                body.append(_job_row(r, root, now, viewer, cores_free))
-            elif r is together[0]:
-                body.append(_group_row(waits[0], together, root))  # type: ignore[index]
-        parts.append(f'<tbody id="jobs-{kind}"><tr class="part"><th colspan="5" scope="rowgroup">{title} <span class="meta">{len(mine)}</span></th></tr>'
-                     f"{''.join(body)}</tbody>")
+        body = "".join(_job_row(_line(r, root, now, cores_free), now, labels) for r in mine)
+        parts.append(f'<tbody id="jobs-{kind}"><tr class="part {kind}"><th colspan="{len(QUEUE_COLUMNS)}" scope="rowgroup">'
+                     f'{title} <span class="meta">{len(mine)}</span></th></tr>{body}</tbody>')
     return f'<div class="table-wrap"><table class="jobs">{QUEUE_VIEW.head(query, root)}{"".join(parts)}</table></div>'
 
 
@@ -1544,26 +1643,22 @@ def _filters(rows: list[dict[str, object]], query: Mapping[str, list[str]], root
             f'{QUEUE_VIEW.form(rows, query, root, "Queue search and filters")}</details>')
 
 
-def _last_finished(finished: Sequence[jobs_view.HistoryRow], backend: Backend, root: str, now: datetime) -> str:
-    """The last few finished jobs, failed ones first."""
-    shown = sorted(finished, key=lambda r: _result(r.state)[0] not in BAD_RESULTS)[:RECENT_ROWS]
-    head = (f'<div class="card-head"><h2 id="h-recent">Last finished</h2><span class="meta">failed first · '
+def _last_finished(finished: Sequence[jobs_view.HistoryRow], there: Sequence[tuple[str, sites_view.Job]], backend: Backend, root: str,
+                   now: datetime) -> str:
+    """The last few jobs that ended, the newest first, wherever they ran."""
+    head = (f'<div class="card-head"><h2 id="h-recent">Last finished</h2><span class="meta">'
             f'<a href="{root}{Tab.HISTORY}">All history →</a></span></div>')
-    if not shown:
-        return f'{head}<div class="empty">No job finished in the last 24 hours.</div>'
     titles, told = _titles(backend.pool_site() or backend.site()), _told(backend)
-    rows = []
-    for r in shown:
-        (kind, label), own = _result(r.state), told(r)
-        code = _exit_words(r.exit_code) if kind != Kind.CANCELLED else ""
-        place = _place(r.node, own.outside, titles) if r.node else ""
-        rows.append(f'<tr><td class="lead">{_job_link(root, r.job_id, _short(r.name), own.what)} {_project(r.project)}</td>'
-                    f'<td class="state">{_badge(kind, label)}{f" <span class=\"exit-bad small\">{esc(code)}</span>" if code else ""}'
-                    f'{f" <span class=\"why\">on {esc(place)}</span>" if place else ""}</td>'
-                    f'<td class="num">{esc(_clock(r.end, now))}</td>'
-                    f'<td class="num">{esc(_duration(r.elapsed_s) if r.start else "—")}</td></tr>')
-    table = _head(("Job", ""), ("Result", ""), ("Ended", "num"), ("Took", "num"))
-    return f'{head}<div class="table-wrap"><table class="finished">{table}<tbody>{"".join(rows)}</tbody></table></div>'
+    # a job that left the queue there unseen by its accounting has no end: it was sent within the day, so it ended within it
+    ended = [(r.end.timestamp(), r) for r in finished if r.end] + [(job.ended or job.submitted, (name, job)) for name, job in there]
+    lines = [_finished_line(item, backend, root, told(item), titles) if isinstance(item, jobs_view.HistoryRow) else _elsewhere_line(*item, titles)
+             for _at_, item in sorted(ended, key=lambda pair: pair[0], reverse=True)[:RECENT_ROWS]]
+    if not lines:
+        return f'{head}<div class="empty">No job finished in the last 24 hours.</div>'
+    labels = {c.key: FINISHED_HEADS.get(c.key, c.label) for c in QUEUE_COLUMNS}
+    table = _head(*((labels[c.key], c.css) for c in QUEUE_COLUMNS))
+    rows = "".join(_job_row(line, now, labels) for line in lines)
+    return f'{head}<div class="table-wrap"><table class="jobs done">{table}<tbody>{rows}</tbody></table></div>'
 
 
 def _finished_memory(r: jobs_view.HistoryRow) -> str:
@@ -1689,17 +1784,21 @@ def _restart_near(backend: Backend) -> bool:
 
 def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] | None = None, offer: str = "") -> str:
     query = query or {}
-    rows = job_rows(backend)
-    shown = QUEUE_VIEW.rows(rows, query)
     now = backend.now()
+    here = _queue_rows(backend, backend.events(None), now)
+    there = _our_jobs_elsewhere(backend)
+    rows = here + _elsewhere_rows(there, _titles(backend.pool_site() or backend.site()), now)
+    shown = QUEUE_VIEW.rows(rows, query)
     day_ago = now - timedelta(days=1)
     recent = sorted(
         (r for r in backend.history(day_ago.strftime("%Y-%m-%dT%H:%M:%S"), None, None, None, None) if _is_finished(r) and r.end and r.end >= day_ago),
         key=lambda r: r.end or now,
         reverse=True,
     )
+    # one the accounting there never told of has no end: sent within the day, it ended within it
+    over = [(name, job) for name, job in there if job.over and (job.ended or job.submitted) >= day_ago.timestamp()]
     per_node = backend.node_capacity() or []
-    lines = _machine_lines(backend, per_node, rows, root)
+    lines = _machine_lines(backend, per_node, here, root)
     ours = [who for x in lines if x.group == Group.OURS for who, _share in x.gpus]
     cores_free = max((int(n["cpus"]) - int(n["cpus_used"]) for n in per_node), default=None)
     keeper = backend.keeper()
@@ -1712,16 +1811,15 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
         offer=offer,
         maintenance=maintenance if near else "",
         now=_alert_card("GPU in use outside the queue", outside_slurm) + _machine_alerts(lines) + _elsewhere_card(backend)
-        + _summary(rows, ours, held, cores_free, recent, root) + _idle_card(backend),
+        + _summary(rows, ours, held, cores_free, [r.state for r in recent] + [job.state for _name, job in over], root) + _idle_card(backend),
         machines=_machines(lines, root),
         part_time='<div id="part-time-result" class="notice" role="status"></div>' if any(x.under_html and x.group == Group.OURS for x in lines) else "",
         queue_head=_card_head("h-queue", "Jobs", len(shown), len(rows)),
         queue_tools=_filters(rows, query, root),
-        queue=_queue_table(shown, root, now, query, len(rows), backend.viewer(), cores_free),
-        recent=_last_finished(recent, backend, root, now),
+        queue=_queue_table(shown, root, now, query, len(rows), cores_free),
+        recent=_last_finished(recent, over, backend, root, now),
         later="" if near else maintenance,
         levels=_levels_note(backend),
-        sites=_other_sites_card(backend, now),
     )
     return _page(backend, "Queue", body, root=root, tab=Tab.QUEUE)
 
@@ -1963,6 +2061,9 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         facts.insert(1, ("Runs on" if job is not None else "Ran on", esc(_place(node, outside, _titles(backend.pool_site() or backend.site())) + kinds)))
     if reason := record.get("local_reason"):
         facts.insert(2, ("Stays here", esc(str(reason))))
+    site = backend.site()
+    if job is not None and site is not None and (pauses_note := jobs_view.pauses_for(job, site)):
+        facts.insert(1, ("Gives way", esc(pauses_note)))
     if name and name != _short(name):
         facts.append(("Slurm name", f'<span class="mono">{esc(name)}</span>'))
     facts.append(("Checked before queuing", esc(_checked(record.get("check")))))

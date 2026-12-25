@@ -127,19 +127,17 @@ def test_every_get_route_answers(path: str) -> None:
     if path == "/":
         assert '<a href="#jobs-running">2</a> jobs are on our GPU' in body and "Nothing waits." in body
         assert "Job #596 waits for memory with the GPU unreserved; held by #611 p&lt;b&gt; holds 24.0 GB (restart, cannot be moved)" in body  # the agent's idle finding, escaped
-        # the State cell lists each job waited on by name, one per line, its description on hover (2026-11-08)
         waiting = gpu_jobs.QueuedJob("9", "normal", "PENDING", "Dependency", "p:restart:x", dependency="afterok:2203:2206")
         upstream = gpu_jobs.QueuedJob("2203", "normal", "PENDING", "Resources", "p:restart:store<b>")
         waits = app._waits_on(waiting, {"2203": upstream}, {"2203": {"what": "put the <scores> in"}})
-        assert app._waits_cell(waits, "/r/") == (
-            '<div class="why">waits for:</div><ul class="waits">'
-            '<li><a href="/r/job/2203" title="put the &lt;scores&gt; in">store&lt;b&gt;</a> <span class="jobid">#2203</span></li>'
-            '<li><a href="/r/job/2206" title="">job 2206</a> <span class="jobid">#2206</span></li></ul>')
-        # more than three fold behind one line, kept open across the 10 s refresh by its key
-        assert app._waits_cell(waits * 2, "/r/", "9").startswith(
-            '<details class="waits" data-key="waits-9"><summary class="why">waits for 4 jobs</summary>')
+        # one job waited for is named and linked; more fold behind one line, kept open across the 10 s refresh by its key
+        assert app._waits_cell(waits[:1], "/r/") == 'after <a href="/r/job/2203">store&lt;b&gt;</a>'
+        assert app._waits_cell(waits, "/r/", "9") == (
+            '<details class="waits" data-key="waits-9"><summary>after 2 jobs</summary><ul class="waits">'
+            '<li><a href="/r/job/2203">store&lt;b&gt;</a> <span class="jobid">#2203</span></li>'
+            '<li><a href="/r/job/2206">job 2206</a> <span class="jobid">#2206</span></li></ul></details>')
         assert "GiB" not in body and "MiB" not in body and "64.4 GB" in body  # slurm's request now (60 x 2^30 bytes), not the record's 4G
-        assert "<div>gpu-node-1</div>" in body  # where a running job is; a pushed-back job's timeline says why it moved
+        assert '<td class="where">gpu-node-1</td>' in body  # where a running job is; a pushed-back job's timeline says why it moved
         job_page = call(fake, "/job/7")[1]
         assert "<dt>Checked before queuing</dt><dd>—</dd>" in job_page  # a record from before D47
         assert [app._checked(c) for c in ({"none": "one-off"}, {"command": "make check", "exit": 0, "seconds": 3.2},
@@ -148,7 +146,7 @@ def test_every_get_route_answers(path: str) -> None:
         assert "Pushed back: 7.3 GB free on laptop" in job_page
         assert "Idle finding: holds 8 cores" in job_page and "forged by alice" not in job_page  # only the agent's (D41)
         assert "Stopped for memory: held 9 GB" in job_page and "forged stop" not in job_page  # (D44)
-        assert '<span class="muted">bob</span>' in body and 'class="muted">alice<' not in body and "level-normal" not in body  # only what is unusual
+        assert "level-normal" not in body and "level-low" not in body  # a level is in a row only when it is high
         noon = datetime(2026, 10, 19, 12, 0)  # noqa: DTZ001 - local, like the fake's now
         # a finished job: how long it waited to start; one cancelled before it started, until it ended
         at = lambda h, m: datetime(2026, 10, 19, h, m)  # noqa: DTZ001, E731 - local, like the times sacct prints
@@ -170,7 +168,7 @@ def test_every_get_route_answers(path: str) -> None:
         fake.application = app.make_application(dataclasses.replace(
             backend, queue=lambda: [queued("7", "alice"), waiting_job], node_capacity=lambda: [row],
             site=lambda: SimpleNamespace(nodes=[], remotes={}, outside={}, cpu_job_cap=None, service=None,
-                                         portal=SimpleNamespace(mode=site_config.PortalMode.OFF))))
+                                         pause_lower_levels=False, portal=SimpleNamespace(mode=site_config.PortalMode.OFF))))
         assert "it lacks 12.0 GB memory and 1 GPU, held by #7 proj 64.4 GB" in call(fake, "/job/13")[1]
         fake.application = app.make_application(backend)
 
@@ -404,12 +402,13 @@ def test_a_site_that_pauses_lower_levels_says_so_to_everyone_and_marks_the_jobs_
     fake.backend.queue = lambda: [gpu_jobs.QueuedJob("9", "cpu_fill", "RUNNING", "None", "proj:resume:fill", user="bob",
                                                      level=gpu_jobs.Level.LOW, cpus=2, mem_mb=1024, node="gpu-node-1")]
     fake.backend.site = lambda: dataclasses.replace(site, pause_lower_levels=False)
-    assert "Higher levels go first" not in call(fake, "/")[1] and "pauses for" not in call(fake, "/")[1]
+    assert "Higher levels go first" not in call(fake, "/")[1] and "pauses for" not in call(fake, "/job/9")[1]
     fake.backend.site = lambda: site
     page = call(fake, "/")[1]
     assert "count as at least normal" in page and "guest" not in page
     assert page.index('id="h-queue"') < page.index('id="h-recent"') < page.index("Higher levels go first")  # jobs come first
-    assert "pauses for higher-level or priority jobs" in page
+    assert "pauses for" not in page  # not in the job's row: its own page says it
+    assert "<dt>Gives way</dt><dd>pauses for higher-level or priority jobs</dd>" in call(fake, "/job/9")[1]
 
 
 @pytest.mark.parametrize(("portal", "offered"), [
@@ -438,7 +437,9 @@ def test_a_password_sign_in_is_offered_github_until_that_person_has_used_it(tmp_
     assert call(Fake(), "/", headers={"HTTP_X_GPUJOBS_SIGN_IN": "github"})[0] == "200 OK"
 
 
-def test_a_machine_left_open_elsewhere_is_shown_until_it_is_closed() -> None:
+def test_a_machine_left_open_elsewhere_is_shown_until_it_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app, "_pool_site", lambda: None)
+    assert app.Backend().elsewhere() == {}  # the page's own reader, which every other test here stands in for
     fake = Fake()
     assert "Open on your account" not in app.index_page(fake.backend)
     seen = app.guard.Elsewhere(at=datetime(2026, 10, 19, 11, 58).timestamp(), since={"": datetime(2026, 10, 18, 9, 5).timestamp(), "a<b>": 1.8e9})  # noqa: DTZ001
@@ -448,25 +449,34 @@ def test_a_machine_left_open_elsewhere_is_shown_until_it_is_closed() -> None:
     assert "seen since 18 Oct 09:05, last looked at 19 Oct 11:58" in page and "a&lt;b&gt;" in page and "other:" not in page
 
 
-def test_our_jobs_at_other_sites_are_shown_running_then_waiting_then_ended() -> None:
+def test_our_jobs_at_other_machines_are_rows_among_the_others() -> None:
     fake = Fake()
-    assert 'id="h-sites"' not in app.index_page(fake.backend)  # a site that sends jobs nowhere
     at = datetime(2026, 10, 19, 9, 0).timestamp()  # noqa: DTZ001
     job = app.sites_view.Job
-    sites = [app.OtherSite("far", "1 of 4 GPUs free; no answer since 11:40: <no route>", (
-                 job("1", "p:resume:over", "FAILED", submitted=at, ended=at + 60), job("2", "p:resume:lost", app.sites_view.GONE, submitted=at + 5),
-                 job("3", "p:resume:next<script>", "PENDING", "Resources", what="a \"study\"", submitted=at))),
-             app.OtherSite("near", "not read yet", (job("4", "q:resume:busy", "RUNNING", node="n1", gpus=2, submitted=at, started=at + 30),))]
+    helper = "gpujobs:resume:gj-7-1.host"  # as that slurm lists what a job here sends to the machine it drives
+    sites = [app.OtherSite("far", (
+                 job("1", "p:resume:over", "FAILED", submitted=at, started=at + 60, ended=at + 120), job("2", "p:resume:lost", app.sites_view.GONE, submitted=at + 5),
+                 job("3", "p:resume:next<script>", "PENDING", "Resources", gpus=1, what="a \"study\" of /mnt/x", submitted=at),
+                 job("5", helper, "RUNNING", node="n1", gpus=1, submitted=at, started=at))),
+             app.OtherSite("near", (job("4", "q:resume:busy", "RUNNING", node="n1", gpus=2, submitted=at, started=at + 30),))]
     far = site_config.Remote("box", "sync", access=site_config.Access(title="The <far> server"))
-    page = app.index_page(app.replace(fake.backend, other_sites=lambda: sites,
-                                      pool_site=lambda: app.replace(site_config.load(), remotes={"far": far})))
-    card = page[page.index('id="h-sites"'):page.index("</main>")]
-    assert card.count("The &lt;far&gt; server") == 4 and ">far<" not in card  # its three jobs and its own line: the machine's title
-    places = [card.index(text) for text in ("busy", "next&lt;script&gt;", "over<", "lost")]
-    assert places == sorted(places) and "<script>" not in card and "a &quot;study&quot;" in card
-    for words in ("&lt;no route&gt;", "not read yet", "Running", "Waiting", "Failed", "Ended, how is not known", "on n1", "Today 09:01"):
-        assert words in card, words
-    assert "None of our jobs" in app.index_page(app.replace(fake.backend, other_sites=lambda: [app.OtherSite("far", "x")]))
+    backend = app.replace(fake.backend, other_sites=lambda: sites, pool_site=lambda: app.replace(site_config.load(), remotes={"far": far}))
+    page = app.index_page(backend, "/r/")
+    jobs, recent = page[page.index('id="h-queue"'):page.index('id="h-recent"')], page[page.index('id="h-recent"'):].split("</section>")[0]
+    assert "<script>" not in page and "study" not in page and "/mnt/" not in jobs + recent and 'id="h-sites"' not in page
+    busy, waiting = row_of(jobs, "4"), row_of(jobs, "3")
+    assert busy.startswith('<tr class="job running">') and "2 GPUs" in busy and '<span class="title">busy</span>' in busy and "href" not in busy
+    assert waiting.startswith('<tr class="job waiting">') and "needs a free GPU at The &lt;far&gt; server" in waiting and "next&lt;script&gt;" in waiting
+    assert jobs.index(">#4<") < jobs.index(">#3<") and ">#5<" not in page  # running before waiting; the helper is its job here
+    over, lost = row_of(recent, "1"), row_of(recent, "2")
+    assert '<span class="badge failed">Failed</span>' in over and "The &lt;far&gt; server" in over and "href" not in over
+    assert 'title="how is not known"' in lost and ">Ended</span>" in lost
+    assert said(page).startswith("2 jobs are on our GPUs.")  # the two here, not the one far off that holds two
+    assert '<a href="#jobs-running">1</a> job runs on other machines.' in said_html(page)  # "busy", which holds no core here
+    assert "1 job waits for a GPU." in said(page) and "3 finished in the last 24 hours" not in said(page)
+    assert "2 finished in the last 24 hours, 1 failed" in said(page)
+    found = app.index_page(backend, "/r/", {"q": ["busy"]})
+    assert ">#4<" in found and ">#7<" not in found[found.index('id="h-queue"'):found.index('id="h-recent"')]
 
 
 def test_the_job_page_says_where_a_placed_job_runs_and_why(tmp_path: Path) -> None:
@@ -601,7 +611,11 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert 'job/7">train</a> <span class="jobid">#7</span></span> is on our GPU, ' in said and '<a href="#jobs-running">1</a> job runs on processor cores.' in said
     assert '<a href="#jobs-running">1</a> job runs on other machines.' in said
     queue = page[page.index('id="h-queue"'):]
-    assert queue.count("<div>gpu-node-1</div>") == 2 and queue.count("<div>Mac &lt;b&gt;</div>") == 1
+    assert queue.count('<td class="where">gpu-node-1</td>') == 2 and queue.count('<td class="where">Mac &lt;b&gt;</td>') == 1
+    driving = row_of(queue, "8")  # one row for the job and the machine it drives, telling of the job, not of its driver
+    assert cells(driving)["runs"] == "GPU" and cells(driving)["num res cores"] == cells(driving)["num res memory"] == "—"
+    on_cores = app.replace(backend, record=lambda job_id, **_: {gpu_jobs.OUTSIDE: {"site": "lab", "accelerators": ["cores"]}} if job_id == "8" else {})
+    assert cells(row_of(app.index_page(on_cores, "/r/"), "8"))["runs"] == "CPU"  # another slurm asked for processors alone
     ended = jobs_view.HistoryRow("8", "p:resume:lid", "p", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 3600, 0, None, node="gpu-node-1")  # noqa: DTZ001
     done = app.replace(backend, queue=list, history=lambda *_: [ended], finished=lambda _: ended, record=lambda *_a, **_k: {"legs": [{"outside": "mac"}], gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}})
     asked: list[object] = []
@@ -610,11 +624,11 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert "on Mac &lt;b&gt;" in app.history_page(done, {}) and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
     other = app.replace(backend, viewer=lambda: "alice", site=lambda: gpu_jobs.load_site())  # her own machine has the same name; his is private to him
     page = app.index_page(other, "/r/")
-    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and "<div>a machine only bob may use</div>" in page
+    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<td class="where">a machine only bob may use</td>' in page
     told = app.history_page(app.replace(done, viewer=other.viewer, site=other.site), {}) + app.job_page(app.replace(done, viewer=other.viewer, site=other.site), "8")
     assert "Mac &lt;" not in told and told.count("a machine only bob may use") == 2 and "mac" not in {r["outside"] for r in app.job_rows(other)}
     page = app.index_page(app.replace(other, site=lambda: site), "/r/")  # the site file names it, and each user has an account of their own there
-    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and "<div>Mac &lt;b&gt;</div>" in page
+    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<td class="where">Mac &lt;b&gt;</td>' in page
     monkeypatch.setattr(gpu_jobs, "hostnames", lambda nodes: ["gpu-node-1", "gpu-node-2"] if nodes == "gpu-node-[1-2]" else [nodes])
     page = app.index_page(app.replace(backend, queue=lambda: [app.replace(jobs[0], node="gpu-node-[1-2]")]), "/r/")
     assert "/job/7" in page[page.index('id="h-pool"'):page.index('id="h-queue"')]  # a job on two nodes is on each
@@ -651,7 +665,7 @@ def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monke
         raise OSError("no more processes")
 
     monkeypatch.setattr(app.sites_view, "start_refresh", full)
-    assert [s.line for s in app._other_sites()] == ["not read yet; ends 11 Jan 2027"]
+    assert [s.name for s in app._other_sites()] == ["far"]  # the page is drawn all the same
 
 
 def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_never_guesses() -> None:
@@ -728,6 +742,21 @@ def said(page: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", page[page.index('class="summary"'):].split("</p>")[0].partition(">")[2]))
 
 
+def row_of(page: str, job_id: str) -> str:
+    """The row of a job, in either table of the queue page."""
+    return next(row for row in re.findall(r'<tr class="job .*?</tr>', page, flags=re.DOTALL) if f">#{job_id}<" in row)
+
+
+def cells(row: str) -> dict[str, str]:
+    """A row's cells by their class, as they read."""
+    return {css: html.unescape(re.sub(r"<[^>]+>", "", text)) for css, text in re.findall(r'<td class="([^"]*)"[^>]*>(.*?)</td>', row, flags=re.DOTALL)}
+
+
+def said_html(page: str) -> str:
+    """The sentences at the top, with their links."""
+    return page[page.index('class="summary"'):].split("</p>")[0]
+
+
 def test_the_sentences_say_what_runs_what_waits_and_why_and_one_machine_is_enough() -> None:
     def idle() -> dict[str, int]:  # slurm has given nothing to any job
         return {"cpus": 20, "cpus_used": 0, "mem_mb": 102400, "mem_used_mb": 0, "gpus": 1, "gpus_used": 0, "nodes": 1, "here": 1}
@@ -748,8 +777,9 @@ def test_the_sentences_say_what_runs_what_waits_and_why_and_one_machine_is_enoug
     by_hand, for_urgent = (app.replace(queued(i, "alice"), state="PENDING", reason="JobHeldAdmin", node="") for i in ("11", "12"))
     hold = gpu_jobs.Event("12", gpu_jobs.EventAction.URGENT_HOLD, "root", 1, {"urgent": "check"})
     page = queue_page(by_hand, for_urgent, events=lambda _j: [hold])
-    rows = {i: page[page.index(f'/job/{i}"'):].split("</tr>")[0] for i in ("11", "12")}
-    assert "Held by admin" in rows["11"] and "Held for urgent work" in rows["12"] and "Held by admin" not in rows["12"]
+    rows = {i: row_of(page, i) for i in ("11", "12")}
+    assert "held by an admin" in rows["11"] and 'title="Held by admin"' in rows["11"] and ">Paused</span>" in rows["11"]
+    assert "held for urgent work" in rows["12"] and 'title="Held for urgent work"' in rows["12"] and "admin" not in rows["12"]
     alone = app.job_page(app.replace(Fake().backend, queue=lambda: [for_urgent], events=lambda _j: [hold]), "12")
     assert "Held by admin" not in alone and "that urgent work (check) pushed out" in alone
 
@@ -785,17 +815,7 @@ def test_the_columns_keys_and_sentences_follow_from_the_machines_the_site_has(mo
     assert "is on one of our GPUs" in said(one)
 
 
-def test_more_than_three_jobs_behind_the_same_job_are_one_line_and_a_long_queue_keeps_every_job() -> None:
-    def behind(number: int) -> list[gpu_jobs.QueuedJob]:
-        return [app.replace(queued(str(100 + i), "alice"), state="PENDING", reason="Dependency", dependency="afterok:7(unfulfilled)", node="")
-                for i in range(number)]
-
-    first = queued("7", "alice", "p:normal:first")
-    assert '<tr class="group">' not in queue_page(first, *behind(3))
-    page = queue_page(first, *behind(4))
-    assert page.count('<tr class="group">') == 1 and '4 jobs wait for <strong>first</strong> <span class="jobid">#7</span>' in page
-    assert all(f'/job/{100 + i}" title=' in page for i in range(4))  # behind the one line, not gone
-
+def test_a_long_queue_keeps_every_job() -> None:
     long = "n" * 300
     page = queue_page(*(app.replace(queued(str(i), "alice"), name=f"p:normal:{long}-{i}") for i in range(200, 260)))
     assert 'Running <span class="meta">60</span>' in page and all(f">{long}-{i}</a>" in page for i in (200, 259))
@@ -824,20 +844,66 @@ def test_a_bar_has_three_parts_only_where_every_job_there_is_measured() -> None:
     assert app._cards_of(3, 1, 1) == ((app.Card.JOBS, 1.0), (app.Card.OTHERS, 1.0), (app.Card.FREE, 0.0))
 
 
-def test_a_description_is_cut_to_what_the_job_is_for() -> None:
-    what = "lid: score every run of the lid study; decides: which arm goes on; sheet: /home/x/sheet.toml"
-    assert app._purpose(what, "lid") == "score every run of the lid study; which arm goes on"
-    assert app._purpose("measure /mnt/data/a.csv again", "lid") == "measure again"
+def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table() -> None:
+    at = lambda hour, minute=0, day=19: datetime(2026, 10, day, hour, minute)  # noqa: DTZ001 - local, like the page's now
+    epoch = lambda *a, **k: int(at(*a, **k).timestamp())
+    running = app.replace(queued("7", "alice"), submitted=epoch(8, 20), start=epoch(9, 53), level=gpu_jobs.Level.HIGH)
+    waiting = app.replace(queued("8", "alice"), state="PENDING", reason="Resources", node="", gpus=2, submitted=epoch(10, 10))
+    paused = app.replace(queued("9", "alice"), state="PENDING", reason="JobHeldUser", node="", gpus=0, cpus=4, submitted=epoch(20, 46, day=18),
+                         level=gpu_jobs.Level.LOW)
+    suspended = app.replace(queued("10", "alice"), state="SUSPENDED", gpus=0, shards=1, submitted=epoch(8), start=epoch(9))
+
+    def ended(job_id: str, state: str, code: str, gpus: int) -> jobs_view.HistoryRow:
+        return jobs_view.HistoryRow(job_id, f"p:normal:run{job_id}", "p", "alice", "normal", state, code, at(8), at(9), at(9, 10), 600, gpus, 2 * 1024**3, cpus=4)
+
+    record = {"what": "score /mnt/x/y.csv for the study", "log": "/logs/x.log", "command": ["python", "x.py"]}
+    page = queue_page(running, waiting, paused, suspended, record=lambda *_a, **_k: record, elapsed=lambda: {"7": "1:00", "10": "5:00"},
+                      history=lambda *_a: [ended("20", "COMPLETED", "0:0", 1), ended("21", "FAILED", "1:0", 0)])
+    jobs, recent = page[page.index('id="h-queue"'):page.index('id="h-recent"')], page[page.index('id="h-recent"'):].split("</section>")[0]
+    seen = {i: cells(row_of(jobs if i in {"7", "8", "9", "10"} else recent, i)) for i in ("7", "8", "9", "10", "20", "21")}
+    badges = {"7": "Running", "8": "Waiting", "9": "Paused", "10": "Suspended", "20": "Completed", "21": "Failed"}
+    for job_id, words in badges.items():
+        assert seen[job_id]["state"].startswith(words), job_id
+    assert [seen[i]["runs"] for i in badges] == ["GPU", "2 GPUs", "CPU", "part of a GPU", "GPU", "CPU"]
+    assert (seen["7"]["num queued"], seen["7"]["num started"], seen["7"]["num took"]) == ("08:20", "09:53", "1 min 00 s")
+    assert (seen["10"]["num queued"], seen["10"]["num started"], seen["10"]["num took"]) == ("08:00", "09:00", "5 min 00 s")
+    assert (seen["8"]["num queued"], seen["8"]["num waited"]) == ("10:10", "waiting 1 h 50 min")
+    assert (seen["9"]["num queued"], seen["9"]["num waited"], seen["9"]["num res cores"]) == ("18 Oct 20:46", "waiting 15 h 14 min", "4 asked")
+    assert (seen["20"]["num started"], seen["20"]["num took"]) == ("09:10", "10 min 00 s") and seen["20"]["num queued"] == "09:00"
+    assert seen["21"]["state"] == "Failedexit code 1" and seen["8"]["where"] == "needs a free GPU" and seen["9"]["where"] == "paused"
+    assert 'title="Today 09:53"' in row_of(jobs, "7")
+    assert ">high</span>" in row_of(jobs, "7") and "level-low" not in jobs
+    assert "study" not in jobs + recent and "/mnt/" not in jobs + recent and "/logs/" not in jobs + recent
+    for table in (jobs, recent):  # the two are one table drawn twice: every row has a cell under every heading
+        headings = len(re.findall(r"<th[ >]", table.split("</thead>")[0]))
+        assert headings == len(app.QUEUE_COLUMNS)
+        for row in re.findall(r'<tr class="job .*?</tr>', table, flags=re.DOTALL):
+            assert row.count("<td") + row.count('colspan="2"') == headings, row
+    assert "All history →" in recent and ">Ended<" in recent and ">Ended<" not in jobs and "Cores, average" in recent and "Memory, peak" in recent
+    assert [part for part in re.findall(r'<tbody id="jobs-(\w+)">', jobs)] == ["running", "waiting", "paused"]
 
 
-def test_only_the_last_few_finished_jobs_are_shown_failed_ones_first() -> None:
-    def ended(job_id: int, state: str) -> jobs_view.HistoryRow:
-        return jobs_view.HistoryRow(str(job_id), f"p:normal:run{job_id}", "p", "bob", "cpu", state, "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 3600, 0, None)  # noqa: DTZ001
+def test_a_paused_job_says_who_or_what_holds_it() -> None:
+    held, kept = (app.replace(queued(i, "alice"), state="PENDING", reason="JobHeldUser", node="") for i in ("9", "10"))
+    events = [gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, "bob<", 1),
+              gpu_jobs.Event("10", gpu_jobs.EventAction.GAVE_WAY, "root", 2, {"how": gpu_jobs.GaveWay.HELD, "message": "keeps room"})]
+    page = queue_page(held, app.replace(kept, reason="JobHeldAdmin"), events=lambda _j: events)
+    assert cells(row_of(page, "9"))["where"] == "paused by bob<" and cells(row_of(page, "10"))["where"] == "held to keep room"
+    later = [*events, gpu_jobs.Event("9", gpu_jobs.EventAction.RESUME, "bob<", 3)]
+    assert cells(row_of(queue_page(held, events=lambda _j: later), "9"))["where"] == "paused"  # a pause since released is not this hold
 
-    finished = [*(ended(i, "COMPLETED") for i in range(20, 20 + app.RECENT_ROWS + 1)), ended(99, "FAILED")]
+
+def test_only_the_last_few_finished_jobs_are_shown_newest_first() -> None:
+    def ended(job_id: int, state: str, minute: int) -> jobs_view.HistoryRow:
+        return jobs_view.HistoryRow(str(job_id), f"p:normal:run{job_id}", "p", "bob", "cpu", state, "0:0", None, datetime(2026, 10, 19, 9),  # noqa: DTZ001
+                                    datetime(2026, 10, 19, 10, minute), 3600, 0, None)  # noqa: DTZ001
+
+    finished = [ended(99, "FAILED", 0), *(ended(20 + i, "COMPLETED", 1 + i) for i in range(app.RECENT_ROWS + 1))]
     page = queue_page(history=lambda *_: finished)
     recent = page[page.index('id="h-recent"'):].split("</section>")[0]
-    assert recent.count('class="lead"') == app.RECENT_ROWS and recent.index(">run99</a>") < recent.index(">run20</a>")
+    newest = 20 + app.RECENT_ROWS
+    assert recent.count('<tr class="job ') == app.RECENT_ROWS and recent.index(f">run{newest}</a>") < recent.index(f">run{newest - 1}</a>")
+    assert ">run99</a>" not in recent  # failed or not, the oldest goes
     assert f"{len(finished)} finished in the last 24 hours, 1 failed" in said(page)
 
 

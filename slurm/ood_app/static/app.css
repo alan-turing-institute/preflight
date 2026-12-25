@@ -110,10 +110,6 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 .card-body { padding: 16px 18px; }
 .card-body > p:first-child { margin-top: 0; }
 .card-body > p:last-child { margin-bottom: 0; }
-.sites { padding: 12px 18px; border-bottom: 1px solid var(--border); color: var(--ink-2); }
-.sites p { margin: 0; }
-.sites p + p { margin-top: 6px; }
-.sites strong { color: var(--ink); }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
 
 /* GPU now */
@@ -163,10 +159,6 @@ table.machines.no-gpu th:nth-child(4) { width: auto; }
   table.machines.many tr.idle td.res svg, table.machines.many tr.idle td.gpu .blocks span { display: none; }
 }
 table.machines tr.silent td { padding-top: 3px; padding-bottom: 3px; }
-table.jobs th:nth-child(1) { width: 38%; }
-table.jobs th:nth-child(2) { width: 25%; }
-table.jobs th:nth-child(3) { width: 13%; }
-table.jobs th:nth-child(4) { width: 12%; }
 tr.part th { font-size: 12.5px; font-weight: 650; color: var(--ink-2); padding-top: 2px; padding-bottom: 1px; text-transform: none; letter-spacing: 0; }
 tr.part th .meta { color: var(--muted); font-weight: 400; margin-left: 4px; }
 table.machines .badge { margin-left: 4px; }
@@ -208,13 +200,38 @@ svg.block { width: 13px; height: 13px; flex: none; }
 .key.other { background: var(--idle); }
 .key.free { background: var(--track); border: 1px solid var(--muted); }
 .key.mark { background: var(--ink); width: 2px; height: 11px; vertical-align: -1px; }
-table.jobs .sub { font-size: 12.5px; margin-top: 2px; }
-table.jobs .sub > * { margin-right: 6px; }
-table.jobs .what { color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-table.jobs td.where > div:first-child { margin-top: 0; }
+/* "Jobs" and "Last finished": one set of columns, so the two tables stand in one line. The widths hold "Completed",
+   "24 Dec 20:46" and "9.2 of 25.8 GB" on one line. */
+table.jobs { font-size: 13px; }
+table.jobs th, table.jobs td { padding-inline: 7px; }
+table.jobs thead th { white-space: normal; vertical-align: bottom; }
+table.jobs th.state { width: 11.5%; }
+table.jobs th.job { width: 13.5%; }
+table.jobs th.pj { width: 12%; }
+table.jobs th.runs { width: 5.5%; }
+table.jobs th.where { width: 15%; }
+table.jobs th.queued, table.jobs th.started { width: 8.5%; }
+table.jobs th.took { width: 8%; }
+table.jobs th.cores { width: 7.5%; }
+table.jobs th.memory { width: 10%; }
+table.jobs td.lead, table.jobs td.pj, table.jobs td.runs, table.jobs td.where { overflow-wrap: break-word; }  /* a name breaks at its hyphens first */
+table.jobs td .project { white-space: normal; align-items: baseline; }
 table.jobs td.num.res { white-space: normal; }
-table.jobs .does { color: var(--muted); }
-tr.group summary { cursor: pointer; }
+table.jobs td.waited { color: var(--muted); }
+table.jobs td.state .exit-bad { margin-top: 2px; font-size: 11.5px; white-space: nowrap; }  /* "ended by signal 15" on one line */
+table.jobs td.state .badge { white-space: normal; }  /* "Out of memory" goes on two lines rather than into the name */
+/* The state at a glance: an edge on every row, a band over each part, a tint on what runs. The badge says it in words. */
+tr.job { --edge: var(--idle); }
+tr.job.running, tr.job.completed { --edge: var(--good); }
+tr.job.waiting { --edge: var(--warn); }
+tr.job.cancelled, tr.job.preempted, tr.job.requeued { --edge: var(--serious); }
+tr.job.failed, tr.job.timeout, tr.job.oom, tr.job.node-fail { --edge: var(--bad); }
+tr.job > td:first-child { box-shadow: inset 3px 0 var(--edge); padding-left: 10px; }
+tr.job.running > td { background: color-mix(in srgb, var(--good-bg) 45%, transparent); }
+table.jobs tr.part th { font-size: 14px; font-weight: 700; color: var(--ink); padding-block: 4px; background: var(--idle-bg); }
+table.jobs tr.part.running th { background: var(--good-bg); }
+table.jobs tr.part.waiting th { background: var(--warn-bg); }
+table.jobs tr.part th .meta { color: var(--ink); font-weight: 700; }
 details.filters[open] { flex-basis: 100%; }
 details.filters > summary { padding: 5px 14px; font-size: 13px; }
 
@@ -403,7 +420,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.machines td.gpu .blocks span { white-space: normal; }  /* many GPUs: the words go under the blocks, not into the cores */
   table.machines td.gpu:not(:has(.blocks)) { display: none; }
   .pool .card-head .meta { display: none; }
-  table.machines td.lead, table.machines td.there, table.machines tr.part th, table.jobs tr.part th, table.jobs tr.group td { grid-column: 1 / -1; }
+  table.machines td.lead, table.machines td.there, table.machines tr.part th, table.jobs tr.part th { grid-column: 1 / -1; }
   table.machines td.res, table.machines td.gpu { font-size: 11px; }
   table.machines .res span { font-size: inherit; }
   table.machines td.gpu .why { display: none; }
@@ -414,22 +431,34 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   .pool .card-head { gap: 2px; padding: 6px 12px; }
   .card-head .legend { font-size: 11px; gap: 0 7px; }
   table.machines tr.silent, table.machines tr.part { padding-block: 2px; }
-  table.jobs td.where ul.waits, table.jobs td.where ul.waits li { display: inline; margin: 0 8px 0 0; }
-  table.jobs tr { grid-template-columns: minmax(0, 1fr) auto; }
-  table.jobs td.lead { grid-column: 1; grid-row: 1; }
+  /* The Queue page: the jobs come before the machines. */
+  .page:has(#h-queue) { display: flex; flex-direction: column; }
+  .page:has(#h-queue) > [data-live="machines"] { order: 3; }
+  .page:has(#h-queue) > [data-live="machines"] ~ * { order: 4; }
+  .page:has(#h-queue) > section[aria-labelledby="h-queue"] { order: 1; }
+  .page:has(#h-queue) > section[aria-labelledby="h-recent"] { order: 2; }
+  /* A job is a card of three lines: its name and state; where it is; its times and how long. The words flow as text,
+     so a long machine or reason wraps under the line's start and nothing is cut. */
+  table.jobs tr.part { padding: 0; }
+  table.jobs tr.part th { padding: 6px 14px; }
+  table.jobs tr.job { display: flow-root; font-size: 13px; line-height: 1.5; padding: 8px 14px; box-shadow: inset 3px 0 var(--edge); }
+  table.jobs tr.job.running { background: color-mix(in srgb, var(--good-bg) 45%, transparent); }
+  table.jobs tr.job > td, table.jobs tbody tr.job:hover > td { display: inline; background: none; }
+  table.jobs tr.job > td:first-child { float: right; margin-left: 8px; box-shadow: none; padding: 0; text-align: right; }
+  table.jobs tr.job td.state .exit-bad { margin: 0; font-size: 12px; line-height: 1.3; }  /* no taller than two lines, so the run time stays on the third */
+  table.jobs tr.job > td.lead { display: block; font-size: 14px; }
+  table.jobs td .project { display: inline; }
+  table.jobs td .project .dot { display: inline-block; margin-right: 6px; }
+  table.jobs td.where details { display: inline-block; vertical-align: top; }
+  table.jobs td.where::after { content: "\A"; white-space: pre; }
+  table.jobs tr.job > td.took, table.jobs tr.job > td.waited { float: right; margin-left: 8px; }
+  table.jobs td.runs::before, table.jobs td.where::before, table.jobs td.started::before { content: " · "; color: var(--muted); }
+  table.jobs td.queued, table.jobs td.started { color: var(--muted); font-size: 12.5px; }
+  table.jobs td.queued::before { content: attr(data-k) " "; }
+  table.jobs td.started::before { content: " · " attr(data-k) " "; }
+  table.jobs tr.job > td.res { display: none; }
   table.jobs .jobid { white-space: nowrap; }
-  table.jobs td.lead .sub .why, table.jobs td.lead .sub .pill { display: none; }  /* the job's own page has them */
-  table.jobs td.lead .sub { display: inline; margin-left: 6px; }
-  table.jobs td.for { grid-column: 2; grid-row: 1; }
-  table.jobs td.where { grid-column: 1 / -1; grid-row: 2; font-size: 12.5px; }
-  table.jobs td.where div { display: inline; margin-right: 8px; }
-  table.jobs td.res, table.jobs .what { display: none; }
-  table.finished tr { display: flex; flex-wrap: wrap; gap: 0 10px; padding: 5px 12px; border-bottom: 1px solid var(--border); }
-  table.finished, table.finished tbody { display: block; }
-  table.finished thead { display: none; }
-  table.finished td { padding: 0; border: 0; font-size: 12.5px; }
-  table.finished td:nth-child(4) { display: none; }
-  table.finished td.lead { flex-basis: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+  table.jobs td.where ul.waits, table.jobs td.where ul.waits li { display: inline; margin: 0 8px 0 0; }
   .summary p { font-size: 16px; }
   .hbars { grid-template-columns: minmax(96px, max-content) 1fr max-content; gap: 10px; }
   .chart { overflow-x: auto; }

@@ -320,6 +320,18 @@ def _held_for_room(event: Event) -> bool:
             and event.fields.get("how") in _ROOM_HOLDS)
 
 
+def pause_in_force(job_id: str, events: Iterable[Event]) -> Event | None:
+    """The pause that holds the job now; None when the newest hold or release is not one (one released since is not this hold)."""
+    since = [e for e in events if e.job == job_id and e.action in _HOLD_ACTIONS]
+    return since[-1] if since and since[-1].action in _PAUSE_ACTIONS else None
+
+
+def room_hold(job_id: str, events: Iterable[Event]) -> Event | None:
+    """The agent's hold that keeps room for a higher job, while that is the job's newest hold, release or resume."""
+    held = [e for e in events if e.job == job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
+    return held[-1] if held and _held_for_room(held[-1]) else None
+
+
 def urgent_hold(job_id: str, events: Iterable[Event]) -> Event | None:
     """The hold urgent work put on a job, while that is its newest hold, release or resume (a hold that keeps room for a
     higher job counts as one)."""
@@ -427,23 +439,21 @@ def waiting_reason(
         waits = " and ".join(_describe(dep, queue, records) for dep in job.depends_on)
         begins = job.dependency.startswith("after:")  # it keeps its turn: the first in line for the card goes before it
         return f"waits for {waits} to {'start' if begins else 'finish'}" if waits else "waits for a job it depends on"
-    held = [e for e in events if e.job == job.job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
-    if reason in {Reason.HELD_REQUEUE, Reason.HELD_ADMIN} and held and _held_for_room(held[-1]):
-        return (f"held since {_when(held[-1].at)} so a job that ranks above it keeps the room made for it (levels pause "
+    if reason in {Reason.HELD_REQUEUE, Reason.HELD_ADMIN} and (room_kept := room_hold(job.job_id, events)):
+        return (f"held since {_when(room_kept.at)} so a job that ranks above it keeps the room made for it (levels pause "
                 "lower CPU jobs); released automatically")
     if reason in {Reason.HELD_USER, Reason.HELD_REQUEUE}:
-        since = [e for e in events if e.job == job.job_id and e.action in _HOLD_ACTIONS]
-        paused = since[-1:] if since and since[-1].action in _PAUSE_ACTIONS else []  # one released since is not this hold
-        by = f" by {paused[-1].actor} at {_when(paused[-1].at)}" if paused else ""
-        until = paused[-1].fields.get("until") if paused else None
+        paused = pause_in_force(job.job_id, events)
+        by = f" by {paused.actor} at {_when(paused.at)}" if paused else ""
+        until = paused.fields.get("until") if paused else None
         end = pauses.PauseEnd.parse(until)
         if end is None:
             return f"paused{by}; resume: resume.py {job.job_id}"
         if end.open_ended:
-            return f"paused{by} with no end set ({paused[-1].fields.get('reason')}); resume: resume.py {job.job_id}"
+            return f"paused{by} with no end set ({paused.fields.get('reason')}); resume: resume.py {job.job_id}"
         return f"paused{by}; starts again by itself {end.text()}; sooner: resume.py {job.job_id}"
     if reason == Reason.HELD_ADMIN:
-        hold = urgent_hold(job.job_id, held)
+        hold = urgent_hold(job.job_id, events)
         if hold is not None:
             urgent = str(hold.fields.get("urgent") or "").split(": ", 1)[0]  # older holds also carry its description
             work = f" ({urgent})" if urgent else ""
