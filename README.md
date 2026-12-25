@@ -163,3 +163,7 @@ work (SIGTERM at a fresh checkpoint, never SIGSTOP; see the module docstring for
         --resume-unit <A resume> --resume-command '<A resume>' [--workdir <dir>]
 
     uv run --no-project --with pytest python -m pytest
+
+## Licence
+
+MIT, see `LICENSE`.
