@@ -350,7 +350,7 @@ def values_of(arguments: argparse.Namespace) -> dict[str, object]:
         renews = _asked(a.renews_day, "--renews-day", "on which day of the month does its credit renew? 1 to 31; just Enter when you do not know, or it does not", "0")
         if not renews.isdecimal():
             raise Refused(f"--renews-day {renews}: the day of the month, 1 to 31, or 0 for not known")
-        given = {"env_file": a.env_file, "max_open": a.max_open, "renews_day": int(renews)}
+        given = {"env_file": a.env_file, "max_open": a.max_open, "renews_day": int(renews), "use_up_days": a.use_up_days}
     given |= {"title": a.title, "projects": a.project, "ends": a.ends, "torch_python": a.torch_python or given.get("torch_python")}
     return table | {key: value for key, value in given.items() if value} | _set(a.set)
 
@@ -537,6 +537,7 @@ def parser() -> argparse.ArgumentParser:
     new.add_argument("--env-file", default="", metavar="PATH", help="a service: your settings for that command")
     new.add_argument("--max-open", type=int, default=0, metavar="N", help="a service: machines your jobs may have open at once (default 1)")
     new.add_argument("--renews-day", default=None, metavar="N", help="a service: the day of the month its credit renews; shown with it (0: not known)")
+    new.add_argument("--use-up-days", type=int, default=0, metavar="N", help="a service whose unused credit is lost when it renews: so many days before, jobs use it as if it cost nothing")
     new.add_argument("--refuse-repo", action="append", default=[], metavar="TEXT", help="a service: code or data whose git remote or path holds this never goes there")
     new.add_argument("--refuse-none", action="store_true", help="a service: any code may go there")
     new.add_argument("--project", action="append", default=[], metavar="P", help="only jobs of this project, a name or a folder, may use it (repeatable)")

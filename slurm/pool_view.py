@@ -7,7 +7,6 @@ what was measured there by `specs.py`.
 
 from __future__ import annotations
 
-import calendar
 import math
 import re
 import time
@@ -452,12 +451,7 @@ def renews(there: site_config.Outside, credit: Credit | None, now: float) -> dat
     """The next day the credit renews: as the service says, else from the day of the month its owner gave (`renews_day`)."""
     if credit and credit.refreshes_at:
         return date.fromtimestamp(credit.refreshes_at)
-    if not there.renews_day:
-        return None
-    today = date.fromtimestamp(now)
-    following = date(today.year + today.month // 12, today.month % 12 + 1, 1)
-    found = (month.replace(day=min(there.renews_day, calendar.monthrange(month.year, month.month)[1])) for month in (today, following))
-    return next(day for day in found if day >= today)
+    return there.renewal(date.fromtimestamp(now))
 
 
 def _spenders(name: str, queue: Sequence[gpu_jobs.QueuedJob], entries: Sequence[book.Entry]) -> tuple[Spender, ...]:

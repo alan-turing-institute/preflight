@@ -1242,7 +1242,7 @@ def place(arguments: argparse.Namespace, site: site_config.Site, here: placement
 
 def say_where_else(arguments: argparse.Namespace, site: site_config.Site, rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> None:
     """One line for a job with one GPU or none that will wait here, or for another job (what that one leaves on this machine can be sent along)."""
-    if arguments.gpus <= 1 and (arguments.after or (rooms is not None and all(room.lacks for room in rooms))) and (line := hand_in.where_else(site, others)):
+    if arguments.gpus <= 1 and (arguments.after or (rooms is not None and all(room.lacks for room in rooms))) and (line := hand_in.where_else(site, others, time.time())):
         print(f"[submit] {line}")
 
 

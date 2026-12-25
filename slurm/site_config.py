@@ -7,6 +7,7 @@ table level, so a typo cannot silently fall back to a default. `site.example.tom
 
 from __future__ import annotations
 
+import calendar
 import grp
 import ipaddress
 import math
@@ -433,7 +434,8 @@ class Outside:
 
     kind: OutsideKind
     accelerators: tuple[Accelerator, ...]
-    renews_day: int = 0  # the day of the month the account's credit renews (31: the last day); 0 = not told. Shown, and decides nothing
+    renews_day: int = 0  # the day of the month the account's credit renews (31: the last day); 0 = not told. Shown; it decides something only with `use_up_days`
+    use_up_days: int = 0  # so many days before that day the credit left counts as costing nothing, since it is lost then; 0 = never
     max_open: int = 1  # machines the account may have open at once; each user counts their own (`outside/driver.py`)
     session_max_h: float = 12.0  # the service ends a machine after this long
     spend_required: bool = True  # a job must say the most it may use (`--spend`)
@@ -460,6 +462,22 @@ class Outside:
 
     def accelerator(self, name: str) -> Accelerator | None:
         return next((a for a in self.accelerators if a.name == name), None)
+
+    def renewal(self, today: date) -> date | None:
+        """The next day the credit renews, today included, by `renews_day`; None when that is not told."""
+        if not self.renews_day:
+            return None
+        following = date(today.year + today.month // 12, today.month % 12 + 1, 1)
+        days = (month.replace(day=min(self.renews_day, calendar.monthrange(month.year, month.month)[1])) for month in (today, following))
+        return next(day for day in days if day >= today)
+
+    def use_up_until(self, now: float) -> float | None:
+        """In the `use_up_days` before the credit renews: when that day begins, for by then what is left is to be used. None at any other time."""
+        today = date.fromtimestamp(now)
+        day = self.renewal(today)
+        if day is None or not 0 < (day - today).days <= self.use_up_days:
+            return None
+        return datetime(day.year, day.month, day.day).timestamp()  # this machine's own day, as `renews_day` is meant
 
 
 @dataclass(frozen=True)
@@ -980,6 +998,9 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         whole["renews_day"] = int(_number(t["renews_day"], f"{where}.renews_day", whole=True, zero=True))
         if whole["renews_day"] > LONGEST_MONTH:
             raise SiteError(f"site file: {where}.renews_day = {t['renews_day']!r}; expected the day of the month, 1 to {LONGEST_MONTH}")
+        whole["use_up_days"] = int(_number(t["use_up_days"], f"{where}.use_up_days", whole=True, zero=True))
+        if whole["use_up_days"] and not whole["renews_day"]:
+            raise SiteError(f"site file: {where}.use_up_days needs renews_day: the day of the month by which the credit is to be used")
         whole["idle_stop_s"] = int(_number(t["idle_stop_s"], f"{where}.idle_stop_s", whole=True, zero=True))
         found[name] = Outside(
             kind=kind, accelerators=accelerators, access=_access(t, where), **refused,

@@ -6,6 +6,7 @@ import dataclasses
 import signal
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,7 @@ from site_config import Accelerator, Outside, OutsideKind, Runs
 
 RUNNING, ENDED = Status(Phase.RUNNING), Status(Phase.ENDED, 0)
 SITE = Outside(OutsideKind.COLAB, (Accelerator("L4", Runs.CUDA, 12, 52.0, rate=4.0), Accelerator("T4", Runs.CUDA, 2, 12.0, rate=1.25, check="is-t4")),
-               poll_every_s=60, sync_every_s=300, session_max_h=12, max_open=2)
+               poll_every_s=60, sync_every_s=300, session_max_h=12, max_open=2, spend_required=False)
 
 
 class Slurm:
@@ -208,6 +209,20 @@ def test_credit_is_kept_for_running_jobs_and_for_those_ahead_and_never_guessed(d
     service.unreadable = True
     drive(service, slurm, id="fresh").run()
     assert "could not be read" in slurm.parked[-1][1] and service.seen == []
+
+
+def test_a_job_without_a_spend_uses_credit_only_until_it_renews(drive: Callable[..., Driver]) -> None:
+    eve = datetime(2026, 12, 29, 20).timestamp()  # this machine's own day
+    for hour, slurm, seen in ((eve, Slurm(), ["open", "start"]), (eve + 5 * 3600, Slurm(), [])):
+        service = Service(UNSTARTED, RUNNING, ENDED)
+        driver = drive(service, slurm, spend=None)
+        driver.site, driver.time[0] = replace(SITE, spend_required=True, renews_day=30, use_up_days=7), hour
+        assert driver.run() == 0
+        assert [line.split()[0] for line in service.seen][:2] == seen and bool(slurm.parked) is not bool(seen)
+        if seen:
+            assert service.seen[1].endswith(f"until={int(eve + 4 * 3600)}")  # midnight, not the 12 hours of the service
+        else:
+            assert "names no --spend" in slurm.parked[0][1]
 
 
 def test_lost_is_only_what_the_service_no_longer_lists(drive: Callable[..., Driver]) -> None:

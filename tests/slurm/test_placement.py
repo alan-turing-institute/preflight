@@ -9,6 +9,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -128,7 +129,7 @@ class World:
         return str(self.number)
 
     def hand_in(self, *extra: str, spend: str = "5", job_class: str = "resume", cpus: str = "4", gpu: bool = True, mem: str = "10G") -> str:
-        argv = ["--project", "p", "--what", "w", "--class", job_class, *(["--resume-ok"] if job_class == "resume" else []), *(["--gpu", "--spend", spend] if gpu else []), *(["--mem", mem] if mem else []), "--repo", str(self.repo),
+        argv = ["--project", "p", "--what", "w", "--class", job_class, *(["--resume-ok"] if job_class == "resume" else []), *(["--gpu"] if gpu else []), *(["--spend", spend] if gpu and spend else []), *(["--mem", mem] if mem else []), "--repo", str(self.repo),
                 "--entry", "run.py", "--workdir", str(self.repo), "--fetch-back", "results", "--no-check", "x", *(["--cpus", cpus] if cpus else []), "--name", f"j{self.number}"]
         return submit.submit([*argv, *extra, "--", "python", "run.py"])
 
@@ -232,6 +233,30 @@ def test_a_paid_machine_is_used_after_an_hour_or_at_once_and_its_last_place_is_k
     taken = slurm_job.places_taken("paid", world.queue())
     assert slurm_job.places_taken("paid", world.queue(), third) == taken - 1  # its own place is not one that somebody else has
     assert world.where(world.hand_in("--paid", "no")) == "here"
+
+
+def test_credit_that_is_lost_soon_is_used_as_if_it_cost_nothing_until_the_day_it_renews(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    world.gpu_free, world.left = False, {"free": 0.0, "paid": 100.0}
+    tomorrow = date.fromtimestamp(world.now + placer.rules.DAY_S)
+    world.site = dataclasses.replace(world.site, outside={**world.site.outside, "paid": dataclasses.replace(PAID, renews_day=tomorrow.day, use_up_days=1)})
+    jobs = [world.hand_in(spend="") for _ in range(3)]  # none says what it may use there
+    world.step()
+    assert [world.where(job) for job in jobs] == ["paid", "paid", "here"]  # at once, and the last place too
+    first = files.load_work(world.folder(jobs[0]) / "work.json")
+    assert first.accelerators == ("A100", "L4", "T4") and (first.spend, first.leaves_free) == (None, 0)
+    assert "credit that is lost soon" in capsys.readouterr().out
+    assert world.where(world.hand_in(job_class="restart", spend="")) == "here"  # the service would end it half-way
+    world.site = dataclasses.replace(world.site, outside={**world.site.outside, "paid": dataclasses.replace(PAID, renews_day=tomorrow.day, max_open=9)})
+    late = world.hand_in(spend="")
+    world.now += HOUR_S + 1
+    world.step()
+    assert world.where(late) == "here" and "--spend paid=N" in capsys.readouterr().out
+
+
+def test_a_service_that_gives_its_hours_for_nothing_needs_no_spend(world: World) -> None:
+    world.gpu_free = False
+    world.site = dataclasses.replace(world.site, outside={"free": dataclasses.replace(FREE, spend_required=True, accelerators=(KINDS[2],))})
+    assert world.where(world.hand_in(spend="")) == "free"
 
 
 def test_a_refused_job_goes_back_to_the_line_and_keeps_its_hour(world: World) -> None:

@@ -106,11 +106,13 @@ def goes_home(paid: Paid, ran_s: float, move_s: float) -> bool:
     return paid is not Paid.NOW and ran_s > move_s
 
 
-def cut_off(place: Place, spend: float | None) -> str:
-    """Why a job that cannot go on from a checkpoint would be ended there by the service, "" when its own limit comes first."""
-    if math.isinf(place.session_s) or (place.paid and spend is not None and spend / place.price * HOUR_S < place.session_s):
+def cut_off(place: Place, rate: float, spend: float | None) -> str:
+    """Why a job that cannot go on from a checkpoint would be ended there by the service, "" when its own limit comes first. `rate`: what an hour
+    there takes of the credit, also where that counts as costing nothing."""
+    if math.isinf(place.session_s) or (rate > 0 and spend is not None and spend / rate * HOUR_S < place.session_s):
         return ""
-    return f"the service ends the machine after {place.session_s / HOUR_S:g} h, and this job would start from nothing"
+    most = f": it may go there with a --spend below {place.session_s / HOUR_S * rate:g}, if that is enough for it" if rate > 0 else ""
+    return f"the service ends the machine after {place.session_s / HOUR_S:g} h, and this job would start from nothing{most}"
 
 
 def must_ask(*, project_may_use: float, left: float, used: float, over_days: float, share: float, days: float) -> str:

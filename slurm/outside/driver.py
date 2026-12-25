@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import signal
 import time
 from collections.abc import Callable, Iterator
@@ -347,6 +348,8 @@ class Driver:
         """Why this job may not open a machine now, "" when it may."""
         mine = self._left_to_spend()
         if mine is None:
+            if credit.left > 0 and self.site.spend_required and not (credit.free or math.isinf(credit.left) or self.site.use_up_until(self.clock())):
+                return "it names no --spend, and the days in which the credit was to be used up are over"
             return "" if credit.left > 0 else f"no {credit.unit} left"
         free = credit.left - self._claimed(rivals)
         return "" if free >= mine else f"{free:.2f} {credit.unit} free of {credit.left:.2f}, and this job may use {mine:.2f}"
@@ -512,6 +515,8 @@ class Driver:
         """When the command on this machine must end: its spend is used, or the service is about to end the machine."""
         ends = spell.opened_at + self.site.session_max_h * book.HOUR_S - SESSION_MARGIN_S
         mine = self._left_to_spend()
+        if mine is None and (renewed := self.site.use_up_until(self.clock())):  # it may use what would be lost, not what comes after
+            return min(ends, renewed)
         return ends if mine is None or not spell.rate else min(ends, self.clock() + mine / spell.rate * book.HOUR_S)
 
     def _start(self, machine: Machine, spell: Spell) -> Spell:

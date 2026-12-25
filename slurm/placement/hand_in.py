@@ -276,9 +276,9 @@ def _pythons(given: Sequence[str], known: Sequence[str]) -> dict[str, str]:
     return found
 
 
-def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine], paid: Paid) -> tuple[str, ...]:
+def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine], paid: Paid, now: float) -> tuple[str, ...]:
     """The kinds of `--accel`; a dear one, as `--paid now`, says what waits for it."""
-    kinds = {kind.name: kind.name in found.cheap or not found.spend_required for found in map(lenders.terms, there.values()) for kind in found.accelerators}
+    kinds = {kind.name: kind.name in found.cheap or not found.spend_required or found.use_up_until(now) is not None for found in map(lenders.terms, there.values()) for kind in found.accelerators}
     named = tuple(word.strip() for word in (arguments.accel or "").split(",") if word.strip())
     if odd := [name for name in named if name not in kinds]:
         raise Refused(f"--accel {', '.join(odd)}: your machines have {', '.join(kinds)}")
@@ -353,7 +353,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     there = {each: found for each, found in there.items() if any(kind.runs in runs for kind in lenders.terms(found).accelerators)}
     if arguments.setup and not arguments.gpus and not any(found.guests for found in there.values()):
         raise Refused("--setup: for a job with a GPU. One without (no --gpu) takes it only where one of your other slurms takes guests (guests = true)")
-    named, spends, pythons = _named(arguments, there, paid), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
+    named, spends, pythons = _named(arguments, there, paid, now), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
@@ -410,11 +410,11 @@ def others(mine: machines.Mine, project: str, place: Path, *, gpu: bool = True) 
     return found if found and not too_old() else []
 
 
-def where_else(site: site_config.Site, others: Sequence[str]) -> str:
+def where_else(site: site_config.Site, others: Sequence[str], now: float) -> str:
     """The line for an ordinary job that will wait, here or for another job: how it could run on another machine; "" for a user who has none."""
     if not others:
         return ""
-    pays = [name for name in others if name in site.outside and site.outside[name].cheap]
+    pays = [name for name in others if name in site.outside and site.outside[name].cheap and site.outside[name].use_up_until(now) is None]
     more = f"; one that costs credit ({', '.join(pays)}) also needs --spend N, and is used after an hour of waiting (--paid now: at once, --paid no: never)" if pays else ""
     return (f"it could also run on {', '.join(others)}: with --fetch-back RESULTS (and --data for folders it reads) it starts on the best "
             f"machine that is free{more}")

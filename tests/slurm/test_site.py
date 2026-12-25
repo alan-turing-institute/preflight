@@ -302,6 +302,7 @@ def test_example_loads_and_minimal_file_gets_every_default(tmp_path: Path) -> No
         (MINIMAL + "[remote.c]\nhost = 'h'\nroot = 'r'\n" + OUTSIDE + T4, "would mean both"),
         (MINIMAL + OUTSIDE + "max_open = 0\n" + T4 + RATE, "outside.c.max_open = 0"),
         (MINIMAL + OUTSIDE + "renews_day = 32\n" + T4 + RATE, "outside.c.renews_day = 32"),
+        (MINIMAL + OUTSIDE + "use_up_days = 5\n" + T4 + RATE, "use_up_days needs renews_day"),
         (MINIMAL + OUTSIDE + "projects_refused = 'p'\n" + T4, "projects_refused = 'p'"),  # would match by its letters
         (MINIMAL + OUTSIDE + "spend_required = 'no'\n" + T4, "spend_required = 'no'"),  # a string is truthy
         (MINIMAL + OUTSIDE + T4 + T4, "two share a name"),

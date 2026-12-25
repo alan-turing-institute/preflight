@@ -60,11 +60,13 @@ def test_a_job_goes_home_after_the_time_a_move_takes_unless_it_was_sent_to_stay(
 
 
 def test_a_job_without_checkpoints_takes_a_machine_with_an_end_only_when_its_own_limit_comes_first():
-    assert not rules.cut_off(HERE, None)
-    assert "12 h" in rules.cut_off(L4, None)
-    assert not rules.cut_off(L4, 2.73 * 11.9)
-    assert rules.cut_off(L4, 2.73 * 12)
-    assert rules.cut_off(Place("kaggle@T4", "", 70, session_s=12 * HOUR_S), 5)  # free hours: nothing there says when the job ends
+    free = Place("kaggle@T4", "", 70, session_s=12 * HOUR_S)
+    assert not rules.cut_off(HERE, 0.0, None)
+    assert "12 h" in rules.cut_off(L4, 2.73, None) and "--spend below 32.76" in rules.cut_off(L4, 2.73, None)
+    assert not rules.cut_off(L4, 2.73, 2.73 * 11.9)
+    assert rules.cut_off(L4, 2.73, 2.73 * 12)
+    assert not rules.cut_off(free, 1.0, 5) and rules.cut_off(free, 1.0, 12)  # an hour of free hours each hour: --spend ends it there too
+    assert "--spend" not in rules.cut_off(free, 0.0, 5)  # nothing there says when the job ends
 
 
 @pytest.mark.parametrize(("may_use", "used", "word"), [(59.9, 0, ""), (60.1, 0, "over 10%"), (1, 139, ""), (1, 141, "30 days")])

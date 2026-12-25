@@ -43,6 +43,7 @@ class Option:
     last: bool = False  # it is the account's last free place
     after_s: float = 0.0  # the account's owner lets a job use it once it has waited this long
     left_s: float = math.inf  # how long the job could use it with what is left of its --spend
+    lapses: bool = False  # it has a price, and counts as without one: the credit is lost soon (`use_up_days`)
 
     @property
     def free(self) -> bool:
@@ -232,19 +233,21 @@ class Now:
         entries = book.read(book.path_of(name)).values()
         mine = None if work.spend is None else work.spend - book.used_by(entries, work.id)
         busy, last = self._account(name, there, credit, mine, job, files.folder_of(work))
+        free_credit = credit is not None and (credit.free or math.isinf(credit.left))
+        lapses = not free_credit and there.use_up_until(self.now) is not None
         out = left or ("it has used all it may (--spend)" if mine is not None and mine <= 0 else
-                       f"say the most it may use there: --spend {name}=N" if there.spend_required and work.spend is None else "")
+                       f"say the most it may use there: --spend {name}=N" if there.spend_required and work.spend is None and not (free_credit or lapses) else "")
         found = []
         for kind in there.accelerators:
             rate = book.rate(entries, kind.name)
-            free_credit = credit is not None and (credit.free or math.isinf(credit.left))
+            price = kind.rate if rate is None else rate
             place = Place(f"{name}@{kind.name}", f"{there.access.title or name} {kind.name}", self._ms(asked, name, there, kind.name),
-                          0.0 if free_credit else kind.rate if rate is None else rate, credit.unit if credit else "", kind.name in there.cheap,
+                          0.0 if free_credit or lapses else price, credit.unit if credit else "", kind.name in there.cheap,
                           kind.name in asked.named, there.session_max_h * HOUR_S)
             why = out or ("" if kind.runs in asked.runs else f"its code does not run on {kind.runs}") or short_of_memory(asked, kind.memory_gb or None, kind.ram_gb)
-            why = why or ("" if asked.resumes else rules.cut_off(place, mine))
+            why = why or ("" if asked.resumes else rules.cut_off(place, price, mine))
             left_s = max(mine, 0.0) / place.price * HOUR_S if place.paid and mine is not None else math.inf
-            found.append(Option(replace(place, out=why), name, kind.name, busy or self._refused(name, kind.name, there), last, there.paid_after_s, left_s))
+            found.append(Option(replace(place, out=why), name, kind.name, busy or self._refused(name, kind.name, there), last, there.paid_after_s, left_s, lapses))
         return found
 
     def _account(self, name: str, there: Outside, credit: Credit | None, mine: float | None, job: str, folder: Path) -> tuple[str, bool]:
@@ -272,7 +275,7 @@ def table(options: Sequence[Option], paid: Paid, chosen: Option | None, *, waite
     for option in options:
         place = option.place
         fast = rules.times_as_fast(place, ours) if ours else None
-        cost = f"{place.price:g} {place.unit} an hour" if place.paid else "no cost"
+        cost = f"{place.price:g} {place.unit} an hour" if place.paid else "credit that is lost soon" if option.lapses else "no cost"
         state = f"left out: {place.out}" if place.out else option.shut(paid, waited_s) or "free"
         rows.append(("->" if option is chosen else "", place.title, "not timed" if fast is None else f"{fast:.1f} x", "" if place.out else cost, state))
     widths = [max(len(row[at]) for row in rows) for at in range(4)]
