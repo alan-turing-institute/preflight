@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "slurm"))
 from levels import Level, priority_for  # noqa: E402 - stdlib only; the priority the agent gives each waiting job
-from site_config import RELEASE_SHA256, RELEASE_VERSION, RESHAPES, with_slurm_pin  # noqa: E402 - stdlib only
+from site_config import FILL_GRES_REQUEST, NOWHERE, RELEASE_SHA256, RELEASE_VERSION, RESHAPES, with_slurm_pin  # noqa: E402 - stdlib only
 
 TOP_PRIORITY = 0xFFFF0000  # slurm's job_mgr.c: the most priority/basic gives a job by itself
 RUN = HERE / "run.sh"
@@ -2288,20 +2288,24 @@ def _memory_guard_scenarios() -> None:
 PLACE_HERE = ("normal", 1, 200, 1)  # partition, cores, MB, GPUs: what the job below asks for
 PLACE_MARK = "probe"  # a machine that exists nowhere: only the mark it leaves on a job is looked at
 PLACE_JOB_FLAGS = ("--partition=normal", "--gres=gpu:1", "--gres-flags=enforce-binding", "--ntasks=1", "--cpus-per-task=1", "--mem=200M")
+PLACE_CPU_CORES, PLACE_CPU_MB = 2, 200  # the job without a GPU below: unlike the driver shape in both
 PLACE_PROBE = """\
-# A placed job written by hand, with the installed code: `save`, `point JOB`, `shape JOB here|driver [SITE]`, `go JOB`.
+# A placed job written by hand, with the installed code: `SHAPE` (the record.Shape of the job's own shape, as a JSON list), then
+# `save`, `point JOB`, `shape JOB here|driver [SITE]`, `read JOB`, `go JOB`. A job with a GPU and one without have a folder each.
 import json, subprocess, sys
 sys.path.insert(0, "/opt/gpujobs/slurm")
 import gpu_jobs
 from outside import slurm_job
 from placement import placer, record
 
-HERE = record.Shape(*__HERE__)
-folder = record.folder_of("e2e-placed")
-what, rest = sys.argv[1], sys.argv[2:]
+HERE = record.Shape(*json.loads(sys.argv[1]))
+ident = "e2e-placed-cpu" if HERE.cpu_only else "e2e-placed"
+folder = record.folder_of(ident)
+what, rest = sys.argv[2], sys.argv[3:]
 if what == "save":
     folder.mkdir(parents=True, exist_ok=True)
-    record.save_asked(folder, record.Asked("e2e-placed", "e2e", "placed", True, HERE, True, (), {}, {}, ("cuda",), None, None, "", (), (), ""))
+    runs = ("cpu",) if HERE.cpu_only else ("cuda",)
+    record.save_asked(folder, record.Asked(ident, "e2e", "placed", True, HERE, not HERE.cpu_only, (), {}, {}, runs, None, None, "", (), (), ""))
     record.save_state(folder, record.State())
     print(folder)
 elif what == "point":
@@ -2310,25 +2314,33 @@ elif what == "shape":
     words = HERE.words() if rest[1] == "here" else placer.DRIVER.words(*rest[2:])
     done = subprocess.run(["scontrol", "update", "JobId=" + rest[0], *words], capture_output=True, text=True)
     print(json.dumps({"rc": done.returncode, "said": (done.stdout + done.stderr).strip(), "words": words}))
+elif what == "read":
+    found = next((job for job in gpu_jobs.read_queue() or [] if job.job_id == rest[0]), None)
+    print(json.dumps({name: getattr(found, name) for name in ("partition", "cpus", "mem_mb", "outside", "nowhere")} if found else {}))
 elif what == "go":
     found = slurm_job.own_pause(rest[0], folder)
     print(json.dumps({"pause": str(found[0]) if found else "", "noted": found[1] if found else {}}))
     if found:
         slurm_job.end_pause(rest[0], folder)
-""".replace("__HERE__", repr(PLACE_HERE))
+"""
 
 
-def place_probe(*words: str) -> Out:
-    return cl("python3", "-I", "-B", "/tmp/place_probe.py", *words, user="alice")
+def place_probe(*words: str, shape: tuple[object, ...] = PLACE_HERE) -> Out:
+    return cl("python3", "-I", "-B", "/tmp/place_probe.py", json.dumps(shape), *words, user="alice")
 
 
-def reshape(job: str, kind: str, *site: str) -> dict:
-    """The change the placer makes, as the job's owner; what slurm answered."""
-    done = place_probe("shape", job, kind, *site)
+def probed(*words: str, shape: tuple[object, ...] = PLACE_HERE) -> dict:
+    """What the probe printed; `rc` -1 and its words when it did not get that far."""
+    done = place_probe(*words, shape=shape)
     try:
         return json.loads(done.out)
     except ValueError:
         return {"rc": -1, "said": done.text}
+
+
+def reshape(job: str, kind: str, *site: str, shape: tuple[object, ...] = PLACE_HERE) -> dict:
+    """The change the placer makes, as the job's owner; what slurm answered."""
+    return probed("shape", job, kind, *site, shape=shape)
 
 
 def shape_of(job: str) -> tuple[str, str, str, str, str]:
@@ -2346,6 +2358,20 @@ def held_job(*flags: str, command: str = "sleep 600") -> str:
     return done.out.strip().split(";")[0] if done.rc == 0 else ""
 
 
+def hand_in_placed(folder: str, flags: tuple[str, ...], command: str, name: str, *wrapper: str) -> Out:
+    """A held job of alice's that runs `command` through the installed wrapper as a placed job; its log is `/tmp/NAME-%j.log`."""
+    script = "\n".join(["#!/bin/sh", *(f"#SBATCH {flag}" for flag in (*flags, "--job-name=e2e:resume:placed", "--requeue",
+                        "--open-mode=append", f"--output=/tmp/{name}-%j.log")),
+                        f"exec /usr/bin/python3 /opt/gpujobs/slurm/job_wrapper.py --placed {folder} {' '.join(wrapper)} --poll 1 --sample 1 -- {command}", ""])
+    put(f"/tmp/{name}.sh", script)
+    return cl("sbatch", "--parsable", "-H", f"/tmp/{name}.sh", user="alice")
+
+
+def held_itself(job: str) -> bool:
+    """Whether the started job requeued itself and holds itself (`hold_for_a_machine`)."""
+    return bool(wait_for(lambda: state(job) == "PENDING" and priority(job) == 0 and jobinfo(job).get("Restarts") == "1", 120, 2))
+
+
 def stage_placement() -> None:
     section("placement: a waiting job changes what it asks slurm for, and the same job runs in either shape")
     if (found := RELEASE_VERSION.search(sh("sinfo -V").text)) and tuple(map(int, found[0].split(".")[:2])) < RESHAPES:
@@ -2356,11 +2382,7 @@ def stage_placement() -> None:
     saved = place_probe("save")
     folder = saved.out.strip()
     command = "python3 -c \"import os; print('command ran on gpu', os.environ.get('SLURM_JOB_GPUS'))\""
-    script = "\n".join(["#!/bin/sh", *(f"#SBATCH {flag}" for flag in (*PLACE_JOB_FLAGS, "--job-name=e2e:resume:placed", "--requeue",
-                        "--open-mode=append", "--output=/tmp/e2e-placed-%j.log")),
-                        f"exec /usr/bin/python3 /opt/gpujobs/slurm/job_wrapper.py --placed {folder} --needs-card --poll 1 --sample 1 -- {command}", ""])
-    put("/tmp/e2e_placed.sh", script)
-    done = cl("sbatch", "--parsable", "-H", "/tmp/e2e_placed.sh", user="alice")
+    done = hand_in_placed(folder, PLACE_JOB_FLAGS, command, "e2e-placed", "--needs-card")
     job = done.out.strip().split(";")[0]
     pointed = place_probe("point", job)
     here, driver = shape_of(job), ("cpu", "1", "1G", "", f"outside={PLACE_MARK}")
@@ -2375,7 +2397,7 @@ def stage_placement() -> None:
 
     bare = reshape(job, "driver")
     released = cl("scontrol", "release", job, user="alice")
-    parked = wait_for(lambda: state(job) == "PENDING" and priority(job) == 0 and jobinfo(job).get("Restarts") == "1", 120, 2)
+    parked = held_itself(job)
     log = sh(f"cat /tmp/e2e-placed-{job}.log").out
     note_file = sh(f"cat {folder}/parked.json").out
     waiting = shape_of(job)
@@ -2417,6 +2439,70 @@ def stage_placement() -> None:
     taken = cl("scontrol", "update", f"JobId={second}", "Dependency=", user="alice")
     check("d: Dependency= takes it away", taken.rc == 0 and wait_state(second, "RUNNING", 60) and state(first) == "PENDING",
           f"{second} {state(second)} {jobinfo(second).get('Reason')}; {first} {state(first)}; {taken.text}")
+    clear_queue()
+    placement_without_gpu()
+
+
+def placement_without_gpu() -> None:
+    """The same for a job without a GPU, whose shape only slurm's mark tells (`record.Placed.is_here`): here, a machine, or none yet."""
+    partitions = sh("sinfo -h -o %R").out.split()
+    fills = bool(FILL_LISTED.search(node_gres("testnode")))  # `fill_fast_cores`
+    # as submit.py asks: a fill job also offered a part-time machine does not ask for the resource, so never both
+    part_time = "part_time" in partitions and not fills
+    partition = "cpu_fill,part_time" if part_time else "cpu_fill"
+    own = (partition, PLACE_CPU_CORES, PLACE_CPU_MB, 0, 0, fills)
+    note(f"placement without a GPU: partition list {partition}, fill resource asked for: {fills}")
+    flags = (f"--partition={partition}", "--ntasks=1", f"--cpus-per-task={PLACE_CPU_CORES}", f"--mem={PLACE_CPU_MB}M",
+             *((f"--exclude={PT}",) if part_time else ()),  # this folder and wrapper are on the first machine only
+             *((f"--gres={FILL_GRES_REQUEST}",) if fills else ()))
+    folder = place_probe("save", shape=own).out.strip()
+    command = "python3 -c \"import os; print('command ran without a gpu:', os.environ.get('SLURM_JOB_GPUS'))\""
+    done = hand_in_placed(folder, flags, command, "e2e-placed-cpu")
+    job = done.out.strip().split(";")[0]
+    pointed = place_probe("point", job, shape=own)
+
+    def shown() -> tuple[tuple[str, str, str, str, str], dict]:
+        return shape_of(job), probed("read", job, shape=own)
+
+    here_shown = {"partition": partition, "cpus": PLACE_CPU_CORES, "mem_mb": PLACE_CPU_MB, "outside": "", "nowhere": False}
+    driver_shown = {"partition": "cpu", "cpus": 1, "mem_mb": 1024, "outside": PLACE_MARK, "nowhere": False}
+    fill_tres = f"gres/{FILL_GRES_REQUEST}" if fills else ""
+    here, read = shown()
+    check("no GPU a: an ordinary user hands in a waiting job without a GPU for a partition list",
+          bool(folder) and done.rc == 0 and pointed.rc == 0 and read == here_shown and here[3] == fill_tres and not asks_gpu(job),
+          f"job {job} {here} read={read}; {done.text} {pointed.text}")
+    away = reshape(job, "driver", PLACE_MARK, shape=own)
+    changed, read = shown()
+    check("no GPU a: it takes the driver shape: partition cpu, 1 core, 1G, no TRES, the mark",
+          away["rc"] == 0 and changed == ("cpu", "1", "1G", "", f"outside={PLACE_MARK}") and read == driver_shown and not asks_gpu(job),
+          f"{changed} read={read}; {away}")
+    back = reshape(job, "here", shape=own)
+    again, read = shown()
+    check("no GPU a: and its own shape back: partition list, cores, memory" + (", fill resource" if fills else ""),
+          back["rc"] == 0 and again[:4] == here[:4] and read == here_shown, f"{again} was {here} read={read}; {back}")
+    unmarked = [(again[4], read)]
+
+    nowhere = reshape(job, "driver", NOWHERE, shape=own)
+    marked, read = shown()
+    released = cl("scontrol", "release", job, user="alice")
+    parked = held_itself(job)
+    log = sh(f"cat /tmp/e2e-placed-cpu-{job}.log").out
+    note_file = sh(f"cat {folder}/parked.json").out
+    check("no GPU b: started with the mark for no machine, it holds itself and runs no command",
+          nowhere["rc"] == 0 and marked[4] == f"outside={NOWHERE}" and read.get("nowhere") is True and read.get("outside") == ""
+          and released.rc == 0 and parked and "held until then" in log and "command ran" not in log and '"placed": true' in note_file,
+          f"job {job} {state(job)} priority={priority(job)} {marked} read={read} parked.json={note_file} log={log!r}")
+    here_again = reshape(job, "here", shape=own)
+    again, read = shown()
+    unmarked.append((again[4], read))
+    check("no GPU d: after `Extra=` slurm shows no mark, after a machine's name and after the dash",
+          all(extra == "" and seen.get("outside") == "" and seen.get("nowhere") is False for extra, seen in unmarked), str(unmarked))
+    ended = place_probe("go", job, shape=own)
+    completed = wait_state(job, "COMPLETED", 150)
+    log = sh(f"cat /tmp/e2e-placed-cpu-{job}.log").out
+    check("no GPU c: given its own shape back and its pause ended, the same job runs its command here without a GPU, once, and completes",
+          here_again["rc"] == 0 and completed and log.count("command ran without a gpu: None") == 1  # the leg line quotes the command, not this
+          and f"[job] {job} leg 1" in log, f"job {job} {state(job)} {jobinfo(job).get('Reason')}; {ended.text}; log={log[-300:]!r}")
     clear_queue()
 
 

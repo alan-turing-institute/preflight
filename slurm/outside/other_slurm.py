@@ -1,7 +1,7 @@
 """Another slurm (`[remote.NAME]`) as a lender of machines: a run there is one job in that site's own queue, handed in with its own
 `submit.py`, so its card, its cores and its people's turns are that slurm's to give.
 
-Nothing of ours waits in somebody else's queue: a machine is only taken while a GPU is free there and nobody waits, and a job that has
+Nothing of ours waits in somebody else's queue: a machine is only taken while a GPU, or a core for a job without one, is free there and nobody waits, and a job that has
 not started soon after it was handed in is taken back. Each run has a folder of its own there; data from inside the project goes once to
 the project's folder and is linked from it. Over a link with a limit (`link_max_mb`) results come home at the end of a run only.
 """
@@ -95,14 +95,13 @@ class SlurmRun(SshMachine):
         if not (work.data or work.data_outside or work.carried):
             return
         project = f"{self.shared}/{work.project}"
-        remote.sync(self.there, project, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
-        self._send_carried(work, project)
+        self._copy_data(work, project)
         here = {**{name: _names(work.repo / name) for name in work.data}, **{f"{base}/{name}": _names(Path(parent, name)) for base, parent, name in work.carried}}
-        for name in here:
+        for name, standing in here.items():
             target = shlex.quote(f"{self.root}/{name}")
             self._call(f"mkdir -p {target} && cp -alf {shlex.quote(f'{project}/{name}')}/. {target}/", timeout=self.copy_timeout_s)
             # the project's folder there keeps what was deleted here since: this run does not see it
-            self._call(f"python3 -c {shlex.quote(ONLY_THESE)} {target}", stdin=here[name], timeout=self.copy_timeout_s)
+            self._call(f"python3 -c {shlex.quote(ONLY_THESE)} {target}", stdin=standing, timeout=self.copy_timeout_s)
 
     def start(self, work: Work, *, check: str, until: float) -> None:
         """`until` is for machines that cost credit: none does here."""
@@ -111,8 +110,8 @@ class SlurmRun(SshMachine):
             self._prepare(work, check)
             state = shlex.quote(self._state)
             line = shlex.join([*work.asks, "--name", self._job_name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
-            self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent")
-            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {line}) || "
+            self._call(f"rm -f {state}/exit {state}/pid; {self._note_there(work)}")
+            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {remote.chosen_by_its_user(self.site.submit_command)} {line}) || "
                         f"{{ code=$?; [ $code = {SSH_FAILED} ] || rm -f {state}/sent; exit $code; }}; "  # refused: then nothing was handed in
                         f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)
         given = self.clock()
@@ -189,7 +188,7 @@ class SlurmRun(SshMachine):
 class OtherSlurm:
     site: site_config.Remote
     whose: str  # this installation and user: whose runs these are
-    busy: Callable[[], str] = lambda: ""  # why no GPU can be had there now, "" when one can (`sites_view`)
+    busy: Callable[[str], str] = lambda _kind: ""  # why no machine of a kind can be had there now, "" when one can (`sites_view`)
     results_while_running: bool = True
     goes_on_alone: bool = True
     machine: Callable[..., SlurmRun] = SlurmRun
@@ -225,7 +224,7 @@ class OtherSlurm:
         return self._run(name, self._folder()) if name in self.names() else None
 
     def open(self, name: str, accelerator: str) -> SlurmRun:
-        if why := self.busy():
+        if why := self.busy(accelerator):
             raise NoMachine(why)
         run = self._run(name, self._folder())
         self._ask(f"mkdir -p {shlex.quote(run.root)}")

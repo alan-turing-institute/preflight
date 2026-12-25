@@ -25,6 +25,11 @@ def git(repo: Path, *words: str) -> str:
     return done.stdout if done.returncode == 0 else ""
 
 
+def tracked(repo: Path, *names: str) -> list[str]:
+    """The files git tracks among these files and folders, by their names in `repo`. Without `-z` git quotes a name that is not plain ASCII."""
+    return [name for name in git(repo, "ls-files", "-z", "--", *(f":(literal){name}" for name in names)).split("\0") if name] if names else []
+
+
 def _is_folder(entry: str) -> bool:
     return "/" in entry or entry.startswith("~")
 

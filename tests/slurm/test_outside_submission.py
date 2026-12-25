@@ -104,6 +104,7 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
     ({"--fetch-back": None}, [], "--fetch-back is required"),
     ({"--fetch-back": "src"}, [], "it holds source files"),
     ({"--fetch-back": "docs"}, [], "it holds source files"),
+    ({"--fetch-back": "old"}, [], "holds a link that would lead nowhere there"),
     ({"--project": "secret"}, [], "project secret may not go to c"),
     ({}, ["--gpu"], "--gpu does not go with c"),
     ({}, ["--mem", "8G"], "--mem does not go with c"),
@@ -111,8 +112,10 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
     ({"--class": "resume"}, [], "needs --resume-ok"),
 ])
 def test_what_cannot_run_there_is_refused_before_anything_is_written(
-    send: Callable[..., str], swap: dict, extra: list[str], message: str
+    send: Callable[..., str], repo: Path, swap: dict, extra: list[str], message: str
 ) -> None:
+    (repo / "old").mkdir()
+    (repo / "old" / "last").symlink_to("/nowhere/run1")
     with pytest.raises(submit.Refused, match=re.escape(message)):
         send(*extra, **swap)
     assert not files.site_dir("c").exists()
@@ -125,6 +128,11 @@ def test_a_private_repository_is_refused_whatever_the_project_is_called(send: Ca
         send("--data", str(data))
     with pytest.raises(submit.Refused, match="the result folder .* holds '/customers/'"):
         send("--fetch-to", str(data))  # a job that resumes sends it there
+    above = tmp_path / "above"
+    subprocess.run(["git", "init", "-q", str(above / "deep" / "copy")], check=True)
+    subprocess.run(["git", "-C", str(above / "deep" / "copy"), "remote", "add", "x", "git@example.org/private/repo.git"], check=True)
+    with pytest.raises(submit.Refused, match="--data .* holds 'example.org/Private'"):
+        send("--data", str(above))  # a checkout in it would go too
     (repo / "in").symlink_to(data)  # the real path counts, not the one given
     with pytest.raises(submit.Refused, match="/customers/"):
         send("--data", "in")

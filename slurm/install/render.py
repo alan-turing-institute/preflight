@@ -40,8 +40,6 @@ PART_TIME_CONF = "part_time_nodes.conf"
 PART_TIME_CONF_PATH = f"/etc/slurm/{PART_TIME_CONF}"
 #: SlurmUser's ssh key (under the state dir) for the read-only copy of a part-time machine's job state (B5b).
 COPY_KEY = "agent/ssh/id_ed25519"
-#: Slurm's default memory for a job that names none, capped below at the smallest node (bigger refuses such jobs).
-DEF_MEM_MB = 16384
 
 
 @dataclass(frozen=True)
@@ -315,7 +313,7 @@ def _slurm(site: Site, extra: dict[str, str]) -> dict[str, FileSpec]:
         f"ConstrainSwapSpace=yes\nAllowedSwapSpace={site.job_swap_percent:g}\n",
         "requeue_delay_s": site.requeue_delay_s,
         "service_partition": _service_partition(site, names),
-        "def_mem_mb": min(DEF_MEM_MB, *(n.real_memory_mb - (n.mem_spec_limit_mb or 0) for n in site.nodes)),
+        "def_mem_mb": site.default_mem_mb,
         "health_lines": _health_lines(site),
         "part_time_partition": _part_time_partition(site),
         "extra_slurm_conf": extra_conf if not extra_conf or extra_conf.endswith("\n") else extra_conf + "\n",

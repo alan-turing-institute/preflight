@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import shlex
 import shutil
 import tarfile
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 
 import remote
 
 from outside import kaggle_run
-from outside.arrivals import ASIDE, Arrivals
+from outside.arrivals import ASIDE, PARTS, Arrivals
 from outside.provider import NotCopied, Work
 from outside.ssh_machine import TIME_UP_GRACE_S, WARDEN
 
 #: `warden.py` only stops an idle command there: the run ends by itself, so nobody has to give it back.
 NEVER_S = 10**7
-PARTS = ".gpujobs-partial"
 #: Room for a pack and what is in it.
 COPIES = 2
 
@@ -28,29 +28,43 @@ COPIES = 2
 def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPORT_CHECK), texts: Mapping[str, str] = MappingProxyType({})) -> None:
     """Everything the run needs in one file: the project, its data, `tools` in their folder, and `texts`, files by name."""
     project, data = Path(kaggle_run.PROJECT), Path(kaggle_run.DATA)
+    code = {project / name for name in work.files}
     Arrivals.of(work).note_sent(Path(here) for _, here in work.fetch)
     with tarfile.open(target, "w") as made:
         for name in work.files:
             made.add(work.code / name, project / name)
         for name in work.data:
-            made.add(work.repo / name, project / name)
+            _add(made, work.repo / name, project / name, code)  # a data folder may hold code too, and the job runs the copy that was frozen
         for parent, name in work.data_outside:
-            made.add(Path(parent, name), data / name)
+            _add(made, Path(parent, name), data / name)
         for base, parent, name in work.carried:
-            made.add(Path(parent, name).resolve(), project / base / name)
+            _add(made, Path(parent, name), project / base / name, code)
         for inside in work.made_first():
             entry = tarfile.TarInfo(str(project / inside))
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             made.addfile(entry)
-        for inside, here in work.fetch if work.resumes or work.placed else ():
-            if Path(here).is_dir():
-                made.add(here, project / inside, filter=lambda entry: None if {PARTS, ASIDE} & set(Path(entry.name).parts) else entry)
+        for inside, here in work.fetch:  # the job finds what it would find here
+            if Path(here).exists():
+                _add(made, Path(here), project / inside)
         for tool in tools:
             made.add(tool, Path(kaggle_run.TOOLS) / tool.name)
         for name, text in texts.items():
             entry = tarfile.TarInfo(name)
             entry.size = len(text.encode())
             made.addfile(entry, io.BytesIO(text.encode()))
+
+
+def _add(made: tarfile.TarFile, folder: Path, name: Path, skip: Collection[Path] = ()) -> None:
+    """A folder as `name`, with all that is in it but `skip` and what these tools keep in result folders. What is renamed or deleted meanwhile is left out."""
+    top = folder.resolve()  # of one that is a link, tar would take the link
+    made.add(top, name, recursive=False)
+    for at, inside, files in os.walk(top):
+        inside[:] = sorted({*inside} - {PARTS, ASIDE})
+        for each in (*inside, *sorted(files)):
+            path = Path(at, each)
+            if (there := name / path.relative_to(top)) not in skip:
+                with contextlib.suppress(FileNotFoundError):
+                    made.add(path, there, recursive=False)
 
 
 def plan_of(work: Work, *, check: str, limit_s: float, use: str = "", idle_s: float = 0.0, root: Path = kaggle_run.ROOT) -> dict[str, object]:
@@ -72,25 +86,23 @@ def plan_of(work: Work, *, check: str, limit_s: float, use: str = "", idle_s: fl
 def bring(here: Path, size: int, get: Callable[[Path], Path], arrivals: Arrivals) -> None:
     """One pack of results of `size` bytes, which `get` puts into the folder it is given: unpacked beside, on the same disk, then each file
     is put in its place whole."""
-    parts = here / PARTS
+    disk = next(folder for folder in (here, *here.parents) if folder.is_dir())  # the result may be one file: then `here` is no folder
+    parts = arrivals.parts(disk)
     try:
-        here.mkdir(parents=True, exist_ok=True)
         shutil.rmtree(parts, ignore_errors=True)
-        if (free := shutil.disk_usage(here).free) < COPIES * size:
+        if (free := shutil.disk_usage(disk).free) < COPIES * size:
             raise NotCopied(f"{here} has {free / kaggle_run.GB:.1f} GB free, and the results need {COPIES * size / kaggle_run.GB:.1f} while they are unpacked")
-        parts.mkdir()
+        parts.mkdir(parents=True)
         with tarfile.open(get(parts)) as made:
             plain = [entry for entry in made if entry.isreg()]
             if odd := next((entry.name for entry in plain if Path(entry.name).is_absolute() or ".." in Path(entry.name).parts), None):
                 raise NotCopied(f"a pack of results names a file outside {here}: {odd!r}; none of it was taken")
             made.extractall(parts / "new", plain, filter="data")
-        with arrivals.taking(here, [entry.name for entry in plain]) as (place, beside):
-            for base, names in ((here, place), (here / ASIDE, beside)):
-                for name in names:
-                    target = base / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(parts / "new" / name, target)
+            itself = made.pax_headers.get(kaggle_run.ITSELF) and [entry.name for entry in plain] == [here.name]
+        home = here.parent if itself else here
+        home.mkdir(parents=True, exist_ok=True)
+        arrivals.put(home, parts / "new", [entry.name for entry in plain])
     except (OSError, tarfile.TarError) as error:
         raise NotCopied(f"the results could not be put into {here}: {error}") from None
     finally:
-        shutil.rmtree(parts, ignore_errors=True)
+        arrivals.clear(disk)

@@ -24,9 +24,10 @@ import fetch_record
 import gpu_jobs
 import remote
 import site_config
-from access import git
+from access import git, tracked
 
 from outside import book, files, lenders
+from outside.arrivals import refuse_programs, unfit
 from outside.provider import Credit, Provider, Refused, Unreadable, Work
 
 RUNNER = Path(__file__).resolve().parent.parent / "outside_run.py"
@@ -83,9 +84,13 @@ def refuse_private(site: site_config.Outside, name: str, project: str, repo: Pat
     that the same repository under another project name is refused too."""
     if project in site.projects_refused:
         raise Refused(f"project {project} may not go to {name} (projects_refused in the site file)")
+    if not site.repos_refused:
+        return
+
     def where(path: Path) -> str:
-        """Its real path, and the remotes of the repository it lies in."""
-        return f"{path.resolve()}\n{git(path, 'remote', '-v')}"
+        """Its real path, and the remotes of the repository it lies in and of those that lie in it."""
+        checkouts = (path, *(found.parent for found in path.rglob(".git")))
+        return "\n".join((str(path.resolve()), *(git(at, "remote", "-v") for at in checkouts)))
 
     places = {"the repository's git remotes": git(repo, "remote", "-v"), "--repo": str(repo.resolve()), **{f"--data {path}": where(path) for path in data},
               **{f"the result folder {path}": where(path) for path in results}}  # sent there too, for a job that resumes
@@ -99,10 +104,9 @@ def refuse_source_folders(repo: Path, folders: Iterable[str], code: Iterable[str
     """A machine there writes into the --fetch-back folders here, so none may hold code: neither files git tracks nor files
     the job itself imports."""
     for folder in folders:
-        tracked = git(repo, "ls-files", "--", folder).splitlines()
-        mine = [name for name in code if Path(name).is_relative_to(folder)]
-        if tracked or mine:
-            raise Refused(f"--fetch-back {folder}: it holds source files ({(tracked or mine)[0]}), which that machine could then "
+        code_there = tracked(repo, folder) or [name for name in code if Path(name).is_relative_to(folder)]
+        if code_there:
+            raise Refused(f"--fetch-back {folder}: it holds source files ({code_there[0]}), which that machine could then "
                           "overwrite here. Write the results to a folder of their own")
 
 
@@ -154,6 +158,8 @@ def parcel(arguments: argparse.Namespace) -> Parcel:
     if not workdir.is_relative_to(shipped.repo):
         raise Refused(f"--workdir {workdir} is outside --repo {shipped.repo}: the command runs from the same place there")
     refuse_source_folders(shipped.repo, [inside for inside, _ in folders], shipped.files)
+    for _, here in folders:
+        refuse_programs(Path(here))
     return Parcel(shipped, tuple(folders), str(workdir.relative_to(shipped.repo)))
 
 
@@ -178,7 +184,7 @@ def words_there(command: list[str], check: str, python: str, *, named: str = "",
     if not Path(word).name.startswith(remote.INTERPRETER_PREFIX):
         if not named:
             raise Refused(f"the command starts with {word!r}, not a Python: --remote-python NAME=PATH names the Python its imports are checked with there")
-        return Words(tuple(map(each, command)), there, translate(check))
+        return Words((*first, *map(each, command)), there, f"{shlex.join(first)} {translate(check)}" if first and check else translate(check))
     shown = f'{shlex.join(first)} "$HOME"/{shlex.quote(use[2:])}'.strip() if home else shlex.join([*first, use])
     pieces = re.split(rf"(?<![\w./-]){re.escape(word)}(?![\w./-])", check)
     before = tuple(map(each, command[:at]))
@@ -223,6 +229,8 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     except remote.RemoteRefused as error:
         raise Refused(str(error)) from None
     sent = parcel(arguments)
+    if why := unfit(Path(here) for _, here in sent.folders):
+        raise Refused(why)
     refuse_private_parcel(there, name, arguments.project, sent)
     provider = lender(name, there)
     work_id = new_id(arguments.name)

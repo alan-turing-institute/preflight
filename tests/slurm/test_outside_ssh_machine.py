@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +17,9 @@ import remote
 import site_config
 import submit
 from conftest import with_folders_from_here
-from outside import ssh_machine, submission
+from outside import arrivals as arrivals_module
+from outside import packed, ssh_machine, submission
+from outside.arrivals import Arrivals
 from outside.carried import landing, sent_whole
 from outside.provider import (
     PROJECT,
@@ -92,6 +96,19 @@ def test_a_run_gets_code_data_and_setup_and_its_results_log_and_exit_come_home(
     assert (work.repo / "out" / "state").read_text() == "snapshot57!snapshot57!"
 
 
+@pytest.mark.parametrize("code", [24, 23])
+def test_only_a_file_that_vanished_while_results_are_sent_is_no_failure(machine: SshMachine, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.write_text(f'#!/bin/sh\n{shutil.which("rsync")} "$@"; exit {code}\n')
+    rsync.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{rsync.parent}:{os.environ['PATH']}")
+    (work.repo / "out").mkdir()
+    (work.repo / "out" / "state").write_text("earlier")
+    with contextlib.nullcontext() if code == min(remote.SENT - {0}) else pytest.raises(NotCopied):
+        machine._send_results(work)
+    assert Path(machine.root, "out", "state").read_text() == "earlier"
+
+
 def test_a_running_command_is_seen_stopped_with_its_children_and_only_whole_files_come_home(machine: SshMachine, work: Work) -> None:
     line = ("trap 'echo x > out/saved' TERM; mkdir -p out/d; echo old > out/old; exec 3> out/d/new; echo half >&3; echo a > out/d/closed; "
             "touch -d '-5 minutes' out/old out/d; touch out/ready; sleep 60 & sleep 60")  # an old folder may hold a new file
@@ -137,7 +154,7 @@ def test_only_what_the_command_wrote_comes_home_and_a_copy_that_fails_says_why(m
         machine.fetch(work, ended=True)
     shutil.rmtree(out)
     out.write_text("a file where the folder should be")
-    with pytest.raises(NotCopied, match="cannot be made: File exists"):
+    with pytest.raises(NotCopied, match="cannot be made: Not a directory"):
         machine.fetch(work, ended=True)
     out.unlink()
     with pytest.raises(Refused, match="exit 124"):  # a set-up that hangs is ended there too
@@ -244,25 +261,265 @@ def test_home_is_the_home_the_folders_came_from(machine: SshMachine, work: Work,
     assert machine.log(0) == b"found\n"
 
 
-def test_a_folder_the_repository_holds_as_a_link_is_a_plain_one_there(machine: SshMachine, tmp_path: Path) -> None:
-    """The job names `runs/one`, which is elsewhere here; its results are looked for where the job writes them."""
+@pytest.fixture
+def checkout(tmp_path: Path) -> Path:
+    """A repository whose `runs` is a link to another disk, with a program that copies its second argument to its first; `far` lies beside it."""
     repo, disk = tmp_path / "repo", tmp_path / "disk"
-    for folder in (repo, disk / "one", disk / "tables"):
+    for folder in (repo / "sub", disk / "one", disk / "tables", tmp_path / "far" / "mine"):
         folder.mkdir(parents=True)
     (repo / "runs").symlink_to(disk)
-    (repo / "go.py").write_text("import sys\nfrom pathlib import Path\nPath(sys.argv[1], 'score').write_text(Path(sys.argv[2], 't').read_text())\n")
+    (repo / "go.py").write_text("import sys\nfrom pathlib import Path\nout = Path(sys.argv[1]); out.parent.mkdir(parents=True, exist_ok=True); out.write_text(Path(sys.argv[2]).read_text())\n")
     (disk / "tables" / "t").write_text("7")
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    for out, read in (("runs/one", "runs/tables"), (f"{repo}/runs/one", f"{repo}/runs/tables")):
-        (disk / "one" / "score").unlink(missing_ok=True)
-        arguments = submit.parser().parse_args(["--project", "p", "--what", "w", "--class", "restart", "--repo", str(repo), "--workdir", str(repo), "--fetch-back", out, "--data", read,
-                                                "--", "python", "go.py", out, read])
-        arguments.command = arguments.command[1:]
-        sent, known = hand_in._parcel(arguments)
-        words = submission.words_there(arguments.command, "", sys.executable, translate=known.translate)
-        work = submission.work_of(arguments, "m", site_config.Outside(site_config.OutsideKind.COLAB, ()), sent, words, work_id="w", code=repo, kinds=("T4",), spend=None)
-        machine.start(work, **PLAIN)
-        assert wait(machine).exit == 0
+    subprocess.run(["git", "-C", str(repo), "add", "go.py"], check=True)
+    return repo
+
+
+def sent_from(repo: Path, options: list[str], command: list[str], *, workdir: str = ".", job_class: str = "restart") -> Work:
+    """The work a submission of that command makes, or its refusal."""
+    arguments = submit.parser().parse_args(["--project", "p", "--what", "w", "--class", job_class, "--repo", str(repo), "--workdir", str(repo / workdir), *options, "--", "python", *command])
+    arguments.command = arguments.command[1:]
+    sent, known = hand_in._parcel(arguments)
+    known.refuse_left(hand_in.words_to_find(arguments.command))
+    words = submission.words_there(arguments.command, "", sys.executable, translate=known.translate, translate_word=known.word)
+    return submission.work_of(arguments, "m", site_config.Outside(site_config.OutsideKind.COLAB, ()), sent, words, work_id="w", code=repo, kinds=("T4",), spend=None)
+
+
+@pytest.mark.parametrize(("options", "command", "workdir", "home"), [
+    (["--fetch-back", "runs/one", "--data", "runs/tables"], ["go.py", "runs/one/s", "runs/tables/t"], ".", "disk/one/s"),  # a link in the repository
+    (["--fetch-back", "REPO/runs/one", "--data", "REPO/runs/tables"], ["go.py", "REPO/runs/one/s", "REPO/runs/tables/t"], ".", "disk/one/s"),
+    (["--fetch-back", "BASE/disk/new", "--data", "runs/tables"], ["go.py", "runs/new/s", "BASE/disk/tables/t"], ".", "disk/new/s"),  # one folder under two names
+    (["--fetch-back", "BASE/link/out", "--data", "runs/tables"], ["go.py", "out/s", "runs/tables/t"], ".", "repo/out/s"),  # by a link to the checkout
+    (["--fetch-back", "latest", "--data", "runs/tables"], ["go.py", "exp/x/s", "runs/tables/t"], ".", "repo/exp/x/s"),  # a link that stays in the repository
+    (["--fetch-back", "exp/x", "--data", "runs/tables"], ["go.py", "latest/s", "runs/tables/t"], ".", "repo/exp/x/s"),
+    (["--fetch-back", "exp/x/new", "--data", "runs/tables"], ["go.py", "REPO/latest/new/s", "runs/tables/t"], ".", "repo/exp/x/new/s"),
+    (["--fetch-back", "out/s", "--data", "runs/tables"], ["go.py", "out/s", "runs/tables/t"], ".", "repo/out/s"),  # the result is a file
+    (["--fetch-back", "BASE/far/mine", "--data", "runs/tables"], ["../go.py", "../../far/mine/s", "../runs/tables/t"], "sub", "far/mine/s"),
+])
+def test_a_result_comes_home_by_whatever_name_the_job_has_for_it(
+        machine: SshMachine, checkout: Path, tmp_path: Path, options: list[str], command: list[str], workdir: str, home: str) -> None:
+    (tmp_path / "link").symlink_to(checkout)
+    (checkout / "exp" / "x").mkdir(parents=True)
+    (checkout / "latest").symlink_to("exp/x")
+    if "exp/x" in options:
+        (checkout / "latest" / "s").write_text("earlier")  # named in the command, it stands here
+    options, command = ([word.replace("REPO", str(checkout)).replace("BASE", str(tmp_path)) for word in words] for words in (options, command))
+    work = sent_from(checkout, options, command, workdir=workdir)
+    machine.start(work, **PLAIN)
+    assert wait(machine).exit == 0, machine.log(0)
+    machine.fetch(work, ended=True)
+    assert (tmp_path / home).read_text() == "7" and (checkout / "runs").is_symlink()
+
+
+@pytest.mark.parametrize(("options", "command", "workdir", "why"), [
+    (["--fetch-back", "BASE/far/mine"], ["go.py", "../far/other/s", "go.py"], ".", "far/other/s, not sent there"),  # it does not stand yet
+    (["--fetch-back", "out"], ["../go.py", "out/s", "../go.py"], "sub", "Give the whole path"),  # the repository's `out`, or `sub/out`
+    (["--fetch-back", "out", "--fetch-back", "out/deep"], ["go.py", "out/s", "go.py"], ".", "lies in --fetch-back out"),
+    (["--fetch-back", "out"], ["go.py", "out/s", "~/notes"], ".", "repo/notes, not sent there"),
+    (["--fetch-back", "BASE/disk/new"], ["go.py", "python go.py runs/new/s go.py"], ".", "runs/new/s: in a shell line or a list"),
+    (["--fetch-back", "out"], ["../go.py", "python ../go.py out/s"], "sub", "Give the whole path"),
+])
+def test_what_would_be_lost_is_refused(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], command: list[str], workdir: str, why: str) -> None:
+    monkeypatch.setenv("HOME", str(checkout))
+    (checkout / "notes").write_text("")
+    options, command = ([word.replace("BASE", str(tmp_path)) for word in words] for words in (options, command))
+    with pytest.raises(Refused, match=why):
+        sent_from(checkout, options, command, workdir=workdir)
+
+
+def test_the_frozen_code_runs_and_all_that_is_new_comes_home(machine: SshMachine, work: Work, capsys: pytest.CaptureFixture[str]) -> None:
+    """A data folder with today's version of the program; a folder renamed when it is complete; a row for a table that a `restart` job adds to; a link made there."""
+    out = work.repo / "out"
+    (out / "fit.tmp").mkdir(parents=True)
+    (out / "fit.tmp" / "part1").write_text("1")
+    (out / "table").write_text("job1\n")
+    (work.repo / "in" / "run.py").write_text("raise SystemExit('edited since')\n")
+    (work.code / "in").mkdir()
+    (work.code / "in" / "run.py").write_text("print('frozen')\n")
+    line = f"{sys.executable} in/run.py && echo 2 > out/fit.tmp/part2 && mv out/fit.tmp out/fit && echo job2 >> out/table && ln -s table out/last"
+    work = replace(work, command=("sh", "-c", line), files=(*work.files, "in/run.py"), resumes=False)
+    machine.start(work, **PLAIN)
+    assert wait(machine).exit == 0 and machine.log(0) == b"frozen\n"
+    machine.fetch(work, ended=True)
+    assert {path.name for path in (out / "fit").iterdir()} == {"part1", "part2"} and (out / "table").read_text() == "job1\njob2\n"
+    assert "links the job made there do not come home, only files do: out/last" in capsys.readouterr().out
+
+
+def test_a_file_that_cannot_be_copied_keeps_no_other_away(machine: SshMachine, work: Work) -> None:
+    work = replace(work, fetch=(*work.fetch, ("b", str(work.repo / "b"))))
+    machine.start(replace(work, command=("sh", "-c", "mkdir -p out b; echo 1 > out/a; echo 1 > out/locked; echo 1 > out/z; chmod 0 out/locked; echo 1 > b/score")), **PLAIN)
+    wait(machine)
+    with pytest.raises(NotCopied):
         machine.fetch(work, ended=True)
-        assert (disk / "one" / "score").read_text() == "7" and (repo / "runs").is_symlink()
-        shutil.rmtree(machine.root)
+    assert (work.repo / "b" / "score").exists()
+    assert {path.name for path in (work.repo / "out").iterdir() if path.is_file()} == {"a", "z"}
+
+
+def test_a_folder_that_became_a_file_or_the_reverse_keeps_nothing_else_away(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    out, other = work.repo / "out", tmp_path / "b"
+    other.mkdir()
+    (out / "deep").mkdir(parents=True)
+    work = replace(work, fetch=(("out", str(out)), ("b", str(other))), command=("sh", "-c", "rm -r out; echo all > out; echo 2 > b/score; echo 1 > b/summary"))
+    machine.start(work, **PLAIN)
+    wait(machine)
+    (other / "summary").write_text("somebody's")
+    machine.fetch(work, ended=True)
+    beside = f".from-there/{work.id}"
+    assert (other / "score").read_text() == "2\n" and (work.repo / beside / "out").read_text() == "all\n" and (out / "deep").is_dir()
+    assert (other / beside / "summary").read_text() == "1\n"
+    Path(machine.root, "b", "summary").unlink()
+    Path(machine.root, "b", "summary").mkdir()
+    Path(machine.root, "b", "summary", "score").write_text("3")
+    machine.fetch(work, ended=True)
+    assert (other / beside / "summary" / "score").read_text() == "3" and (other / "summary").read_text() == "somebody's"
+    shutil.rmtree(Path(machine.root, "b", "summary"))
+    Path(machine.root, "b", "summary").write_text("4")
+    machine.fetch(work, ended=True)
+    assert (other / beside / "summary").read_text() == "4"
+
+
+def test_a_file_that_cannot_be_put_in_its_place_keeps_no_other_away(machine: SshMachine, work: Work, monkeypatch: pytest.MonkeyPatch) -> None:
+    machine.start(replace(work, command=("sh", "-c", "mkdir -p out; echo 1 > out/a; echo 1 > out/z")), **PLAIN)
+    wait(machine)
+    real = os.replace
+
+    def put(source: Path, target: Path) -> None:
+        if Path(target).name == "a":
+            raise PermissionError(1, "Operation not permitted")
+        real(source, target)
+
+    monkeypatch.setattr(arrivals_module.os, "replace", put)
+    with pytest.raises(NotCopied, match="a: Operation not permitted"):
+        machine.fetch(work, ended=True)
+    assert (work.repo / "out" / "z").exists()
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_row_that_another_job_adds_while_files_are_put_is_not_this_jobs(machine: SshMachine, work: Work, monkeypatch: pytest.MonkeyPatch, killed: bool) -> None:  # noqa: FBT001
+    """`killed`: before the table's turn, with nothing written down after it."""
+    table, real = work.repo / "out" / "a_table", os.replace
+    table.parent.mkdir()
+    table.write_text("job1\n")
+    machine.start(replace(work, command=("sh", "-c", "echo job2 >> out/a_table; echo 1 > out/b; echo 1 > out/z")), **PLAIN)
+    wait(machine)
+
+    def put(source: Path, target: Path) -> None:
+        if killed and Path(target) == table:
+            monkeypatch.setattr(arrivals_module.gpu_jobs, "write_json", lambda *_: None)
+            raise KeyboardInterrupt
+        real(source, target)
+        if Path(target).name == "b":
+            table.write_text(table.read_text() + "job3\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(arrivals_module.os, "replace", put)
+        with contextlib.suppress(KeyboardInterrupt):
+            machine.fetch(work, ended=True)
+    if killed:
+        monkeypatch.undo()
+        table.write_text("job1\njob3\n")
+    Path(machine.root, "out", "a_table").write_text("job1\njob2b\n")
+    before = table.read_text()
+    assert "job3" in before
+    machine.fetch(work, ended=True)
+    assert table.read_text() == before and (table.parent / Arrivals.of(work).beside / "a_table").read_text() == "job1\njob2b\n"
+
+
+def test_a_copy_that_was_cut_and_a_row_added_during_one_leave_nothing_wrong(machine: SshMachine, work: Work, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = work.repo / "out"
+    machine.start(replace(work, command=("sh", "-c", "mkdir -p out; echo 1 > out/score; echo job2 > out/table")), **PLAIN)
+    wait(machine)
+    arrivals, real = Arrivals.of(work), os.replace
+
+    def cut(source: object, target: object) -> None:
+        real(source, target)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(arrivals_module.os, "replace", lambda source, target: cut(source, target) if str(target).endswith("score") else real(source, target))
+        with pytest.raises(KeyboardInterrupt):
+            machine.fetch(work, ended=True)
+    Path(machine.root, "out", "score").write_text("22")
+    Path(machine.root, "out", "table").write_text("job2 again\n")  # which of the two came home before the cut is chance
+
+    def another_job(argv: list[str], **kwargs: object) -> object:
+        done = subprocess.run(argv, **kwargs)
+        if "--files-from=-" in argv:
+            (out / "table").write_text("job3\n")
+        return done
+
+    replace(machine, run=another_job).fetch(work, ended=True)
+    assert (out / "score").read_text() == "22" and (out / "table").read_text() == "job3\n"
+    assert (out / ".from-there" / work.id / "table").read_text() == "job2 again\n" and out / "score" in arrivals.brought()
+
+
+def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachine, work: Work, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out, elsewhere = work.repo / "out", tmp_path / "elsewhere"
+    for folder in (out / "env", elsewhere):
+        folder.mkdir(parents=True)
+    (out / "env" / "pyvenv.cfg").touch()
+    (out / "table").write_text("job1\n")
+    (out / "mine").write_text("1")
+    line = ("echo job2 >> out/table; echo 2 > out/mine; mkdir -p out/latest out/clone/.git/hooks out/env/bin; "
+            "for f in latest/a clone/run.py clone/.git/hooks/pre-commit env/bin/python; do echo theirs > out/$f; done; mkdir out/note; echo 1 > out/note/x; echo 'gitdir: x' > out/.git; echo x > out/HEAD")
+    work = replace(work, command=("bash", "-c", line), resumes=False, placed=True)  # one that never goes on, yet finds what it would find here
+    machine.start(work, **PLAIN)
+    wait(machine)
+    (out / "clone" / ".git").mkdir(parents=True)
+    (out / "latest").symlink_to(elsewhere)
+    (out / "table").write_text("job1\njob3\n")
+    (out / "note").write_text("a file here")
+    for _ in range(2):  # the second time nothing is new
+        machine.fetch(work, ended=True)
+    beside = out / ".from-there" / work.id
+    assert (out / "table").read_text() == "job1\njob3\n" and (beside / "table").read_text() == "job1\njob2\n"
+    assert (out / "mine").read_text() == "2\n" and not list(elsewhere.iterdir()) and (out / "latest").is_symlink()
+    assert {str(path.relative_to(beside)) for path in beside.rglob("*") if path.is_file()} == {"table", "latest/a", "clone/run.py", "env/bin/python", "note/x"}
+    assert not (out / "clone" / "run.py").exists() and not (out / "clone" / ".git" / "hooks").exists() and not (out / "env" / "bin").exists()
+    assert (said := capsys.readouterr().out).count("was changed here meanwhile") == 1 and str(beside) in said and "and 2 more" in said
+    assert said.count("what lies in a .git there, or is called HEAD, is not taken (") == 1 and not (out / "HEAD").exists() and (out / "note").read_text() == "a file here"
+    Path(machine.root, "out", "mine").write_text("3")
+    machine.fetch(work, ended=True)
+    assert (out / "mine").read_text() == "3"  # what this job brought it may bring again
+    assert Arrivals.of(work).brought() == {out / "mine"}
+    shutil.rmtree(machine.root)
+    shutil.rmtree(out / "clone")
+    (out / "latest").unlink()
+    machine.start(work, **PLAIN)
+    assert not Path(machine.root, "out", ".from-there").exists() and Path(machine.root, "out", "table").read_text().startswith("job1\njob3\n")
+
+
+def test_a_file_written_outside_the_result_folders_is_named_before_the_machine_goes(machine: SshMachine, work: Work, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    work = with_folders_from_here(work, tmp_path / "here")
+    far = f"{machine.root}/{landing(tmp_path / 'here' / 'far')}"
+    line = f"mkdir -p src/__pycache__ 'my logs'; echo 1 > src/__pycache__/a.pyc; echo 1 > 'my logs/a'; echo 1 > {far}/other; echo 1 > {far}/writes/b; touch in/x"
+    machine.start(replace(work, command=("sh", "-c", line)), **PLAIN)
+    wait(machine)
+    machine.fetch(work, ended=False)
+    assert capsys.readouterr().out == ""
+    machine.fetch(work, ended=True)
+    assert f"stay on gj-1 and are lost with it: {landing(tmp_path / 'here' / 'far')}/other, my logs/a. Name" in capsys.readouterr().out
+
+
+def test_a_result_that_is_one_file_goes_on_from_what_is_here(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    table = work.repo / "table"
+    table.write_text("leg1\n")
+    work = replace(work, fetch=(("table", str(table)),), command=("sh", "-c", "echo leg2 >> table"))
+    machine.start(work, **PLAIN)
+    wait(machine)
+    machine.fetch(work, ended=True)
+    assert table.read_text() == "leg1\nleg2\n"
+    packed.pack(work, tmp_path / "pack.tar")
+    with tarfile.open(tmp_path / "pack.tar") as made:
+        assert made.extractfile("project/table").read() == b"leg1\nleg2\n"
+
+
+def test_results_that_became_unfit_after_the_hand_in_are_not_sent(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    out = work.repo / "out"
+    (out / "clone" / ".git").mkdir(parents=True)
+    (out / "clone" / ".env").write_text("key")
+    with pytest.raises(Refused, match="holds a checkout"):
+        machine.start(work, **PLAIN)
+    with pytest.raises(Refused, match="holds a checkout"):
+        packed.pack(work, tmp_path / "pack.tar")
+    assert not list(Path(machine.root).rglob(".env")) and not (tmp_path / "pack.tar").exists()

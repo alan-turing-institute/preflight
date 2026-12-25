@@ -75,8 +75,8 @@ decision, a `--dry-run` too, prints one `[submit] turing-first: ...` line. Nothi
 SAY WHERE (site field `say_where`): a job with one GPU that would wait here, and could run on another machine of its user, names its results
 folder (`--fetch-back`, see below) or says why it stays (`--local-reason`); one that does neither is told so (`recommend`) or refused (`enforce`).
 
-THE BEST MACHINE (`placement/`): a job with one GPU that names its results folder (`--fetch-back`) and no `--site` runs on the best
-machine that can take it, here or elsewhere, and may move while it runs. It stays one job of this slurm: what it asks for changes. The
+THE BEST MACHINE (`placement/`): a job with one GPU or none that names its results folder (`--fetch-back`) and no `--site` runs on the best
+machine that can take it, here or elsewhere. One with a GPU may move while it runs; one without goes to another slurm only when it would wait here. It stays one job of this slurm: what it asks for changes. The
 places are printed as a table (folders outside `--repo` go too, `outside/carried.py`), with what each costs and why one is left out (README, section 7).
 
 CHECK IN A DRY RUN: `--dry-run` only prints the job's `--check`. With `--run-check` (valid only with `--dry-run`, and not
@@ -358,7 +358,7 @@ def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: si
         raise Refused(turing_first.remedy(argv, site.idle_alternative, arguments))
     if decision.verdict in (turing_first.Verdict.UNSAID, turing_first.Verdict.ADVISED):
         repo = arguments.repo or hand_in.top_of(arguments.workdir) or arguments.workdir
-        ways = turing_first.both_ways(others, carried.outside_folders(arguments.command, repo.resolve()))
+        ways = turing_first.both_ways(others, carried.outside_folders(hand_in.words_to_find(arguments.command), repo.resolve()))
         if decision.verdict is turing_first.Verdict.UNSAID:
             raise Refused(f"this GPU job would wait here, and {ways}")
         warn(f"this GPU job will wait here, and {ways}")
@@ -492,13 +492,15 @@ def sbatch_script(
     shards: int = 0,
     placed: Path | None = None,
     asks: placement_record.Shape | None = None,
+    part_time: bool | None = None,
 ) -> str:
     """The job script: directives, then one line running the wrapper. `shards` > 0 asks for that many shards of a
     shared card instead of the GPU (the wrapper then tells it is a shard job from slurm's environment). `urgent.py` passes its own partition and no
     level (its partition goes first whatever the level). A job that may land in `part_time` runs the wrapper with
     `node_python` (the site's interpreter there), never the submitter's own, whose venv path that machine lacks; it is also handed `requirements` (what
     `portability.decide` checked) to check again when it starts there. A job that may run on several machines has its folder in `placed`,
-    and `asks` for what its first one needs; the wrapper's own line is the same wherever it runs."""
+    and `asks` for what its first one needs; the wrapper's own line is the same wherever it runs, so `part_time` says whether it may ever
+    land there (None: as `partition` says)."""
     label = arguments.job_class
     level = getattr(arguments, "level", None) or gpu_jobs.Level.NORMAL
     partition = partition or gpu_jobs.partition_for(
@@ -529,7 +531,7 @@ def sbatch_script(
     if arguments.after:
         lines.append(f"#SBATCH --dependency=afterok:{':'.join(arguments.after)}")
     lines += [f"#SBATCH {directive}" for directive in extra]
-    on_part_time = gpu_jobs.Partition.PART_TIME in partition.split(",")
+    on_part_time = gpu_jobs.Partition.PART_TIME in partition.split(",") if part_time is None else part_time
     wrapper = [node_python if on_part_time and node_python else sys.executable, str(HERE / "job_wrapper.py"), "--wait-limit", str(seconds(arguments.wait_limit))]
     if arguments.gpu if needs_lease is None else needs_lease:
         wrapper.append("--needs-lease")
@@ -651,6 +653,9 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
             print(gpu_jobs.printable(f"[submit] part_time: {exc}; this job stays on the full machines"))
             return None
         named = []  # vouched for: the paths are not checked
+    top = Path(arguments.repo or arguments.workdir).resolve()  # what is in the repository goes with it
+    carried = [Path(os.path.normpath(top / Path(given).expanduser())) for given in (*(arguments.data or ()), *(arguments.fetch_back or ()))]
+    named += [portability.Need(portability.Role.FILE, str(path)) for path in carried if not path.resolve().is_relative_to(top)]
     decision = portability.decide(
         nodes, cpus=arguments.cpus, memory_mb=memory_mb, check_paths=not arguments.anywhere, python=site.node_python,
         needs=[*named, portability.Need(portability.Role.TOOLS, str(HERE.resolve()))],  # the script runs the wrapper from here
@@ -971,7 +976,7 @@ def submit(argv: list[str]) -> str:
         except outside_provider.Refused as refusal:
             raise Refused(str(refusal)) from None
     elif only := hand_in.given_only_here(arguments):
-        raise Refused(f"{', '.join(only)}: for a job that may run on several machines (--gpu and --fetch-back, no --site)")
+        raise Refused(f"{', '.join(only)}: for a job that may run on several machines (--fetch-back, no --site)")
     if (arguments.data or arguments.data_base or arguments.data_env or arguments.remote_python) and not (arguments.site or placing):
         msg = "--data, --data-base, --data-env and --remote-python go with --site (they say what to sync to that site and how to check it)"
         raise Refused(msg)
@@ -1102,7 +1107,9 @@ def submit(argv: list[str]) -> str:
         gpu_jobs.JobClass(arguments.job_class), arguments.gpus, service=arguments.service, part_time=included
     )
     queue = gpu_jobs.read_queue()  # once: the places, room, device and chain lines all describe the same moment
-    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX), arguments.gpus, packing.shards), named=named,
+    fill = () if outside else fill_request(partition, site)
+    # a shape names a figure for memory: where the job names none, the one slurm would give it
+    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX) if mem or arguments.gpus else site.default_mem_mb, arguments.gpus, packing.shards, bool(fill)), named=named,
                    bound=bool(bound), excluded=excluded, log=log, mem=mem, named_cpus=named_cpus, queue=queue) if placing else None
     if outside:  # never requeued to make room: the machine there goes on meanwhile
         partition = gpu_jobs.Partition.CPU
@@ -1110,13 +1117,13 @@ def submit(argv: list[str]) -> str:
     if told:
         print(told)
     barred = (f"--exclude={','.join(sorted(excluded))}",) if excluded else ()
-    barred += bound + fill_request(partition, site)
-    if driven := outside.work.site if outside else handed.site if handed else "":
+    barred += bound + (fill if handed is None or handed.shape.fills else ())
+    if driven := outside.work.site if outside else handed.mark if handed else "":
         barred += (f"--extra={site_config.outside_mark(driven)}",)
     script = sbatch_script(
         arguments, mem=mem, log=log, manifest=manifest, node_python=site.node_python, partition=handed.shape.partition if handed else partition,
         extra=barred, requirements=placed.requirements if included else (), shards=handed.shape.shards if handed else packing.shards,
-        placed=handed.folder if handed else None, asks=handed.shape if handed else None,
+        placed=handed.folder if handed else None, asks=handed.shape if handed else None, part_time=included,
     )
     card_gpus = 0 if packing.shards else arguments.gpus  # a shard job holds shards of a card, no whole GPU
     need = jobs_view.Need(gpu_jobs.mem_mb_or_none(mem), arguments.cpus, card_gpus, packing.shards, bool(bound),
@@ -1127,10 +1134,11 @@ def submit(argv: list[str]) -> str:
         first = turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "it may run on any machine")
     else:
         # one that asks for a machine or a share of the card by name has chosen
-        free = arguments.gpus == 1 and not (arguments.node or arguments.after) and not shares_by_hand and turing_first.local_verdict(rooms) is turing_first.Local.WAITS
-        others = hand_in.others(machines.mine(site), arguments.project, _place(arguments)) if free else []
+        one = arguments.gpus == 1 or not (arguments.gpus or arguments.service or arguments.anywhere or site.say_where is site_config.Policy.OFF)
+        free = one and not outside and not arguments.node and not shares_by_hand and (bool(arguments.after) or turing_first.local_verdict(rooms) is turing_first.Local.WAITS)
+        others = hand_in.others(machines.mine(site), arguments.project, _place(arguments), gpu=bool(arguments.gpus)) if free else []
         first = settle_turing_first(argv, arguments, site, rooms, others)
-        if first.verdict not in (turing_first.Verdict.ADVISED, turing_first.Verdict.DECLARED):
+        if first.verdict not in (turing_first.Verdict.ADVISED, turing_first.Verdict.DECLARED) and not arguments.local_reason:
             say_where_else(arguments, site, rooms, others)
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
@@ -1230,9 +1238,8 @@ def place(arguments: argparse.Namespace, site: site_config.Site, here: placement
 
 
 def say_where_else(arguments: argparse.Namespace, site: site_config.Site, rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> None:
-    """One line for a job with one GPU that will wait here."""
-    if arguments.gpus == 1 and not arguments.after and rooms is not None and all(room.lacks for room in rooms) and (
-            line := hand_in.where_else(site, others)):
+    """One line for a job with one GPU or none that will wait here, or for another job (what that one leaves on this machine can be sent along)."""
+    if arguments.gpus <= 1 and (arguments.after or (rooms is not None and all(room.lacks for room in rooms))) and (line := hand_in.where_else(site, others)):
         print(f"[submit] {line}")
 
 

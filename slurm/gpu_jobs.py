@@ -203,6 +203,7 @@ class QueuedJob:
     excluded: str = ""  # the raw `excluded_nodes` host list (`--exclude`); "" for none
     outside: str = ""  # the `[outside.NAME]` whose machine it drives (`site_config.outside_mark`); "" for any other job
     gpus_total: int = 0  # GPUs on all its nodes together (`gpus`: on each); 0 as well where slurm's accounting counts none
+    nowhere: bool = False  # it may run on several machines and has none yet (`site_config.NOWHERE`)
 
     @property
     def pausable(self) -> bool:
@@ -350,6 +351,7 @@ def parse_squeue(text: str) -> list[QueuedJob]:
         gpus, shards = parse_gpus(per_node), parse_shards(per_node)
         if not gpus and not shards:
             gpus, shards = tres_count(total, "gpu"), tres_count(total, "shard")
+        driven = _marked(raw)
         jobs.append(
             QueuedJob(
                 str(raw["job_id"]), raw.get("partition", ""), state, raw.get("state_reason", ""), raw.get("name", ""),
@@ -359,14 +361,15 @@ def parse_squeue(text: str) -> list[QueuedJob]:
                 int(submitted.get("number", 0)) if submitted.get("set") else 0,
                 str(raw.get("nodes") or ""), _sluid(raw),
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
-                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), _outside(raw),
-                tres_count(total, "gpu"),
+                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""),
+                "" if driven == site_config.NOWHERE else driven, tres_count(total, "gpu"), driven == site_config.NOWHERE,
             )
         )
     return jobs
 
 
-def _outside(raw: dict) -> str:
+def _marked(raw: dict) -> str:
+    """The name in the mark of a job that drives a machine, "" for any other job."""
     extra = str(raw.get("extra") or "")
     return extra.removeprefix(site_config.OUTSIDE_MARK) if extra.startswith(site_config.OUTSIDE_MARK) else ""
 
@@ -828,13 +831,13 @@ def _level_beneficiaries(
     here: list[QueuedJob], rules: RoomRules, given_up: frozenset[str], held_below: int | None,
 ) -> list[tuple[QueuedJob, Level]]:
     """The waiting jobs a higher level may make room for (plan D59, Decision 3), best first: waiting for `Resources`, no
-    GPU or shards, listing `cpu` or `cpu_fill`, not driving an outside machine (its core only waits: no work here makes
-    way for that), not given up, a memory ask known, above 0 and within the node's, and not
+    GPU or shards, listing `cpu` or `cpu_fill`, neither driving an outside machine nor waiting to be given one (its core
+    only waits: no work here makes way for that), not given up, a memory ask known, above 0 and within the node's, and not
     below `held_below` (such a job is held, not helped: Decision 7). The lowest level is left out: nothing runs below
     it."""
     ranked = [
         (j, levels.effective(j.level, j.user, rules.floors)) for j in here
-        if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and not j.outside and j.job_id not in given_up
+        if j.waiting and j.reason == Reason.RESOURCES and not j.uses_card and not (j.outside or j.nowhere) and j.job_id not in given_up
         and PAUSABLE_PARTITIONS & j.partitions and j.mem_mb and j.mem_mb <= rules.node.jobs_mb
     ]
     return sorted((r for r in ranked if levels.has_lower(r[1]) and (held_below is None or levels.rank(r[1]) >= held_below)),

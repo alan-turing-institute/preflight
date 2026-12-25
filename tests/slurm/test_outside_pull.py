@@ -376,8 +376,8 @@ def test_a_pack_that_names_a_file_elsewhere_is_not_unpacked(tmp_path: Path, name
         for entry in ("ok", name):
             made.addfile(tarfile.TarInfo(entry))
     with pytest.raises(NotCopied, match="outside"):
-        packed.bring(here, 1, lambda _: pack, Arrivals(tmp_path / 'arrivals.json'))
-    assert not list(here.iterdir()) and [path.name for path in here.parent.iterdir()] == ["out"]
+        packed.bring(here, 1, lambda _: pack, Arrivals(tmp_path / "arrivals.json", "x"))
+    assert not here.parent.exists() and not list(tmp_path.rglob("ok"))
 
 
 def test_lsof_names_the_files_being_written(tmp_path: Path) -> None:

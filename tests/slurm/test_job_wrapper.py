@@ -646,6 +646,24 @@ def test_a_placed_job_without_a_gpu_drives_the_machine_its_record_names_or_holds
     assert len(gpu_jobs.legs_here(gpu_jobs.read_json(gpu_jobs.sidecar_path("80")))) == 1
 
 
+@pytest.mark.parametrize(("mark", "named", "needs_card", "expected"), [
+    ({}, None, False, "here"), ({}, "c", False, "here"),  # slurm's word counts, not a record that a change was cut from
+    ({"outside": "c"}, "c", False, "c"), ({"outside": "c"}, "d", False, None), ({"nowhere": True}, "c", False, None),
+    (None, "c", False, None), (None, None, False, None),  # slurm says nothing: it is not run on a guess, or it might run twice
+    (None, "c", True, "c"), ({}, "c", True, None), ({"nowhere": True}, "c", True, None),
+])
+def test_what_a_placed_job_does_without_a_gpu(monkeypatch: pytest.MonkeyPatch, mark: dict[str, object] | None, named: str | None, needs_card: bool, expected: str | None) -> None:
+    shown = [] if mark is None else [gpu_jobs.QueuedJob("80", "cpu", "RUNNING", "None", "p:resume:x", **mark)]
+    answers = iter([None] * (job_wrapper.MARK_ASKS - 1))  # slurm's controller is away for a while
+    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: next(answers, shown or None))
+    monkeypatch.setattr(job_wrapper.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(job_wrapper, "machine_elsewhere", lambda _job: (named, ["drive"]) if named else None)
+    found = job_wrapper.driven("80", needs_card=needs_card, partition="cpu")
+    assert found == {None: None, "here": ("", [])}.get(expected, (expected, ["drive"]))
+    if not needs_card:  # no driver starts in these: slurm need not be asked, which a lent machine may be unable to do
+        assert {job_wrapper.driven("80", needs_card=False, partition=name)[0] for name in ("part_time", "cpu_fill")} == {""}
+
+
 def test_a_run_alone_on_the_card_tells_its_busy_share_once_while_it_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(job_wrapper.gpu_jobs, "STATE_DIR", tmp_path / "state")
     row = {"gpu_mib": 0.0, "mem_peak": 1, "mem_current": 1, "ctr_peak": 0, "ctr_ids": [], "gpu_others": 0}
