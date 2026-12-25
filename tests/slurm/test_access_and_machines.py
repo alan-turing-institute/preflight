@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 from pathlib import Path
 
@@ -126,3 +127,19 @@ def test_the_status_of_a_users_own_machine_is_asked_there(folder: Path, monkeypa
     assert status.main() == 0 and "its queue" in capsys.readouterr().out and asked[0][-2:] == ["box", "gpujobs-status"]
     machines.save("lent", REMOTE + "hots = 1\n")
     assert status.main() == 1 and "unknown key(s)" in capsys.readouterr().err
+
+
+def test_the_day_credit_renews_holds_for_the_owner_of_the_table_alone(folder: Path, site: site_config.Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """25 December 2026: a site's one Colab table told every user that their own credit was lost on the day its owner's plan renews, so their jobs would have used it unasked."""
+    kinds = (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 13.0, 16.0, rate=1.0),)
+
+    def table(owner: str) -> site_config.Outside:
+        return site_config.Outside(site_config.OutsideKind.COLAB, kinds, renews_day=30, use_up_days=7, access=Access(owner=owner))
+
+    site = dataclasses.replace(site, outside={"ann": table("ann"), "all": table("")})
+    for who, days in (("ann", {"ann": (30, 7), "all": (30, 7)}), ("bob", {"ann": (0, 0), "all": (30, 7)})):
+        monkeypatch.setattr(machines.gpu_jobs, "current_user", lambda who=who: who)
+        seen = machines.mine(site).site.outside
+        assert {name: (there.renews_day, there.use_up_days) for name, there in seen.items()} == days
+        assert {name: machines.table_for(site, site_config.Outside, name, "") for name in seen} == seen  # a job at work is judged by the same days
+        assert not seen["ann"].access.refusal("ann", who, "p", folder)  # it is open to both

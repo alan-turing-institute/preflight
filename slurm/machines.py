@@ -171,8 +171,19 @@ def gone(name: str, file: str) -> bool:
     return not said.problem and all(terms.name != name for terms, _ in said.machines)
 
 
+def _with_own_days(site: site_config.Site) -> site_config.Site:
+    """The site file's accounts as this user has them: each signs in with their own, and the day its credit renews is that of the `owner` of the
+    table, so nobody else's credit counts as about to be lost on it."""
+    me = gpu_jobs.current_user()
+    same = {name: there for name, there in site.outside.items() if not there.access.owner or there.access.owner == me or not there.renews_day}
+    if len(same) == len(site.outside):
+        return site
+    return dataclasses.replace(site, outside={name: same.get(name) or dataclasses.replace(there, renews_day=0, use_up_days=0) for name, there in site.outside.items()})
+
+
 def own(site: site_config.Site) -> Mine:
     """The site with the machines this user added."""
+    site = _with_own_days(site)
     own, leaving, problems = set(), set(), []
     for path in sorted(folder().glob("*.toml")):
         try:
@@ -196,7 +207,7 @@ def table_for[M: (site_config.Remote, site_config.Outside, site_config.Remote | 
         if found is None:
             raise site_config.SiteError(f"{name}: {said.problem}") if said.problem else NotLent(f"{owner} lends {name} to you no more")
     elif not file:
-        found = {**site.remotes, **site.outside}.get(name)
+        found = {**site.remotes, **_with_own_days(site).outside}.get(name)
         found = None if found and found.access.file else found  # the user has one of that name now: another account
     else:
         try:
