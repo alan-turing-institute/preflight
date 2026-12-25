@@ -14,9 +14,10 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
-from access import git
+from access import tracked
 from portability import SYSTEM_ROOTS
 
+from outside.arrivals import refuse_programs
 from outside.provider import DATA, PROJECT, Refused
 
 FROM_HERE = ".from-here"
@@ -34,9 +35,9 @@ _FROM_HOME = re.compile(rf"""(?<![\w./~@-])~/(?:(?!#){_ENDS})+""")
 _IS_HOME = re.compile(_HOME)
 
 
-def _whole(word: str) -> Path:
-    """The path a word names, `~` read as this user's home and links left as they are."""
-    return Path(os.path.normpath(_IS_HOME.sub(lambda _: str(Path.home()), word, count=1)))
+def _whole(word: str, workdir: Path = Path("/")) -> Path:
+    """The path a word names from the working folder, `~` read as this user's home and links left as they are."""
+    return Path(os.path.normpath(workdir / _IS_HOME.sub(lambda _: str(Path.home()), word, count=1)))
 
 
 def _only_here(path: Path) -> bool:
@@ -71,14 +72,12 @@ def refuse_written(folder: Path) -> None:
         raise Refused(f"{where}: not a folder")
     if home.is_relative_to(real) or (real.is_relative_to(home) and any(part.startswith(".") for part in real.relative_to(home).parts)):
         raise Refused(f"{where}: the results need a folder of their own, not your home folder or a hidden one in it")
-    programs = [Path(entry).resolve() for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
-    if _below(real, programs) or any(program.is_relative_to(real) for program in programs):
-        raise Refused(f"{where}: programs are started from it; write the results to a folder of their own")
+    refuse_programs(folder)
     standing = next(parent for parent in (real, *real.parents) if parent.exists())
     if not os.access(standing, os.W_OK):
         raise Refused(f"{where}: you may not write there")
-    if standing == real and (tracked := git(real, "ls-files", "--", ".").splitlines()):
-        raise Refused(f"{where}: it holds source files ({tracked[0]}), which that machine could then overwrite here")
+    if standing == real and (code := tracked(real, ".")):
+        raise Refused(f"{where}: it holds source files ({code[0]}), which that machine could then overwrite here")
 
 
 @dataclass(frozen=True)
@@ -118,14 +117,13 @@ class Places:
         return word if there is None else there + ("/" if word.endswith("/") else "")
 
     def word(self, text: str, workdir: Path) -> str:
-        """`translate` for one word of a command, which may also be a path as a whole, or one that leaves the repository (`../far`)."""
-        name, equals, value = text.partition("=")
-        for before, path in (("", text), (f"{name}=", value) if equals else ("", "")):
-            leaves = path.startswith("../") or "/../" in path
-            if path.startswith(("/", "~/")) or leaves:
-                here = _whole(path) if not leaves else Path(os.path.normpath(workdir / path))
-                if not _only_here(here) and (there := self.there(here)) is not None and "\n" not in path and " " not in path:
-                    return f"{before}{there}{'/' if path.endswith('/') else ''}"
+        """`translate` for one word of a command, which may also be a path as a whole, or one that winds (`../far`)."""
+        before, path = _path_in(text, workdir)
+        if _names_a_place(path):
+            here = _whole(path, workdir)
+            # with a space it may be a shell line that begins with a path: that has no folder
+            if not _only_here(here) and (there := self.there(here)) is not None and (not re.search(r"\s", path) or _exists(here.parent)):
+                return f"{before}{there}{'/' if path.endswith('/') else ''}"
         return self.translate(text)
 
     def refuse_left(self, texts: Sequence[str], workdir: Path) -> None:
@@ -136,9 +134,9 @@ class Places:
                           "a file of the repository with --also")
 
     def _left_outside(self, text: str, workdir: Path) -> list[str]:
-        for value in (text, text.partition("=")[2]):  # a whole word that is a path, whatever its name holds
-            if value.startswith(("/", "~/", "../")) and _exists(path := Path(os.path.normpath(workdir / _whole(value) if value[0] != "." else workdir / value))):
-                return [] if self.there(path) is not None or path.is_relative_to(self.repo) or _only_here(path) or not _missing(path) else [str(path)]
+        _, named = _path_in(text, workdir)
+        if _names_a_place(named) and _exists(path := _whole(named, workdir)):  # a whole word that is a path, whatever its name holds
+            return [] if self.there(path) is not None or path.is_relative_to(self.repo) or _only_here(path) or not _missing(path) else [str(path)]
         rest = self._pattern.sub(lambda found: "" if self.there(_whole(found[0])) is not None else found[0], text)
         return outside_folders([rest], self.repo)
 
@@ -146,7 +144,7 @@ class Places:
         """What stands in the repository here and is named, but does not go. A word without a `/` may be no path at all, unless a file is called that."""
         found = {}
         for text in texts:
-            for word in (text, text.partition("=")[2], *_PATH.findall(text)):
+            for word in (_path_in(text, workdir)[1], *_PATH.findall(text)):
                 path = self._in_repo(workdir, word)
                 if path is not None and ("/" in word or path.is_file()) and not any(
                         path.is_relative_to(self.repo / name) or (self.repo / name).is_relative_to(path) for name in self.sent):
@@ -161,6 +159,17 @@ class Places:
             return path if path and path.is_relative_to(self.repo) and path.exists() else None
         except OSError:  # a list longer than any file name
             return None
+
+
+def _path_in(text: str, workdir: Path) -> tuple[str, str]:
+    """What stands before the path in a word (`--x=`, "" for none) and the path; a path may hold a `=` itself (`runs/noise=0.1`)."""
+    name, equals, value = text.partition("=")
+    return ("", text) if not equals or "/" in name or _exists(_whole(text, workdir)) else (f"{name}=", value)
+
+
+def _names_a_place(path: str) -> bool:
+    """Whether a path has to be told anew there. One that stays below the working folder is the same there."""
+    return path.startswith(("/", "~/")) or ".." in path.split("/")
 
 
 def _exists(path: Path) -> bool:
@@ -221,18 +230,23 @@ def also(repo: Path, given: Sequence[str]) -> list[str]:
         if not path.is_relative_to(repo) or not path.exists():
             raise Refused(f"--also {text}: a file or folder inside --repo {repo}")
         inside = str(path.relative_to(repo))
-        tracked = git(repo, "ls-files", "--", inside).splitlines() if path.is_dir() else [inside]
-        if not tracked:
+        found = tracked(repo, inside) if path.is_dir() else [inside]
+        if not found:
             raise Refused(f"--also {text}: git tracks no file in it")
-        names |= dict.fromkeys(name for name in tracked if (repo / name).is_file())
+        names |= dict.fromkeys(_files_of(repo, found))
     return list(names)
+
+
+def _files_of(repo: Path, names: Iterable[str]) -> list[str]:
+    """Those that are files of the repository itself: a link in it may name any file of this machine, and what it names would be sent."""
+    return [name for name in names if (path := (repo / name).resolve()).is_file() and path.is_relative_to(repo)]
 
 
 def named_files(words: Iterable[str], repo: Path, workdir: Path) -> list[str]:
     """The files git tracks that the command names (`conf/a.yaml`, `--config=conf/a.yaml`): sent without being asked."""
     here = Places(repo, repo)
-    named = {str(path.relative_to(repo)): None for word in words for text in (word, word.partition("=")[2]) if (path := here._in_repo(workdir, text)) and path.is_file()}
-    return git(repo, "ls-files", "--", *(f":(literal){name}" for name in named)).splitlines() if named else []
+    named = {str(path.relative_to(repo)): None for word in words if (path := here._in_repo(workdir, _path_in(word, workdir)[1])) and path.is_file()}
+    return _files_of(repo, tracked(repo, *named))
 
 
 def entry_of(command: Sequence[str], at: int, workdir: Path, roots: Iterable[Path]) -> tuple[Path, bool] | None:

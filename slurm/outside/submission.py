@@ -24,9 +24,10 @@ import fetch_record
 import gpu_jobs
 import remote
 import site_config
-from access import git
+from access import git, tracked
 
 from outside import book, files, lenders
+from outside.arrivals import refuse_programs
 from outside.provider import Credit, Provider, Refused, Unreadable, Work
 
 RUNNER = Path(__file__).resolve().parent.parent / "outside_run.py"
@@ -83,9 +84,13 @@ def refuse_private(site: site_config.Outside, name: str, project: str, repo: Pat
     that the same repository under another project name is refused too."""
     if project in site.projects_refused:
         raise Refused(f"project {project} may not go to {name} (projects_refused in the site file)")
+    if not site.repos_refused:
+        return
+
     def where(path: Path) -> str:
-        """Its real path, and the remotes of the repository it lies in."""
-        return f"{path.resolve()}\n{git(path, 'remote', '-v')}"
+        """Its real path, and the remotes of the repository it lies in and of those that lie in it."""
+        checkouts = (path, *(found.parent for found in path.rglob(".git")))
+        return "\n".join((str(path.resolve()), *(git(at, "remote", "-v") for at in checkouts)))
 
     places = {"the repository's git remotes": git(repo, "remote", "-v"), "--repo": str(repo.resolve()), **{f"--data {path}": where(path) for path in data},
               **{f"the result folder {path}": where(path) for path in results}}  # sent there too, for a job that resumes
@@ -99,10 +104,9 @@ def refuse_source_folders(repo: Path, folders: Iterable[str], code: Iterable[str
     """A machine there writes into the --fetch-back folders here, so none may hold code: neither files git tracks nor files
     the job itself imports."""
     for folder in folders:
-        tracked = git(repo, "ls-files", "--", folder).splitlines()
-        mine = [name for name in code if Path(name).is_relative_to(folder)]
-        if tracked or mine:
-            raise Refused(f"--fetch-back {folder}: it holds source files ({(tracked or mine)[0]}), which that machine could then "
+        code_there = tracked(repo, folder) or [name for name in code if Path(name).is_relative_to(folder)]
+        if code_there:
+            raise Refused(f"--fetch-back {folder}: it holds source files ({code_there[0]}), which that machine could then "
                           "overwrite here. Write the results to a folder of their own")
 
 
@@ -154,6 +158,8 @@ def parcel(arguments: argparse.Namespace) -> Parcel:
     if not workdir.is_relative_to(shipped.repo):
         raise Refused(f"--workdir {workdir} is outside --repo {shipped.repo}: the command runs from the same place there")
     refuse_source_folders(shipped.repo, [inside for inside, _ in folders], shipped.files)
+    for _, here in folders:
+        refuse_programs(Path(here))
     return Parcel(shipped, tuple(folders), str(workdir.relative_to(shipped.repo)))
 
 

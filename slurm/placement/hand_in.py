@@ -126,6 +126,16 @@ def _words_of(check: str) -> list[str]:
         return []
 
 
+def words_to_find(command: Sequence[str], check: str = "") -> list[str]:
+    """The words of a command and of its check without the Python that runs them: each machine has its own."""
+    try:
+        at = command_words.program_index(command)
+    except ValueError:
+        at = None
+    python = command[at] if at is not None and Path(command[at]).name.startswith(remote.INTERPRETER_PREFIX) else None
+    return [*(word for index, word in enumerate(command) if python is None or index != at), *(word for word in _words_of(check) if word != python)]
+
+
 #: So many of the paths a job's files name are shown.
 SHOWN = 5
 
@@ -172,6 +182,9 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
             if at[read].resolve().is_relative_to(at[write].resolve()) or at[write].resolve().is_relative_to(at[read].resolve()):
                 raise Refused(f"--data {read} and --fetch-back {write} lie in each other: the job would write into what it only reads. Name each folder once "
                               "(a --fetch-back folder is sent too, with what is in it)")
+    base = Path(os.path.normpath(arguments.data_base.absolute())) if arguments.data_base else None
+    if base and (odd := next((given for given, path in at.items() if given in arguments.fetch_back and (path.is_relative_to(base) or base.is_relative_to(path))), None)):
+        raise Refused(f"--fetch-back {odd} and --data-base {base} lie in each other, and the data has a folder of its own there: name the data folders with --data alone")
     sent = submission.parcel(plain)
     for given in reads:
         if not at[given].is_dir():
@@ -188,7 +201,6 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
 
     folders = (*sent.folders, *((inside(at[given]), str(at[given].resolve())) for given in writes))
     more = tuple(carried.sent_through_a_link(repo, inside(at[given])) if at[given].is_relative_to(repo) else carried.sent_whole(at[given]) for given in reads)
-    base = Path(os.path.normpath(arguments.data_base.absolute())) if arguments.data_base else None
     return (dataclasses.replace(sent, folders=folders, carried=more),
             carried.Places(repo, alias, tuple(at[given] for given in (*reads, *writes) if not at[given].is_relative_to(repo)), base,
                            tuple(name for _, name in sent.plan.outside if base), (*sent.plan.files, *sent.plan.data, *(inside(at[given]) for given in (*reads, *writes)), *(name for name, _ in sent.folders))))
@@ -243,9 +255,7 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     submission.refuse_private_parcel(terms, name, arguments.project, sent)
     if isinstance(there, Remote) and not there.data_root and (sent.plan.outside or arguments.data_env):
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
-    at = _program(arguments)  # its Python is another there
-    program = arguments.command[at]
-    places_.refuse_left([*arguments.command[:at], *arguments.command[at + 1:], *(word for word in _words_of(arguments.check or "") if word != program)], arguments.workdir.resolve())
+    places_.refuse_left(words_to_find(arguments.command, arguments.check or ""), arguments.workdir.resolve())
     words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
                                   translate_word=lambda word: places_.word(word, arguments.workdir.resolve()),
                                   home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
@@ -340,7 +350,7 @@ def others(mine: machines.Mine, project: str, place: Path) -> list[str]:
 
 
 def where_else(site: site_config.Site, others: Sequence[str]) -> str:
-    """The line for an ordinary GPU job that will wait: how it could run on another machine; "" for a user who has none."""
+    """The line for an ordinary GPU job that will wait, here or for another job: how it could run on another machine; "" for a user who has none."""
     if not others:
         return ""
     pays = [name for name in others if name in site.outside and site.outside[name].cheap]

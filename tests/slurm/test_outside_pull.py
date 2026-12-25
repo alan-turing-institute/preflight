@@ -376,7 +376,7 @@ def test_a_pack_that_names_a_file_elsewhere_is_not_unpacked(tmp_path: Path, name
         for entry in ("ok", name):
             made.addfile(tarfile.TarInfo(entry))
     with pytest.raises(NotCopied, match="outside"):
-        packed.bring(here, 1, lambda _: pack, Arrivals(tmp_path / 'arrivals.json'))
+        packed.bring(here, 1, lambda _: pack, Arrivals(tmp_path / "arrivals.json", "x"))
     assert not list(here.iterdir()) and [path.name for path in here.parent.iterdir()] == ["out"]
 
 

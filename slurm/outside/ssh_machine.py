@@ -9,20 +9,21 @@ it again if something there ended it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
 import subprocess
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
 import remote
 
 from outside.arrivals import ASIDE as ASIDE_HERE
-from outside.arrivals import Arrivals
+from outside.arrivals import SHOWN, Arrivals
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
 
 RUN_DIR = ".gpujobs-run"
@@ -72,6 +73,7 @@ class SshMachine:
     copy_timeout_s: float
     self_end: SelfEnd | None = None  # None: a machine that costs nothing
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+    out: Callable[[str], None] = print
 
     def _call(self, line: str, *, timeout: float | None = None, stdin: bytes | None = None) -> bytes:
         """The output of one shell line there; `Unreachable` when ssh failed or hung, `Refused` when the line did."""
@@ -153,14 +155,13 @@ class SshMachine:
             raise Refused(str(error)) from None
 
     def _send_data(self, work: Work) -> None:
-        if work.data or work.data_outside:
-            remote.sync(self.there, self.root, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
-        self._send_carried(work, self.root)
+        self._copy_data(work, self.root)
 
-    def _send_carried(self, work: Work, project: str) -> None:
-        for base in dict.fromkeys(base for base, _, _ in work.carried):  # as data from outside: a link on the way to a folder is not sent, the folder is
-            there = replace(self.there, data_root=os.path.normpath(f"{project}/{base}"))
-            remote.sync(there, project, work.repo, [], [], [(Path(parent), name) for each, parent, name in work.carried if each == base])
+    def _copy_data(self, work: Work, project: str) -> None:
+        """Everything the job reads, in one copy: a link with a limit counts it together."""
+        if work.data or work.data_outside or work.carried:
+            remote.sync(self.there, project, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside],
+                        [(os.path.normpath(f"{project}/{base}"), Path(parent), name) for base, parent, name in work.carried])
 
     def _start_warden(self, end: SelfEnd, until: float) -> None:
         state = shlex.quote(self._state)
@@ -180,13 +181,13 @@ class SshMachine:
         return f"setsid nohup python3 {state}/warden.py {state}/warden.json >> {state}/warden.log 2>&1 < /dev/null & echo $! > {state}/warden.pid"
 
     def _send_results(self, work: Work) -> None:
-        for inside, here in work.fetch:
-            if Path(here).is_dir():
-                target = f"{self.root}/{inside}"
-                if over := remote.over_link(_size(Path(here)), self.there.link_max_mb):
-                    raise Refused(f"the earlier results in {here}: {over}")
-                self._call(f"mkdir -p {shlex.quote(target)}")
-                self._rsync(["rsync", "-a", f"--exclude=/{ASIDE_HERE}", f"{here}/", f"{self.there.host}:{target}/"])
+        standing = [(inside, here) for inside, here in work.fetch if Path(here).is_dir()]
+        if self.there.link_max_mb and (over := remote.over_link(sum(_size(Path(here)) for _, here in standing), self.there.link_max_mb)):
+            raise Refused(f"the earlier results in {', '.join(here for _, here in standing)}: {over}")
+        for inside, here in standing:
+            target = f"{self.root}/{inside}"
+            self._call(f"mkdir -p {shlex.quote(target)}")
+            self._rsync(["rsync", "-a", f"--exclude=/{ASIDE_HERE}", f"{here}/", f"{self.there.host}:{target}/"])
 
     def poll(self) -> Status:
         state = shlex.quote(self._state)
@@ -216,6 +217,18 @@ class SshMachine:
                 newer = self._call(f"{written} ! -mmin +{SETTLED_MIN} -print0 > {state}/newer || exit 0; python3 - {state}/newer {state}/aside",
                                    stdin=ASIDE.read_bytes(), timeout=limit_s or self.copy_timeout_s)
                 self._bring(Arrivals.of(work), f"{self._state}/aside", here, newer, limit_s, "--remove-source-files")
+        if ended:
+            self._say_left(work)
+
+    def _say_left(self, work: Work) -> None:
+        """One line in the job's log when the command wrote files there that do not come home."""
+        known = [RUN_DIR, *(inside for inside, _ in work.fetch), *work.data, *(f"{base}/{name}" for base, _, name in work.carried)]
+        skipped = " -o ".join(["-name __pycache__", *(f"-path {shlex.quote(f'./{os.path.normpath(name)}')}" for name in known)])
+        with contextlib.suppress(Unreachable, Refused):  # what was to come home has come
+            said = self._call(f"cd {shlex.quote(self.root)} && find . \\( {skipped} \\) -prune -o -type f -cnewer {shlex.quote(self._state)}/sent -print | sort | head -n {SHOWN + 1}")
+            if left := [name.removeprefix("./") for name in said.decode(errors="replace").splitlines()]:
+                self.out(f"[outside] files the job wrote outside its result folders stay on {self.name} and are lost with it: {', '.join(left[:SHOWN])}"
+                         f"{' and more' if len(left) > SHOWN else ''}. Name their folder with --fetch-back next time")
 
     def _bring(self, arrivals: Arrivals, folder: str, here: str, names: bytes, limit_s: float | None, *how: str) -> None:
         """The files `names` (each ended by a zero byte) of a folder there, into `here`."""
@@ -229,9 +242,9 @@ class SshMachine:
         except OSError as error:
             raise NotCopied(f"{here} cannot be made: {error.strerror}") from None
         with arrivals.taking(Path(here), said) as (place, beside):
-            for target, some in ((here, place), (f"{here}/{ASIDE_HERE}", beside)):
+            for target, some in ((here, place), (f"{here}/{arrivals.beside}", beside)):
                 if some:
-                    Path(target).mkdir(exist_ok=True)
+                    Path(target).mkdir(parents=True, exist_ok=True)
                     self._rsync([*FROM_THERE, *how, "--from0", "--files-from=-", f"{self.there.host}:{folder}/", f"{target}/"],
                                 stdin=b"".join(os.fsencode(name) + b"\0" for name in some), limit_s=limit_s)
 

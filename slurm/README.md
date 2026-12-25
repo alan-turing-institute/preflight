@@ -346,7 +346,7 @@ folder there for code and results) are required; the fetch-back keys are in `sit
 | `setup` | `""` | A shell line run there before each command, for tools that are not on every shell's path (`source ~/slurm.sh`). What it prints and how it ends do not count. |
 | `data_root` | `""` | Absolute folder there for `--data` folders from outside the repository. |
 | `status_timeout_s` | `30` | How long a read of its queue may take. |
-| `link_max_mb` | `0` | The most one submission may send there, or one fetched folder bring home, over a link that costs by the megabyte; 0: no limit. It is measured before anything is copied. |
+| `link_max_mb` | `0` | The most one copy may send there (the code, all data folders together, the earlier results), or one fetched folder bring home, over a link that costs by the megabyte; 0: no limit. It is measured before anything is copied. |
 | `shared_account` | `false` | Whether several people log in there as one user. Then only the jobs sent from here, and those of `my_projects`, are shown as ours. |
 | `my_projects` | `[]` | On such an account: the projects whose jobs are ours, whoever sent them. |
 
@@ -1084,13 +1084,18 @@ Your code is frozen when the job is queued, and each other machine gets that cop
 | the code | `--repo` (default: the git checkout of `--workdir`) and `--entry` (default: the script or `-m` module in the command), with all it imports |
 | settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a tracked file the command names goes by itself |
 | data | `--data DIR`, inside the repository or not. With `--data-base` or `--data-env` it goes to the machine's own data folder, as for another site |
-| earlier results | the `--fetch-back` folder itself, for a `resume` job. It may lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from, or one with source files: another machine writes into it |
+| earlier results | the `--fetch-back` folder itself, with what is in it. It may lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from (a Python environment, `.git`), or one with source files: another machine writes into it. No `--data` folder may lie in it, nor it in one |
+
+**A results folder that others write into too** is safe to name. A file that somebody changed here while the job ran elsewhere is not replaced: the
+job's own version goes to `RESULTS/.from-there/NAME-OF-THE-RUN/`, and the log says which files. So does a file whose way leads through a link, into a checkout or
+into a Python environment. Two jobs that add rows to one table at the same time therefore leave two tables: give each job a file of its own. When the
+job ends, its log also names files it wrote outside its result folders, for they are lost with the machine.
 
 A folder outside the repository keeps its whole path there, below `.from-here` in the project, and the paths in the command
 and in `--check` are changed to match: with `--fetch-back /big/results/mine --data /big/results/other`, a command that says
-`RESULTS=/big/results` finds both. Paths inside your settings files are not changed; `gpujobs-submit` lists those another machine will not have. One
+`RESULTS=/big/results` finds both. `~/`, `$HOME/` and `../` are read as they are here, and a folder the repository holds as a link keeps its name. Paths inside your settings files are not changed; `gpujobs-submit` lists those another machine will not have. One
 that begins with `~/` is found with `--data ~/THAT/FOLDER --same-home`, which makes `~` mean your home folder here; give an absolute one on the command line. A command that names a path of
-this machine which is not sent leaves the other machines out, and the table says which path.
+this machine which is not sent, a file of the repository that git does not track too, leaves the other machines out, and the table says which path.
 
 | Option | Meaning |
 |---|---|
@@ -1136,6 +1141,8 @@ price. The job's owner is asked first when the project's queued jobs could use o
 **Urgent work.** `gpujobs-urgent --gpu --fetch-back RESULTS` (with `--repo`, `--entry` and, for a machine that costs credit, `--spend`)
 that cannot start here is handed in as such a job with `--paid now`, instead of being refused. It is a `restart` job there.
 
+**Another slurm with a rule of its own** (`say_where`, `idle_alternative`) is told that its user chose it, so it does not refuse the job when it has to wait there.
+
 **What `gpujobs-submit` prints** is one line for each machine, `->` on the chosen one: its name, its speed as times as fast
 as this machine (`not timed`), its price an hour (`no cost`), and `free` or why it cannot have the job now. `--dry-run`
 prints it and queues nothing. The job's log gets a `[place]` line for every change, and its page says where it is and why.
@@ -1153,7 +1160,7 @@ With `say_where = "enforce"` in the site file, a job with one GPU that would wai
 (`--fetch-back`), and then it starts on the best machine that is free, or why it must run here (`--local-reason 'why'`, kept in its
 record and shown on its page). One that says neither is refused, with the folders its own command names outside the repository. That data or
 earlier results lie on this machine is no reason: `--data` sends them. `recommend` prints the same as a warning and queues the job
-here. Not concerned: a job that starts here at once, one with `--site`, `--node`, `--after`, `--service` or `--max-jobs` above 1, urgent work, and a user
+here. A job with `--after` gets one line of advice and no more. Not concerned: a job that starts here at once, one with `--site`, `--node`, `--service` or `--max-jobs` above 1, urgent work, and a user
 who has no other machine with a GPU for that project.
 
 ### Running a job on an outside machine (Colab, Kaggle, a laptop that accepts no logins)

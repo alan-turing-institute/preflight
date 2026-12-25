@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
 import signal
 import sys
 import time
@@ -35,6 +36,7 @@ SSH = '#!/bin/bash\n[ -e "$HOME/down" ] && { echo refused >&2; exit 255; }\nwhil
 #: That slurm: `queue/N` holds a job's name and state. A job starts at once unless `full` is there, and leaves the queue when it ends.
 SUBMIT = """#!/bin/bash
 [ "$SITE_READY" = yes ] || { echo "no slurm on the path" >&2; exit 1; }
+[ "$1" = --help ] && { [ -e "$HOME/older" ] || echo "  --local-reason TEXT"; exit; }
 [ -e "$HOME/refuses" ] && { echo "slurm does not answer" >&2; exit 1; }
 printf '%s\\n' "$*" >> "$HOME/asked"
 while [ "$1" != -- ]; do [ "$1" = --name ] && name=$2; shift; done; shift
@@ -118,14 +120,16 @@ def test_a_run_is_one_job_there_and_its_results_log_and_code_come_home(lender: O
     assert ended(run) == Status(Phase.ENDED, 3)
     run.fetch(work(), ended=True)
     assert (work().repo / "out" / "state").read_text() == "5" and run.log(0) == b"said a b\n"
-    assert f"--project p --gpus 1 --name {NAME}.spark-me -- sh -c " in (home / "asked").read_text()
+    assert f"--local-reason=chosen-by-its-user --project p --gpus 1 --name {NAME}.spark-me -- sh -c " in (home / "asked").read_text()
     lender.close(NAME, "gpu")
     assert lender.names() == [] and lender.attach(NAME, "gpu") is None
     assert (home / "sync" / "p" / "in" / "x").read_text() == "5"  # the data stays for the next run, which goes on from what came home
+    (home / "older").touch()  # its tools know no such option
     again = started(lender, work())
     ended(again)
     again.fetch(work(), ended=True)
     assert (work().repo / "out" / "state").read_text() == "55"
+    assert (home / "asked").read_text().splitlines()[-1].startswith("--project p ")
 
 
 def test_nothing_waits_in_somebody_elses_queue(lender: OtherSlurm, home: Path, work: Callable[..., Work], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -181,6 +185,25 @@ def test_a_second_try_takes_data_that_changed_here_in_between(lender: OtherSlurm
     changed.write_text("66")
     run._send_data(work())
     assert (Path(run.root) / "in" / "x").read_text() == "66"
+
+
+def test_a_run_does_not_find_what_was_deleted_here_since_the_last(lender: OtherSlurm, work: Callable[..., Work], tmp_path: Path) -> None:
+    far = tmp_path / "far"
+    for folder in (work().repo / "in", far):
+        (folder / "old").mkdir(parents=True, exist_ok=True)
+        (folder / "old" / "bad").write_text("")
+        (folder / "good").write_text("")
+        (folder / "link").symlink_to("good")
+        (folder / "empty").mkdir()
+    sent = replace(work(), carried=(carried.sent_whole(far),))
+    lender.open(NAME, "gpu")._send_data(sent)
+    for folder in (work().repo / "in", far):
+        shutil.rmtree(folder / "old")
+        (folder / "link").unlink()
+    run = lender.open("gj-51-0", "gpu")
+    run._send_data(sent)
+    for folder, kept in ((Path(run.root, "in"), {"x", "good", "empty"}), (Path(run.root, carried.landing(far)), {"good", "empty"})):
+        assert {str(path.relative_to(folder)) for path in folder.rglob("*")} == kept
 
 
 def test_a_job_that_is_gone_there_and_a_slurm_that_does_not_answer_are_told_apart(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:

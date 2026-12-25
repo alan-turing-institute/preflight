@@ -24,6 +24,7 @@ import specs
 import submit
 from conftest import a_reading, a_record
 from outside import book, files, slurm_job
+from outside.arrivals import Arrivals
 from outside.driver import End, Spell
 from outside.lenders import ANY_GPU
 from outside.provider import Credit
@@ -287,6 +288,23 @@ def test_a_job_without_a_checkpoint_stays(world: World) -> None:
     checkpoint(world, 9000)  # from before it came here
     results = (str(world.repo / "results"),)
     assert placer.checkpoint_age(results, world.now - 7200, world.now) is None and placer.checkpoint_age(results, world.now - 9999, world.now) == pytest.approx(9000)
+    checkpoint(world, 100)
+    world.gpu_free = True
+    arrivals = Arrivals.of(files.load_work(world.folder(job) / "work.json"))
+    arrivals.note_sent([world.repo / "results"])
+    world.step()
+    assert not (world.folder(job) / WISH).exists()  # another job that shares the folder wrote it
+    with arrivals.taking(world.repo / "results", ["last.ckpt"]):
+        checkpoint(world, 100)
+    world.step()
+    assert (world.folder(job) / WISH).exists()
+
+
+def test_a_job_whose_checkpoint_is_old_stays(world: World) -> None:
+    world.gpu_free = False
+    job = world.hand_in()
+    world.at_work(job, "T4", for_s=7200)
+    checkpoint(world, 9000)
     world.gpu_free = True
     world.step()
     assert not (world.folder(job) / WISH).exists()
@@ -581,10 +599,15 @@ def test_the_owner_is_asked_before_much_of_the_credit_goes(world: World, capsys:
 @pytest.mark.parametrize(("extra", "word"), [
     (("--paid", "now"), "--paid-why"), (("--accel", "A100"), "--paid-why"), (("--accel", "H100"), "your machines have"), (("--gpus", "2"), "not allowed"),
     (("--fetch-to", "/x"), "--fetch-to does not go"), (("--runs", "abacus"), "--runs"), (("--spend", "nowhere=3"), "your machines are"), (("--remote-python", "python3"), "NAME=PATH"),
+    (("--data", "sets", "--fetch-back", "sets/out"), "lie in each other"), (("--data", "sets/out", "--fetch-back", "sets"), "lie in each other"),
+    (("--data", "sets/env", "--data-base", "REPO/sets", "--fetch-back", "sets/out"), "sets lie in each other, and the data"), (("--fetch-back", ".git/hooks"), "programs are started"), (("--fetch-back", "sets/env/lib"), "programs are started"),
 ])
 def test_what_a_placed_job_cannot_ask_for_is_refused_before_anything_is_written(world: World, extra: tuple[str, ...], word: str, capsys: pytest.CaptureFixture[str]) -> None:
+    (world.repo / "sets" / "out").mkdir(parents=True)
+    (world.repo / "sets" / "env").mkdir()
+    (world.repo / "sets" / "env" / "pyvenv.cfg").touch()
     with pytest.raises((submit.Refused, SystemExit)) as refused:
-        world.hand_in(*extra)
+        world.hand_in(*(each.replace("REPO", str(world.repo)) for each in extra))
     assert word in str(refused.value) + capsys.readouterr().err and not world.jobs and not record.base().exists()
 
 
@@ -676,6 +699,8 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     assert work.command == ("env", f"ROOT=@PROJECT@/.from-here{far}", "python3", "-m", "pkg.go", "--config", "a.yaml")
     assert work.carried == ((".from-here", "/", str(far / "theirs")[1:]),) and work.fetch == ((f".from-here{far}/mine", str(far / "mine")),)
     assert set(work.files) == {"pkg/__init__.py", "pkg/go.py", "run.py", "a.yaml"} and (work.code / "a.yaml").exists()
+    kept = json.loads((world.folder(job) / "work.json").read_text())
+    assert "carried" in kept and "data_outside" not in kept  # tools older than a field read what does not need it
     (repo / "old.ckpt").write_text("")  # git does not track it
     unsent = submit.submit([*words, "--name", "unsent", "--fetch-back", str(far / "mine"), "--", *command, "--init=old.ckpt"])
     assert "old.ckpt, not sent there" in record.load_asked(record.of_job(gpu_jobs.read_sidecar(unsent))).out["free"]
@@ -692,12 +717,17 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     ("enforce", (), False, "fits now on n1"),
     ("enforce", ("--local-reason", "it times this machine"), True, "allowed: declared reason: it times this machine"),
     ("enforce", ("--max-jobs", "2"), True, "not applicable"),
+    ("enforce", ("--after", "77"), False, "it could also run on paid, free: with --fetch-back RESULTS"),
 ])
 def test_a_job_that_would_wait_says_where_its_results_go_or_why_it_stays(
-        world: World, capsys: pytest.CaptureFixture[str], tmp_path: Path, policy: str, extra: tuple[str, ...], busy_here: bool, said: str | None) -> None:
-    world.site, world.gpu_free = dataclasses.replace(world.site, say_where=site_config.Policy(policy)), not busy_here
+        world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str, extra: tuple[str, ...], busy_here: bool, said: str | None) -> None:
+    shared = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x", shards=12),))  # there a job without --max-jobs has a level too
+    world.site, world.gpu_free = dataclasses.replace(world.site, say_where=site_config.Policy(policy), nodes=(shared,)), not busy_here
+    monkeypatch.setattr(submit, "known_to_slurm", lambda _: True)
     argv = ["--project", "p", "--what", "w", "--class", "restart", "--gpu", "--mem", "10G", "--workdir", str(world.repo), "--no-check", "x", "--name", "n", *extra,
-            "--", "python", "run.py", f"--out={tmp_path}/far.csv", f"{tmp_path}"]
+            "--", str(tmp_path / "env" / "python"), "run.py", f"--out={tmp_path}/far.csv", f"{tmp_path}"]
+    (tmp_path / "env").mkdir()
+    (tmp_path / "env" / "python").touch()  # each machine has its own: no folder to name
     if said is None:
         with pytest.raises(submit.Refused, match="could also run on paid, free") as refused:
             submit.submit(argv)

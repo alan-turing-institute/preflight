@@ -1,8 +1,8 @@
 """What may be overwritten here when a job's results come home.
 
 A result folder may be shared: another job adds a row to the same table, or has made a link or a checkout in it. A file there is overwritten
-only when it is still as it was when the results were sent to the machine, or as this job itself brought it. Everything else is put beside, below
-`ASIDE` in the folder, with a line in the job's log: nothing is lost and nothing of somebody else's is replaced.
+only when it is still as it was when the results were sent to the machine, or as this job itself brought it. Everything else is put beside, in a folder
+of this job's own below `ASIDE`, with a line in the job's log: nothing is lost and nothing of somebody else's is replaced.
 
 Times are those of the folder's own file system (a disk of another machine has another clock), read from a file made there for that.
 """
@@ -19,12 +19,22 @@ from pathlib import Path
 import gpu_jobs
 
 from outside import files
-from outside.provider import Work
+from outside.provider import Refused, Work
 
 ASIDE = ".from-there"
 RECORD = "arrivals.json"
+#: The mark of a Python environment, whose programs are run here (`python -m venv`).
+ENVIRONMENT = "pyvenv.cfg"
 #: How many names one line of the log shows.
 SHOWN = 3
+
+
+def refuse_programs(folder: Path) -> None:
+    """A machine that is not ours writes into this folder here: nothing that is run here may lie in it or around it."""
+    real = folder.resolve()
+    programs = [Path(entry).resolve() for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+    if ".git" in real.parts or any((at / ENVIRONMENT).exists() for at in (real, *real.parents)) or any(real.is_relative_to(at) or at.is_relative_to(real) for at in programs):
+        raise Refused(f"--fetch-back {folder}: programs are started from it; write the results to a folder of their own")
 
 
 def _now_there(folder: Path) -> int | None:
@@ -41,11 +51,12 @@ class Arrivals:
     """The results of one piece of work. Its record: for each result folder here, when it was sent, and each file brought since with its change time."""
 
     record: Path
+    beside: str  # where in a result folder the rest goes: two jobs that share it must not replace each other's there either
     out: Callable[[str], None] = print
 
     @classmethod
     def of(cls, work: Work) -> Arrivals:
-        return cls(files.folder_of(work) / RECORD)
+        return cls(files.folder_of(work) / RECORD, f"{ASIDE}/{work.id}")
 
     def _read(self) -> dict[str, dict[str, object]]:
         return gpu_jobs.read_json(self.record) or {}
@@ -78,7 +89,7 @@ class Arrivals:
                 if new := sorted({os.path.normpath(name) for name in beside} - set(kept["aside"])):
                     kept["aside"] = sorted({*kept["aside"], *new})
                     self.out(f"[outside] {folder} was changed here meanwhile, or leads elsewhere: {', '.join(new[:SHOWN])}"
-                             f"{f' and {len(new) - SHOWN} more' if len(new) > SHOWN else ''} from that machine went to {folder / ASIDE}")
+                             f"{f' and {len(new) - SHOWN} more' if len(new) > SHOWN else ''} from that machine went to {folder / self.beside}")
                 gpu_jobs.write_json(self.record, everything)
 
 
@@ -96,10 +107,10 @@ def _changed_since(path: Path, kept: dict[str, object], name: str) -> bool:
 
 
 def _led_away(folder: Path, way: Path, known: dict[Path, bool]) -> bool:
-    """Whether the way to a file leaves the folder through a link, or goes into a checkout, whose code and hooks are run here."""
+    """Whether the way to a file leaves the folder through a link, or goes into a checkout or a Python environment, whose code is run here."""
     if way == Path():
         return False
     if way not in known:
         here = folder / way
-        known[way] = _led_away(folder, way.parent, known) or here.is_symlink() or way.name == ".git" or (here / ".git").exists()
+        known[way] = _led_away(folder, way.parent, known) or here.is_symlink() or way.name == ".git" or (here / ".git").exists() or (here / ENVIRONMENT).exists()
     return known[way]

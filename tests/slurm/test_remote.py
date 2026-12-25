@@ -83,9 +83,12 @@ def test_sync_then_submit_in_the_same_place_with_the_same_arguments(
     order = [c[0] if c[0] == "rsync" else c[-1].split()[0] for c in box.calls]
     assert order.index("rsync") < order.index("cd") and "md5sum" in " ".join(c[-1] for c in box.calls)  # verified before submitting
     submitted = box.calls[-1][-1]
-    assert submitted.startswith("cd sync/p/. || exit\ngpujobs-submit --project p --what w --class restart --name n")
+    chosen = remote.chosen_by_its_user("gpujobs-submit")
+    assert submitted.startswith(f"cd sync/p/. || exit\ngpujobs-submit {chosen} --project p --what w --class restart --name n")
     assert "--gpus 1" in submitted and "--mem 8G" in submitted and submitted.endswith("-- python run.py 'a b'")
     assert "--max-jobs" not in submitted  # none asked: the other site decides, never the text "None"
+    remote.submit(arguments(repo, gpus=0), SimpleNamespace(remotes={"turing": REMOTE}))
+    assert "--local-reason" not in box.calls[-1][-1]  # no rule of that site holds a job without a GPU
 
 
 def test_every_call_of_a_submission_shares_one_connection_that_is_not_the_fetch_services(
@@ -125,11 +128,11 @@ def test_data_outside_the_repo_lands_under_data_root_and_the_job_is_told_where(
 def test_a_job_goes_on_to_an_account_lent_at_the_other_site(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     box = Box(repo, stray="torch is not there")  # nor need it be: it runs elsewhere
     monkeypatch.setattr(remote.subprocess, "run", box)
-    remote.submit(arguments(repo, onward="colab@carol", accel="T4", spend=["2"], setup="pip install x", fetch_back=["runs/a"], remote_python=None),
+    remote.submit(arguments(repo, onward="colab@carol", accel="T4", spend=["2"], setup="pip install x", fetch_back=["runs/a"], remote_python=None, also=["src/lib.py"]),
                   SimpleNamespace(remotes={"turing": REMOTE}))
     words = shlex.split(box.calls[-1][-1])
     sent = submit.parser().parse_args([word.strip("{};") for word in words[words.index("gpujobs-submit") + 1:]])
-    assert (sent.site, sent.accel, sent.spend, sent.setup, sent.fetch_back) == ("colab@carol", "T4", ["2"], "pip install x", ["runs/a"])
+    assert (sent.site, sent.accel, sent.spend, sent.setup, sent.fetch_back, sent.also, sent.local_reason) == ("colab@carol", "T4", ["2"], "pip install x", ["runs/a"], ["src/lib.py"], None)
     assert (str(sent.repo), sent.entry, sent.data, [word for word in sent.command if word != "--"]) == (".", "run.py", ["data/set"], ["python", "run.py", "a b"]) and not box.sent
 
 
@@ -319,7 +322,7 @@ def test_every_command_of_a_site_with_a_setup_gets_it_and_the_shell_reads_its_wo
     remote.status(site, "turing")
     ours = [call[-1] for call in box.calls if "submit.py" in call[-1] or "status" in call[-1] or " - '{" in call[-1]]
     assert len(ours) == len(("--help", "import check", "submit", "status")) and all("{ source ~/x; echo hello\n} >&2 </dev/null\n" in line for line in ours)
-    assert "\n~/bin/py ~/tools/submit.py --project p" in ours[2]  # not one quoted word: the shell expands ~
+    assert "\n~/bin/py ~/tools/submit.py $(~/bin/py ~/tools/submit.py --help" in ours[2]  # not one quoted word: the shell expands ~
 
 
 def test_too_much_for_the_link_is_refused_before_anything_is_copied(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -335,6 +338,8 @@ def test_too_much_for_the_link_is_refused_before_anything_is_copied(repo: Path, 
     answer = "Total transferred file size: 1,500,000 bytes\n"
     with pytest.raises(remote.RemoteRefused, match=r"3\.0 MB to copy, and at most 2 MB at once .* --data"):  # code and data count together
         remote.sync(remote.there_of(LINKED), "sync/p", repo, ["run.py"], [], [(repo / "data", "set")])
+    with pytest.raises(remote.RemoteRefused, match=r"4\.5 MB to copy"):
+        remote.sync(remote.there_of(LINKED), "sync/p", repo, ["run.py"], [], [(repo / "data", "set")], [("sync/p/.from-here", repo, "data")])
     answer = "nothing"
     with pytest.raises(remote.RemoteRefused, match="no size"):
         remote.sync(remote.there_of(LINKED), "sync/p", repo, ["run.py"], [])

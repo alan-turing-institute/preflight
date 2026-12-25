@@ -21,7 +21,7 @@ import json
 import os
 import shlex
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -228,11 +228,13 @@ def _changed_items(itemized: str) -> int:
 
 
 def sync(
-    there: There, root: str, repo: Path, files: list[str], data: list[str], outside: list[tuple[Path, str]] = ()
+    there: There, root: str, repo: Path, files: list[str], data: list[str], outside: Sequence[tuple[Path, str]] = (), further: Sequence[tuple[str, Path, str]] = ()
 ) -> int:
-    """Copy the files and data folders under `root` there by checksum; returns how many items rsync changed. Over a link with a
-    limit the whole is measured first, and too much is refused before anything is copied."""
-    folders = [root, *(str(Path(there.data_root) / Path(name).parent) for _, name in outside)]
+    """Copy the files and data folders under `root` there by checksum; returns how many items rsync changed. `further`: folders for another place
+    there, as (that place, parent here, name below both). Over a link with a limit the whole is measured first, and too much is refused before
+    anything is copied."""
+    elsewhere = [*((there.data_root, parent, name) for parent, name in outside), *further]
+    folders = [root, *(str(Path(place) / Path(name).parent) for place, _, name in elsewhere)]
     _run([*there.ssh, there.host, f"mkdir -p {shlex.join(folders)}"], f"creating {', '.join(folders)} on {there.host}")
     sources = [f"{repo}/./{name}" for name in files] + [f"{repo}/./{name}/" for name in data]
     rsync = ["rsync", "-a", "--checksum", "--relative", "--itemize-changes", "-e", shlex.join(there.ssh)]
@@ -240,7 +242,7 @@ def sync(
     copies = [("rsync", [*rsync, *sources, f"{there.host}:{root}/"])] if sources else []
     # A folder already there, byte for byte, costs a read on each side and no transfer. --no-implied-dirs: the shared
     # folders above the dataset keep their owner, group and mode there.
-    copies += [("rsync of data", [*rsync, "--no-implied-dirs", f"{parent}/./{name}/", f"{there.host}:{there.data_root}/"]) for parent, name in outside]
+    copies += [("rsync of data", [*rsync, "--no-implied-dirs", f"{parent}/./{name}/", f"{there.host}:{place}/"]) for place, parent, name in elsewhere]
     if there.link_max_mb:
         plain = {**os.environ, "LC_ALL": "C"}  # for the figures it prints; never for a call whose job would inherit it
         planned = [transfer.planned_bytes(_run([argv[0], "-n", "--stats", *argv[1:]], f"{what}, dry run", env=plain)) for what, argv in copies]
@@ -310,6 +312,12 @@ def require_remote_checks(remote: site_config.Remote) -> None:
         )
 
 
+def chosen_by_its_user(submit_command: str) -> str:
+    """Words for a shell line there: a reason to run on that site, when its `submit.py` takes one. A GPU job that has to wait there would else be
+    refused by that site's own rule (`say_where`, `idle_alternative`), though its user or the placer has chosen the site."""
+    return f"$({submit_command} --help 2>/dev/null | grep -q -- --local-reason && echo --local-reason=chosen-by-its-user)"
+
+
 def forwarded(arguments: argparse.Namespace, env: list[str] = ()) -> list[str]:
     """The options the other site's `submit.py` takes, from the parsed ones (the sync options stay here).
     `env` (the job's `env NAME=path` words) prefixes a check so it sees the same data path as the job."""
@@ -347,6 +355,7 @@ def onward(arguments: argparse.Namespace, remote: site_config.Remote) -> list[st
     shipped = plan(arguments, remote)
     out += [word for name in shipped.data for word in ("--data", name)]
     out += [word for _, name in shipped.outside for word in ("--data", f"{remote.data_root}/{name}")]
+    out += [word for name in getattr(arguments, "also", None) or () for word in ("--also", name)]
     out += ["--data-base", remote.data_root] if shipped.outside else []
     return out + (["--data-env", arguments.data_env] if arguments.data_env else [])
 
@@ -393,7 +402,8 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
     python = interpreter(arguments)
     further = onward(arguments, remote) if getattr(arguments, "onward", "") else []
     env = ["env", f"{arguments.data_env}={remote.data_root}"] if arguments.data_env and not further else []  # else the last machine's own folder counts
-    line = f"{remote.submit_command} {shlex.join([*forwarded(arguments, env), *further, '--', *env, *arguments.command])}"
+    chosen = f"{chosen_by_its_user(remote.submit_command)} " if arguments.gpus and not further else ""
+    line = f"{remote.submit_command} {chosen}{shlex.join([*forwarded(arguments, env), *further, '--', *env, *arguments.command])}"
     command = there_line(remote.setup, line, inside)
     print(f"[remote] {len(files)} code file(s) and {len(data)} data folder(s) -> {remote.host}:{root}"
           + (f"; {len(outside)} outside it -> {remote.data_root}" if outside else ""))

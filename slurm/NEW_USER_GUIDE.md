@@ -151,7 +151,7 @@ project work too: name each one the job writes with `--fetch-back` and each one 
 
 It stays one job here, with one number and one log, and its results come home to `runs/train1` all the time. Write
 checkpoints into that folder: a `resume` job moves to a faster machine when that saves time, and goes on from them. A
-`restart` job never moves. Its page says where it is and why.
+`restart` job never moves. A file there that somebody else changed meanwhile is not replaced: the job's own goes to `.from-there` in that folder. Its page says where it is and why.
 
 A machine that costs credit is used only when you give `--spend N`, the most the job may use there. `--paid` then says when:
 

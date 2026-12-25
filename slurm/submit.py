@@ -358,7 +358,7 @@ def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: si
         raise Refused(turing_first.remedy(argv, site.idle_alternative, arguments))
     if decision.verdict in (turing_first.Verdict.UNSAID, turing_first.Verdict.ADVISED):
         repo = arguments.repo or hand_in.top_of(arguments.workdir) or arguments.workdir
-        ways = turing_first.both_ways(others, carried.outside_folders(arguments.command, repo.resolve()))
+        ways = turing_first.both_ways(others, carried.outside_folders(hand_in.words_to_find(arguments.command), repo.resolve()))
         if decision.verdict is turing_first.Verdict.UNSAID:
             raise Refused(f"this GPU job would wait here, and {ways}")
         warn(f"this GPU job will wait here, and {ways}")
@@ -1127,7 +1127,7 @@ def submit(argv: list[str]) -> str:
         first = turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "it may run on any machine")
     else:
         # one that asks for a machine or a share of the card by name has chosen
-        free = arguments.gpus == 1 and not (arguments.node or arguments.after) and not shares_by_hand and turing_first.local_verdict(rooms) is turing_first.Local.WAITS
+        free = arguments.gpus == 1 and not arguments.node and not shares_by_hand and (bool(arguments.after) or turing_first.local_verdict(rooms) is turing_first.Local.WAITS)
         others = hand_in.others(machines.mine(site), arguments.project, _place(arguments)) if free else []
         first = settle_turing_first(argv, arguments, site, rooms, others)
         if first.verdict not in (turing_first.Verdict.ADVISED, turing_first.Verdict.DECLARED):
@@ -1230,9 +1230,8 @@ def place(arguments: argparse.Namespace, site: site_config.Site, here: placement
 
 
 def say_where_else(arguments: argparse.Namespace, site: site_config.Site, rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> None:
-    """One line for a job with one GPU that will wait here."""
-    if arguments.gpus == 1 and not arguments.after and rooms is not None and all(room.lacks for room in rooms) and (
-            line := hand_in.where_else(site, others)):
+    """One line for a job with one GPU that will wait here, or for another job (what that one leaves on this machine can be sent along)."""
+    if arguments.gpus == 1 and (arguments.after or (rooms is not None and all(room.lacks for room in rooms))) and (line := hand_in.where_else(site, others)):
         print(f"[submit] {line}")
 
 

@@ -32,10 +32,11 @@ def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPOR
     with tarfile.open(target, "w") as made:
         for name in work.files:
             made.add(work.code / name, project / name)
+        # `resolve`: of a folder that is a link, tar would take the link
         for name in work.data:
-            made.add(work.repo / name, project / name)
+            made.add((work.repo / name).resolve(), project / name)
         for parent, name in work.data_outside:
-            made.add(Path(parent, name), data / name)
+            made.add(Path(parent, name).resolve(), data / name)
         for base, parent, name in work.carried:
             made.add(Path(parent, name).resolve(), project / base / name)
         for inside in work.made_first():
@@ -44,7 +45,7 @@ def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPOR
             made.addfile(entry)
         for inside, here in work.fetch if work.resumes or work.placed else ():
             if Path(here).is_dir():
-                made.add(here, project / inside, filter=lambda entry: None if {PARTS, ASIDE} & set(Path(entry.name).parts) else entry)
+                made.add(Path(here).resolve(), project / inside, filter=lambda entry: None if {PARTS, ASIDE} & set(Path(entry.name).parts) else entry)
         for tool in tools:
             made.add(tool, Path(kaggle_run.TOOLS) / tool.name)
         for name, text in texts.items():
@@ -85,7 +86,7 @@ def bring(here: Path, size: int, get: Callable[[Path], Path], arrivals: Arrivals
                 raise NotCopied(f"a pack of results names a file outside {here}: {odd!r}; none of it was taken")
             made.extractall(parts / "new", plain, filter="data")
         with arrivals.taking(here, [entry.name for entry in plain]) as (place, beside):
-            for base, names in ((here, place), (here / ASIDE, beside)):
+            for base, names in ((here, place), (here / arrivals.beside, beside)):
                 for name in names:
                     target = base / name
                     target.parent.mkdir(parents=True, exist_ok=True)

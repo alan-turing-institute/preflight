@@ -95,14 +95,13 @@ class SlurmRun(SshMachine):
         if not (work.data or work.data_outside or work.carried):
             return
         project = f"{self.shared}/{work.project}"
-        remote.sync(self.there, project, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
-        self._send_carried(work, project)
+        self._copy_data(work, project)
         here = {**{name: _names(work.repo / name) for name in work.data}, **{f"{base}/{name}": _names(Path(parent, name)) for base, parent, name in work.carried}}
-        for name in here:
+        for name, standing in here.items():
             target = shlex.quote(f"{self.root}/{name}")
             self._call(f"mkdir -p {target} && cp -alf {shlex.quote(f'{project}/{name}')}/. {target}/", timeout=self.copy_timeout_s)
             # the project's folder there keeps what was deleted here since: this run does not see it
-            self._call(f"python3 -c {shlex.quote(ONLY_THESE)} {target}", stdin=here[name], timeout=self.copy_timeout_s)
+            self._call(f"python3 -c {shlex.quote(ONLY_THESE)} {target}", stdin=standing, timeout=self.copy_timeout_s)
 
     def start(self, work: Work, *, check: str, until: float) -> None:
         """`until` is for machines that cost credit: none does here."""
@@ -112,7 +111,7 @@ class SlurmRun(SshMachine):
             state = shlex.quote(self._state)
             line = shlex.join([*work.asks, "--name", self._job_name, "--", "sh", "-c", f"{{ {self._body(work)}; }} >> {state}/log 2>&1; exit $(cat {state}/exit)"])
             self._call(f"rm -f {state}/exit {state}/pid; touch {state}/sent")
-            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {line}) || "
+            self._there(f"cd {shlex.quote(self._inside(work))} && said=$({self.site.submit_command} {remote.chosen_by_its_user(self.site.submit_command)} {line}) || "
                         f"{{ code=$?; [ $code = {SSH_FAILED} ] || rm -f {state}/sent; exit $code; }}; "  # refused: then nothing was handed in
                         f"printf '%s\\n' \"$said\" | tail -n 1 > {state}/job; cat {state}/job", timeout=self.copy_timeout_s)
         given = self.clock()

@@ -16,6 +16,7 @@ import site_config
 import submit
 from conftest import with_folders_from_here
 from outside import ssh_machine, submission
+from outside.arrivals import Arrivals
 from outside.carried import landing, sent_whole
 from outside.provider import (
     PROJECT,
@@ -266,3 +267,46 @@ def test_a_folder_the_repository_holds_as_a_link_is_a_plain_one_there(machine: S
         machine.fetch(work, ended=True)
         assert (disk / "one" / "score").read_text() == "7" and (repo / "runs").is_symlink()
         shutil.rmtree(machine.root)
+
+
+def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachine, work: Work, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out, elsewhere = work.repo / "out", tmp_path / "elsewhere"
+    for folder in (out / "clone" / ".git", out / "env", elsewhere):
+        folder.mkdir(parents=True)
+    (out / "env" / "pyvenv.cfg").touch()
+    (out / "latest").symlink_to(elsewhere)
+    (out / "table").write_text("job1\n")
+    (out / "mine").write_text("1")
+    line = ("echo job2 >> out/table; echo 2 > out/mine; rm out/latest; mkdir -p out/latest out/clone/.git/hooks out/env/bin; "
+            "for f in latest/a clone/run.py clone/.git/hooks/pre-commit env/bin/python; do echo theirs > out/$f; done")
+    work = replace(work, command=("bash", "-c", line), resumes=False, placed=True)  # one that never goes on, yet finds what it would find here
+    machine.start(work, **PLAIN)
+    wait(machine)
+    (out / "table").write_text("job1\njob3\n")
+    for _ in range(2):  # the second time nothing is new
+        machine.fetch(work, ended=True)
+    beside = out / ".from-there" / work.id
+    assert (out / "table").read_text() == "job1\njob3\n" and (beside / "table").read_text() == "job1\njob2\n"
+    assert (out / "mine").read_text() == "2\n" and not list(elsewhere.iterdir()) and (out / "latest").is_symlink()
+    assert {str(path.relative_to(beside)) for path in beside.rglob("*") if path.is_file()} == {"table", "latest/a", "clone/run.py", "clone/.git/hooks/pre-commit", "env/bin/python"}
+    assert not (out / "clone" / "run.py").exists() and not (out / "clone" / ".git" / "hooks").exists() and not (out / "env" / "bin").exists()
+    assert (said := capsys.readouterr().out).count("was changed here meanwhile") == 1 and str(beside) in said and "and 2 more" in said
+    Path(machine.root, "out", "mine").write_text("3")
+    machine.fetch(work, ended=True)
+    assert (out / "mine").read_text() == "3"  # what this job brought it may bring again
+    assert Arrivals.of(work).brought() == {out / "mine"}
+    shutil.rmtree(machine.root)
+    machine.start(work, **PLAIN)
+    assert not Path(machine.root, "out", ".from-there").exists() and Path(machine.root, "out", "table").read_text().startswith("job1\njob3\n")
+
+
+def test_a_file_written_outside_the_result_folders_is_named_before_the_machine_goes(machine: SshMachine, work: Work, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    work = with_folders_from_here(work, tmp_path / "here")
+    far = f"{machine.root}/{landing(tmp_path / 'here' / 'far')}"
+    line = f"mkdir -p src/__pycache__ 'my logs'; echo 1 > src/__pycache__/a.pyc; echo 1 > 'my logs/a'; echo 1 > {far}/other; echo 1 > {far}/writes/b; touch in/x"
+    machine.start(replace(work, command=("sh", "-c", line)), **PLAIN)
+    wait(machine)
+    machine.fetch(work, ended=False)
+    assert capsys.readouterr().out == ""
+    machine.fetch(work, ended=True)
+    assert f"stay on gj-1 and are lost with it: {landing(tmp_path / 'here' / 'far')}/other, my logs/a. Name" in capsys.readouterr().out

@@ -125,6 +125,11 @@ def test_a_private_repository_is_refused_whatever_the_project_is_called(send: Ca
         send("--data", str(data))
     with pytest.raises(submit.Refused, match="the result folder .* holds '/customers/'"):
         send("--fetch-to", str(data))  # a job that resumes sends it there
+    above = tmp_path / "above"
+    subprocess.run(["git", "init", "-q", str(above / "deep" / "copy")], check=True)
+    subprocess.run(["git", "-C", str(above / "deep" / "copy"), "remote", "add", "x", "git@example.org/private/repo.git"], check=True)
+    with pytest.raises(submit.Refused, match="--data .* holds 'example.org/Private'"):
+        send("--data", str(above))  # a checkout in it would go too
     (repo / "in").symlink_to(data)  # the real path counts, not the one given
     with pytest.raises(submit.Refused, match="/customers/"):
         send("--data", "in")

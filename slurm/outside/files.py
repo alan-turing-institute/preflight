@@ -39,8 +39,9 @@ def folder_of(work: Work) -> Path:
 def save_work(work: Work) -> Path:
     folder = folder_of(work)
     folder.mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
+    plain = {field.name for field in dataclasses.fields(Work) if getattr(work, field.name) == field.default}  # left out, so that tools older than a field read the rest
     raw = dataclasses.asdict(work)
-    gpu_jobs.write_json(folder / "work.json", {key: str(value) if isinstance(value, Path) else value for key, value in raw.items()})
+    gpu_jobs.write_json(folder / "work.json", {key: str(value) if isinstance(value, Path) else value for key, value in raw.items() if key not in plain})
     (folder / "work.json").chmod(fetch_record.PRIVATE_FILE)
     return folder / "work.json"
 
