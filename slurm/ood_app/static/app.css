@@ -198,7 +198,7 @@ svg.block { width: 13px; height: 13px; flex: none; }
 .res span { font-size: 12.5px; color: var(--ink-2); }
 .legend .key { display: inline-block; width: 12px; height: 8px; border-radius: 2px; }
 .key.held { background: var(--accent); }
-.key.other { background: var(--idle); }
+.key.other { background: linear-gradient(135deg, var(--idle) 40%, var(--surface) 40% 58%, var(--idle) 58%); }  /* as on a GPU's square */
 .key.free { background: var(--track); border: 1px solid var(--muted); }
 .key.mark { background: var(--ink); width: 2px; height: 11px; vertical-align: -1px; }
 /* "Jobs" and "Last finished": one set of columns, so the two tables stand in one line. The widths hold "Completed",
@@ -279,12 +279,13 @@ details.waits > summary { cursor: pointer; color: var(--accent-ink); }
 /* Badges */
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 7px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.badge.running, .badge.completed { color: var(--good); background: var(--good-bg); }
+.badge.running { color: var(--good); background: var(--good-bg); }
 .badge.running::before { box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }
 .badge.waiting { color: var(--warn); background: var(--warn-bg); }
-.badge.paused, .badge.other { color: var(--idle); background: var(--idle-bg); }
+.badge.completed, .badge.paused, .badge.other { color: var(--idle); background: var(--idle-bg); }
 .badge.cancelled, .badge.preempted, .badge.requeued { color: var(--serious); background: var(--serious-bg); }
 .badge.failed, .badge.timeout, .badge.oom, .badge.node-fail { color: var(--bad); background: var(--bad-bg); }
+.badge.completed::before { display: none; }  /* only what runs is green and has the dot */
 .badge.paused::before { border-radius: 1px; width: 6px; background: none; border-left: 2px solid currentColor; border-right: 2px solid currentColor; height: 8px; }
 .badge.failed::before, .badge.timeout::before, .badge.oom::before, .badge.node-fail::before { border-radius: 1px; transform: rotate(45deg); }
 .pill { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 12px; font-weight: 550; color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--border); white-space: nowrap; }
@@ -434,7 +435,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs td.queued::before { content: attr(data-k) " "; }
   table.jobs td.started::before { content: " · " attr(data-k) " "; }
   table.jobs tr.job > td.res { display: none; }
-  table.jobs .jobid { white-space: nowrap; }
+  table.jobs .jobid, table.jobs .place { white-space: nowrap; }  /* a machine's name goes to the next line whole */
   table.jobs td.where ul.waits, table.jobs td.where ul.waits li { display: inline; margin: 0 8px 0 0; }
 }
 @media (max-width: 640px) {

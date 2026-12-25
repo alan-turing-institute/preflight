@@ -553,7 +553,7 @@ def _waits_cell(waits_on: list[dict[str, str]], root: str, job_id: str = "") -> 
     """The jobs waited on: "after" the one, linked to its page; more than one fold behind "after N jobs"."""
     links = [(f'<a href="{root}job/{esc(d["id"])}">{esc(d["short"] or "job " + d["id"])}</a>', d["id"]) for d in waits_on]
     if len(links) == 1:
-        return f"after {links[0][0]}"
+        return f"after&nbsp;{links[0][0]}"
     items = "".join(f'<li>{link} <span class="jobid">#{esc(other)}</span></li>' for link, other in links)
     return f'<details class="waits" data-key="waits-{esc(job_id)}"><summary>after {len(links)} jobs</summary><ul class="waits">{items}</ul></details>'
 
@@ -1180,7 +1180,7 @@ def _local_line(name: str, terms_title: str, state: pool_view.State, label: str,
 def _pool_line(m: pool_view.Machine, there: list[dict[str, object]], root: str) -> Line:
     """A machine of another slurm, or one that calls here: what it last said."""
     listed = {str(r["id"]) for r in there}
-    held = [f'{esc(h.label)} <span class="jobid">#{esc(h.job)}</span>' for h in m.ours if h.job not in listed]
+    held = [f'{esc(h.label)} <span class="jobid">#{esc(h.job)}</span>' for h in m.ours if not listed & {h.job, _helped(h.label)}]
     jobs = max(0, m.gpus - m.gpus_free - m.others) if m.ours or there else 0
     if m.ours_waiting:
         held.append(f"{m.ours_waiting} of ours {'waits' if m.ours_waiting == 1 else 'wait'}")
@@ -1542,11 +1542,17 @@ def _queue_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[dict[str
     return rows
 
 
+def _helped(name: str) -> str:
+    """The job of this queue that drives another slurm's machine through the job of this name there, "" for any other job."""
+    run = name.rpartition(":")[2].strip().partition(".")[0]  # `gj-JOB-N`, then whose installation it is
+    return run.split("-")[1] if other_slurm.OURS.fullmatch(run) else ""
+
+
 def _our_jobs_elsewhere(backend: Backend) -> list[tuple[str, sites_view.Job]]:
     """Ours at the other slurms, each with its machine's name. A job there that only helps a job of this queue drive that
     machine is left out: the job here tells of it."""
     return [(site.name, job) for site in backend.other_sites() for job in site.jobs
-            if not other_slurm.OURS.fullmatch(job.name.rpartition(":")[2].partition(".")[0])]
+            if not _helped(job.name)]
 
 
 def _class_of(name: str) -> str:
@@ -1589,11 +1595,16 @@ def _why_waits(r: Mapping[str, object], root: str, cores_free: int | None) -> st
     return esc(re.split(r";| \(", _why(str(r["waiting"])))[0])
 
 
+def _whole(name: str) -> str:
+    """A machine's name, which a phone never breaks."""
+    return f'<span class="place">{esc(name)}</span>'
+
+
 def _where(r: Mapping[str, object], root: str, cores_free: int | None) -> tuple[str, str]:
     """The machine a job is on, or why it is on none; and what the cell says on hover."""
     place = str(r["place"])
     if r["kind"] == Kind.RUNNING:
-        return esc(place or r["node"]), ""
+        return _whole(place or str(r["node"])), ""
     full = _why(str(r["waiting"]))
     if r["kind"] == Kind.PAUSED:
         said = esc(r["paused_words"])
@@ -1652,7 +1663,7 @@ def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: T
                       else Figure(f"{_size(r.req_mem_bytes)} asked"))
     return JobLine(r.job_id, _job_link(root, r.job_id, _short(r.name), ""), kind, label, r.project,
                    _runs_on(asked.gpus, asked.shards) if asked else _driven_on(record, backend.site()) if there else _runs_on(r.gpus, shards),
-                   esc(_place(r.node, told.outside, titles)) if r.node else "—", r.start, r.end, r.elapsed_s if r.start else None,
+                   _whole(_place(r.node, told.outside, titles)) if r.node else "—", r.start, r.end, r.elapsed_s if r.start else None,
                    cores, memory, exit_words=_exit_words(r.exit_code) if kind != Kind.CANCELLED else "")
 
 
@@ -1663,7 +1674,7 @@ def _elsewhere_line(name: str, job: sites_view.Job, titles: Mapping[str, str]) -
     started, ended = _at(job.started), _at(job.ended)
     took = job.elapsed_s or (job.ended - job.started if job.ended and job.started else 0)
     return JobLine(job.job, f'<span class="title">{_wraps(_short(job.name))}</span> <span class="jobid">#{esc(job.job)}</span>', kind, label,
-                   jobs_view.project_of(job.name), _runs_on(job.gpus, job.shards), esc(titles.get(name, name)), started, ended,
+                   jobs_view.project_of(job.name), _runs_on(job.gpus, job.shards), _whole(titles.get(name, name)), started, ended,
                    int(took) if took else None, Figure(f"{job.cpus} asked"), Figure(),
                    badge_title="how is not known" if gone else "")
 

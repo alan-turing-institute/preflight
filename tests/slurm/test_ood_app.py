@@ -131,13 +131,13 @@ def test_every_get_route_answers(path: str) -> None:
         upstream = gpu_jobs.QueuedJob("2203", "normal", "PENDING", "Resources", "p:restart:store<b>")
         waits = app._waits_on(waiting, {"2203": upstream}, {"2203": {"what": "put the <scores> in"}})
         # one job waited for is named and linked; more fold behind one line, kept open across the 10 s refresh by its key
-        assert app._waits_cell(waits[:1], "/r/") == 'after <a href="/r/job/2203">store&lt;b&gt;</a>'
+        assert app._waits_cell(waits[:1], "/r/") == 'after&nbsp;<a href="/r/job/2203">store&lt;b&gt;</a>'
         assert app._waits_cell(waits, "/r/", "9") == (
             '<details class="waits" data-key="waits-9"><summary>after 2 jobs</summary><ul class="waits">'
             '<li><a href="/r/job/2203">store&lt;b&gt;</a> <span class="jobid">#2203</span></li>'
             '<li><a href="/r/job/2206">job 2206</a> <span class="jobid">#2206</span></li></ul></details>')
         assert "GiB" not in body and "MiB" not in body and "64.4 GB" in body  # slurm's request now (60 x 2^30 bytes), not the record's 4G
-        assert '<td class="where">gpu-node-1</td>' in body  # where a running job is; a pushed-back job's timeline says why it moved
+        assert '<td class="where"><span class="place">gpu-node-1</span></td>' in body  # where a running job is; a pushed-back job's timeline says why it moved
         job_page = call(fake, "/job/7")[1]
         assert "<dt>Checked before queuing</dt><dd>—</dd>" in job_page  # a record from before D47
         assert [app._checked(c) for c in ({"none": "one-off"}, {"command": "make check", "exit": 0, "seconds": 3.2},
@@ -626,7 +626,8 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
         view.Machine("gpu-node-1", view.Terms("Our DGX", "everyone"), view.State.BUSY, "GPU in use", gpus=1, gpu="GB10", cores=20, cores_free=7, memory_gb=87.0, memory_free_gb=38.7),
         view.Machine("far", view.Terms("Far", "alice"), view.State.SILENT, "No answer", host="f", gpus=4, gpu="A100", others=3, ours=(view.Holder("5", "p: <there>", False),), note="No answer: `x`"),
         view.Machine("lab", view.Terms("Lab", "alice"), view.State.FREE, "Free", host="l", cores=8, cores_free=8, ours_waiting=1),
-        view.Machine("mac", view.Terms("Mac <b>", "alice"), view.State.BUSY, "GPU in use", accel="M2", gpus=1, gpu="M2", cores=10))
+        view.Machine("mac", view.Terms("Mac <b>", "alice"), view.State.BUSY, "GPU in use", accel="M2", gpus=1, gpu="M2", cores=10,
+                     ours=(view.Holder("50", "p: gj-8-1.host", False),)))
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True, count=2), view.Offer("CPU", site_config.Runs.CPU, 0, 2, 13, 0.1, True))
     account = view.Account("lent", "colab", view.Terms("Colab", "everyone"), offers, 2, 0, credit=view.Credit(110.0, "units", 0), promised=10.0, renews=date(2026, 10, 30), open_lent=1)
     node = {"name": "gpu-node-1", "here": 1, "comment": "available_mb=90000;total_mb=120000;cores=20;cores_busy=9.8;gpu_procs=1;gpu_leases=0;gpu_watts=77",
@@ -637,6 +638,7 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert "Whole cluster" not in page and "This machine" not in page
     table = page[page.index('id="h-pool"'):page.index('id="h-queue"')]
     ours, far, lab, there, colab = sorted(table.split('<td class="lead"')[1:], key=lambda row: next(i for i, t in enumerate(("Our DGX", ">Far<", ">Lab<", "Mac &lt;b", "Colab")) if t in row))
+    assert "gj-8" not in page  # the job there that serves job 8 is told of as job 8
     assert "1 of ours waits" in lab and "nothing of ours" not in lab
     assert "0 of 0" not in table  # a figure nobody has is not shown
     assert "Our DGX" in ours and "13 of 20 cores held, 49% really busy" in ours and "39.0 of 120.0 GB held" in ours  # their use is not measured: a mark, no third part
@@ -650,7 +652,7 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert 'job/7">train</a> <span class="jobid">#7</span></span> is on our GPU, ' in said and '<a href="#jobs-running">1</a> job runs on processor cores.' in said
     assert '<a href="#jobs-running">1</a> job runs on other machines.' in said
     queue = page[page.index('id="h-queue"'):]
-    assert queue.count('<td class="where">gpu-node-1</td>') == 2 and queue.count('<td class="where">Mac &lt;b&gt;</td>') == 1
+    assert queue.count('<span class="place">gpu-node-1</span>') == 2 and queue.count('<span class="place">Mac &lt;b&gt;</span>') == 1
     driving = row_of(queue, "8")  # one row for the job and the machine it drives, telling of the job, not of its driver
     assert cells(driving)["runs"] == "GPU" and cells(driving)["num res cores"] == cells(driving)["num res memory"] == "—"
     on_tpu = app.replace(backend, record=lambda job_id, **_: {gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["v9"]}} if job_id == "8" else {}, site=lambda: site)
@@ -675,11 +677,11 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert "on Mac &lt;b&gt;" in app.history_page(done, {}) and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
     other = app.replace(backend, viewer=lambda: "alice", site=lambda: gpu_jobs.load_site())  # her own machine has the same name; his is private to him
     page = app.index_page(other, "/r/")
-    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<td class="where">a machine only bob may use</td>' in page
+    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<span class="place">a machine only bob may use</span>' in page
     told = app.history_page(app.replace(done, viewer=other.viewer, site=other.site), {}) + app.job_page(app.replace(done, viewer=other.viewer, site=other.site), "8")
     assert "Mac &lt;" not in told and told.count("a machine only bob may use") == 2 and "mac" not in {r["outside"] for r in app.job_rows(other)}
     page = app.index_page(app.replace(other, site=lambda: site), "/r/")  # the site file names it, and each user has an account of their own there
-    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<td class="where">Mac &lt;b&gt;</td>' in page
+    assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<span class="place">Mac &lt;b&gt;</span>' in page
     monkeypatch.setattr(gpu_jobs, "hostnames", lambda nodes: ["gpu-node-1", "gpu-node-2"] if nodes == "gpu-node-[1-2]" else [nodes])
     page = app.index_page(app.replace(backend, queue=lambda: [app.replace(jobs[0], node="gpu-node-[1-2]")]), "/r/")
     assert "/job/7" in page[page.index('id="h-pool"'):page.index('id="h-queue"')]  # a job on two nodes is on each
