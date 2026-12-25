@@ -32,6 +32,7 @@ from outside.provider import (
     Status,
     Unreachable,
     Unreadable,
+    Unsettled,
     Work,
 )
 from outside.ssh_machine import GPU_USE
@@ -111,7 +112,7 @@ class KaggleRun:
         if outcome is None:
             self._bare_since = self._bare_since or self.clock()
             if word == COMPLETE and self.clock() - self._bare_since < SHOW_S:
-                raise Unreachable(f"{self.name} has ended, but its files do not show yet")
+                raise Unsettled(f"{self.name} has ended, but its files do not show yet")
             return Status(phase, began=self._began, why=f"Kaggle ended the run ({word}, {found.get('why') or 'no reason given'}); what it wrote is lost")
         return Status(phase, outcome.get("exit"), idle=bool(outcome.get("idle")), time_up=bool(outcome.get("time_up")), began=outcome["began"],
                       over=outcome["over"], refused=str(outcome.get("refused", "")), unbegun=True)
@@ -160,7 +161,6 @@ class Kaggle(OwnTool):
     idle_stop_s: float = 900.0
     results_while_running: bool = False
     goes_on_alone: bool = True
-    parks: bool = False
 
     @staticmethod
     def hours_of(accelerators: Iterable[Accelerator]) -> str:

@@ -232,7 +232,7 @@ there chooses its machine by itself. On the machines and accounts that you add, 
 2. **Look at the keys that must be set.** They are `name` at the top and, under `[[nodes]]`, `name`, `cpus` and
    `real_memory_mb`; `detect` has filled in all four (`slurm/site.example.toml` explains them, and every other key has a
    default). A job on an outside machine, such as a Colab account, is driven from here and takes 1 core and 1 GB of this
-   machine while it runs, so these figures also limit how many such jobs run at once.
+   machine while it runs (elsewhere than at Colab only as it starts and ends), so these figures also limit how many such jobs run at once.
 
    **Take a newer slurm than Ubuntu's**, before the first installation: a job that chooses its machine by itself needs slurm 26.11, and Ubuntu
    24.04 has 23.11, with which a job that is to run elsewhere must name the machine (`--site`). These lines make step 3 build SchedMD's release
@@ -1248,7 +1248,7 @@ piece alone (`--after`). Pieces of a few seconds go together, a few minutes of w
 
 With many more pieces than this machine has cores, hand in the rest as jobs of 4 to 8 cores with `--fetch-back`, each running that many pieces
 beside each other: one core free here is enough to drive such a job on another slurm of yours. A single-core job gains nothing by going, since
-driving it takes a core here too, so it goes there only when something else, such as memory, is short here.
+driving it takes a core here too until the run there has begun, so it goes there only when something else, such as memory, is short here.
 
 ### The best machine by default
 
@@ -1280,9 +1280,7 @@ where the centre's own rules differ, and add `memory_gb`, the GPU's own memory, 
 
 It is a job for an outside machine like those of the next section, whose options and rules hold, with these differences:
 
-- **Its queue.** The job is one batch job there and may wait for days. The job here holds itself between two looks (`retry_no_machine_s`, half an
-  hour), also while the command runs, and keeps no core. Results come home at each look; the leak guard sees the end within
-  about 20 minutes and lets the job go on, which then brings the rest.
+- **Its queue.** The job is one batch job there and may wait for days. The job here keeps no core meanwhile, as below ("It keeps no core here").
   All your jobs together ask that queue once a minute at most, and once more when a job is handed in or stopped.
 - **Its time limit.** Each batch job asks for what is left of `--spend`, or for the longest it may (`session_max_h`). A `resume` job that is
   not done by then is handed in again and goes on from its results; a `restart` job fails.
@@ -1314,17 +1312,23 @@ it is listed as `NAME@SITE`, `train1@colab` below.
 | `--repo`, `--entry`, `--search` | the project and its entry script. The script's import closure is copied when the job is queued, so later edits do not reach it |
 | `--data DIR`, `--data-base`, `--data-env` | data folders, as for another site (above); read when a machine opens, not when the job is queued |
 | `--setup 'CMD'` | a shell line run once on each fresh machine, in the project folder, before the command: install what the machine lacks. For a project with a `uv.lock`: `--setup 'pip install -q uv && uv sync -q --frozen'` (with the project's own `--extra`). `pyproject.toml`, `uv.lock`, `.python-version` and the readme are then sent, and the job runs with the Python that line makes, unless `--remote-python` names another. Other files a program loads by name, such as Hydra's settings, need `--also` |
-| `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes and at the end, always as whole files: one the job is writing at that moment waits for the next time, and one it keeps open, such as a log it adds to, until nothing was added for two minutes or the job ends (`--fetch-to` puts it elsewhere). It may not hold source files. What is in the folder is also sent there, so that the job finds what it would find here; what the command does not write there never comes back |
+| `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes (every half hour where the run goes on by itself, below) and at the end, always as whole files: one the job is writing at that moment waits for the next time, and one it keeps open, such as a log it adds to, until nothing was added for two minutes or the job ends (`--fetch-to` puts it elsewhere). It may not hold source files. What is in the folder is also sent there, so that the job finds what it would find here; what the command does not write there never comes back |
 
 What happens to the job:
 
 - **It waits without holding a core.** No machine free, no place in the account or too little credit: the job goes back to
   the queue, held, and the agent releases it at the time its log and page name.
+- **It keeps no core here while the run goes on by itself**, that is everywhere but at Colab, whose machine costs credit until it is closed. The job
+  watches the start for `sync_every_s` (5 minutes), then holds itself and looks again every `retry_no_machine_s` (half an hour). Each look brings the
+  new results and log lines home, at Kaggle the log alone. The leak guard looks every 5 minutes, and lets the job go on as soon as the run has
+  ended; when no core is free here for 15 minutes after that, the guard brings the results home itself. `gpujobs-status` and the jobs page say
+  that the run works and since when. `gpujobs-resume JOB` makes it look now.
 - **A machine that is lost.** A `resume` job opens another and goes on from the results that came home; after
   `max_lost` machines it fails. A `restart` job fails at once and is never run again by itself.
 - **Paused or killed**, it stops the command, brings the last results home and gives the machine back. It gets two
   minutes for that: results that take longer to copy than about a minute stay behind, but a paused job's
-  machine is then kept until the job goes on or the leak guard comes by, and each tries once more.
+  machine is then kept until the job goes on or the leak guard comes by, and each tries once more. While the job holds itself, the leak guard
+  does the same within 5 minutes.
 - **Results that cannot be copied here**, because the disk is full for example, are tried again until ten minutes after the
   job's time or `--spend` is over. The log names the reason.
 - **After a restart of this machine** the job finds its machine there, still working.
@@ -1436,8 +1440,7 @@ takes whole:
   run, so what it wrote until then is saved; a `resume` job goes on from there in a new run. All results together may take 20 GB.
   When Kaggle cuts a run off, its files are lost and the log names Kaggle's reason: that counts as a lost machine. A run that somebody
   stops at its page on Kaggle ends the job with exit code 22.
-- **A run may wait in Kaggle's own queue.** That uses no hours and none of the job's time. After `sync_every_s` the job holds itself
-  and looks again every `retry_no_machine_s`, so a long wait keeps no core here. On 24 December 2026 two GPU runs waited about 4 minutes;
+- **A run may wait in Kaggle's own queue.** That uses no hours, none of the job's time and no core here. On 24 December 2026 two GPU runs waited about 4 minutes;
   users report waits of many hours that month.
 - **A paused job's run goes on**, since stopping it would lose all it did; the job finds it when it goes on. **Killing the job deletes
   the run** with everything on it. Kaggle offers no other way to stop one.
@@ -1497,7 +1500,7 @@ has these tools, send it "A first job on a new machine", and after that your own
   Mac does not go to sleep by itself. Jobs run under `nice` (`--nice`, 10).
 - `python3 ~/.gpujobs/worker.py off` there stops it taking jobs and lets the one at work stand still; `on` undoes that; `status` and
   `uninstall` do what they say. `gpujobs-pool remove mymac` here takes the machine out, with its key.
-- Results come home every `sync_every_s`: files unchanged for a minute, and newer ones no program has open for writing.
+- Results come here every `sync_every_s`, and into the job's folder at its next look (`retry_no_machine_s`, which `worker install` sets to 10 minutes): files unchanged for a minute, and newer ones no program has open for writing.
 - The worker renews itself from the tools installed here. An unused GPU is not noticed there, so nothing is stopped for it.
 
 ### The Machines page

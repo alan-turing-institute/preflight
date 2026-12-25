@@ -49,9 +49,9 @@ import site_config
 import sites_view
 import specs
 import usage
+from gpu_jobs import QueuedJob
 from outside import borrowed, guard, lenders, other_slurm
 from placement import record as placed
-from gpu_jobs import QueuedJob
 
 APP_DIR = Path(__file__).resolve().parent
 SLURM_DIR = APP_DIR.parent
@@ -416,7 +416,10 @@ def _job_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[tuple[dict
     rows = []
     for job in _ordered(queue):
         record = records.get(job.job_id, {})
-        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None)
+        run = jobs_view.run_there(job, events)
+        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None, run=run)
+        since = int(run.since) if run and run.works else 0
+        ran = f"{int(max(0.0, backend.now().timestamp() - since)) // MINUTE_S}:00" if since else elapsed.get(job.job_id, "")
         outside = seen_as(job.user, job.outside)
         live = backend.live_memory(job.job_id) if kind == Kind.RUNNING else {}
         rows.append((
@@ -425,7 +428,8 @@ def _job_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[tuple[dict
                 "short": _short(job.name),
                 "kind": kind,
                 "state_label": label,
-                "elapsed_s": _seconds(elapsed.get(job.job_id, "")),
+                "elapsed_s": _seconds(ran),
+                "started": since or job.start,
                 "submitted": job.submitted,
                 "user": job.user,
                 "level": str(job.level),
@@ -439,7 +443,7 @@ def _job_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[tuple[dict
                 "stays_here": str(record.get("local_reason") or ""),
                 "waiting": jobs_view.waiting_reason(job, by_id, records, events),
                 "waits_on": _waits_on(job, by_id, records),
-                "elapsed": elapsed.get(job.job_id, ""),
+                "elapsed": ran,
                 "gpus": job.gpus,
                 "shards": job.shards,
                 "cpus": job.cpus,
@@ -663,10 +667,12 @@ def _badge(kind: str, label: str) -> str:
     return f'<span class="badge {kind}">{esc(label)}</span>'
 
 
-def _queue_state(job: QueuedJob | sites_view.Job, *, urgent_held: bool = False) -> tuple[str, str]:
+def _queue_state(job: QueuedJob | sites_view.Job, *, urgent_held: bool = False, run: gpu_jobs.RunThere | None = None) -> tuple[str, str]:
     """(css kind, words) for a queued job. `urgent_held`: the hold on it is urgent work's (`jobs_view.urgent_hold`), so no
-    person is said to have held it."""
-    if job.state in {gpu_jobs.State.RUNNING, gpu_jobs.State.CONFIGURING, gpu_jobs.State.COMPLETING}:
+    person is said to have held it. `run`: its run on another machine; the job here may hold itself meanwhile."""
+    if run and not run.works and job.state == gpu_jobs.State.PENDING:
+        return Kind.WAITING, "Waiting"
+    if run or job.state in {gpu_jobs.State.RUNNING, gpu_jobs.State.CONFIGURING, gpu_jobs.State.COMPLETING}:
         return Kind.RUNNING, "Running"
     if job.state == gpu_jobs.State.SUSPENDED:  # slurm stopped it for higher work (D20): it keeps its memory
         return Kind.PAUSED, "Suspended (resumes by itself)"
@@ -1558,7 +1564,7 @@ def _queue_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[dict[str
     for row, job, record in _job_rows(backend, events):
         driving = _driving(job, record)
         asked = _asked_there(record) if driving else None  # slurm tells of the driver only
-        rows.append({**row, "started": job.start, "elsewhere": False, "driving": driving,
+        rows.append({**row, "elsewhere": False, "driving": driving,
                      "machine": _machine_for(job, record, str(row["outside"]), site, titles),
                      "runs_on": _runs_on(asked.gpus, asked.shards) if asked else _driven_on(record, site) if driving else _runs_on(job.gpus, job.shards),
                      "cores": job.cpus if not driving else asked.cpus if asked else None,
@@ -2162,6 +2168,9 @@ def _timeline_html(row: jobs_view.HistoryRow | None, events: list[gpu_jobs.Event
             free = f"{_size(free_mb * MB)} free" if isinstance(free_mb, int | float) else "memory short"
             items.append((moment, esc(f"{words}: {free} on {event.fields.get('node') or 'its node'}")))
             continue
+        if event.action == gpu_jobs.EventAction.PAUSE and isinstance(event.fields.get(gpu_jobs.RUN), dict):  # the newest look stands for all (`slurm_job.park`)
+            items.append((moment, "Last looked at its run on the other machine; it keeps no core here between two looks"))
+            continue
         end = pauses.PauseEnd.parse(event.fields.get("until")) if event.action == gpu_jobs.EventAction.PAUSE else None
         ends = f", to start again {end.text()}" if end else ""
         because = (f": {event.fields['message']}" if gpu_jobs.is_agent_notice(event, frozenset({gpu_jobs.EventAction.RELEASE}))
@@ -2202,9 +2211,10 @@ def _command_text(record: Mapping[str, object]) -> str:
     return text or "no command recorded"
 
 
-def _buttons_html(job: QueuedJob, steady: bool) -> str:
+def _buttons_html(job: QueuedJob, steady: bool, *, runs: bool = False) -> str:
+    """`runs`: its run goes on at another machine while the job holds itself."""
     ident = esc(job.job_id)
-    paused = job.held
+    paused = job.held and not runs
     pause = (  # a held job is paused already
         "" if paused else
         f'<button type="button" data-action="pause" data-job="{ident}" data-steady="{int(steady)}">Pause</button>'
@@ -2247,7 +2257,8 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
     project = str(record.get("project") or jobs_view.project_of(name))
     if job is not None:
         events = backend.events(None)
-        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None)
+        run = jobs_view.run_there(job, events)
+        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None, run=run)
         why = jobs_view.waiting_reason(job, by_id, records, events, _rooms(backend, by_id))
     elif row is not None:
         (kind, label), why = _result(row.state), ""
@@ -2304,7 +2315,7 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
     buttons = f'<p class="muted small">{esc(CANNOT_ACT)}</p>' if job is not None else ""
     if job is not None and jobs_view.can_act(job, viewer, backend.is_admin(viewer)):
         # only a started steady job loses its run to a pause (pause.py)
-        buttons = _buttons_html(job, job.restarts and job.state != gpu_jobs.State.PENDING)
+        buttons = _buttons_html(job, job.restarts and (not run.stays if run else job.state != gpu_jobs.State.PENDING), runs=run is not None)
     running = kind == Kind.RUNNING
     body = _template("job.html").substitute(
         job_id=esc(job_id),

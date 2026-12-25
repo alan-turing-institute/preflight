@@ -28,8 +28,7 @@ def enabled(site) -> bool:
 
 
 def files(site) -> dict[str, render.FileSpec]:
-    # looked at three times within the shortest time a machine may stay unwatched
-    values = {"install_dir": site.install_dir, "lend_dir": site_config.LEND_SOCKETS, "every_s": max(60, min((o.unwatched_s for o in site.outside.values()), default=site_config.Outside.unwatched_s) // 3)}
+    values = {"install_dir": site.install_dir, "lend_dir": site_config.LEND_SOCKETS, "every_s": site_config.guard_every_s(site.outside)}
     return {
         str(TMPFILES if unit == TMPFILES.name else UNIT_DIR / unit): render.FileSpec(
             Template((render.TEMPLATES / NAME / unit).read_text()).substitute(values), render.FILE_MODE, "root"

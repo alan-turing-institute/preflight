@@ -42,6 +42,8 @@ class PauseEnd:
     work: tuple[str, ...] = ()
     at: int | None = None
     settle_s: float = gpu_jobs.TUNING.pause_settle_s
+    own: bool = False  # the job made it itself: nobody paused it, and it goes on by itself
+    look: bool = False  # ... between two looks at a run elsewhere: its end is no news
 
     @property
     def open_ended(self) -> bool:
@@ -64,7 +66,7 @@ class PauseEnd:
                                               or gpu_jobs.held_back(job, jobs)))]
 
     def saved(self) -> dict[str, object]:
-        return {"work": list(self.work), "at": self.at, "settle_s": self.settle_s}
+        return {"work": list(self.work), "at": self.at, "settle_s": self.settle_s, **{name: True for name in ("own", "look") if getattr(self, name)}}
 
     @classmethod
     def parse(cls, raw: object) -> PauseEnd | None:
@@ -78,7 +80,7 @@ class PauseEnd:
             return None
         if isinstance(settle, bool) or not isinstance(settle, int | float) or not 0 <= settle <= MAX_SETTLE_S:  # nor NaN
             return None
-        return cls(tuple(work), at, float(settle))
+        return cls(tuple(work), at, float(settle), raw.get("own") is True, raw.get("look") is True)
 
     @property
     def work_text(self) -> str:
@@ -121,6 +123,27 @@ def may_pause(user: str, job: gpu_jobs.QueuedJob, site: site_config.Site) -> boo
 
 def folder() -> Path:
     return gpu_jobs.STATE_DIR / "requests"
+
+
+def newest(job_id: str, owner: str) -> Pause | None:
+    """The record that counts of `owner`'s job: the newest by them or an admin, for the folder is open to everybody."""
+    records = [pause for pause in read(folder()) if pause.job == job_id]
+    if any(pause.user != owner for pause in records):
+        site = gpu_jobs.load_site()
+        records = [pause for pause in records if pause.user == owner or is_admin(pause.user, site)]
+    return records[-1] if records else None
+
+
+def by_hand(job_id: str, owner: str) -> bool:
+    """Whether that record is one that a person made, not the job itself."""
+    pause = newest(job_id, owner)
+    end = pause.read_end() if pause else None
+    return end is not None and not end.own
+
+
+def own_ends(records: Sequence[Pause]) -> set[str]:
+    """The jobs that hold themselves for a while: work still to be done, though held."""
+    return {pause.job for pause in records if (end := pause.read_end()) and end.own}
 
 
 def arm(job_id: str, end: PauseEnd) -> Path:

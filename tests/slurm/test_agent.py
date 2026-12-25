@@ -1257,6 +1257,25 @@ def test_a_pause_ends_once_its_work_is_done_and_outlives_resubmissions_and_an_ag
     assert [e.fields for e in gpu_jobs.events("1")] == [{"message": "p:rehearsal-card, which it was paused for, is done"}]
 
 
+def test_work_that_holds_itself_for_a_while_is_not_done(world: World) -> None:
+    pauses.arm("1", pauses.PauseEnd(CARD, settle_s=10))
+    pauses.arm("8", pauses.PauseEnd(at=10**10, own=True, look=True))  # its run works on another machine
+    work = dataclasses.replace(run_of("8", state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE), priority=0, user=ME)
+    for _ in range(3):
+        world.queue = [paused(), work]
+        world.step()
+        world.t += 60
+    assert releases(world) == []
+
+
+def test_the_end_of_a_look_at_a_run_elsewhere_leaves_no_event(world: World) -> None:
+    pauses.arm("1", pauses.PauseEnd(at=int(world.t) - 1, look=True))  # hundreds of them for a long run, and every page reads every event
+    world.queue = [paused()]
+    world.step()
+    world.step()
+    assert releases(world) == [["release", "1"]] and gpu_jobs.events("1") == []
+
+
 def test_a_pause_ends_at_its_time_and_never_waits_for_work_that_is_itself_held(world: World) -> None:
     pauses.arm("1", pauses.PauseEnd(CARD, at=int(world.t) + 50, settle_s=10))
     world.queue = [paused(), run_of("8")]

@@ -9,9 +9,9 @@ These rules hold it together:
   that merely does not answer goes on being asked, and no second one is opened beside it.
 - An account has so many places (`max_open`), counted here under the lock of its book: a higher level first, then the lower
   number. A job without a place waits held like any other, and the job that ends lets the next one go.
-- Where a service queues the work itself, that wait costs neither credit nor the work's own time, and a long one is not watched:
-  the job holds itself and looks again now and then. So it does while a machine that goes on alone is away (asleep, off the network),
-  and between two looks at a run of a service that wants it so (`Provider.parks`); the leak guard then sees the end of the run.
+- Where a service queues the work itself, that wait costs neither credit nor the work's own time. A run that waits there, or works and
+  ends by itself (`Provider.goes_on_alone`), is not watched: the job holds itself and looks again now and then, also while the machine is
+  away (asleep, off the network). The leak guard sees the end of the run, and ends it when the job is cancelled or paused by hand meanwhile.
 - Told to stop, it asks slurm why. Cancelled or paused: stop the command, bring the results home, give the machine back.
   Anything else (a reboot, a requeue): bring the results home and leave the command running; the next start finds it. A
   service that gives results only at the end keeps a paused job's run as well: stopping it would lose all of it.
@@ -46,6 +46,7 @@ from outside.provider import (
     Status,
     Unreachable,
     Unreadable,
+    Unsettled,
     Work,
 )
 
@@ -228,9 +229,9 @@ class Job(Protocol):
     def rivals(self) -> list[Rival]:
         """The other queued and running jobs of this site; raises Unreadable when slurm does not answer."""
 
-    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
-        """Requeue this job held until then, or, with `places`, until `let_next` picks it once fewer machines than that are open here; False
-        when slurm refuses."""
+    def park(self, until: float, why: str, *, places: int | None = None, left: gpu_jobs.RunThere | None = None) -> bool:
+        """Requeue this job held until then, or, with `places`, until `let_next` picks it once fewer machines than that are open here, or, with
+        `left`, until the leak guard sees that run end; False when slurm refuses."""
 
     def let_next(self, places: int) -> None:
         """Start the jobs that wait for a place, as many as there are places free, now that this job may have left one."""
@@ -365,16 +366,17 @@ class Driver:
 
     # -- steps --------------------------------------------------------------------------------------------------------
 
-    def _wait(self, seconds: float, why: str, until: float | None = None, *, places: int | None = None) -> int:
+    def _wait(self, seconds: float, why: str, until: float | None = None, *, places: int | None = None, left: gpu_jobs.RunThere | None = None) -> int:
         until = until if until is not None and until > self.clock() else self.clock() + seconds
-        self.out(f"{PREFIX} waiting: {why}; it tries again {'when one of those here closes, or ' if places else ''}at "
+        self.out(f"{PREFIX} " + (f"{why}: this job keeps no core here meanwhile, and looks again when the run ends, or " if left else
+                                 f"waiting: {why}; it tries again {'when one of those here closes, or ' if places else ''}") + "at "
                  f"{time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))}")
         self._parked = True  # holding the job makes slurm stop it, this very process included: that stop asks nothing of the machine
         with self._whole():
-            held = self._parked = self.job.park(until, why, places=places)
+            held = self._parked = self.job.park(until, why, places=places, left=left)
         if held:
             return 0
-        self.out(f"{PREFIX} slurm refused to hold the job, so it ends here")
+        self.out(f"{PREFIX} slurm refused to hold the job" + ("" if left else ", so it ends here"))
         return Exit.NOT_PARKED
 
     def _open(self) -> tuple[Machine, Spell] | int:
@@ -447,7 +449,7 @@ class Driver:
                 self.provider.open(new.name, kind)
         except (NoMachine, NoPlace, Unreadable, Refused) as error:
             self.out(f"{PREFIX} it stays: no {kind} free now ({error})")
-            if isinstance(error, NoMachine):
+            if isinstance(error, NoMachine | Unreadable):  # else `placement` would wish for it again at once
                 self.job.note_refusal(kind, self.clock())
             for other in self._open_ones()[1:]:
                 self._drop(other)
@@ -547,17 +549,17 @@ class Driver:
 
     def _watch(self, machine: Machine, spell: Spell) -> int | None:
         """Until the command ends, the machine is lost or its time is up. The exit code, None to open the next machine."""
-        began, trouble = self.clock(), ""
+        began, trouble, failing = self.clock(), "", 0.0
         synced = booked = began
-        # a run found at work is left again after one look where that is the way (`Provider.parks`); one just sent is watched a while, for it may fail at once
-        leaves_at = began if self.provider.parks else began + self.site.sync_every_s
+        # a run found there that goes on alone is left again after one look; one just sent is watched a while, for it may fail at once
+        leaves_at = began
         while True:
             ended = False
             try:
                 status = machine.poll()
                 if status.phase is Phase.UNSTARTED:
                     spell = self._start(machine, spell)
-                    leaves_at = self.clock() + self.site.sync_every_s if self.provider.parks else leaves_at
+                    leaves_at = self.clock() + self.site.sync_every_s
                     continue
                 ended, spell = status.phase is Phase.ENDED, with_times(spell, status, self.clock())
                 if status.phase is Phase.RUNNING:
@@ -571,7 +573,7 @@ class Driver:
                     spell = self._update(dataclasses.replace(spell, until=self._until(spell)))
                 if status.away and not (status.phase is Phase.QUEUED and self.job.wish() == ""):
                     self._update(spell)
-                    return self._wait(self.site.retry_no_machine_s, f"{spell.name}: {status.away}")
+                    return self._leave_alone(spell, f"{spell.name}: {status.away}", works=False)
                 if status.phase is Phase.QUEUED and self.job.wish() == "":
                     if self.provider.results_while_running:  # it may have worked there before it was put back in the queue
                         spell = self._bring_home(machine, spell, ended=True)
@@ -579,12 +581,12 @@ class Driver:
                         return self._settled(dataclasses.replace(spell, ended=End.MOVED))
                 if status.phase is Phase.QUEUED and self.clock() >= leaves_at:
                     self._update(spell)
-                    return self._wait(self.site.retry_no_machine_s, f"{spell.name} is in the queue of {self.work.site} and runs there by itself when its turn comes")
+                    return self._leave_alone(spell, f"{spell.name} waits in the queue of {self.work.site} and starts there by itself", works=False)
                 if status.why and not spell.over:  # nobody knows when it ended: only what was seen of it counts
                     spell = dataclasses.replace(spell, over=max(book.read(self.ledger)[spell.name].at, spell.opened_at))
                 if spell.stopping and not ended and self.clock() - began > 2 * STOP_GRACE_S:
                     spell = self._update(dataclasses.replace(spell, stopping=End.OPEN))  # it never heard of the stop: its code counts
-                leaves = self.provider.parks and not ended and not spell.stopping and status.phase is Phase.RUNNING and self.clock() >= leaves_at
+                leaves = self.provider.goes_on_alone and not ended and not spell.stopping and status.phase is Phase.RUNNING and self.clock() >= leaves_at
                 if ended or leaves or self.clock() - synced >= self.site.sync_every_s:
                     synced = self.clock()  # one that fails is not tried again at once while the command runs
                     spell = self._bring_home(machine, spell, ended=ended)
@@ -592,8 +594,8 @@ class Driver:
                 if ended:
                     return self._ended(spell, status)
                 if leaves:
-                    return self._wait(self.site.retry_no_machine_s, f"{spell.name} runs at {self.work.site} by itself, and its results so far are home")
-                trouble = ""
+                    return self._leave_alone(spell, f"{spell.name} runs at {self.work.site} by itself", works=True)
+                trouble, failing = "", 0.0
             except (NoMachine, NoPlace) as error:  # from a service that lends only once it has the work; nothing was used
                 if isinstance(error, NoMachine) or self.work.placed:  # else `placement` would send it here again at once
                     self.job.note_refusal(spell.accelerator, self.clock())
@@ -604,15 +606,31 @@ class Driver:
                     return self._settled(self._update(dataclasses.replace(spell, ended=end_of(spell, End.LOST))))
                 if str(error) != trouble:
                     self.out(f"{PREFIX} {spell.name}: {error}; it is tried again")
-                trouble = str(error)
-                if (ended or spell.queued or self.provider.parks) and self.provider.goes_on_alone and self.provider.results_while_running and self.clock() - began >= self.site.sync_every_s:
-                    return self._wait(self.site.retry_no_machine_s, f"{spell.name} {'has ended' if ended else 'waits in the queue there' if spell.queued else 'runs there'}, but its results do not come home ({trouble})")
+                trouble, failing = str(error), failing or self.clock()
+                if (self.provider.goes_on_alone and (spell.until or self.provider.results_while_running) and self.clock() - failing >= self.site.sync_every_s
+                        and not isinstance(error, Unsettled)):
+                    if ended:
+                        return self._wait(self.site.retry_no_machine_s, f"{spell.name} has ended, but its results do not come home ({trouble})")
+                    return self._leave_alone(spell, f"{spell.name} {'waits in the queue there' if spell.queued else 'runs there'}, but it does not answer ({trouble})")
                 spell = self._spell() or spell  # a start that failed on the way has already set its `until`
             if self.clock() > (spell.until or spell.opened_at) + SESSION_MARGIN_S:  # one that never answered never got an `until`
                 return self._overdue(machine, spell, trouble, ended=ended)
             if self.clock() - booked >= self.site.sync_every_s:
                 spell, booked = self._update(spell), self.clock()  # what it uses counts for other jobs, whatever fails here
             self.sleep(self.site.poll_every_s)
+
+    def _leave_alone(self, spell: Spell, why: str, *, works: bool | None = None) -> int | None:
+        """Hold the job while its run goes on. `works`: None when that is only known from the last look. None when slurm refuses: the run has to
+        be looked after all the same, so the job goes on with it after a while."""
+        works = spell.worked and not spell.queued if works is None else works
+        if not (self.provider.goes_on_alone and (works or spell.queued)):  # nobody ever saw a run there
+            return self._wait(self.site.retry_no_machine_s, why)
+        left = gpu_jobs.RunThere(max(spell.opened_at, spell.begun), works, stays=not self.provider.results_while_running)
+        code = self._wait(self.site.retry_no_machine_s, why, left=left)
+        if code == Exit.NOT_PARKED:
+            self.sleep(self.site.sync_every_s)
+            return None
+        return code
 
     def _saved_as_worked(self, spell: Spell) -> bool:
         return any(saved.worked for saved in self.job.spells() if saved.name == spell.name)
@@ -649,7 +667,7 @@ class Driver:
             return self._wait(self.site.retry_no_machine_s, "its results are home, and it goes on elsewhere")
         return self._after_loss() if last.ended in (End.LOST, End.GUARD) else None
 
-    def _overdue_run(self, machine: Machine, spell: Spell, trouble: str, *, ended: bool) -> int:
+    def _overdue_run(self, machine: Machine, spell: Spell, trouble: str, *, ended: bool) -> int | None:
         """The same for a run that was sent whole. It ends by itself, uses nothing then, and keeps its results: it is not given back
         unless nothing is there."""
         if ended:
@@ -659,7 +677,7 @@ class Driver:
         with contextlib.suppress(Unreachable):
             if machine.poll().phase is Phase.UNSTARTED:
                 return self._not_taken(spell, f"the work could not be sent: {trouble}", End.NOT_SENT)
-        return self._wait(self.site.retry_no_machine_s, f"{spell.name} does not answer ({trouble or 'it still runs'})")
+        return self._leave_alone(spell, f"{spell.name} does not answer ({trouble or 'it still runs'})")
 
     def _overdue(self, machine: Machine, spell: Spell, trouble: str, *, ended: bool) -> int | None:
         """The command's time there is over, or it never got one, and its results are not home or its machine does not answer."""
@@ -743,7 +761,7 @@ class Driver:
             try:
                 machine = self._find(spell)
             except Unreadable as error:
-                return self._wait(self.site.retry_no_machine_s, f"{spell.name} could not be asked for ({error})")
+                return self._leave_alone(spell, f"{spell.name} could not be asked for ({error})")
             if machine:
                 self.out(f"{PREFIX} {spell.name} is still open: going on there")
                 return self._watch(machine, spell)
@@ -764,7 +782,7 @@ class Driver:
             try:
                 return self.provider.attach(spell.name, spell.accelerator)
             except Unreadable as error:
-                if self.provider.parks or not spell.until or self.clock() > spell.until + SESSION_MARGIN_S:
+                if self.provider.goes_on_alone or not spell.until or self.clock() > spell.until + SESSION_MARGIN_S:
                     raise
                 self.out(f"{PREFIX} {spell.name} may be at work, but {error}; asked again")
             self.sleep(self.site.poll_every_s)

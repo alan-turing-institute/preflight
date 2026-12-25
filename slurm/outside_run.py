@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import fetch_record
 import gpu_jobs
 import machines
 from outside import book, borrowed, files, lenders
@@ -46,6 +47,16 @@ def main(argv: list[str]) -> int:
     work_file = Path(argv[1])
     work = files.load_work(work_file)
     job = SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site, work.placed)
+    with fetch_record.alone_in(job.folder, wait=False) as free:
+        if free:
+            return drive(job, work)
+    print(f"{PREFIX} the leak guard is bringing results of this job home: it goes on after that", flush=True)
+    with fetch_record.alone_in(job.folder, wait=True):
+        return drive(job, work)
+
+
+def drive(job: SlurmJob, work: Work) -> int:
+    """With the job's folder to itself: the leak guard touches no machine of a job whose driver has it."""
     job.begin()
     try:
         site = _terms(work)

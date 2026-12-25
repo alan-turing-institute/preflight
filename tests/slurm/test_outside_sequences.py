@@ -36,7 +36,7 @@ REFUSES, LOSES_ANSWER = 0.2, 0.8
 class World:
     """One account at a service, the machines open there, and what works right now."""
 
-    results_while_running, goes_on_alone, parks = True, False, False
+    results_while_running, goes_on_alone = True, False
 
     def __init__(self, seed: int) -> None:
         self.random, self.now, self.looks = random.Random(seed), 1000.0, 0
@@ -127,7 +127,7 @@ class Slurm:
     def rivals(self) -> list:
         return []
 
-    def park(self, until: float, why: str, *, places: int | None = None) -> bool:
+    def park(self, until: float, why: str, *, places: int | None = None, left: object = None) -> bool:
         self.parked = True
         return True
 
@@ -153,10 +153,16 @@ class Slurm:
         return self.why
 
 
+class AloneWorld(World):
+    """A machine whose run goes on by itself, and gives results while it works: another slurm, a laptop that calls here."""
+
+    goes_on_alone = True
+
+
 class BatchWorld(World):
     """A service that takes the run whole, queues it, and gives its results only at the end; a push may be refused, or its answer lost."""
 
-    results_while_running, goes_on_alone, parks = False, True, False
+    results_while_running, goes_on_alone = False, True
     pushed = 0
 
     def open(self, name: str, accelerator: str) -> Lent:
@@ -199,7 +205,7 @@ class Whole(Lent):
 
 
 @pytest.mark.parametrize("resumes", [True, False])
-@pytest.mark.parametrize("service", [World, BatchWorld])
+@pytest.mark.parametrize("service", [World, AloneWorld, BatchWorld])
 def test_no_order_of_events_leaks_a_machine_or_reports_a_wrong_end(service: type[World], resumes: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for seed in range(120):
         monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / str(seed)))
