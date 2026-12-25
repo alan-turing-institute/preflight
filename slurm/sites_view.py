@@ -504,8 +504,9 @@ def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool
             return dict(zip(wanted, pool.map(one, wanted), strict=True))
 
 
-def busy(name: str, there: site_config.Remote, *, run: Runner = subprocess.run) -> str:
-    """Why no GPU can be had at that slurm at once, "" when one can: one is free, and nobody waits there. Asked again when the last answer is old."""
+def busy(name: str, there: site_config.Remote, *, gpu: bool = True, run: Runner = subprocess.run) -> str:
+    """Why no GPU can be had at that slurm at once, "" when one can: one is free, and nobody waits there. Without `gpu`, the same of a core.
+    Asked again when the last answer is old."""
     tuning, now = gpu_jobs.TUNING, time.time()
     view = saved(name, identity(there))
     if now - view.at >= every_s(tuning, there):
@@ -513,8 +514,8 @@ def busy(name: str, there: site_config.Remote, *, run: Runner = subprocess.run) 
     if view.failure or not isinstance(view.good, Reading):
         return f"no answer: {view.failure.why}" if view.failure else "it was never read"
     good = view.good
-    if not good.gpus_free:
-        return "closed" if good.all_closed else "all its GPUs are in use"
+    if not (good.gpus_free if gpu else good.cpus_free):
+        return "closed" if good.all_closed else f"all its {'GPUs' if gpu else 'cores'} are in use"
     waiting = good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)
     return f"{jobs_view.counted(waiting, 'job')} already waiting there" if waiting else ""
 

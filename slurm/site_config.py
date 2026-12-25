@@ -856,6 +856,8 @@ LEND_SOCKETS = Path("/run/gpujobs-lend")
 #: What `--extra` of a job that drives a machine of `[outside.NAME]` begins with; the name follows. Slurm keeps that text with
 #: the job and shows it in its queue; it only acts on it at a site with `SchedulerParameters=extra_constraints`.
 OUTSIDE_MARK = "outside="
+#: The name in that mark of a job that may run on several machines while it has none: it holds itself when it starts (`placement`).
+NOWHERE = "-"
 
 
 def outside_mark(name: str) -> str:

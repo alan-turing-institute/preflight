@@ -96,7 +96,7 @@ def stays(one: Placed, works: Mapping[str, There], now: float) -> list[Stay]:
     """Where the job has run and when, its present run too."""
     found = [Stay(float(leg["started_at"]), float(leg["ended_at"]), "") for leg in gpu_jobs.legs_here(one.record)
              if isinstance(leg.get("started_at"), int) and isinstance(leg.get("ended_at"), int)]
-    if one.job.active and one.job.uses_card and one.job.start:
+    if one.job.active and one.is_here() and one.job.start:
         found.append(Stay(one.job.start, now, ""))
     for name, there in works.items():
         entries = book.read(book.path_of(name)) if there.spells else {}
@@ -181,7 +181,7 @@ class Pass:
 
     def _place(self, one: Placed, works: Mapping[str, There]) -> None:
         if one.job.active:
-            if one.job.uses_card or any(spell.begun and not spell.queued for there in works.values() for spell in there.open):
+            if one.is_here() or any(spell.begun and not spell.queued for there in works.values() for spell in there.open):
                 self._settle(one, waiting_since=0.0)  # else its driver only asks for a machine: it still waits
             if one.asked.resumes and one.job.state == gpu_jobs.State.RUNNING:
                 self._move(one, works)
@@ -216,7 +216,7 @@ class Pass:
     def _options(self, one: Placed, works: Mapping[str, There]) -> list[Option]:
         before = any(spell.begun and not spell.queued for there in works.values() for spell in there.spells)
         found = self.free.options(one.asked, {name: there.work for name, there in works.items()}, one.job.job_id, elsewhere_before=before,
-                                  drives=one.job.active and not one.job.uses_card)
+                                  drives=one.job.active and not one.is_here())
         self.choices[one.job.job_id] = found
         return found
 
@@ -228,16 +228,16 @@ class Pass:
         if chosen.to:
             if held or not chosen.to.site or chosen.to.site != one.job.outside:  # else its place there is counted already
                 self.free.take(chosen.to, one.asked.here)
-        elif not one.job.outside and not one.job.uses_card:  # it holds itself already
+        elif not one.job.outside and not one.is_here():  # it holds itself already
             self._settle(one, waiting_since=state.waiting_since, why=chosen.why)
             return
         self._send(one, works, chosen.to, chosen.kinds, chosen.why, held)
 
     def _move(self, one: Placed, works: Mapping[str, There]) -> None:
-        """A job at work goes to a better machine that no waiting job can use, or home, when that pays."""
+        """A job at work goes to a better machine that no waiting job can use, or home, when that pays. By the timing of GPUs: one that uses none stays."""
         site = one.job.outside
-        if not site and not one.job.uses_card:
-            return  # it is about to hold itself
+        if one.asked.here.cpu_only or (not site and not one.is_here()):
+            return  # the second is about to hold itself
         at_work = works[site].open if site in works else ()
         if site and (len(at_work) != 1 or not at_work[0].begun or at_work[0].stopping or lenders.sends_whole(self._terms(site).kind)
                      or (works[site].folder / WISH).exists()):
@@ -306,7 +306,7 @@ class Pass:
         site, job = to.site if to else "", one.job
         waits = held is not None or in_line(job, one.state.behind)
         here = to is not None and not site
-        if job.outside == site and job.uses_card == here and (here or job.partition == DRIVER.partition):
+        if job.outside == site and one.is_here() == here and (here or job.partition == DRIVER.partition):
             if site and files.of_job(one.record) != works[site].folder:  # a pass or a submission that was cut
                 self._point(one, works[site])
             if site and (held or kinds != works[site].work.accelerators):
@@ -318,7 +318,7 @@ class Pass:
             elif not here:
                 self._point(one, None)
             free_of_others = ["Dependency="] if not here and one.state.behind in job.depends_on else []  # `_keep_turns` made it wait for a turn here
-            self.run(["scontrol", "update", f"JobId={job.job_id}", *(one.asked.here if here else DRIVER).words(site), *free_of_others])
+            self.run(["scontrol", "update", f"JobId={job.job_id}", *(one.asked.here if here else DRIVER).words(site if to else site_config.NOWHERE), *free_of_others])
             shown = next((j for j in self.read() or [] if j.job_id == job.job_id), None)
             if shown is None:
                 self.out(f"[place] job {job.job_id}: slurm does not show it now; the next pass looks again")
@@ -328,7 +328,7 @@ class Pass:
                 self._point(one, None)
                 self.out(f"[place] job {job.job_id} stays here: slurm did not take its GPU request away")
                 return
-            if (shown.outside, shown.uses_card) != (site, here):  # it has started, or slurm refused
+            if (shown.outside, one.is_here(shown)) != (site, here):  # it has started, or slurm refused
                 self._point(one, works.get(shown.outside))
                 self.out(f"[place] job {job.job_id} stays as it was: slurm did not change it")
                 return

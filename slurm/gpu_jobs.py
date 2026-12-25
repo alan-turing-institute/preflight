@@ -203,6 +203,7 @@ class QueuedJob:
     excluded: str = ""  # the raw `excluded_nodes` host list (`--exclude`); "" for none
     outside: str = ""  # the `[outside.NAME]` whose machine it drives (`site_config.outside_mark`); "" for any other job
     gpus_total: int = 0  # GPUs on all its nodes together (`gpus`: on each); 0 as well where slurm's accounting counts none
+    nowhere: bool = False  # it may run on several machines and has none yet (`site_config.NOWHERE`)
 
     @property
     def pausable(self) -> bool:
@@ -350,6 +351,7 @@ def parse_squeue(text: str) -> list[QueuedJob]:
         gpus, shards = parse_gpus(per_node), parse_shards(per_node)
         if not gpus and not shards:
             gpus, shards = tres_count(total, "gpu"), tres_count(total, "shard")
+        driven = _marked(raw)
         jobs.append(
             QueuedJob(
                 str(raw["job_id"]), raw.get("partition", ""), state, raw.get("state_reason", ""), raw.get("name", ""),
@@ -359,14 +361,15 @@ def parse_squeue(text: str) -> list[QueuedJob]:
                 int(submitted.get("number", 0)) if submitted.get("set") else 0,
                 str(raw.get("nodes") or ""), _sluid(raw),
                 _number(raw.get("start_time")) or 0 if state in ACTIVE_STATES else 0,
-                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""), _outside(raw),
-                tres_count(total, "gpu"),
+                BINDING_FLAG in (raw.get("flags") or []), str(raw.get("excluded_nodes") or ""),
+                "" if driven == site_config.NOWHERE else driven, tres_count(total, "gpu"), driven == site_config.NOWHERE,
             )
         )
     return jobs
 
 
-def _outside(raw: dict) -> str:
+def _marked(raw: dict) -> str:
+    """The name in the mark of a job that drives a machine, "" for any other job."""
     extra = str(raw.get("extra") or "")
     return extra.removeprefix(site_config.OUTSIDE_MARK) if extra.startswith(site_config.OUTSIDE_MARK) else ""
 

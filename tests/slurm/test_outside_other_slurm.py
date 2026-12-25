@@ -134,7 +134,7 @@ def test_a_run_is_one_job_there_and_its_results_log_and_code_come_home(lender: O
 
 def test_nothing_waits_in_somebody_elses_queue(lender: OtherSlurm, home: Path, work: Callable[..., Work], monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(NoMachine, match="all in use"):
-        replace(lender, busy=lambda: "all in use").open(NAME, "gpu")
+        replace(lender, busy={"gpu": "all in use"}.get).open(NAME, "gpu")
     assert lender.names() == []
     (home / "full").touch()
     monkeypatch.setattr(other_slurm, "LOOK_S", 0.01)

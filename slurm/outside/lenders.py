@@ -16,19 +16,19 @@ from outside.other_slurm import OtherSlurm
 from outside.provider import Provider, Refused, Work
 from outside.pull import Pull
 
-#: Another slurm gives a job one of its GPUs, whichever kind it has.
-ANY_GPU = "GPU"
+#: Another slurm gives a job one of its GPUs, whichever kind it has, or only cores.
+ANY_GPU, CORES = "GPU", "cores"
 #: That slurm's own business how many, and for how long.
 NO_LIMIT, YEARS_H = 10**6, 10**5
 
 
 def terms(there: Remote | Outside) -> Outside:
-    """The terms on which a machine is lent. Another slurm costs nothing here, lends one GPU a job, and is looked at as rarely as its link asks for."""
+    """The terms on which a machine is lent. Another slurm costs nothing here, lends one GPU a job or none, and is looked at as rarely as its link asks for."""
     if isinstance(there, Outside):
         return there
     tuning = gpu_jobs.TUNING
     pace = int(tuning.sites_metered_every_s if there.link_max_mb else tuning.sites_every_s)
-    return Outside(OutsideKind.SLURM, (Accelerator(ANY_GPU, Runs.CUDA, cores=0, ram_gb=0.0),), max_open=NO_LIMIT, session_max_h=YEARS_H, spend_required=False,
+    return Outside(OutsideKind.SLURM, (Accelerator(ANY_GPU, Runs.CUDA, cores=0, ram_gb=0.0), Accelerator(CORES, Runs.CPU, cores=0, ram_gb=0.0)), max_open=NO_LIMIT, session_max_h=YEARS_H, spend_required=False,
                    poll_every_s=min(pace, Outside.sync_every_s), sync_every_s=max(pace, Outside.sync_every_s), access=there.access, slurm=there)
 
 
@@ -54,7 +54,7 @@ def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
         return Pull(spool.of(name), site.sync_every_s)
     if site.kind is OutsideKind.SLURM and site.slurm:
         whose = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{gpu_jobs.load_site().cluster_name}-{gpu_jobs.current_user()}")
-        return OtherSlurm(site.slurm, whose, lambda: _busy(name, site.slurm))
+        return OtherSlurm(site.slurm, whose, lambda kind: _busy(name, site.slurm, kind))
     raise Refused(f"[outside.{name}] kind = {site.kind.value!r}: this version of the tools cannot drive it yet")
 
 
@@ -64,7 +64,7 @@ def _lent(loan: Loan, site: Outside) -> Provider:
     raise Refused(f"{loan.name}: this version of the tools cannot use a lent machine of kind {site.kind.value!r}")
 
 
-def _busy(name: str, there: Remote) -> str:
+def _busy(name: str, there: Remote, kind: str) -> str:
     import sites_view  # it asks the lenders what an account holds, so it needs this module first
 
-    return sites_view.busy(name, there)
+    return sites_view.busy(name, there, gpu=kind != CORES)

@@ -288,8 +288,8 @@ def test_a_job_for_another_site_makes_no_local_part_time_decision(monkeypatch: p
 def test_fetch_back_goes_with_a_site_and_its_record_is_printed_before_the_remote_output(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     fake_site(monkeypatch, lease=None, dgx_gate=False)
-    with pytest.raises(submit.Refused, match="--fetch-back without --site is for a job with one GPU"):
-        submit.submit([*RESUME, "--fetch-back", "out", "--", "x"])
+    with pytest.raises(submit.Refused, match="--fetch-back without --site is for a job with one GPU or none"):
+        submit.submit([*RESUME, "--gpus", "2", "--fetch-back", "out", "--", "x"])
     with pytest.raises(submit.Refused, match="go with --fetch-back"):
         submit.submit([*RESUME, "--site", "turing", "--fetch-exclude", "*.ckpt", "--", "x"])
     with pytest.raises(submit.Refused, match="go with --fetch-back"):  # an option with a default, given alone
