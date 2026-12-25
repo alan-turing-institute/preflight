@@ -23,6 +23,7 @@ from site_config import Accelerator, Runs
 
 from outside import kaggle_run
 from outside.own_tool import OwnTool
+from outside.arrivals import Arrivals
 from outside.packed import bring, pack, plan_of
 from outside.provider import (
     Credit,
@@ -136,15 +137,15 @@ class KaggleRun:
             sizes = (self.ask("state", self.name).get("outcome") or {}).get("sizes") or []
             for number, (size, (_, here)) in enumerate(zip(sizes, work.fetch, strict=False)):
                 if size:
-                    self._bring(f"results-{number}.tar", size, Path(here), limit_s or self.copy_timeout_s)
+                    self._bring(Arrivals.of(work), f"results-{number}.tar", size, Path(here), limit_s or self.copy_timeout_s)
 
-    def _bring(self, file: str, size: int, here: Path, limit_s: float) -> None:
+    def _bring(self, arrivals: Arrivals, file: str, size: int, here: Path, limit_s: float) -> None:
         def get(folder: Path) -> Path:
             if not self.ask("bring", self.name, file, str(folder), timeout=limit_s).get("there"):
                 raise Unreachable(f"{file} of {self.name} does not show yet")
             return folder / file
 
-        bring(here, size, get)
+        bring(here, size, get, arrivals)
 
     def stop(self, grace_s: float) -> None:
         """There is no way to: a run that is given up is deleted (`Kaggle.close`), another goes on to its own end."""

@@ -112,7 +112,7 @@ class Work:
     check: str = ""  # the job's own `--check`, run there in the command's folder before it starts; "": it was run here
     asks: tuple[str, ...] = ()  # for a machine behind another slurm: the options of that site's own `submit.py`
     leaves_free: int = 0  # of the places the account has, so many are kept for others
-    carried: tuple[str, ...] = ()  # absolute folders here, outside `repo`, that it only reads (`carried.py`)
+    carried: tuple[tuple[str, str, str], ...] = ()  # further folders it only reads (`carried.py`): (folder of the project there, parent here, name below both)
     placed: bool = False  # it may also run elsewhere (`placement`): what this machine cannot do sends the job back to the line, and does not end it
 
     def at(self, project: str, data: str) -> Work:

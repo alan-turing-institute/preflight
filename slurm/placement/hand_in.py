@@ -160,26 +160,44 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
         if found[1]:  # Python runs the packages above a module first, which nothing in it need import
             packages = [str(init.relative_to(repo)) for folder in Path(repo / entry).parents if folder.is_relative_to(repo) and (init := folder / "__init__.py").is_file()]
     named = carried.named_files([*arguments.command, *_words_of(arguments.check or "")], repo, workdir)
-    apart = lambda given: not (repo / given).resolve().is_relative_to(repo)
-    reads = [] if arguments.data_base or arguments.data_env else [given for given in arguments.data if apart(given)]
-    writes = [given for given in arguments.fetch_back if apart(given)]
+    alias = Path(os.path.normpath(arguments.repo.absolute()))
+    at = {given: _as_named(repo, alias, given) for given in (*arguments.data, *arguments.fetch_back)}
+    plainly = {given for given, path in at.items() if path.is_relative_to(repo) and path.resolve() == path}  # in the repository, through no link
+    reads = [] if arguments.data_base or arguments.data_env else [given for given in arguments.data if given not in plainly]
+    writes = [given for given in arguments.fetch_back if given not in plainly]
     plain = argparse.Namespace(**{**vars(arguments), "log": None, "repo": repo, "entry": entry, "search": search, "also": [*arguments.also, *named, *packages],  # the log is written here
                                   "data": [given for given in arguments.data if given not in reads], "fetch_back": [given for given in arguments.fetch_back if given not in writes]})
+    for read in arguments.data:
+        for write in arguments.fetch_back:
+            if at[read].resolve().is_relative_to(at[write].resolve()) or at[write].resolve().is_relative_to(at[read].resolve()):
+                raise Refused(f"--data {read} and --fetch-back {write} lie in each other: the job would write into what it only reads. Name each folder once "
+                              "(a --fetch-back folder is sent too, with what is in it)")
     sent = submission.parcel(plain)
-    outside_repo = {given: Path(os.path.normpath(repo / given)) for given in (*reads, *writes)}
     for given in reads:
-        if not outside_repo[given].is_dir():
+        if not at[given].is_dir():
             raise Refused(f"--data {given}: not a folder")
         try:
-            remote.refuse_stray_links(outside_repo[given], given)
+            remote.refuse_stray_links(at[given], given)
         except remote.RemoteRefused as error:
             raise Refused(str(error)) from None
     for given in writes:
-        carried.refuse_written(outside_repo[given])
-    folders = (*sent.folders, *((carried.landing(outside_repo[given]), str(outside_repo[given])) for given in writes))
+        carried.refuse_written(at[given])
+
+    def inside(path: Path) -> str:
+        return str(path.relative_to(repo)) if path.is_relative_to(repo) else carried.landing(path)
+
+    folders = (*sent.folders, *((inside(at[given]), str(at[given].resolve())) for given in writes))
+    more = tuple(carried.sent_through_a_link(repo, inside(at[given])) if at[given].is_relative_to(repo) else carried.sent_whole(at[given]) for given in reads)
     base = Path(os.path.normpath(arguments.data_base.absolute())) if arguments.data_base else None
-    return (dataclasses.replace(sent, folders=folders, carried=tuple(outside_repo[given] for given in reads)),
-            carried.Places(repo, tuple(outside_repo.values()), base, tuple(name for parent, name in sent.plan.outside if base)))
+    return (dataclasses.replace(sent, folders=folders, carried=more),
+            carried.Places(repo, alias, tuple(at[given] for given in (*reads, *writes) if not at[given].is_relative_to(repo)), base,
+                           tuple(name for _, name in sent.plan.outside if base), (*sent.plan.files, *sent.plan.data, *(inside(at[given]) for given in (*reads, *writes)), *(name for name, _ in sent.folders))))
+
+
+def _as_named(repo: Path, alias: Path, given: str) -> Path:
+    """A folder as the job names it, links left as they are; one in the repository below its real path."""
+    path = Path(os.path.normpath(alias / Path(given).expanduser()))
+    return repo / path.relative_to(alias) if path.is_relative_to(alias) else path
 
 
 def _runs(text: str) -> tuple[Runs, ...]:
@@ -227,8 +245,9 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
     at = _program(arguments)  # its Python is another there
     program = arguments.command[at]
-    places_.refuse_left([*arguments.command[:at], *arguments.command[at + 1:], *(word for word in _words_of(arguments.check or "") if word != program)])
+    places_.refuse_left([*arguments.command[:at], *arguments.command[at + 1:], *(word for word in _words_of(arguments.check or "") if word != program)], arguments.workdir.resolve())
     words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
+                                  translate_word=lambda word: places_.word(word, arguments.workdir.resolve()),
                                   home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,

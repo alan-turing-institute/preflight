@@ -12,9 +12,11 @@ from pathlib import Path
 
 import pytest
 import remote
+import site_config
+import submit
 from conftest import with_folders_from_here
 from outside import ssh_machine, submission
-from outside.carried import landing
+from outside.carried import landing, sent_whole
 from outside.provider import (
     PROJECT,
     NotCopied,
@@ -26,6 +28,7 @@ from outside.provider import (
 )
 from outside.ssh_machine import RUN_DIR, SELF_END_AFTER_S, SelfEnd, SshMachine
 from outside.warden import Warden
+from placement import hand_in
 
 PLAIN = {"check": "", "until": time.time() + 600}
 
@@ -236,6 +239,30 @@ def test_home_is_the_home_the_folders_came_from(machine: SshMachine, work: Work,
     line = "import pathlib; print(pathlib.Path('~/sets/a').expanduser().read_text())"
     words = submission.words_there(["env", "A=1", "/here/python", "-c", line], "/here/python -c 'import os; os.stat(os.path.expanduser(\"~/sets/a\"))'", python,
                                    home_there=f"{PROJECT}/{landing(home)}")
-    machine.start(replace(work, command=words.command, python=words.python, check=words.check, carried=(str(home / "sets"),)), **PLAIN)
+    machine.start(replace(work, command=words.command, python=words.python, check=words.check, carried=(sent_whole(home / "sets"),)), **PLAIN)
     assert wait(machine).exit == 0
     assert machine.log(0) == b"found\n"
+
+
+def test_a_folder_the_repository_holds_as_a_link_is_a_plain_one_there(machine: SshMachine, tmp_path: Path) -> None:
+    """The job names `runs/one`, which is elsewhere here; its results are looked for where the job writes them."""
+    repo, disk = tmp_path / "repo", tmp_path / "disk"
+    for folder in (repo, disk / "one", disk / "tables"):
+        folder.mkdir(parents=True)
+    (repo / "runs").symlink_to(disk)
+    (repo / "go.py").write_text("import sys\nfrom pathlib import Path\nPath(sys.argv[1], 'score').write_text(Path(sys.argv[2], 't').read_text())\n")
+    (disk / "tables" / "t").write_text("7")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for out, read in (("runs/one", "runs/tables"), (f"{repo}/runs/one", f"{repo}/runs/tables")):
+        (disk / "one" / "score").unlink(missing_ok=True)
+        arguments = submit.parser().parse_args(["--project", "p", "--what", "w", "--class", "restart", "--repo", str(repo), "--workdir", str(repo), "--fetch-back", out, "--data", read,
+                                                "--", "python", "go.py", out, read])
+        arguments.command = arguments.command[1:]
+        sent, known = hand_in._parcel(arguments)
+        words = submission.words_there(arguments.command, "", sys.executable, translate=known.translate)
+        work = submission.work_of(arguments, "m", site_config.Outside(site_config.OutsideKind.COLAB, ()), sent, words, work_id="w", code=repo, kinds=("T4",), spend=None)
+        machine.start(work, **PLAIN)
+        assert wait(machine).exit == 0
+        machine.fetch(work, ended=True)
+        assert (disk / "one" / "score").read_text() == "7" and (repo / "runs").is_symlink()
+        shutil.rmtree(machine.root)

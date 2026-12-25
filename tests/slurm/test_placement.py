@@ -674,8 +674,11 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     job = submit.submit([*words, "--name", "far", "--fetch-back", str(far / "mine"), "--data", str(far / "theirs"), "--", *command])
     work = files.load_work(world.folder(job) / "work.json")
     assert work.command == ("env", f"ROOT=@PROJECT@/.from-here{far}", "python3", "-m", "pkg.go", "--config", "a.yaml")
-    assert work.carried == (str(far / "theirs"),) and work.fetch == ((f".from-here{far}/mine", str(far / "mine")),)
+    assert work.carried == ((".from-here", "/", str(far / "theirs")[1:]),) and work.fetch == ((f".from-here{far}/mine", str(far / "mine")),)
     assert set(work.files) == {"pkg/__init__.py", "pkg/go.py", "run.py", "a.yaml"} and (work.code / "a.yaml").exists()
+    (repo / "old.ckpt").write_text("")  # git does not track it
+    unsent = submit.submit([*words, "--name", "unsent", "--fetch-back", str(far / "mine"), "--", *command, "--init=old.ckpt"])
+    assert "old.ckpt, not sent there" in record.load_asked(record.of_job(gpu_jobs.read_sidecar(unsent))).out["free"]
     left_out = submit.submit([*words, "--name", "left-out", "--fetch-back", str(far / "mine"), "--", *command, str(far / "theirs")])
     assert world.where(left_out) == "here"  # it names a folder that is not sent
     asked = record.load_asked(record.of_job(gpu_jobs.read_sidecar(left_out)))

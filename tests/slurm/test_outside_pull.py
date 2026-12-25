@@ -19,6 +19,7 @@ import machines
 import outside_door
 import pytest
 from outside import aside, kaggle_run, packed, pull, pull_run, pull_worker, spool
+from outside.arrivals import Arrivals
 from outside.provider import (
     NoMachine,
     NotCopied,
@@ -375,7 +376,7 @@ def test_a_pack_that_names_a_file_elsewhere_is_not_unpacked(tmp_path: Path, name
         for entry in ("ok", name):
             made.addfile(tarfile.TarInfo(entry))
     with pytest.raises(NotCopied, match="outside"):
-        packed.bring(here, 1, lambda _: pack)
+        packed.bring(here, 1, lambda _: pack, Arrivals(tmp_path / 'arrivals.json'))
     assert not list(here.iterdir()) and [path.name for path in here.parent.iterdir()] == ["out"]
 
 

@@ -9,6 +9,7 @@ the project's folder and is linked from it. Over a link with a limit (`link_max_
 from __future__ import annotations
 
 import math
+import os
 import re
 import shlex
 import time
@@ -20,7 +21,6 @@ import gpu_jobs
 import remote
 import site_config
 
-from outside.carried import landing
 from outside.provider import (
     Credit,
     NoMachine,
@@ -46,6 +46,26 @@ UNIT = "hours"
 GONE = "gone"
 #: Beyond the command's own grace, for slurm there to end the job.
 STOP_TRAVEL_S = 10.0
+
+#: Run there: deletes from a folder every file and link its input does not name, then the folders that leaves empty.
+ONLY_THESE = """import os, sys
+names = set(sys.stdin.buffer.read().split(b"\\0"))
+top = os.fsencode(sys.argv[1])
+for folder, inside, files in os.walk(top, topdown=False):
+    links = [name for name in inside if os.path.islink(os.path.join(folder, name))]
+    for name in files + links:
+        path = os.path.join(folder, name)
+        if os.path.relpath(path, top) not in names:
+            os.unlink(path)
+    if folder != top and os.path.relpath(folder, top) not in names and not os.listdir(folder):
+        os.rmdir(folder)
+"""
+
+
+def _names(folder: Path) -> bytes:
+    """Everything in a folder here, by its name in it."""
+    top = os.fsencode(folder)
+    return b"\0".join(os.path.relpath(os.path.join(at, name), top) for at, inside, files in os.walk(top) for name in inside + files)
 
 
 @dataclass(frozen=True)
@@ -77,9 +97,12 @@ class SlurmRun(SshMachine):
         project = f"{self.shared}/{work.project}"
         remote.sync(self.there, project, work.repo, [], list(work.data), [(Path(parent), name) for parent, name in work.data_outside])
         self._send_carried(work, project)
-        for name in (*work.data, *(landing(Path(folder)) for folder in work.carried)):
+        here = {**{name: _names(work.repo / name) for name in work.data}, **{f"{base}/{name}": _names(Path(parent, name)) for base, parent, name in work.carried}}
+        for name in here:
             target = shlex.quote(f"{self.root}/{name}")
             self._call(f"mkdir -p {target} && cp -alf {shlex.quote(f'{project}/{name}')}/. {target}/", timeout=self.copy_timeout_s)
+            # the project's folder there keeps what was deleted here since: this run does not see it
+            self._call(f"python3 -c {shlex.quote(ONLY_THESE)} {target}", stdin=here[name], timeout=self.copy_timeout_s)
 
     def start(self, work: Work, *, check: str, until: float) -> None:
         """`until` is for machines that cost credit: none does here."""

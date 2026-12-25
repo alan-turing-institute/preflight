@@ -11,6 +11,7 @@ import os
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 from access import git
@@ -19,21 +20,43 @@ from portability import SYSTEM_ROOTS
 from outside.provider import DATA, PROJECT, Refused
 
 FROM_HERE = ".from-here"
-#: The job wrapper's memory guard, which a command may name on its PYTHONPATH: it is for this machine only.
-ONLY_HERE = Path(__file__).resolve().parent.parent.parent / "hostguard"
 #: Every machine has its own; a file named there is looked at (`_missing`), for one of ours does not travel.
 SCRATCH = ("/tmp", "/var/tmp", "/dev/shm")
 _KERNEL = ("/dev", "/proc", "/sys", "/etc", *SYSTEM_ROOTS)
-#: An absolute path in a word or a shell line: it begins where a word, a value or a quotation does, and ends before the next.
-_PATH = re.compile(r"""(?<![\w./~@-])/[^\s'"`,:;=()\[\]{}|&<>]+""")
+#: Where a path begins in a word or a shell line: with it, after `=` and its like, after a one-letter option (`-o/x`), or in a URL of a file.
+_BEGINS = r"(?:(?<![\w./~$}-])|(?<=^-[A-Za-z])|(?<=\s-[A-Za-z])|(?<=:///)|(?<=:/{2}))"
+_ENDS = r"""[^\s'"`,:;=()\[\]{}|&<>]"""
+#: The user's home, as a shell or a program that knows `~` reads it.
+_HOME = r"(?:~|\$HOME|\$\{HOME\})(?=/)"
+_PATH = re.compile(rf"{_BEGINS}(?:{_HOME}/{_ENDS}+|/(?!/){_ENDS}+)")
+#: The same from the user's home alone, in a file.
+_FROM_HOME = re.compile(rf"""(?<![\w./~@-])~/(?:(?!#){_ENDS})+""")
+_IS_HOME = re.compile(_HOME)
 
-#: The same from the user's home, as a program that knows `~` reads it.
-_FROM_HOME = re.compile(r"""(?<![\w./~@-])~/[^\s'"`,:;=()\[\]{}|&<>#]+""")
+
+def _whole(word: str) -> Path:
+    """The path a word names, `~` read as this user's home and links left as they are."""
+    return Path(os.path.normpath(_IS_HOME.sub(lambda _: str(Path.home()), word, count=1)))
+
+
+def _only_here(path: Path) -> bool:
+    """The job wrapper's memory guard, which a command may name on its PYTHONPATH (there are several copies of it): it is for this machine only."""
+    return (path / "hostguard.py").is_file()
 
 
 def landing(folder: Path) -> str:
     """Where a folder of this machine is in the project there."""
     return f"{FROM_HERE}{folder}"
+
+
+def sent_whole(folder: Path) -> tuple[str, str, str]:
+    """`Work.carried` for a folder outside the repository."""
+    return FROM_HERE, "/", str(folder).lstrip("/")
+
+
+def sent_through_a_link(repo: Path, inside: str) -> tuple[str, str, str]:
+    """`Work.carried` for a folder the repository holds only as a link, or below one: a plain folder of that name there."""
+    return ".", str(repo), inside
 
 
 def _below(path: Path, folders: Iterable[Path]) -> bool:
@@ -63,14 +86,17 @@ class Places:
     """What of this machine the job finds there."""
 
     repo: Path
+    alias: Path  # the repository as it was named, which may be through a link
     folders: tuple[Path, ...] = ()  # outside the repository, by their whole path
     base: Path | None = None  # --data-base
     based: tuple[str, ...] = ()  # the data folders below it
+    sent: tuple[str, ...] = ()  # the files and folders of the repository that go
 
     def there(self, path: Path) -> str | None:
         """What a path of this machine is called there, with the marks; None when it is not sent."""
-        if path.is_relative_to(self.repo):
-            return _joined(PROJECT, path.relative_to(self.repo))
+        for repo in (self.repo, self.alias):
+            if path.is_relative_to(repo):
+                return _joined(PROJECT, path.relative_to(repo))
         if self.base and (path == self.base or _below(path, (self.base / name for name in self.based))):
             return _joined(DATA, path.relative_to(self.base))
         if _below(path, self.folders) or (str(path) not in SCRATCH and any(folder.is_relative_to(path) for folder in self.folders)):
@@ -79,16 +105,69 @@ class Places:
 
     def translate(self, text: str) -> str:
         """`text` with every path of this machine as it is there; one that is not sent stays as it is (`refuse_left`)."""
-        return _PATH.sub(lambda found: self._one(found[0]), text)
+        return self._pattern.sub(lambda found: self._one(found[0]), text)
+
+    @cached_property
+    def _pattern(self) -> re.Pattern[str]:
+        """The folders that go, looked for before any path: their names may hold what ends one elsewhere (`noise=0.1`)."""
+        known = sorted({str(path) for path in (self.repo, self.alias, *self.folders, *((self.base / name) for name in self.based if self.base))}, key=len, reverse=True)
+        return re.compile(rf"{_BEGINS}(?:{'|'.join(map(re.escape, known))})(?![\w.-])(?:/{_ENDS}*)?|{_PATH.pattern}")
 
     def _one(self, word: str) -> str:
-        there = None if (path := Path(os.path.normpath(word))).is_relative_to(ONLY_HERE) else self.there(path)
+        there = None if _only_here(path := _whole(word)) else self.there(path)
         return word if there is None else there + ("/" if word.endswith("/") else "")
 
-    def refuse_left(self, texts: Iterable[str]) -> None:
+    def word(self, text: str, workdir: Path) -> str:
+        """`translate` for one word of a command, which may also be a path as a whole, or one that leaves the repository (`../far`)."""
+        name, equals, value = text.partition("=")
+        for before, path in (("", text), (f"{name}=", value) if equals else ("", "")):
+            leaves = path.startswith("../") or "/../" in path
+            if path.startswith(("/", "~/")) or leaves:
+                here = _whole(path) if not leaves else Path(os.path.normpath(workdir / path))
+                if not _only_here(here) and (there := self.there(here)) is not None and "\n" not in path and " " not in path:
+                    return f"{before}{there}{'/' if path.endswith('/') else ''}"
+        return self.translate(text)
+
+    def refuse_left(self, texts: Sequence[str], workdir: Path) -> None:
         """Refuse a command that names paths of this machine which are not sent; all of them at once."""
-        if left := [path for path in outside_folders(texts, self.repo) if self.there(Path(path)) is None]:
-            raise Refused(f"the command names {', '.join(left)}, not sent there: name each folder with --fetch-back (the job writes it) or --data (it only reads it)")
+        left = {path: None for text in texts for path in self._left_outside(text, workdir)}
+        if left := [*left, *self._left_in_repo(texts, workdir)]:
+            raise Refused(f"the command names {', '.join(left)}, not sent there: name each folder with --fetch-back (the job writes it) or --data (it only reads it), "
+                          "a file of the repository with --also")
+
+    def _left_outside(self, text: str, workdir: Path) -> list[str]:
+        for value in (text, text.partition("=")[2]):  # a whole word that is a path, whatever its name holds
+            if value.startswith(("/", "~/", "../")) and _exists(path := Path(os.path.normpath(workdir / _whole(value) if value[0] != "." else workdir / value))):
+                return [] if self.there(path) is not None or path.is_relative_to(self.repo) or _only_here(path) or not _missing(path) else [str(path)]
+        rest = self._pattern.sub(lambda found: "" if self.there(_whole(found[0])) is not None else found[0], text)
+        return outside_folders([rest], self.repo)
+
+    def _left_in_repo(self, texts: Iterable[str], workdir: Path) -> list[str]:
+        """What stands in the repository here and is named, but does not go. A word without a `/` may be no path at all, unless a file is called that."""
+        found = {}
+        for text in texts:
+            for word in (text, text.partition("=")[2], *_PATH.findall(text)):
+                path = self._in_repo(workdir, word)
+                if path is not None and ("/" in word or path.is_file()) and not any(
+                        path.is_relative_to(self.repo / name) or (self.repo / name).is_relative_to(path) for name in self.sent):
+                    found[str(path)] = None
+        return list(found)
+
+    def _in_repo(self, workdir: Path, word: str) -> Path | None:
+        """The file or folder of the repository a word names, None when it names none."""
+        try:
+            path = Path(os.path.normpath(workdir / word)) if word and "\n" not in word else None
+            path = self.repo / path.relative_to(self.alias) if path and path.is_relative_to(self.alias) else path
+            return path if path and path.is_relative_to(self.repo) and path.exists() else None
+        except OSError:  # a list longer than any file name
+            return None
+
+
+def _exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:  # a list longer than any file name
+        return False
 
 
 def _joined(mark: str, rest: Path) -> str:
@@ -109,8 +188,8 @@ def outside_folders(texts: Iterable[str], repo: Path) -> list[str]:
     found = {}
     for text in texts:
         for word in _PATH.findall(text):
-            path = Path(os.path.normpath(word))
-            if not path.is_relative_to(repo) and not path.is_relative_to(ONLY_HERE) and _missing(path):
+            path = _whole(word)
+            if not path.is_relative_to(repo) and not _only_here(path) and _missing(path):
                 found[str(path)] = None
     return list(found)
 
@@ -125,11 +204,11 @@ def named_in_files(places: Places, files: Iterable[str], *, same_home: bool) -> 
         except (OSError, UnicodeDecodeError):
             continue
         for word in _FROM_HOME.findall(text):
-            path = Path(os.path.normpath(Path.home() / word[2:]))
+            path = _whole(word)
             if path != Path.home() and path.exists() and not (same_home and places.there(path)):
                 found.setdefault(word, name)
         if Path(name).suffix != ".py":  # in a program an absolute path is as often an example
-            for path in outside_folders([line.partition("#")[0] for line in text.splitlines()], places.repo):
+            for path in outside_folders([_FROM_HOME.sub("", line.partition("#")[0]) for line in text.splitlines()], places.repo):
                 found.setdefault(path, name)
     return found
 
@@ -151,15 +230,8 @@ def also(repo: Path, given: Sequence[str]) -> list[str]:
 
 def named_files(words: Iterable[str], repo: Path, workdir: Path) -> list[str]:
     """The files git tracks that the command names (`conf/a.yaml`, `--config=conf/a.yaml`): sent without being asked."""
-    named = {}
-    for word in words:
-        for text in (word, word.partition("=")[2]):
-            path = Path(os.path.normpath(workdir / text)) if text and "\n" not in text else None
-            try:
-                if path and path.is_relative_to(repo) and path.is_file():
-                    named[str(path.relative_to(repo))] = None
-            except OSError:  # a list longer than any file name
-                continue
+    here = Places(repo, repo)
+    named = {str(path.relative_to(repo)): None for word in words for text in (word, word.partition("=")[2]) if (path := here._in_repo(workdir, text)) and path.is_file()}
     return git(repo, "ls-files", "--", *(f":(literal){name}" for name in named)).splitlines() if named else []
 
 

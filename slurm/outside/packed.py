@@ -14,7 +14,7 @@ from types import MappingProxyType
 import remote
 
 from outside import kaggle_run
-from outside.carried import landing
+from outside.arrivals import ASIDE, Arrivals
 from outside.provider import NotCopied, Work
 from outside.ssh_machine import TIME_UP_GRACE_S, WARDEN
 
@@ -28,6 +28,7 @@ COPIES = 2
 def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPORT_CHECK), texts: Mapping[str, str] = MappingProxyType({})) -> None:
     """Everything the run needs in one file: the project, its data, `tools` in their folder, and `texts`, files by name."""
     project, data = Path(kaggle_run.PROJECT), Path(kaggle_run.DATA)
+    Arrivals.of(work).note_sent(Path(here) for _, here in work.fetch)
     with tarfile.open(target, "w") as made:
         for name in work.files:
             made.add(work.code / name, project / name)
@@ -35,15 +36,15 @@ def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPOR
             made.add(work.repo / name, project / name)
         for parent, name in work.data_outside:
             made.add(Path(parent, name), data / name)
-        for folder in work.carried:
-            made.add(folder, project / landing(Path(folder)))
+        for base, parent, name in work.carried:
+            made.add(Path(parent, name).resolve(), project / base / name)
         for inside in work.made_first():
             entry = tarfile.TarInfo(str(project / inside))
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             made.addfile(entry)
-        for inside, here in work.fetch if work.resumes else ():
+        for inside, here in work.fetch if work.resumes or work.placed else ():
             if Path(here).is_dir():
-                made.add(here, project / inside, filter=lambda entry: None if PARTS in Path(entry.name).parts else entry)
+                made.add(here, project / inside, filter=lambda entry: None if {PARTS, ASIDE} & set(Path(entry.name).parts) else entry)
         for tool in tools:
             made.add(tool, Path(kaggle_run.TOOLS) / tool.name)
         for name, text in texts.items():
@@ -68,7 +69,7 @@ def plan_of(work: Work, *, check: str, limit_s: float, use: str = "", idle_s: fl
                    "give_back": "true"}}
 
 
-def bring(here: Path, size: int, get: Callable[[Path], Path]) -> None:
+def bring(here: Path, size: int, get: Callable[[Path], Path], arrivals: Arrivals) -> None:
     """One pack of results of `size` bytes, which `get` puts into the folder it is given: unpacked beside, on the same disk, then each file
     is put in its place whole."""
     parts = here / PARTS
@@ -83,10 +84,12 @@ def bring(here: Path, size: int, get: Callable[[Path], Path]) -> None:
             if odd := next((entry.name for entry in plain if Path(entry.name).is_absolute() or ".." in Path(entry.name).parts), None):
                 raise NotCopied(f"a pack of results names a file outside {here}: {odd!r}; none of it was taken")
             made.extractall(parts / "new", plain, filter="data")
-        for entry in plain:
-            target = here / entry.name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(parts / "new" / entry.name, target)
+        with arrivals.taking(here, [entry.name for entry in plain]) as (place, beside):
+            for base, names in ((here, place), (here / ASIDE, beside)):
+                for name in names:
+                    target = base / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(parts / "new" / name, target)
     except (OSError, tarfile.TarError) as error:
         raise NotCopied(f"the results could not be put into {here}: {error}") from None
     finally:

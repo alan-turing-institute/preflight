@@ -1039,7 +1039,7 @@ def submit(argv: list[str]) -> str:
     if size is not None:
         mem, sized = memory_from_size(arguments.project, size, arguments.mem, mem, arguments.gpu, site, named)
     named_cpus = arguments.cpus
-    alone = arguments.max_jobs is not None
+    alone, shares_by_hand = arguments.max_jobs is not None, (arguments.max_jobs or 1) > 1
     packing = resolve_packing(arguments, named, site, mem)
     arguments.max_jobs = arguments.max_jobs or 1  # from here on: the level asked for, 1 when none
     arguments.cpus = resolve_cpus(arguments.cpus, arguments.gpus, site, packing.cores, cores.CoreSpeeds.read())
@@ -1127,7 +1127,7 @@ def submit(argv: list[str]) -> str:
         first = turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "it may run on any machine")
     else:
         # one that asks for a machine or a share of the card by name has chosen
-        free = arguments.gpus == 1 and not (arguments.node or arguments.after) and arguments.max_jobs == 1 and turing_first.local_verdict(rooms) is turing_first.Local.WAITS
+        free = arguments.gpus == 1 and not (arguments.node or arguments.after) and not shares_by_hand and turing_first.local_verdict(rooms) is turing_first.Local.WAITS
         others = hand_in.others(machines.mine(site), arguments.project, _place(arguments)) if free else []
         first = settle_turing_first(argv, arguments, site, rooms, others)
         if first.verdict not in (turing_first.Verdict.ADVISED, turing_first.Verdict.DECLARED):

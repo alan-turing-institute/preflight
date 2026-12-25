@@ -18,6 +18,7 @@ import fetch_record
 import remote
 
 from outside import aside, kaggle_run, packed, pull_run, spool
+from outside.arrivals import Arrivals
 from outside.provider import (
     Credit,
     NoMachine,
@@ -99,7 +100,7 @@ class PullRun:
         come = sorted((*map(int, found.groups()), path) for path in self._folder.glob("results-*.tar") if (found := spool.RESULTS.fullmatch(path.name)))
         for _, number, path in come:
             if number < len(work.fetch):
-                packed.bring(Path(work.fetch[number][1]), path.stat().st_size, lambda _, path=path: path)
+                packed.bring(Path(work.fetch[number][1]), path.stat().st_size, lambda _, path=path: path, Arrivals.of(work))
             path.unlink()
         if ended and self._outcome() is None and (self._folder / spool.TAKEN).exists():
             raise Unreachable(f"the last results are still on {self.name}")

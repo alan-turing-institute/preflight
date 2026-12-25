@@ -80,7 +80,7 @@ def make_cgroup(tmp_path: Path) -> Callable[..., Path]:
 
 def with_folders_from_here(work: object, base: Path) -> object:
     """`work` (an outside `Work`) with a folder it reads and one it writes, neither in its repository, and a command that names their parent."""
-    from outside.carried import FROM_HERE, landing
+    from outside.carried import FROM_HERE, landing, sent_whole
     from outside.provider import PROJECT
 
     (base / "far" / "reads").mkdir(parents=True)
@@ -88,5 +88,5 @@ def with_folders_from_here(work: object, base: Path) -> object:
     (base / "far" / "writes").mkdir()
     (base / "far" / "writes" / "earlier").write_text("earlier")
     line = 'cat "$1/reads/a" "$1/writes/earlier" > "$1/writes/new"'
-    return dataclasses.replace(work, command=("sh", "-c", line, "sh", f"{PROJECT}/{FROM_HERE}{base / 'far'}"), carried=(str(base / "far" / "reads"),),
+    return dataclasses.replace(work, command=("sh", "-c", line, "sh", f"{PROJECT}/{FROM_HERE}{base / 'far'}"), carried=(sent_whole(base / "far" / "reads"),),
                                fetch=((landing(base / "far" / "writes"), str(base / "far" / "writes")),), check=f"test -d {PROJECT}/{FROM_HERE}{base}/far/writes", resumes=True)

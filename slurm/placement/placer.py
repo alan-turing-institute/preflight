@@ -16,7 +16,7 @@ import dataclasses
 import os
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +30,7 @@ import machines
 import site_config
 from busy import in_line
 from outside import book, files, lenders, slurm_job
+from outside.arrivals import Arrivals
 from outside.driver import End, Spell
 from outside.provider import Unreadable, Work
 from outside.slurm_job import WISH, SlurmJob
@@ -72,12 +73,15 @@ def all_home(works: Mapping[str, There]) -> bool:
     return all(spell.ended and spell.ended is not End.NOT_HOME for there in works.values() for spell in there.spells)
 
 
-def checkpoint_age(results: Sequence[str], since: float, now: float) -> float | None:
-    """How old the newest large file of the results is; None when none was written since then: all the work would be done again."""
+def checkpoint_age(results: Sequence[str], since: float, now: float, brought: Collection[Path] | None = None) -> float | None:
+    """How old the newest large file of the results is; None when none was written since then: all the work would be done again.
+    `brought`: only these files are the job's own (it runs elsewhere, and others may write into the same folder)."""
     sizes = []
     for folder in results:
         for here, _, names in os.walk(folder):
             for name in names:
+                if brought is not None and Path(here, name) not in brought:
+                    continue
                 try:
                     seen = os.stat(Path(here, name))
                 except OSError:
@@ -257,16 +261,17 @@ class Pass:
             goes_home = now_at.place.paid and option.place == home and rules.goes_home(paid, ran, move)
             if option.place.paid and (not now_at.place.paid or option.left_s <= move or option.shut(paid, option.after_s, moving=True)):
                 continue
-            if not (goes_home or self._faster(one, option, now_at, ran, move)):
+            if not (goes_home or self._faster(one, works, option, now_at, ran, move)):
                 continue
             self.free.take(option, one.asked.here)
             self._leave(one, works, option, "home is free" if goes_home else "it is faster, and the move pays for itself")
             return
 
-    def _faster(self, one: Placed, there: Option, now_at: Option, ran: float, move: float) -> bool:
+    def _faster(self, one: Placed, works: Mapping[str, There], there: Option, now_at: Option, ran: float, move: float) -> bool:
         if not rules.pays_to_move(ran, now_at.place, there.place, move, 0.0):  # before the results are looked through
             return False
-        lost = checkpoint_age(one.asked.results, self.now - ran, self.now)
+        brought = Arrivals.of(works[one.job.outside].work).brought() if one.job.outside else None
+        lost = checkpoint_age(one.asked.results, self.now - ran, self.now, brought)
         return lost is not None and rules.pays_to_move(ran, now_at.place, there.place, move, lost)
 
     def _terms(self, site: str) -> Outside:

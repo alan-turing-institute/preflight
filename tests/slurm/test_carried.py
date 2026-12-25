@@ -13,12 +13,14 @@ from outside import carried
 from outside.carried import FROM_HERE, Places
 from outside.provider import DATA, PROJECT, Refused
 
+GUARD = Path(__file__).resolve().parents[2] / "hostguard"
+
 
 @pytest.fixture
 def known(tmp_path: Path) -> Places:
     for name in ("repo/conf", "cache/results/mine", "cache/results/other", "cache/results2", "sets/gpe/x"):
         (tmp_path / name).mkdir(parents=True)
-    return Places(tmp_path / "repo", (tmp_path / "cache/results/mine", tmp_path / "cache/results/other"), tmp_path / "sets", ("gpe",))
+    return Places(tmp_path / "repo", tmp_path / "alias", (tmp_path / "cache/results/mine", tmp_path / "cache/results/other"), tmp_path / "sets", ("gpe",))
 
 
 def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Path) -> None:
@@ -28,17 +30,18 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
         f"--out={here}/cache/results/mine/": f"--out={there}/cache/results/mine/",
         f"a:{here}/cache/results/other/x.csv,b": f"a:{there}/cache/results/other/x.csv,b",
         f"cd '{here}/repo/conf' && ls {here}/repo": f"cd '{PROJECT}/conf' && ls {PROJECT}",
+        f"{here}/alias/conf": f"{PROJECT}/conf",
         f"path={here}/sets/gpe/x root={here}/sets": f"path={DATA}/gpe/x root={DATA}",
         "--only /zurich_delays/s0/,/news/s0/": "--only /zurich_delays/s0/,/news/s0/",  # no paths: nothing here is called that
         "/usr/bin/env conf/a.yaml 1/2 https://x.org/home": "/usr/bin/env conf/a.yaml 1/2 https://x.org/home",
         "/dev/null /tmp /tmp/no-such-file-here": "/dev/null /tmp /tmp/no-such-file-here",
-        f"PYTHONPATH={carried.ONLY_HERE}:src": f"PYTHONPATH={carried.ONLY_HERE}:src",
+        f"PYTHONPATH={GUARD}:src": f"PYTHONPATH={GUARD}:src",
     }.items():
         assert known.translate(word) == expected
     for word in (f"{here}/cache/results2", f"{here}/repo/../cache/results2", f"x={here}/sets/other", f"{Path.home()}/no-such-folder/out.csv"):
         (tmp_path / "sets" / "other").mkdir(exist_ok=True)
         with pytest.raises(Refused, match="not sent there: name each folder with --fetch-back"):
-            known.refuse_left([f"{here}/repo/x", word])
+            known.refuse_left([f"{here}/repo/x", word], known.repo)
     assert carried.outside_folders([f"--out={here}/cache/results2", f"{here}/repo/x", "/s0/", "/usr/bin/env", "5 // 2"], known.repo) == [f"{here}/cache/results2"]
 
 
@@ -47,7 +50,7 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
 def test_a_path_keeps_its_place_below_the_folder_that_was_sent(parts: list[str], before: str) -> None:
     folder = Path("/tmp/sent-with-a-job")
     path = folder.joinpath(*parts)
-    assert Places(Path("/tmp/a-repo"), (folder,)).translate(f"{before}{path}") == f"{before}{PROJECT}/{carried.landing(folder)}/{'/'.join(parts)}"
+    assert Places(Path("/tmp/a-repo"), Path("/tmp/a-repo"), (folder,)).translate(f"{before}{path}") == f"{before}{PROJECT}/{carried.landing(folder)}/{'/'.join(parts)}"
 
 
 def test_no_machine_may_write_where_programs_keys_or_code_are(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,7 +79,7 @@ def test_paths_in_the_jobs_own_files_are_told_unless_they_will_be_found(tmp_path
     (repo / "a.yaml").write_text(f"root: ~/sets/a\nother: '~/sets/b/'\ngone: ~/not-here\nout: {tmp_path}/home/sets  # {tmp_path}/repo-notes\n")
     (repo / "a.py").write_text(f"ROOT = '~/sets/a'\nEXAMPLE = '{home}'\n")
     (repo / "a.bin").write_bytes(b"\xff\xfe")
-    known = Places(repo, (home / "sets" / "a",))
+    known = Places(repo, repo, (home / "sets" / "a",))
     assert carried.named_in_files(known, ["a.py", "a.bin", "a.yaml"], same_home=False) == {"~/sets/a": "a.py", "~/sets/b/": "a.yaml", str(home / "sets"): "a.yaml"}
     assert set(carried.named_in_files(known, ["a.py", "a.yaml"], same_home=True)) == {"~/sets/b/", str(home / "sets")}
 
