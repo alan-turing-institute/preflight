@@ -75,6 +75,7 @@ class Asked:
     log: str
     network: Network = Network.LARGE
     named: tuple[str, ...] = ()  # the kinds `--accel` names
+    only: tuple[str, ...] = ()  # the machines it may run on (`--only`): "here", NAME or NAME@KIND; (): any
     wait_first_s: float = 0.0
     split_known: bool = True  # False: nobody said or measured how `--mem` is shared out, so `card_gb` and `other_gb` are each all of it
 
@@ -119,7 +120,7 @@ def save_asked(folder: Path, asked: Asked) -> None:
 def load_asked(folder: Path) -> Asked:
     """Raises OSError, ValueError, TypeError or KeyError when it cannot be read."""
     raw = json.loads((folder / JOB).read_text(encoding="utf-8"))
-    raw |= {key: tuple(raw[key]) for key in ("excluded", "runs", "files", "results", "named")}
+    raw |= {key: tuple(raw[key]) for key in ("excluded", "runs", "files", "results", "named")} | {"only": tuple(raw.get("only", ()))}
     return Asked(**{**raw, "here": Shape(**raw["here"]), "network": Network(raw["network"])})
 
 

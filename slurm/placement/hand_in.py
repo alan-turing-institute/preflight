@@ -54,17 +54,19 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--same-home", action="store_true",
                    help="for a job whose settings files name folders as ~/...: on another machine ~ is the home the --data and --fetch-back folders came from "
                         "(HOME is changed for the job there: what it keeps in its own home there, such as a sign-in, is not found)")
+    p.add_argument("--only", default="", metavar="MACHINE[,MACHINE]",
+                   help="run only on these: `here`, a machine's name, or NAME@KIND (colab@A100). For runs that are compared with each other on equal hardware")
     p.add_argument("--wait-first", default="0", metavar="TIME", help="wait up to this long for the fastest machine that can take the job, before it goes to another (2h)")
 
 
 #: Those of the options above that a job without a GPU has too.
-FOR_ANY = frozenset({"--wait-first", "--same-home"})
+FOR_ANY = frozenset({"--wait-first", "--same-home", "--only"})
 
 
 def given_only_here(arguments: argparse.Namespace) -> dict[str, object]:
     """The options above that were given."""
     said = {"--paid": arguments.paid, "--paid-why": arguments.paid_why, "--network": arguments.network is not Network.LARGE, "--card-gb": arguments.card_gb,
-            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home}
+            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home, "--only": arguments.only}
     return {flag: value for flag, value in said.items() if value}
 
 
@@ -287,6 +289,15 @@ def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine],
     return named
 
 
+def _only(text: str, there: Mapping[str, machines.Machine]) -> tuple[str, ...]:
+    """The machines of `--only`, each one that this user has."""
+    given = tuple(word.strip() for word in text.split(",") if word.strip())
+    known = [places.HERE, *there, *(f"{name}@{kind.name}" for name, found in there.items() if isinstance(found, site_config.Outside) for kind in found.accelerators)]
+    if odd := [name for name in given if name not in known]:
+        raise Refused(f"--only {', '.join(odd)}: this job's machines are {', '.join(known)}")
+    return given
+
+
 def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | None) -> tuple[str, ...]:
     """The options for the other slurm's own `submit.py`: this job's, less what holds only here."""
     data = DATA if there.storage else there.data_root  # with a storage, the data lands in the run's own folder
@@ -369,7 +380,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     card_gb, other_gb, split_known = places.needs(name, here.mem_mb or None, arguments.card_gb)
     asked = Asked(work_id, arguments.project, arguments.name, arguments.job_class == gpu_jobs.JobClass.RESUME, here, bound, tuple(sorted(excluded)),
                   {each: str(files.folder_of(work)) for each, work in works.items()}, out, tuple(map(str, runs)), card_gb, other_gb, str(sent.plan.repo),
-                  tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, seconds(arguments.wait_first), split_known)
+                  tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, _only(arguments.only, there), seconds(arguments.wait_first), split_known)
     places.look(mine, works, now)
     options = Now(mine, queue, now).options(asked, works)
     lines, ask = _not_found_there(known, sent.plan.files, words_to_find(arguments.command, arguments.check or ""), same_home=arguments.same_home) if works else [], ""
@@ -383,7 +394,8 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     paid = record.paid_of(asked, state, set_for_all)
     choice = settle(options, paid, 0.0, asked.wait_first_s)
     if arguments.after:  # it is given a machine when it could start
-        choice = Choice(next(option for option in options if option.place.here), (), "it waits for another job")
+        here_too = next(option for option in options if option.place.here)
+        choice = Choice(None if here_too.place.out else here_too, (), "it waits for another job")
     if choice.to and choice.to.site:
         works[choice.to.site] = ready(works[choice.to.site], choice.kinds, options, paid)
     guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]

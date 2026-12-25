@@ -253,6 +253,24 @@ def test_credit_that_is_lost_soon_is_used_as_if_it_cost_nothing_until_the_day_it
     assert world.where(late) == "here" and "--spend paid=N" in capsys.readouterr().out
 
 
+def test_a_job_that_names_its_only_machines_waits_for_them_and_stays(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(submit, "known_to_slurm", lambda _job: True)
+    job = world.hand_in("--only", "paid@A100", "--accel", "A100", "--paid", "now", "--paid-why", "compared")  # though this machine is free
+    assert world.where(job) == "paid" and files.load_work(world.folder(job) / "work.json").accelerators == ("A100",)
+    world.at_work(job, "A100", for_s=9000)
+    checkpoint(world, 10)
+    world.step()
+    assert not (world.folder(job) / WISH).exists()
+    files.note_refusal("paid", "A100", world.now)
+    late = world.hand_in("--only", "paid@A100", "--accel", "A100", "--paid", "now", "--paid-why", "compared")
+    world.step()
+    assert world.where(late) == "" and world.where(world.hand_in("--only", "here,free")) == "here"
+    behind = world.hand_in("--only", "free", "--after", late)
+    assert world.where(behind) == "" and not world.jobs[behind].gpus  # else it would start here the moment the other one ends
+    with pytest.raises(submit.Refused, match="paid@A100"):
+        world.hand_in("--only", "paid@H100")
+
+
 def test_a_service_that_gives_its_hours_for_nothing_needs_no_spend(world: World) -> None:
     world.gpu_free = False
     world.site = dataclasses.replace(world.site, outside={"free": dataclasses.replace(FREE, spend_required=True, accelerators=(KINDS[2],))})

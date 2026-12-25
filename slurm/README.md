@@ -1136,6 +1136,7 @@ this machine which is not sent, a file of the repository that git does not track
 | `--paid-why TEXT` | needed with `--paid now`, or with a dear kind named by `--accel`: what waits for the result, or the owner's answer as `"owner: '...'"` |
 | `--accel KIND[,KIND]` | adds these kinds: a dear one is used only when it is named here |
 | `--spend N`, `--spend NAME=N` | the most it may use at a machine that costs credit, in that service's unit; without it such a machine is left out, except where the credit costs nothing or is to be used up (below) |
+| `--only MACHINE[,MACHINE]` | run only on these: `here`, a name such as `turing`, or one kind of a service's machines such as `colab@A100`. It waits for them and is never moved off them: for runs that are compared with each other on equal hardware |
 | `--network large\|small` | which timed network the job is most like (default `large`, one that keeps the GPU busy); it ranks the machines |
 | `--card-gb GB` | the GPU memory it needs (default: as measured in earlier runs under `--name`, else all of `--mem`) |
 | `--runs KIND[,KIND]` | what its code can run on (default `cuda`) |

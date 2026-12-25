@@ -29,6 +29,8 @@ from placement import rules
 from placement.record import CODE, DRIVER, Asked, Placed, Shape, folder_of, queued
 from placement.rules import HOUR_S, Network, Paid, Place
 
+#: What `--only` calls this slurm's own machines.
+HERE = "here"
 UNKNOWN_MEMORY = "how much memory it needs is not known: say --mem, or --card-gb for the GPU's part"
 
 
@@ -67,6 +69,11 @@ def short_of_memory(asked: Asked, card_gb: float | None, other_gb: float) -> str
             return f"that GPU has {card_gb:.0f} GB, and all {asked.card_gb:.0f} of --mem count as GPU memory until --card-gb N says what the job needs"
         return f"it needs {asked.card_gb:.0f} GB of GPU memory, and that GPU has {card_gb:.0f}"
     return "" if asked.other_gb <= other_gb else f"it needs {asked.other_gb:.0f} GB beside the GPU, and that machine has {other_gb:.0f}"
+
+
+def admitted(only: Sequence[str], option: Option) -> bool:
+    """Whether `--only` names this place, or the whole service it is a kind of."""
+    return (option.place.name or HERE) in only or option.site in only
 
 
 def code_changed(asked: Asked) -> str:
@@ -132,6 +139,9 @@ class Now:
                 found.append(self._slurm(name, there, asked, left, job))
             else:
                 found += self._service(name, there, asked, work, job, left)
+        if asked.only:
+            found = [option if admitted(asked.only, option) else replace(option, place=replace(option.place, out=option.place.out or f"it is to run only on {', '.join(asked.only)}"))
+                     for option in found]
         if not (drives or found[0].place.out) and (none := self._no_core(asked)):  # one that cannot run here waits for its core in its turn
             found = [replace(option, busy=option.busy or none) if option.site else option for option in found]
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
