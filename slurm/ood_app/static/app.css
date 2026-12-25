@@ -420,6 +420,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs tr { grid-template-columns: minmax(0, 1fr) auto; }
   table.jobs td.lead { grid-column: 1; grid-row: 1; }
   table.jobs .jobid { white-space: nowrap; }
+  table.jobs td.lead .sub .why, table.jobs td.lead .sub .pill { display: none; }  /* the job's own page has them */
   table.jobs td.lead .sub { display: inline; margin-left: 6px; }
   table.jobs td.for { grid-column: 2; grid-row: 1; }
   table.jobs td.where { grid-column: 1 / -1; grid-row: 2; font-size: 12.5px; }
