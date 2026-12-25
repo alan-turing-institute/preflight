@@ -1405,9 +1405,9 @@ def _cores_used(r: jobs_view.HistoryRow) -> str:
 QUEUE_COLUMNS = (
     Column("Job", "", "job", lambda r: str(r["short"]).casefold()),
     Column("Where, or why it waits", "", "state", lambda r: (str(r["place"]), str(r["waiting"]))),
-    Column("Runs or waits for", "num", "running", lambda r: _num(r["elapsed_s"]) if r["kind"] == Kind.RUNNING else -_num(r["submitted"]) if r["submitted"] else None),
-    Column("Cores: used of asked", "res", "cores", lambda r: _num(r["cpus"])),  # what it asked for: every job has that
-    Column("Memory: used of asked", "res", "memory", lambda r: _num(r["mem_mb"])),
+    Column("Runs or waits", "num", "running", lambda r: _num(r["elapsed_s"]) if r["kind"] == Kind.RUNNING else -_num(r["submitted"]) if r["submitted"] else None),
+    Column("Cores used", "res", "cores", lambda r: _num(r["cpus"])),  # what it asked for: every job has that
+    Column("Memory used", "res", "memory", lambda r: _num(r["mem_mb"])),
 )
 QUEUE_VIEW = TableView(
     QUEUE_COLUMNS,
@@ -1480,7 +1480,7 @@ def _for_cell(r: Mapping[str, object], now: datetime) -> str:
         return f'<td class="num for">{_NOTHING}</td>'
     queued = datetime.fromtimestamp(submitted)  # noqa: DTZ006 - local, as the rest of the page
     return (f'<td class="num for" title="Queued {esc(_clock(queued, now))}. A requeued job counts from when it went back into the queue">'
-            f'<span class="does">waits </span>{esc(_duration(max(0, int((now - queued).total_seconds()))))}</td>')
+            f'<span class="does">{"waits" if r["kind"] == Kind.WAITING else "queued"} </span>{esc(_duration(max(0, int((now - queued).total_seconds()))))}</td>')
 
 
 def _job_row(r: Mapping[str, object], root: str, now: datetime, viewer: str, cores_free: int | None) -> str:
