@@ -30,6 +30,16 @@ ram_gb = 57
 rate = 2.73
 check = "nvidia-smi --query-gpu=name --format=csv,noheader | grep -q L4"
 
+# The larger A100, with twice the memory (25 December 2026; often none is free).
+[[colab]]
+name = "A100-HIGHMEM"
+runs = "cuda"
+memory_gb = 85
+cores = 12
+ram_gb = 179
+rate = 13.1
+check = "nvidia-smi --query-gpu=name --format=csv,noheader | grep -q A100-SXM4-80GB"
+
 # Kaggle's "GPU T4 x2": two of them in each run, for one hour of the allowance an hour (24 December 2026). Its TPUs, and runs on the processor
 # alone, are counted apart: they go in an [outside.NAME] table of their own, with accelerators named there (README, section 7).
 [[kaggle]]
