@@ -7,6 +7,7 @@ and still died four seconds after winning the card.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -332,6 +333,27 @@ def test_also_covers_a_non_python_file(study: Path) -> None:
     assert covered is not None
     assert "scripts/supervise.sh" in covered
     assert supervisor.is_file()
+
+
+def test_a_python_file_of_also_brings_its_package_and_what_it_imports(study: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """MUTATION: covering an --also module alone, so its package is loaded from another checkout (job 5097, 2026-12-25)."""
+    write(study / "src" / "pkg" / "__init__.py", "from pkg import base\n")
+    write(study / "src" / "pkg" / "base.py", "")
+    write(study / "src" / "pkg" / "deep" / "__init__.py", "")
+    write(study / "src" / "pkg" / "deep" / "chosen.py", "from .near import x\nimport pkg.far\nimport torch\n")
+    write(study / "src" / "pkg" / "deep" / "near.py", "x = 1\n")
+    write(study / "src" / "pkg" / "far.py", "")
+    write(study / "src" / "pkg" / "unused.py", "")
+    write(study / "tools" / "script.py", "import beside\nimport hidden\n")
+    write(study / "tools" / "beside.py", "")
+    write(study / "elsewhere" / "hidden.py", "")
+    write(study / "conf" / "template.py", "import {{ name }}")
+    also = ["src/pkg/deep/chosen.py", "tools/script.py", "conf/template.py", "scripts/entry.py"]
+    planned = mod.plan_comparison(argparse.Namespace(entry=study / "scripts" / "entry.py", search=[], allow_diff=[], also=also), study)
+    assert planned is not None
+    assert planned[1] == sorted(["scripts/callee.py", *also, "tools/beside.py", *(f"src/pkg/{name}.py" for name in ("__init__", "base", "far", "deep/__init__", "deep/near"))])
+    said = capsys.readouterr().out
+    assert "--search elsewhere" in said and "conf/template.py" in said
 
 
 def test_also_naming_a_missing_file_refuses(study: Path) -> None:
