@@ -102,6 +102,7 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 .page > * + * { margin-top: 20px; }
 .page > .back + .page-head { margin-top: 0; }
 .notice:empty + * { margin-top: 0; }
+.page > .notice:empty + .grid { margin-top: 20px; }  /* the job page: its buttons keep clear of the cards */
 
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
@@ -205,24 +206,33 @@ svg.block { width: 13px; height: 13px; flex: none; }
 table.jobs { font-size: 13px; }
 table.jobs th, table.jobs td { padding-inline: 7px; }
 table.jobs thead th { white-space: normal; vertical-align: bottom; }
-table.jobs th.state { width: 11.5%; }
-table.jobs th.job { width: 13.5%; }
+table.jobs th.state { width: 9.5%; }
+table.jobs th.job { width: 16%; }
 table.jobs th.pj { width: 12%; }
 table.jobs th.runs { width: 5.5%; }
-table.jobs th.where { width: 15%; }
+table.jobs th.where { width: 14.5%; }
 table.jobs th.queued, table.jobs th.started { width: 8.5%; }
 table.jobs th.took { width: 8%; }
 table.jobs th.cores { width: 7.5%; }
 table.jobs th.memory { width: 10%; }
+@media (min-width: 1100px) and (max-width: 1299px) {  /* "Completed", a dated time and a job named in a reason need their width */
+  table.jobs th.state { width: 11%; }
+  table.jobs th.job { width: 15.4%; }
+  table.jobs th, table.jobs td { padding-inline: 5px; }
+  table.jobs th.pj { width: 11%; }
+  table.jobs th.where { width: 13.4%; }
+  table.jobs th.cores { width: 7.1%; }
+  table.jobs th.queued, table.jobs th.started { width: 9.3%; }
+}
 table.jobs td.lead, table.jobs td.pj, table.jobs td.runs, table.jobs td.where { overflow-wrap: break-word; }  /* a name breaks at its hyphens first */
 table.jobs td .project { white-space: normal; align-items: baseline; }
 table.jobs td.num.res { white-space: normal; }
 table.jobs td.waited { color: var(--muted); }
 table.jobs td.state .exit-bad { margin-top: 2px; font-size: 11.5px; white-space: nowrap; }  /* "ended by signal 15" on one line */
-table.jobs td.state .badge { white-space: normal; }  /* "Out of memory" goes on two lines rather than into the name */
+table.jobs td.state .badge { white-space: normal; overflow-wrap: normal; }  /* "Out of memory" goes on two lines rather than into the name; no word is cut */
 /* The state at a glance: an edge on every row, a band over each part, a tint on what runs. The badge says it in words. */
 tr.job { --edge: var(--idle); }
-tr.job.running, tr.job.completed { --edge: var(--good); }
+tr.job.running { --edge: var(--good); }
 tr.job.waiting { --edge: var(--warn); }
 tr.job.cancelled, tr.job.preempted, tr.job.requeued { --edge: var(--serious); }
 tr.job.failed, tr.job.timeout, tr.job.oom, tr.job.node-fail { --edge: var(--bad); }
@@ -234,6 +244,7 @@ table.jobs tr.part.waiting th { background: var(--warn-bg); }
 table.jobs tr.part th .meta { color: var(--ink); font-weight: 700; }
 details.filters[open] { flex-basis: 100%; }
 details.filters > summary { padding: 5px 14px; font-size: 13px; }
+.jobs-head > a.clear { padding: 5px 14px; }
 
 /* Tables */
 .table-wrap { overflow-x: auto; }
@@ -316,9 +327,15 @@ input, select {
 .pager .actions span { padding: 6px 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--muted); }
 
 /* Detail lists and meters */
-dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 10px 20px; margin: 0; }
+dl.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 20px; margin: 0; }
 dl.facts dt { color: var(--muted); font-weight: 550; }
 dl.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+dl.facts dd .project { white-space: normal; }
+.oneline { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 640px) {  /* a phone's column: one line would hold a dozen letters, and long paths need the width */
+  dl.facts { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .oneline { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; white-space: normal; overflow-wrap: anywhere; }
+}
 .meter { margin-bottom: 16px; }
 .meter:last-child { margin-bottom: 0; }
 .meter-row { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
@@ -384,59 +401,17 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 .notice.ok { background: var(--good-bg); color: var(--good); }
 .notice.err { background: var(--bad-bg); color: var(--bad); }
 .live-note { color: var(--muted); font-size: 12.5px; }
-@media (max-width: 640px) {
-  .page { padding-top: 10px; }
-  .topbar-inner { gap: 4px 16px; padding-block: 6px; }
-  .tabs { flex-wrap: wrap; }  /* all of them in sight, in two rows where they do not fit in one */
-  .tabs { column-gap: 10px; }
-  .tabs a { padding: 8px 0; white-space: nowrap; font-size: 13.5px; }
-  .who .name, .who .role { display: none; }
-  .tabs { order: 1; flex-basis: 100%; }  /* the name and "Sign out" share the first row */
-  .hide-sm { display: none; }
-  .timeline li { grid-template-columns: 1fr; gap: 2px; }
-  /* Tables become one card per row: the cells stack, the header row goes */
-  table.stack thead { display: none; }
-  table.stack tr { display: block; padding: 12px 16px; border-bottom: 1px solid var(--border); }
-  table.stack tbody tr:last-child { border-bottom: 0; }
-  table.stack td { display: block; padding: 2px 0; border: 0; }
-  table.stack tr:has(> td.state) > td.lead { min-width: 0; }
-  table.stack td.lead { padding-bottom: 6px; }
-  table.stack td.inline { display: inline-block; margin-right: 12px; }
-  table.stack td.hide-sm { display: none; }
-  table.stack td[data-k]::before { content: attr(data-k) " "; color: var(--muted); font-size: 12px; }
-  table.stack td.muted:first-child { display: none; }
-  table.machines, table.jobs, table.machines tbody, table.jobs tbody { display: block; }
-  table.machines thead, table.jobs thead { display: none; }
-  table.machines tr, table.jobs tr { display: grid; border-bottom: 1px solid var(--border); padding: 5px 12px; column-gap: 10px; }
-  table.machines td, table.jobs td, table.machines th, table.jobs th { display: block; padding: 0; border: 0; min-width: 0; }
-  table.machines tr { grid-template-columns: 64px 1fr 1fr; font-size: 13px; line-height: 1.35; padding-block: 3px; }  /* every machine on the first screen */
-  table.machines th:nth-child(1), table.machines tr.part th { width: auto; }
-  table.machines.no-gpu tr { grid-template-columns: 1fr 1fr; }
-  table.machines td.gpu { grid-column: 1; }
-  table.machines td.res[data-k="cores"] { grid-column: 2; }
-  table.machines td.res[data-k="memory"] { grid-column: 3; }
-  table.machines.no-gpu td.res[data-k="cores"] { grid-column: 1; }
-  table.machines.no-gpu td.res[data-k="memory"] { grid-column: 2; }
-  table.machines td.gpu .blocks span { white-space: normal; }  /* many GPUs: the words go under the blocks, not into the cores */
-  table.machines td.gpu:not(:has(.blocks)) { display: none; }
-  .pool .card-head .meta { display: none; }
-  table.machines td.lead, table.machines td.there, table.machines tr.part th, table.jobs tr.part th { grid-column: 1 / -1; }
-  table.machines td.res, table.machines td.gpu { font-size: 11px; }
-  table.machines .res span { font-size: inherit; }
-  table.machines td.gpu .why { display: none; }
-  table.machines td.there .actions { flex-wrap: wrap; }
-  table.machines td.there ul.waits { display: flex; flex-wrap: wrap; gap: 0 12px; }
-  table.machines td.there > .muted { display: none; }
-  table.machines td.res.none, table.machines tr.idle td.gpu, table.machines tr.idle td.res { display: none; }
-  .pool .card-head { gap: 2px; padding: 6px 12px; }
-  .card-head .legend { font-size: 11px; gap: 0 7px; }
-  table.machines tr.silent, table.machines tr.part { padding-block: 2px; }
-  /* The Queue page: the jobs come before the machines. */
-  .page:has(#h-queue) { display: flex; flex-direction: column; }
-  .page:has(#h-queue) > [data-live="machines"] { order: 3; }
-  .page:has(#h-queue) > [data-live="machines"] ~ * { order: 4; }
-  .page:has(#h-queue) > section[aria-labelledby="h-queue"] { order: 1; }
-  .page:has(#h-queue) > section[aria-labelledby="h-recent"] { order: 2; }
+/* "Skip to the jobs" shows only while the keyboard is on it; the list stops below the bar that stays on top. */
+.skip { position: absolute; left: 8px; top: -100px; z-index: 30; padding: 8px 14px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border-strong); }
+.skip:focus { top: 8px; }
+#h-queue { scroll-margin-top: 80px; }
+/* Narrower than this the fixed columns break words and print dates over each other: a job is a card, as on the phone. */
+@media (max-width: 1099px) {
+  table.jobs, table.jobs tbody { display: block; }
+  table.jobs thead { display: none; }
+  table.jobs tr { display: grid; border-bottom: 1px solid var(--border); padding: 5px 12px; column-gap: 10px; }
+  table.jobs td, table.jobs th { display: block; padding: 0; border: 0; min-width: 0; }
+  table.jobs tr.part th { grid-column: 1 / -1; }
   /* A job is a card of three lines: its name and state; where it is; its times and how long. The words flow as text,
      so a long machine or reason wraps under the line's start and nothing is cut. */
   table.jobs tr.part { padding: 0; }
@@ -459,7 +434,63 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs tr.job > td.res { display: none; }
   table.jobs .jobid { white-space: nowrap; }
   table.jobs td.where ul.waits, table.jobs td.where ul.waits li { display: inline; margin: 0 8px 0 0; }
+}
+@media (max-width: 640px) {
+  .page { padding-top: 10px; }
+  #h-queue { scroll-margin-top: 120px; }  /* the bar is two rows of tabs here */
+  .topbar-inner { gap: 4px 16px; padding-block: 6px; }
+  .tabs { flex-wrap: wrap; }  /* all of them in sight, in two rows where they do not fit in one */
+  .tabs { column-gap: 10px; }
+  .tabs a { padding: 8px 0; white-space: nowrap; font-size: 13.5px; }
+  .who .name, .who .role { display: none; }
+  .tabs { order: 1; flex-basis: 100%; }  /* the name and "Sign out" share the first row */
+  .hide-sm { display: none; }
+  .timeline li { grid-template-columns: 1fr; gap: 2px; }
+  /* Tables become one card per row: the cells stack, the header row goes */
+  table.stack thead { display: none; }
+  table.stack tr { display: block; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  table.stack tbody tr:last-child { border-bottom: 0; }
+  table.stack td { display: block; padding: 2px 0; border: 0; }
+  table.stack tr:has(> td.state) > td.lead { min-width: 0; }
+  table.stack td.lead { padding-bottom: 6px; }
+  table.stack td.inline { display: inline-block; margin-right: 12px; }
+  table.stack td.hide-sm { display: none; }
+  table.stack td[data-k]::before { content: attr(data-k) " "; color: var(--muted); font-size: 12px; }
+  table.stack td.muted:first-child { display: none; }
+  table.machines, table.machines tbody { display: block; }
+  table.machines thead { display: none; }
+  table.machines tr { display: grid; border-bottom: 1px solid var(--border); padding: 5px 12px; column-gap: 10px; }
+  table.machines td, table.machines th { display: block; padding: 0; border: 0; min-width: 0; }
+  table.machines tr { grid-template-columns: 64px 1fr 1fr; font-size: 13px; line-height: 1.35; padding-block: 3px; }  /* every machine on the first screen */
+  table.machines th:nth-child(1), table.machines tr.part th { width: auto; }
+  table.machines.no-gpu tr { grid-template-columns: 1fr 1fr; }
+  table.machines td.gpu { grid-column: 1; }
+  table.machines td.res[data-k="cores"] { grid-column: 2; }
+  table.machines td.res[data-k="memory"] { grid-column: 3; }
+  table.machines.no-gpu td.res[data-k="cores"] { grid-column: 1; }
+  table.machines.no-gpu td.res[data-k="memory"] { grid-column: 2; }
+  table.machines td.gpu .blocks span { white-space: normal; }  /* many GPUs: the words go under the blocks, not into the cores */
+  table.machines td.gpu:not(:has(.blocks)) { display: none; }
+  .pool .card-head .meta { display: none; }
+  table.machines td.lead, table.machines td.there, table.machines tr.part th { grid-column: 1 / -1; }
+  table.machines td.res, table.machines td.gpu { font-size: 11px; }
+  table.machines .res span { font-size: inherit; }
+  table.machines td.gpu .why { display: none; }
+  table.machines td.there .actions { flex-wrap: wrap; }
+  table.machines td.there ul.waits { display: flex; flex-wrap: wrap; gap: 0 12px; }
+  table.machines td.there > .muted { display: none; }
+  table.machines td.res.none, table.machines tr.idle td.gpu, table.machines tr.idle td.res { display: none; }
+  .pool .card-head { gap: 2px; padding: 6px 12px; }
+  .card-head .legend { font-size: 11px; gap: 0 7px; }
+  table.machines tr.silent, table.machines tr.part { padding-block: 2px; }
+  /* The Queue page: the jobs come before the machines. */
+  .page:has(#h-queue) { display: flex; flex-direction: column; }
+  .page:has(#h-queue) > [data-live="machines"] { order: 3; }
+  .page:has(#h-queue) > [data-live="machines"] ~ * { order: 4; }
+  .page:has(#h-queue) > section[aria-labelledby="h-queue"] { order: 1; }
+  .page:has(#h-queue) > section[aria-labelledby="h-recent"] { order: 2; }
   .summary p { font-size: 16px; }
+  table.done tbody tr:nth-child(n+6) { display: none; }  /* the last five finished; History has them all */
   .hbars { grid-template-columns: minmax(96px, max-content) 1fr max-content; gap: 10px; }
   .chart { overflow-x: auto; }
   .chart svg { min-width: 640px; }

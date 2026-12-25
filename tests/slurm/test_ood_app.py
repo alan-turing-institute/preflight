@@ -360,7 +360,7 @@ def test_both_tables_sort_search_and_filter_from_the_address() -> None:
     assert flipped.index('jobid">#8') < flipped.index('jobid">#7') and 'aria-sort="descending"' in flipped  # most cores first
     only_bob = queue_of("/?user=bob&sort=cores&order=desc")
     assert 'jobid">#8' in only_bob and 'jobid">#7' not in only_bob
-    assert "user=bob&amp;sort=cores&amp;order=asc" in only_bob  # the heading flips the order and keeps the filter
+    assert "user=bob&amp;sort=cores&amp;order=asc#h-queue" in only_bob  # the heading flips the order, keeps the filter, leads back
     assert 'jobid">#7' in queue_of("/?q=ALICE+train") and 'jobid">#8' not in queue_of("/?q=ALICE+train")  # every word, any case
     assert "No jobs match" in queue_of("/?q=nobody") and "1 of 2 jobs" in call(fake, "/?user=bob")[1]
     assert 'value="bob" selected' in call(fake, "/?user=bob")[1]  # the form shows the view it made
@@ -376,6 +376,7 @@ def test_both_tables_sort_search_and_filter_from_the_address() -> None:
     assert took.index('jobid">#6') < took.index('jobid">#5') < took.index('jobid">#4')  # never started: last either way
     assert 'jobid">#4' in history("/history?since=2026-10-01&q=never") and 'jobid">#5' not in history("/history?since=2026-10-01&q=never")
     assert "q=never" in history("/history?since=2026-10-01&q=never&sort=job").split('class="pager"')[0]  # headings keep the search
+    assert "#h-queue" not in history("/history?since=2026-10-01&q=never&sort=job").split('<a class="skip"')[1].split("</a>", 1)[1]
 
 
 def test_a_colour_follows_its_project_and_the_rest_share_one_grey() -> None:
@@ -500,6 +501,40 @@ def test_the_job_page_says_where_a_placed_job_runs_and_why(tmp_path: Path) -> No
     assert "<dt>Runs on</dt><dd>The &lt;lab&gt;, M2<" in page(driven, outside="lab")
 
 
+def test_the_job_page_of_a_job_that_is_over_says_why_what_it_asked_and_what_happened(monkeypatch: pytest.MonkeyPatch) -> None:
+    at = lambda hour, minute=0: datetime(2026, 10, 19, hour, minute)  # noqa: DTZ001
+    row = jobs_view.HistoryRow("8", "p:resume:lid", "p", "alice", "cpu", "FAILED", "1:0", at(9), at(9, 30), at(10), 1800, 0, 2**30, node="gpu-node-1")
+    trace = "Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: no <data>\nsrun: task 0 exited\n"
+    gave = [gpu_jobs.Event("8", gpu_jobs.EventAction.GAVE_WAY, "root", int(at(9, m).timestamp() * 1e9), {"how": how, "message": f"m{m}"})
+            for m, how in ((31, gpu_jobs.GaveWay.PAUSED), (40, gpu_jobs.GaveWay.RESUMED), (52, gpu_jobs.GaveWay.REQUEUED))]
+    record = {gpu_jobs.PLACED: {"folder": "/x"}, "submitted_at": int(at(7).timestamp()), "log": "/a/long_name/x.log", "legs": [],
+                  "check": {"command": "bin/run", "exit": 0}}
+    monkeypatch.setattr(app.placed, "load_asked", lambda _folder: SimpleNamespace(here=app.placed.Shape("normal", 8, 51200, gpus=1)))
+
+    def page(events: list[gpu_jobs.Event] = gave, start: datetime | None = None, **fields: object) -> str:
+        fake = Fake("alice")
+        backend = app.replace(fake.backend, queue=list, finished=lambda _j: app.replace(row, start=start, **fields), events=lambda _j: events,
+                              record=lambda *_a, **_k: record, log_tail=lambda *_a, **_k: trace)
+        return app.job_page(backend, "8")
+
+    over = page()
+    assert "`bin/<wbr>run` passed" in over  # the check before queuing wraps at the marks of its paths
+    assert '<span class="oneline small" title="ValueError: no &lt;data&gt;">ValueError:<wbr> no &lt;data&gt;</span>' in over
+    assert "<dt>Memory asked</dt><dd>53.7 GB<" in over and "<dt>GPUs</dt><dd>1<" in over  # its own size, not its driver's
+    assert "<summary>Gave way to higher jobs 2 times, last today 09:52</summary>" in over and over.count("Gave way") == 1 and "m40" in over
+    assert "Gave way: m31" in page(gave[:1]) and "Gave way to higher jobs" not in page(gave[:1])
+    assert "Today 07:00</span><span>Submitted<" in over and "Today 09:00</span><span>Put back in the queue<" in over
+    record["submitted_at"] = int(at(9).timestamp()) - 2
+    assert "Put back" not in page() and page().count("<span>Submitted<") == 1
+    assert "a/<wbr>long_<wbr>name/<wbr>x.<wbr>log" in over
+    assert "oneline" not in page(state="COMPLETED", exit_code="0:0")
+    assert [app._why_failed(log) for log in ("fine\nRuntimeError: a\nbye", "CUDA out of memory.\n", "all well\n")] == ["RuntimeError: a", "CUDA out of memory.", ""]
+    unknown = app.replace(Fake().backend, queue=list, finished=lambda _j: None, record=lambda *_a, **_k: None)
+    status, kind, body = app.handle(unknown, {"PATH_INFO": "/job/999999999", "REQUEST_METHOD": "GET", "SCRIPT_NAME": MOUNT})
+    missing = body.decode()
+    assert status == "404 Not Found" and kind == app.HTML_TYPE and "There is no job 999999999</strong>" in missing and f'{MOUNT}/./#h-queue">To the queue</a>' in missing
+
+
 def test_only_an_admin_sees_which_machines_others_have_added() -> None:
     told = [app.private_machines.Private("bob", "lab7<b>", "colab")]
     shown = {admin: app.machines_page(app.replace(Fake("alice").backend, private=lambda: told, is_admin=lambda _, admin=admin: admin)) for admin in (True, False)}
@@ -519,7 +554,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
                      ours=(view.Holder("9", "p: there", False),), note="No answer since 09:20: run `x <y>`", read_at=at))
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, view.Spec(gpu=specs.OnGpu("NVIDIA A100-SXM4-40GB", 1.0, 20.0, 1500.0))), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
     account = view.Account("lent", "colab", view.Terms("Lent <it>", "everyone"), offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), date(2026, 10, 30), at - 86400, 10.0, "", at)
-    pool = view.Pool(machines, (account,), ("/x/old.toml is not used: <why>",), ends_warn_days=30)
+    pool = view.Pool(machines, (account,), ("/x/old.toml is not used: <why>",), ends_warn_days=30, storages=("NAS <b>: 5 GB free",))
     page = app.machines_page(app.replace(fake.backend, pool=lambda: pool), "/r/")
     assert 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
     box, silent, lent = page[page.index(">box<"):page.index("&lt;far&gt; one<")], page[page.index("&lt;far&gt; one<"):page.index("h-account")], page[page.index("h-account"):]
@@ -533,6 +568,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     first = page[page.index("Free now"):page.index("h-machines")]
     assert "none on the machines at no cost; Lent &lt;it&gt; opens a machine (T4, A100)" in first and "13 on box. Jobs already waiting" in first and "The &lt;far&gt; one: what to do" in first and "72" not in first
     assert "50 h" in lent and "10 h" in lent and "2.5×" in lent  # what is promised to queued jobs is not left
+    assert '<p class="muted small">NAS &lt;b&gt;: 5 GB free</p>' in page
     assert "/x/old.toml is not used: &lt;why&gt;" in page
     assert "At the rate of" not in page and "Jobs that use it" not in page
     assert "at most 2 at once" in page and "you lend the account to" not in page and "large networks: " in page.lower()
@@ -541,7 +577,7 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert '<b class="num">2</b><span class="meta">at most 2 at once; 1 of them for people you lend the account to' in shared and "opens a machine" not in shared  # both places are taken
     spent = app.replace(account, lasts_days=12.4, rate_days=7.0, spenders=(view.Spender(view.Holder("7", "p: <b>", True), 2.25, "it is <faster>", "the paper"),))
     spending = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(spent,))), "/r/")
-    assert "At the rate of the last 7 days it lasts 12 days." in spending and 'href="/r/job/7"' in spending and "p: &lt;b&gt;" in spending
+    assert "At the rate of the last 7 days it lasts 12 days." in spending and 'href="/r/job/7"' in spending and "p:<wbr> &lt;b&gt;" in spending
     assert "2.2 units used" in spending and "it is &lt;faster&gt;" in spending and "waits for its result: the paper" in spending
     short = app.replace(spent, lasts_days=0.3, spenders=())
     assert "it lasts under 1 day." in app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(short,))))
@@ -582,12 +618,14 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
 def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Seen by the owner: the page still had this slurm's machines alone, and a job on a machine that calls here read "on" the node it waits at."""
     fake, view = Fake("bob"), app.pool_view
-    mac = site_config.Outside(site_config.OutsideKind.PULL, (), access=site_config.Access(title="Mac <b>"))
+    tpu = site_config.Accelerator("v9", site_config.Runs.XLA, 8, 64.0)
+    mac = site_config.Outside(site_config.OutsideKind.PULL, (tpu,), access=site_config.Access(title="Mac <b>"))
     site = app.replace(gpu_jobs.load_site(), outside={"mac": mac})
     jobs = [queued("7", "alice"), app.replace(queued("8", "bob"), name="p:resume:lid", gpus=0, outside="mac"), app.replace(queued("9", "bob"), name="p:resume:cores", gpus=0)]
     machines = (
         view.Machine("gpu-node-1", view.Terms("Our DGX", "everyone"), view.State.BUSY, "GPU in use", gpus=1, gpu="GB10", cores=20, cores_free=7, memory_gb=87.0, memory_free_gb=38.7),
         view.Machine("far", view.Terms("Far", "alice"), view.State.SILENT, "No answer", host="f", gpus=4, gpu="A100", others=3, ours=(view.Holder("5", "p: <there>", False),), note="No answer: `x`"),
+        view.Machine("lab", view.Terms("Lab", "alice"), view.State.FREE, "Free", host="l", cores=8, cores_free=8, ours_waiting=1),
         view.Machine("mac", view.Terms("Mac <b>", "alice"), view.State.BUSY, "GPU in use", accel="M2", gpus=1, gpu="M2", cores=10))
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True, count=2), view.Offer("CPU", site_config.Runs.CPU, 0, 2, 13, 0.1, True))
     account = view.Account("lent", "colab", view.Terms("Colab", "everyone"), offers, 2, 0, credit=view.Credit(110.0, "units", 0), promised=10.0, renews=date(2026, 10, 30), open_lent=1)
@@ -598,7 +636,8 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     page = app.index_page(backend, "/r/")
     assert "Whole cluster" not in page and "This machine" not in page
     table = page[page.index('id="h-pool"'):page.index('id="h-queue"')]
-    ours, far, there, colab = table.split('<td class="lead"')[1:]
+    ours, far, lab, there, colab = sorted(table.split('<td class="lead"')[1:], key=lambda row: next(i for i, t in enumerate(("Our DGX", ">Far<", ">Lab<", "Mac &lt;b", "Colab")) if t in row))
+    assert "1 of ours waits" in lab and "nothing of ours" not in lab
     assert "0 of 0" not in table  # a figure nobody has is not shown
     assert "Our DGX" in ours and "13 of 20 cores held, 49% really busy" in ours and "39.0 of 120.0 GB held" in ours  # their use is not measured: a mark, no third part
     assert ours.index('href="/r/job/7"') < ours.index('href="/r/job/9"') and "/job/8" not in ours  # the GPU's first; not the one that only drives the Mac
@@ -614,6 +653,8 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert queue.count('<td class="where">gpu-node-1</td>') == 2 and queue.count('<td class="where">Mac &lt;b&gt;</td>') == 1
     driving = row_of(queue, "8")  # one row for the job and the machine it drives, telling of the job, not of its driver
     assert cells(driving)["runs"] == "GPU" and cells(driving)["num res cores"] == cells(driving)["num res memory"] == "—"
+    on_tpu = app.replace(backend, record=lambda job_id, **_: {gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["v9"]}} if job_id == "8" else {}, site=lambda: site)
+    assert cells(row_of(app.index_page(on_tpu, "/r/"), "8"))["runs"] == "TPU"
     on_cores = app.replace(backend, record=lambda job_id, **_: {gpu_jobs.OUTSIDE: {"site": "lab", "accelerators": ["cores"]}} if job_id == "8" else {})
     assert cells(row_of(app.index_page(on_cores, "/r/"), "8"))["runs"] == "CPU"  # another slurm asked for processors alone
     with monkeypatch.context() as patch:
@@ -828,13 +869,27 @@ def test_the_columns_keys_and_sentences_follow_from_the_machines_the_site_has(mo
 def test_a_long_queue_keeps_every_job() -> None:
     long = "n" * 300
     page = queue_page(*(app.replace(queued(str(i), "alice"), name=f"p:normal:{long}-{i}") for i in range(200, 260)))
-    assert 'Running <span class="meta">60</span>' in page and all(f">{long}-{i}</a>" in page for i in (200, 259))
+    assert 'Running <span class="meta">60</span>' in page and all(f">{long}-<wbr>{i}</a>" in page for i in (200, 259))
     assert "60</a> jobs are on our GPU." in page
 
 
-def test_filters_wait_behind_one_button_that_says_how_many_are_set() -> None:
-    assert '<details class="filters" data-key="queue-filters"><summary>Filters and search</summary>' in queue_page(queued("7", "alice"))
-    assert "<summary>Filters and search · 2 set</summary>" in queue_page(queued("7", "alice"), query="?user=alice&level=normal")
+def test_filters_wait_behind_one_button_that_says_what_is_set() -> None:
+    jobs = (queued("7", "alice"), app.replace(queued("8", "alice"), state="SUSPENDED"))
+    button = '<details class="filters" data-key="queue-filters"><summary>'
+    plain = queue_page(*jobs)
+    assert f"{button}Filters and search</summary>" in plain and ">Clear</a>" not in plain
+    assert '<option value="Suspended">Suspended</option>' in plain and f'action="{MOUNT}/#h-queue"' in plain
+    assert '<a class="skip" href="#h-queue">' in plain and f'<a class="skip" href="{MOUNT}/./#h-queue">' in call(Fake(), "/history")[1]
+    over = jobs_view.HistoryRow("30", "other:normal:old", "other", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 60, 0, None)  # noqa: DTZ001
+    page = queue_page(*jobs, query="?user=alice&q=train&sort=cores", history=lambda *_: [over])
+    clear = f'<a class="meta clear" href="{MOUNT}/?sort=cores#h-queue">Clear</a>'
+    assert f"{button}User: alice, Search: train</summary>" in page and f"</details>{clear}" in page  # beside the closed panel
+    recent = page[page.index('id="h-recent"'):].split("</section>")[0]
+    assert ">#30<" not in recent and "No finished job matches" in recent and clear in recent  # the search reaches the finished too
+    chosen = queue_page(*jobs, query="?project=other", history=lambda *_: [over])
+    assert ">#30<" in chosen and '<option value="other" selected>' in chosen  # a project only finished jobs have can be picked
+    nothing = queue_page(*jobs, query="?q=nobody")
+    assert f'No jobs match</strong>Clear a filter or the search. <a class="meta clear" href="{MOUNT}/#h-queue">' in nothing
 
 
 def test_a_bar_has_three_parts_only_where_every_job_there_is_measured() -> None:
@@ -843,7 +898,8 @@ def test_a_bar_has_three_parts_only_where_every_job_there_is_measured() -> None:
     job = {"kind": app.Kind.RUNNING, "cores_now": 4.0, "mem_used": 30.0 * 1024**3, "mem_gpu": 10.0 * 1024**3}
 
     cores, memory = app._gauges(have, use, [job], lent=False, unified=True)
-    assert (cores.held, cores.other, cores.busy) == (8.0, 8.0, None) and memory.other == 50 * 1024**3  # 90 used, 40 by the job
+    assert (cores.held, cores.other, cores.busy) == (8.0, 8.0, 12.0) and memory.other == 50 * 1024**3  # 90 used, 40 by the job
+    assert "8 of 20 cores held, 60% really busy (40% by others)" in app._gauge_cell(cores, "cores")  # one meaning, measured or not
     for jobs in ([job, job | {"cores_now": None, "mem_used": None}], None):  # one job unmeasured, or one paused
         cores, memory = app._gauges(have, use, jobs, lent=False, unified=False)
         assert (cores.other, cores.busy) == (None, 12.0) and (memory.other, memory.busy) == (None, 90.0 * 1024**3)
@@ -891,6 +947,12 @@ def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table()
             assert row.count("<td") + row.count('colspan="2"') == headings, row
     assert "All history →" in recent and ">Ended<" in recent and ">Ended<" not in jobs and "Cores, average" in recent and "Memory, peak" in recent
     assert [part for part in re.findall(r'<tbody id="jobs-(\w+)">', jobs)] == ["running", "waiting", "paused"]
+    both = [app.replace(waiting, job_id=i, submitted=epoch(hour)) for i, hour in (("11", 11), ("12", 6))]
+    for order, ids in (("asc", ["7", "11", "12"]), ("desc", ["7", "12", "11"])):  # what runs first either way, then by the wait
+        ran = queue_page(running, *both, query=f"?sort=running&order={order}", elapsed=lambda: {"7": "1:00"})
+        assert re.findall(r'jobid">#(\d+)<', ran[ran.index('id="h-queue"'):ran.index('id="h-recent"')]) == ids, order
+    back = queue_page(app.replace(waiting, reason=gpu_jobs.Reason.BEGIN_TIME))
+    assert cells(row_of(back, "8"))["where"] == "put back; slurm offers it a machine again shortly"
 
 
 def test_a_paused_job_says_who_or_what_holds_it() -> None:

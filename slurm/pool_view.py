@@ -124,6 +124,7 @@ class Machine:
     ours: tuple[Holder, ...] = ()
     others: int = 0  # GPUs that others hold there
     waiting: int = 0  # jobs in its queue, everybody's
+    ours_waiting: int = 0  # of them ours, at another slurm
     note: str = ""
     read_at: float | None = None  # when it was asked; None: just now
 
@@ -387,7 +388,7 @@ def _remote(name: str, there: site_config.Remote, mine: machines.Mine, measured:
     return Machine(
         name, terms, state, label, host=there.host, spec=spec, gpus=good.gpus, gpus_free=good.gpus_free, cores=good.cpus, cores_free=good.cpus_free, memory_gb=_gb(good.mem_mb),
         memory_free_gb=_gb(good.mem_free_mb), ours=tuple(Holder(job.job, _label(job.name), False) for job in held), others=good.gpus_others,
-        waiting=good.waiting_others + sum(job.state == gpu_jobs.State.PENDING for job in good.jobs),
+        waiting=good.waiting_others + (mine_waiting := sum(job.state == gpu_jobs.State.PENDING for job in good.jobs)), ours_waiting=mine_waiting,
         note=silent or (f"closed there: {', '.join(good.closed)}" if good.closed else ""), read_at=good.at,
         **(_cards(good.cards) if good.cards else {}))
 
