@@ -716,8 +716,10 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     unfit = submit.submit([*words, "--name", "unfit", "--fetch-back", str(far / "mine"), "--", *command, "train"])
     assert world.where(unfit) == "here" and "holds a link that would lead nowhere there" in record.load_asked(record.of_job(gpu_jobs.read_sidecar(unfit))).out["free"]
     (far / "mine" / "last").unlink()
-    submit.submit([*words, "--name", "mode", "--fetch-back", str(far / "mine"), "--", *command, "train"])
-    assert "note: train: in the command, and also a folder here that does not go" in capsys.readouterr().out
+    (repo / "pkg" / "big.npy").write_text("")
+    submit.submit([*words, "--name", "mode", "--fetch-back", str(far / "mine"), "--", *command, "train", "--dir=pkg"])
+    said = capsys.readouterr().out
+    assert "note: train: in the command, and also a folder here that does not go" in said and "of pkg only what git tracks goes (big.npy does not)" in said
 
 
 @pytest.mark.parametrize(("policy", "extra", "busy_here", "said"), [

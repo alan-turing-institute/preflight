@@ -44,7 +44,7 @@ def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPOR
             entry.type, entry.mode = tarfile.DIRTYPE, 0o755
             made.addfile(entry)
         for inside, here in work.fetch:  # the job finds what it would find here
-            if Path(here).is_dir():
+            if Path(here).exists():
                 _add(made, Path(here), project / inside)
         for tool in tools:
             made.add(tool, Path(kaggle_run.TOOLS) / tool.name)

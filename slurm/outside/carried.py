@@ -36,6 +36,10 @@ _PATH = re.compile(rf"{_BEGINS}(?:(?:{_HOME}|\.\.)/{_ENDS}+|/(?!/){_ENDS}+)")
 #: The same from the user's home alone, in a file.
 _FROM_HOME = re.compile(rf"""(?<![\w./~@-])~/(?:(?!#){_ENDS})+""")
 _IS_HOME = re.compile(_HOME)
+#: What a word that is one path would hardly hold: it may be a list of paths, or a shell line.
+_SEVERAL = re.compile(r"[\s:,;]")
+#: What stands between the words of a shell line or a list.
+_BETWEEN = re.compile(r"""[\s:,;'"()|&<>]+""")
 
 
 def _whole(word: str, workdir: Path = Path("/")) -> Path:
@@ -106,7 +110,11 @@ class Places:
         if _below(path, self.folders) or (str(path) not in ("/", *SCRATCH) and any(folder.is_relative_to(path) for folder in self.folders)):
             return f"{PROJECT}/{landing(path)}"
         real = path.resolve()  # the same folder under another name
-        return next((_joined(name, real.relative_to(folder)) for folder, name in self.real if real.is_relative_to(folder)), None)
+        if found := next((_joined(name, real.relative_to(folder)) for folder, name in self.real if real.is_relative_to(folder)), None):
+            return found
+        if real.is_relative_to(top := self.repo.resolve()) and not path.is_relative_to(self.repo):  # by a link to the checkout
+            return self.there(self.repo / real.relative_to(top))
+        return None
 
     def _goes(self, inside: Path) -> bool:
         """Whether a place of the repository goes, or something below it."""
@@ -133,7 +141,10 @@ class Places:
         return re.compile(rf"{_BEGINS}(?:{'|'.join(map(re.escape, known))})(?![\w.-])(?:/{_ENDS}*)?|{_PATH.pattern}")
 
     def _one(self, word: str) -> str:
-        there = None if _only_here(path := _whole(word, self.workdir)) else self.there(path)
+        path = _whole(word, self.workdir)
+        if word.startswith("../") and path.is_relative_to(self.repo) and not self._led_out(path):
+            return word  # the same there, from whatever folder the shell line has gone to
+        there = None if _only_here(path) else self.there(path)
         return word if there is None else there + ("/" if word.endswith("/") else "")
 
     def word(self, text: str) -> str:
@@ -149,7 +160,7 @@ class Places:
 
     def _told_anew(self, path: str) -> bool:
         """Whether the word is one path that is another one there. One that stays below the working folder is the same there, but for a link."""
-        if len(_PATH.findall(path)) > 1 and not _exists(_whole(path, self.workdir)):  # `/a:/b`
+        if (len(_PATH.findall(path)) > 1 or (".." in path.split("/") and _SEVERAL.search(path))) and not _exists(_whole(path, self.workdir)):  # `/a:/b`, `cd x/../y; python z`
             return False
         if path.startswith(("/", "~/")) or ".." in path.split("/"):
             return True
@@ -164,6 +175,9 @@ class Places:
         if left := [*left, *self._left_in_repo(texts)]:
             raise Refused(f"the command names {', '.join(left)}, not sent there: name each folder with --fetch-back (the job writes it) or --data (it only reads it), "
                           "a file of the repository with --also")
+        if odd := next((path for text in texts if not _exists(_whole(path_in(text, self.workdir), self.workdir)) for word in words_within(text)
+                         if not (path := path_in(word, self.workdir)).startswith(("/", "~/", "../")) and self._told_anew(path)), None):
+            raise Refused(f"{odd}: in a shell line or a list, this leads through a link that is not there: give its whole path")
 
     def _left_outside(self, text: str) -> list[str]:
         _, named = _path_in(text, self.workdir)
@@ -180,7 +194,7 @@ class Places:
         for text in texts:
             for word in (_path_in(text, self.workdir)[1], *_PATH.findall(text)):
                 path = self._in_repo(word)
-                if path is not None and ("/" in word or path.is_file()) and not self._goes(self._in_place(path.relative_to(self.repo))):
+                if path is not None and ("/" in word or path.is_file()) and not self._goes(self._in_place(path.relative_to(self.repo))) and not (self._led_out(path) and self.there(path)):
                     found[str(path)] = None
         return list(found)
 
@@ -188,6 +202,18 @@ class Places:
         """The folders of the repository that do not go and whose name stands in the command as a word: it may mean one, or something else (`train`)."""
         paths = {word: self._in_repo(word) for text in texts if "/" not in (word := _path_in(text, self.workdir)[1])}
         return [word for word, path in paths.items() if path is not None and path.is_dir() and path != self.repo and not self._goes(self._in_place(path.relative_to(self.repo)))]
+
+    def folders_in_part(self, texts: Iterable[str]) -> dict[str, str]:
+        """The folders of the repository named in the command of which only some files go (what git tracks), each with a file that does not."""
+        found = {}
+        for word in dict.fromkeys(_path_in(text, self.workdir)[1] for text in texts):
+            path = self._in_repo(word)
+            if path is None or path == self.repo or not path.is_dir() or any(path.is_relative_to(self.repo / name) for name in self.sent) or not self._goes(path.relative_to(self.repo)):
+                continue
+            files = (Path(at, name) for at, folders, names in os.walk(path) if not _skip(folders) for name in names)
+            if left := next((file for file in files if not self._goes(file.relative_to(self.repo))), None):
+                found[word] = str(left.relative_to(path))
+        return found
 
     def _in_repo(self, word: str) -> Path | None:
         """The file or folder of the repository a word names, None when it names none."""
@@ -197,6 +223,18 @@ class Places:
             return path if path and path.is_relative_to(self.repo) and path.exists() else None
         except OSError:  # a list longer than any file name
             return None
+
+
+def _skip(folders: list[str]) -> bool:
+    """Take what Python writes by itself out of a walk."""
+    folders[:] = [name for name in folders if name != "__pycache__"]
+    return False
+
+
+def words_within(text: str) -> list[str]:
+    """The words of a shell line or a list that is one word of a command (`sh -c "..."`, `A=x:y`); [] for any other word."""
+    words = [word for word in _BETWEEN.split(text) if word]
+    return words if len(words) > 1 else []
 
 
 def path_in(word: str, workdir: Path) -> str:
@@ -252,7 +290,7 @@ def named_in_files(places: Places, files: Iterable[str], *, same_home: bool) -> 
             continue
         for word in _FROM_HOME.findall(text):
             path = _whole(word)
-            if path != Path.home() and path.exists() and not (same_home and places.there(path)):
+            if path != Path.home() and _exists(path) and not (same_home and places.there(path)):
                 found.setdefault(word, name)
         if Path(name).suffix != ".py":  # in a program an absolute path is as often an example
             for path in outside_folders([_FROM_HOME.sub("", line.partition("#")[0]) for line in text.splitlines()], places.repo):

@@ -46,6 +46,17 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
         f"PYTHONPATH={GUARD}:src": f"PYTHONPATH={GUARD}:src",
     }.items():
         assert known.translate(word) == known.word(word) == expected
+    (known.repo / "deep").mkdir()
+    known = dataclasses.replace(known, workdir=known.repo / "deep")
+    for line, expected in {
+        "cd new && python ../go.py ../out/s": "cd new && python ../go.py ../out/s",  # the line has gone elsewhere by then
+        f"--path=new/../src:{here}/cache/results/mine": f"--path=new/../src:{there}/cache/results/mine",
+        "cd new/../study; python one.py": "cd new/../study; python one.py",
+    }.items():
+        assert known.word(line) == expected
+    with pytest.raises(Refused, match="cache/results2, not sent there"):
+        known.refuse_left([f"python new/../go.py {here}/cache/results2"])
+    known = dataclasses.replace(known, workdir=known.repo)
     for word in (f"{here}/cache/results2", f"{here}/repo/../cache/results2", f"x={here}/sets/other", f"{Path.home()}/no-such-folder/out.csv"):
         (tmp_path / "sets" / "other").mkdir(exist_ok=True)
         with pytest.raises(Refused, match="not sent there: name each folder with --fetch-back"):
@@ -111,6 +122,37 @@ def test_a_file_named_here_is_there_under_the_name_the_command_has_for_it(
     found = there / kaggle_run.PROJECT / work.workdir / said
     assert ((found / name / below / "f") if form == "parent" else found).read_text() == "here"
     assert found.resolve().is_relative_to(there)  # nor by a link back to this machine's
+
+
+@given(folder=st.sampled_from(["repo/out", "repo/exp/x", "repo/latest", "repo/runs/one", "disk/one", "far/mine"]), asked=st.sampled_from(["whole", "from the top", "by a link"]),
+       form=st.sampled_from(["whole", "relative", "by a link", "whole by a link"]), wrap=st.sampled_from(["{}", "--out={}", "A=1:{}", "python go.py {}", "cd . && python go.py {}"]),
+       new=st.sampled_from(["", "/new"]), deep=st.booleans())
+@settings(max_examples=250, deadline=None)
+def test_the_job_writes_where_its_results_are_fetched_or_is_refused(
+        tmp_path_factory: pytest.TempPathFactory, folder: str, asked: str, form: str, wrap: str, new: str, *, deep: bool) -> None:
+    base = tmp_path_factory.mktemp("world").resolve()
+    repo = base / "repo"
+    for each in (repo / "sub", repo / "exp" / "x", base / "disk", base / "far"):
+        each.mkdir(parents=True)
+    (repo / "runs").symlink_to(base / "disk")
+    (repo / "latest").symlink_to("exp/x")
+    (base / "link").symlink_to(repo)
+    (repo / "run.py").write_text("")
+    links = {"repo/exp/x": "repo/latest", "repo/latest": "repo/exp/x", "repo/runs/one": "disk/one", "disk/one": "repo/runs/one", "repo/out": "link/out"}
+    other, workdir = base / links.get(folder, folder), repo / "sub" if deep else repo
+    where = {"whole": str(base / folder), "from the top": os.path.relpath(base / folder, repo), "by a link": str(other)}[asked] + new
+    path = {"whole": str(base / folder), "relative": os.path.relpath(base / folder, workdir), "by a link": os.path.relpath(other, workdir), "whole by a link": str(other)}[form] + new
+    given_ = argparse.Namespace(**vars(submit.parser().parse_args(["--project", "p", "--what", "w", "--class", "resume", "--repo", str(repo), "--workdir", str(workdir), "--entry", "run.py", "--fetch-back", where])))
+    given_.command = ["python", "run.py", wrap.format(f"{path}/s")]
+    try:
+        sent, known = hand_in._parcel(given_)
+        known.refuse_left(hand_in.words_to_find(given_.command))
+    except Refused:
+        return
+    word = submission.words_there(given_.command, "", "python3", translate=known.translate, translate_word=known.word).command[-1]
+    before, after = wrap.split("{}")
+    written = word.removeprefix(before).removesuffix(after).replace(PROJECT, "/there")
+    assert os.path.normpath(Path("/there") / workdir.relative_to(repo) / written) == os.path.normpath(f"/there/{sent.folders[0][0]}/s"), word
 
 
 def test_no_machine_may_write_where_programs_keys_or_code_are(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

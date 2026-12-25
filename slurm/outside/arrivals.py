@@ -2,8 +2,8 @@
 
 A result folder may be shared: another job adds a row to the same table, or has made a link or a checkout in it. A file there is overwritten
 only when it is still as it was when the results were sent to the machine, or as this job itself brought it. Everything else is put beside, in a folder
-of this job's own below `ASIDE`, with a line in the job's log: nothing is lost and nothing of somebody else's is replaced. Only what lies in a `.git`
-is not taken at all: git would run what stands in it.
+of this job's own below `ASIDE`, with a line in the job's log: nothing is lost and nothing of somebody else's is replaced. Only what lies in a `.git`,
+and a file called `HEAD`, is not taken at all: git would run what stands beside it.
 
 Times are those of the folder's own file system (a disk of another machine has another clock), read from a file made there for that.
 """
@@ -27,6 +27,8 @@ from outside.provider import Refused, Work
 ASIDE, PARTS = ".from-there", ".gpujobs-partial"
 RECORD = "arrivals.json"
 GIT = ".git"
+#: Without a file of this name git takes no folder for a repository (gitrepository-layout(5)), so it runs nothing that stands in one.
+HEAD = "HEAD"
 #: The mark of a Python environment, whose programs are run here (`python -m venv`).
 ENVIRONMENT = "pyvenv.cfg"
 #: How many names one line of the log shows.
@@ -105,9 +107,9 @@ class Arrivals:
         everything = self._read()
         kept = everything.get(str(folder))
         come = [name for name in dict.fromkeys(map(os.path.normpath, names)) if os.path.lexists(parts / name)]
-        if gits := [name for name in come if GIT in Path(name).parts]:
-            self._tell(kept, f"{folder}: what lies in a {GIT} there is not taken ({gits[0]})", GIT)
-            come = [name for name in come if GIT not in Path(name).parts]
+        if gits := [name for name in come if {GIT, HEAD} & {*Path(name).parts}]:
+            self._tell(kept, f"{folder}: what lies in a {GIT} there, or is called {HEAD}, is not taken ({gits[0]})", GIT)
+            come = [name for name in come if name not in gits]
         if kept is not None:  # first: a run that is cut short leaves files here that nobody noted
             kept["ours"], kept["coming"] = _ours(folder, kept), {name: _same(parts / name) for name in come}
             gpu_jobs.write_json(self.record, everything)
@@ -188,6 +190,8 @@ def _change_time(path: Path) -> int | None:
 
 def _changed_since(path: Path, kept: dict[str, object], name: str) -> bool:
     """Whether somebody else wrote the file since (no program can set its change time), or has a folder of that name."""
+    with contextlib.suppress(OSError):  # of a network disk only an open asks the server whether another machine wrote it (nfs(5), close-to-open)
+        os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
     now, sent = _change_time(path), kept["sent"]
     return now is not None and now != kept["ours"].get(name) and (sent is None or now > sent or path.is_symlink() or path.is_dir())
 

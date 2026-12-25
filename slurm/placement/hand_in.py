@@ -147,6 +147,8 @@ def _not_found_there(known: carried.Places, sent: Sequence[str], words: Sequence
     named = known.folders_named(words)
     found = [f"{path} ({name})" for path, name in carried.named_in_files(known, sent, same_home=same_home).items()]
     said = [f"note: {', '.join(named)}: in the command, and also {'folders' if len(named) > 1 else 'a folder'} here that do{'' if len(named) > 1 else 'es'} not go. If it is meant: --data, or --fetch-back when the job writes it"] if named else []
+    if part := known.folders_in_part(words):
+        said.append(f"note: of {', '.join(f'{name} only what git tracks goes ({left} does not)' for name, left in part.items())}. If the job needs the rest: --data")
     if not found:
         return said
     return [*said, (f"note: its files name paths that another machine does not have: {', '.join(found[:SHOWN])}{f' and {len(found) - SHOWN} more' if len(found) > SHOWN else ''}. If this job "
@@ -209,10 +211,14 @@ def _parcel(arguments: argparse.Namespace) -> tuple[submission.Parcel, carried.P
 
     folders = (*sent.folders, *((inside(at[given]), str(at[given].resolve())) for given in writes))
     more = tuple(carried.sent_through_a_link(repo, inside(at[given])) if at[given].is_relative_to(repo) else carried.sent_whole(at[given]) for given in reads)
-    return (dataclasses.replace(sent, folders=folders, carried=more),
-            carried.Places(repo, alias, tuple(at[given] for given in (*reads, *writes) if not at[given].is_relative_to(repo)), base,
-                           tuple(name for _, name in sent.plan.outside if base), (*sent.plan.files, *sent.plan.data, *(inside(at[given]) for given in (*reads, *writes)), *(name for name, _ in sent.folders)),
-                           workdir, tuple(sorted(((at[given].resolve(), f"{PROJECT}/{inside(at[given])}") for given in (*reads, *writes)), key=lambda one: len(str(one[0])), reverse=True))))
+    both = (*reads, *writes)
+    known = carried.Places(
+        repo, alias, base=base, workdir=workdir,
+        folders=tuple(at[given] for given in both if not at[given].is_relative_to(repo)),
+        based=tuple(name for _, name in sent.plan.outside if base),
+        sent=(*sent.plan.files, *sent.plan.data, *(inside(at[given]) for given in both), *(name for name, _ in sent.folders)),
+        real=tuple(sorted(((at[given].resolve(), f"{PROJECT}/{inside(at[given])}") for given in both), key=lambda one: len(str(one[0])), reverse=True)))
+    return dataclasses.replace(sent, folders=folders, carried=more), known
 
 
 def _as_named(repo: Path, alias: Path, given: str) -> Path:
@@ -225,7 +231,7 @@ def _as_named(repo: Path, alias: Path, given: str) -> Path:
 
 def _refuse_two_readings(arguments: argparse.Namespace, repo: Path, workdir: Path, at: Mapping[str, Path]) -> None:
     """A name after `--data` or `--fetch-back` is read from the repository's top, the same name in the command from the working folder."""
-    words = {carried.path_in(word, workdir) for word in words_to_find(arguments.command, arguments.check or "")}
+    words = {carried.path_in(word, workdir) for text in words_to_find(arguments.command, arguments.check or "") for word in (text, *carried.words_within(text))}
     for given, path in at.items():
         ours = Path(os.path.normpath(workdir / given))
         if not Path(given).is_absolute() and not given.startswith("~") and ours != path and any(Path(word).is_relative_to(given) for word in words if word):

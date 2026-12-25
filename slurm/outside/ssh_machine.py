@@ -59,7 +59,7 @@ def _literal(path: str) -> str:
 
 
 def _size(folder: Path) -> int:
-    return sum(path.lstat().st_size for path in folder.rglob("*") if path.is_file())
+    return sum(path.lstat().st_size for path in ([folder] if folder.is_file() else folder.rglob("*")) if path.is_file())
 
 
 @dataclass(frozen=True)
@@ -197,11 +197,15 @@ class SshMachine:
         return f"setsid nohup python3 {state}/warden.py {state}/warden.json >> {state}/warden.log 2>&1 < /dev/null & echo $! > {state}/warden.pid"
 
     def _send_results(self, work: Work) -> None:
-        standing = [(inside, here) for inside, here in work.fetch if Path(here).is_dir()]
+        standing = [(inside, here) for inside, here in work.fetch if Path(here).exists()]
         if self.there.link_max_mb and (over := remote.over_link(sum(_size(Path(here)) for _, here in standing), self.there.link_max_mb)):
             raise Refused(f"the earlier results in {', '.join(here for _, here in standing)}: {over}")
         for inside, here in standing:
             target = f"{self.root}/{inside}"
+            if Path(here).is_file():  # the result is one file, by whatever link it is named here
+                self._call(f"mkdir -p {shlex.quote(os.path.dirname(target))}")
+                self._rsync(["rsync", "-aL", here, f"{self.there.host}:{target}"], fine=remote.SENT)
+                continue
             self._call(f"mkdir -p {shlex.quote(target)}")
             self._rsync(["rsync", "-a", f"--exclude=/{ASIDE_HERE}", f"--exclude=/{PARTS}", f"{here}/", f"{self.there.host}:{target}/"], fine=remote.SENT)
 
@@ -238,7 +242,7 @@ class SshMachine:
             new = f"[ ! -f {state}/sent-{number} ] || find . -type f{settled} -print0 | LC_ALL=C sort -z | LC_ALL=C comm -z -13 {state}/sent-{number} -"
             names = self._call(f"{written}{settled} -print0 && {{ {new}; }} || true")
             bring(folder, here, b"".join(name + b"\0" for name in dict.fromkeys(names.split(b"\0")) if name))
-            if ended and self._call(f"[ ! -f {shlex.quote(folder)} ] || echo file").strip():  # the job made a file of that name
+            if ended and self._call(f"[ ! -f {shlex.quote(folder)} ] || find {shlex.quote(folder)} -cnewer {state}/sent").strip():  # the job wrote a file of that name
                 bring(os.path.dirname(folder), str(Path(here).parent), os.fsencode(Path(inside).name) + b"\0")
             if not ended:
                 newer = self._call(f"{written} ! -mmin +{SETTLED_MIN} -print0 > {state}/newer || exit 0; python3 - {state}/newer {state}/aside",

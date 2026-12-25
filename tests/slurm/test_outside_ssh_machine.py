@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -315,6 +316,8 @@ def test_a_result_comes_home_by_whatever_name_the_job_has_for_it(
     (["--fetch-back", "out"], ["../go.py", "out/s", "../go.py"], "sub", "Give the whole path"),  # the repository's `out`, or `sub/out`
     (["--fetch-back", "out", "--fetch-back", "out/deep"], ["go.py", "out/s", "go.py"], ".", "lies in --fetch-back out"),
     (["--fetch-back", "out"], ["go.py", "out/s", "~/notes"], ".", "repo/notes, not sent there"),
+    (["--fetch-back", "BASE/disk/new"], ["go.py", "python go.py runs/new/s go.py"], ".", "runs/new/s: in a shell line or a list"),
+    (["--fetch-back", "out"], ["../go.py", "python ../go.py out/s"], "sub", "Give the whole path"),
 ])
 def test_what_would_be_lost_is_refused(checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], command: list[str], workdir: str, why: str) -> None:
     monkeypatch.setenv("HOME", str(checkout))
@@ -458,7 +461,7 @@ def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachin
     (out / "table").write_text("job1\n")
     (out / "mine").write_text("1")
     line = ("echo job2 >> out/table; echo 2 > out/mine; mkdir -p out/latest out/clone/.git/hooks out/env/bin; "
-            "for f in latest/a clone/run.py clone/.git/hooks/pre-commit env/bin/python; do echo theirs > out/$f; done; mkdir out/note; echo 1 > out/note/x; echo 'gitdir: x' > out/.git")
+            "for f in latest/a clone/run.py clone/.git/hooks/pre-commit env/bin/python; do echo theirs > out/$f; done; mkdir out/note; echo 1 > out/note/x; echo 'gitdir: x' > out/.git; echo x > out/HEAD")
     work = replace(work, command=("bash", "-c", line), resumes=False, placed=True)  # one that never goes on, yet finds what it would find here
     machine.start(work, **PLAIN)
     wait(machine)
@@ -474,7 +477,7 @@ def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachin
     assert {str(path.relative_to(beside)) for path in beside.rglob("*") if path.is_file()} == {"table", "latest/a", "clone/run.py", "env/bin/python", "note/x"}
     assert not (out / "clone" / "run.py").exists() and not (out / "clone" / ".git" / "hooks").exists() and not (out / "env" / "bin").exists()
     assert (said := capsys.readouterr().out).count("was changed here meanwhile") == 1 and str(beside) in said and "and 2 more" in said
-    assert said.count("what lies in a .git there is not taken (") == 1 and (out / "note").read_text() == "a file here"
+    assert said.count("what lies in a .git there, or is called HEAD, is not taken (") == 1 and not (out / "HEAD").exists() and (out / "note").read_text() == "a file here"
     Path(machine.root, "out", "mine").write_text("3")
     machine.fetch(work, ended=True)
     assert (out / "mine").read_text() == "3"  # what this job brought it may bring again
@@ -496,6 +499,19 @@ def test_a_file_written_outside_the_result_folders_is_named_before_the_machine_g
     assert capsys.readouterr().out == ""
     machine.fetch(work, ended=True)
     assert f"stay on gj-1 and are lost with it: {landing(tmp_path / 'here' / 'far')}/other, my logs/a. Name" in capsys.readouterr().out
+
+
+def test_a_result_that_is_one_file_goes_on_from_what_is_here(machine: SshMachine, work: Work, tmp_path: Path) -> None:
+    table = work.repo / "table"
+    table.write_text("leg1\n")
+    work = replace(work, fetch=(("table", str(table)),), command=("sh", "-c", "echo leg2 >> table"))
+    machine.start(work, **PLAIN)
+    wait(machine)
+    machine.fetch(work, ended=True)
+    assert table.read_text() == "leg1\nleg2\n"
+    packed.pack(work, tmp_path / "pack.tar")
+    with tarfile.open(tmp_path / "pack.tar") as made:
+        assert made.extractfile("project/table").read() == b"leg1\nleg2\n"
 
 
 def test_results_that_became_unfit_after_the_hand_in_are_not_sent(machine: SshMachine, work: Work, tmp_path: Path) -> None:
