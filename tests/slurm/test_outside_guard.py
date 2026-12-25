@@ -15,7 +15,15 @@ import machines
 import pauses
 import pytest
 import site_config
-from outside import balances, book, files, guard, slurm_job, submission
+from outside import (
+    balances,
+    book,
+    files,
+    guard,
+    lenders,
+    slurm_job,
+    submission,
+)
 from outside.driver import End, Spell, Why
 from outside.provider import Credit, NotCopied, Phase, Status, Unreadable, Work
 from outside.slurm_job import PARKED, SlurmJob, own_pause
@@ -265,13 +273,13 @@ def test_results_a_service_keeps_are_asked_for_again_until_the_work_is_forgotten
 def test_what_is_open_elsewhere_is_kept_with_the_time_it_was_first_seen(folder: Path) -> None:
     service = Service("gj-7-0", "", "mine")
     assert guard.elsewhere("c") is None
-    guard.sweep("c", service, 100.0)
+    guard.sweep("c", (), service, 100.0)
     service.open_now = ["gj-7-0", "mine"]
-    guard.sweep("c", service, 400.0)
+    guard.sweep("c", (), service, 400.0)
     assert guard.elsewhere("c") == guard.Elsewhere(400.0, {"mine": 100.0})  # the job's own machine is no stranger; the closed one is gone
     assert "gj-7-0" in service.open_now  # its job still has it
     files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended=End.NOT_OPENED)])  # given up, but the service lent it after all
-    guard.sweep("c", service, 500.0, out=lambda _: None)
+    guard.sweep("c", (), service, 500.0, out=lambda _: None)
     assert service.open_now == ["mine"] and guard.elsewhere("c").since == {"mine": 100.0}
 
 
@@ -281,8 +289,39 @@ def test_a_job_number_given_out_again_does_not_close_the_machine_at_work(folder:
         other = files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), id=name)).parent
         files.save_spells(other, "7", [Spell("gj-7-0", "T4", 0.0, ended=ended)])
     files.save_spells(folder, "7", [])
-    guard.sweep("c", service, 100.0, out=lambda _: None)
+    guard.sweep("c", (), service, 100.0, out=lambda _: None)
     assert service.open_now == ["gj-7-0"]
+
+
+def test_a_run_of_another_table_of_the_account_is_ours_and_is_not_closed(folder: Path) -> None:
+    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended=End.REFUSED)])  # not taken at c, so the job went on to d, where it counts anew
+    there = files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), site="d")).parent
+    files.save_spells(there, "7", [Spell("gj-7-0", "TPU", 1.0)])
+    service = Service("gj-7-0", "gj-9-0")
+    guard.sweep("c", ("d",), service, 100.0, out=lambda _: None)
+    assert service.open_now == ["gj-7-0", "gj-9-0"] and guard.elsewhere("c").since == {"gj-9-0": 100.0}
+    files.save_spells(folder, "7", [])
+    assert guard.strangers("c", ("d",), service) == ["gj-9-0"]
+
+
+def test_only_tables_with_one_sign_in_are_one_account() -> None:
+    kinds, here = site_config.OutsideKind, str(Path.home())
+    login = site_config.Remote("lab", "~/jobs")
+    tables = {
+        "gpu": dataclasses.replace(SITE, kind=kinds.KAGGLE, tool="~/bin/kaggle"), "cpu": dataclasses.replace(SITE, kind=kinds.KAGGLE, tool=f"{here}/bin/kaggle"),
+        "hers": dataclasses.replace(SITE, kind=kinds.KAGGLE, tool="~/bin/kaggle", env_file="~/hers.env"),
+        "mac": dataclasses.replace(SITE, kind=kinds.PULL), "laptop": dataclasses.replace(SITE, kind=kinds.PULL),
+        "lab": login, "lab_big": dataclasses.replace(login, storage="s"), "lab_other": dataclasses.replace(login, root="~/other"),
+    }
+    assert {name: lenders.beside(name, there, tables) for name, there in tables.items()} == {
+        "gpu": ("cpu",), "cpu": ("gpu",), "hers": (), "mac": (), "laptop": (), "lab": ("lab_big",), "lab_big": ("lab",), "lab_other": ()}
+
+
+def test_a_job_never_gives_a_name_twice_wherever_it_goes(folder: Path) -> None:
+    there = files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), site="d")).parent
+    assert SlurmJob("7", there, "d").next_number() == 1  # its machine at c may still be open
+    files.save_spells(there, "7", [Spell("gj-7-1", "T4", 0.0)])
+    assert [SlurmJob(job, there, "d").next_number() for job in ("7", "8")] == [2, 0]
 
 
 def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(
@@ -309,24 +348,26 @@ def test_what_an_ended_submission_left_here_goes_after_a_while_and_nothing_else(
 def test_the_report_says_what_is_left_promised_open_elsewhere_and_used(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     site = site_config.Outside(site_config.OutsideKind.COLAB, (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 12.0, rate=9.0),
                                site_config.Accelerator("L4", site_config.Runs.CUDA, 12, 52.0, rate=4.0)), max_open=2)
-    monkeypatch.setattr(credit.lenders, "lender", lambda *_: Service("gj-7-0", ""))
+    monkeypatch.setattr(credit.lenders, "lender", lambda *_: Service("gj-7-0", "gj-8-0", ""))
+    there = files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), site="d")).parent
+    files.save_spells(there, "8", [Spell("gj-8-0", "T4", 0.0)])  # d is another table of the same account
     monkeypatch.setattr(submission, "promised", lambda _: 3.5)
     now = credit.time.time()
     book.write(book.path_of("c"), book.Entry("gj-7-0", "w", "7", "p", "T4", now - 3600, now, rate=1.5, measured=True))
     real = site_config.load()
-    text = "\n".join(credit.report(machines.Mine(dataclasses.replace(real, outside={"c": site})), "c", 30))
-    assert "9.00 units left; 3.50 promised to jobs already queued; 2 machine(s) open on the account" in text
+    text = "\n".join(credit.report(machines.Mine(dataclasses.replace(real, outside={"c": site, "d": site})), "c", 30))
+    assert "9.00 units left; 3.50 promised to jobs already queued; 3 machine(s) open on the account" in text
     assert "1 of them opened outside this pool: no name (a browser)" in text
     assert "T4: cuda" in text and "1.5 units an hour, measured" in text and "4 units an hour, listed" in text
     assert "used in 30 days by p: 1.50 units" in text
-    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": site, "d": dataclasses.replace(site)}))
+    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": site, "d": site, "e": site}))
     asked: list[str | int] = []
     monkeypatch.setattr(credit.guard, "step", lambda name, *_a, **_k: asked.append(name))
     monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
-    monkeypatch.setattr(credit.guard, "sweep", lambda name, *_: asked.append(f"sweep {name}"))
+    monkeypatch.setattr(credit.guard, "sweep", lambda name, beside, *_: asked.append(f"sweep {name} {beside}"))
     monkeypatch.setattr(credit.guard, "prune", lambda name, *_a, keep_days, **_k: asked.append(keep_days))
-    assert credit.main(["guard"]) == 0 and asked == ["c", 30, "sweep c"]  # nothing was ever opened at d
-    assert [(kept.left, kept.open) for kept in balances.read("c", "")] == [(9.0, 2)] and not balances.read("d", "")
+    assert credit.main(["guard"]) == 0 and asked == ["c", 30, "sweep c ('d', 'e')", "d", 30, "sweep d ('c', 'e')"]  # nothing was ever opened at e
+    assert [(kept.left, kept.open) for kept in balances.read("c", "")] == [(9.0, 3)] and not balances.read("e", "")
     assert credit.main(["nowhere"]) == 1
     hers = dataclasses.replace(site, access=site_config.Access(owner="her", users=("her",)))
     monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(real, outside={"c": hers}))

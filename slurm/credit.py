@@ -40,7 +40,7 @@ def report(mine: machines.Mine, name: str, days: float) -> list[str]:
     refresh = f", renews {seen.renews:%d %b %Y}" if seen.renews else ""
     promised = f"promised unknown ({seen.promised_why})" if seen.promised is None else f"{seen.promised:.2f} promised to jobs already queued"
     lines = [f"{name}: {credit.said}{refresh}; {promised}; {credit.open_machines} machine(s) open on the account"]
-    if strangers := guard.strangers(name, provider):
+    if strangers := guard.strangers(name, lenders.beside(name, site, {**mine.site.remotes, **mine.site.outside}), provider):
         lines.append(f"  {len(strangers)} of them opened outside this pool: {', '.join(n or 'no name (a browser)' for n in strangers)}; "
                      "they use credit until they are closed there")
     for a in seen.offers:
@@ -95,7 +95,7 @@ def run_guard(site: site_config.Site) -> int:
                 raise Unreadable(damaged)
             guard.lent(name, there, provider, queue)
             guard.prune(name, queue, keep_days=there.keep_work_days, now=time.time(), kept=kept)
-            guard.sweep(name, provider, time.time())
+            guard.sweep(name, lenders.beside(name, there, {**site.remotes, **site.outside}), provider, time.time())
             if there.kind is not site_config.OutsideKind.SLURM:
                 balances.note(name, file, provider.credit, time.time(), site.tuning.balance_record_s)
         except (site_config.SiteError, Refused, Unreadable, *lent_runs.DAMAGED, KeyError, TypeError) as error:  # one account's trouble leaves the others looked after

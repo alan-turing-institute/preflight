@@ -52,6 +52,9 @@ class Slurm:
         self.parked: list[tuple[float, str]] = []
         self.holds, self.why = True, Why.CANCELLED
 
+    def next_number(self) -> int:
+        return len(self.spells())
+
     def spells(self) -> list[Spell]:
         return list(self.saved)
 
