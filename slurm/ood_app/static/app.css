@@ -430,6 +430,8 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs td.where details { display: inline-block; vertical-align: top; }
   table.jobs td.where::after { content: "\A"; white-space: pre; }
   table.jobs tr.job > td.took, table.jobs tr.job > td.waited { float: right; margin-left: 8px; }
+  table.jobs tr.job > td.took:not(:empty)::before { content: "ran "; }  /* no heading says it here */
+  table.jobs tr.job.running > td.took::before { content: "running "; }
   table.jobs td.runs::before, table.jobs td.where::before, table.jobs td.started::before { content: " · "; color: var(--muted); }
   table.jobs td.queued, table.jobs td.started { color: var(--muted); font-size: 12.5px; }
   table.jobs td.queued::before { content: attr(data-k) " "; }
