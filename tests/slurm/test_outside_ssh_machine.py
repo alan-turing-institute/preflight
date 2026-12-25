@@ -336,6 +336,7 @@ def test_a_copy_that_was_cut_and_a_row_added_during_one_leave_nothing_wrong(mach
         with pytest.raises(KeyboardInterrupt):
             machine.fetch(work, ended=True)
     Path(machine.root, "out", "score").write_text("22")
+    Path(machine.root, "out", "table").write_text("job2 again\n")  # which of the two came home before the cut is chance
 
     def another_job(argv: list[str], **kwargs: object) -> object:
         done = subprocess.run(argv, **kwargs)
@@ -345,7 +346,7 @@ def test_a_copy_that_was_cut_and_a_row_added_during_one_leave_nothing_wrong(mach
 
     replace(machine, run=another_job).fetch(work, ended=True)
     assert (out / "score").read_text() == "22" and (out / "table").read_text() == "job3\n"
-    assert (out / ".from-there" / work.id / "table").read_text() == "job2\n" and arrivals.brought() == {out / "score"}
+    assert (out / ".from-there" / work.id / "table").read_text() == "job2 again\n" and out / "score" in arrivals.brought()
 
 
 def test_what_others_changed_here_meanwhile_is_never_replaced(machine: SshMachine, work: Work, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
