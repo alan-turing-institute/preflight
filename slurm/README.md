@@ -1104,7 +1104,7 @@ Your code is frozen when the job is queued, and each other machine gets that cop
 | What is sent | How it is named |
 |---|---|
 | the code | `--repo` (default: the git checkout of `--workdir`) and `--entry` (default: the script or `-m` module in the command), with all it imports |
-| settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a tracked file the command names goes by itself. A folder of settings that only the program's code names, such as Hydra's `conf`, is not found by itself: name it here |
+| settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a Python file takes its package and all it imports along; a tracked file the command names goes by itself. A folder of settings that only the program's code names, such as Hydra's `conf`, is not found by itself: name it here |
 | data | `--data DIR`, inside the repository or not. With `--data-base` or `--data-env` it goes to the machine's own data folder, as for another site |
 | earlier results | the `--fetch-back` folder itself, with what is in it, for a `restart` job too. It may be a folder or one file, and lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from (a Python environment, `.git`), or one with source files: another machine writes into it. No `--data` or other `--fetch-back` folder may lie in it, nor it in one. One that holds a link which leads nowhere there, or a checkout below it, keeps the job here |
 

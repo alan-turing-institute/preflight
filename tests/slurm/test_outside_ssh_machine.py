@@ -184,6 +184,16 @@ def test_a_failed_setup_a_wrong_import_and_a_dead_machine_are_told_apart(machine
             ask()
 
 
+def test_code_that_cannot_load_there_is_refused_before_the_data_goes(machine: SshMachine, work: Work) -> None:
+    wrong = replace(work, setup="", names=("not_sent",))
+    with pytest.raises(Refused, match="not_sent -> not found"):
+        machine.start(wrong, **PLAIN)
+    assert not Path(machine.root, "in").exists()
+    with pytest.raises(Refused, match="not_sent -> not found"):  # the set-up may bring the name, so it is asked after that
+        machine.start(replace(wrong, setup="true"), **PLAIN)
+    assert Path(machine.root, "in", "x").exists()
+
+
 def test_the_wrong_machine_starts_nothing_and_a_command_is_ended_there_when_its_time_is_up(machine: SshMachine, work: Work) -> None:
     with pytest.raises(Refused, match="grep -q T4"):
         machine.start(work, check="echo K80 | grep -q T4", until=time.time() + 60)

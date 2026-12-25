@@ -133,7 +133,7 @@ def relative_targets(importer: Path, node: ast.ImportFrom) -> list[Path]:
     return found
 
 
-def closure(entry: Path, search: list[Path]) -> tuple[set[Path], set[str]]:
+def closure(entry: Path, search: list[Path], known: frozenset[Path] = frozenset()) -> tuple[set[Path], set[str]]:
     """Every first-party file reachable from ``entry`` by any import.
 
     ⛔ Walks ``ast.walk`` over the WHOLE tree rather than the module's top-level
@@ -144,6 +144,7 @@ def closure(entry: Path, search: list[Path]) -> tuple[set[Path], set[str]]:
     Args:
         entry: The script the job actually runs.
         search: Roots passed to :func:`resolve_module`.
+        known: Files already walked, which are not read again.
 
     Returns:
         The absolute paths reachable from ``entry`` (including ``entry``), and
@@ -159,7 +160,7 @@ def closure(entry: Path, search: list[Path]) -> tuple[set[Path], set[str]]:
     pending = [entry.resolve()]
     while pending:
         path = pending.pop()
-        if path in seen:
+        if path in seen or path in known:
             continue
         seen.add(path)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -430,6 +431,42 @@ def covered_files(
     return sorted(inside | set(also))
 
 
+def named_code(also: list[str], local_root: Path, search: list[Path], members: set[Path]) -> set[Path]:
+    """What the Python files of ``--also`` need beyond `members`: their packages' ``__init__.py`` and all they import.
+
+    A job names a module there because no import does (a settings file or a command inside a string chooses it), and it
+    runs like any other. 2026-12-25: job 5097 went to another machine with two such modules and nothing around them, so
+    the package was loaded from another checkout there, which the import check refused after a copy of four minutes.
+
+    A file on no search root is a script, whose own folder Python searches. One that does not parse is covered as it is:
+    a folder given whole may hold a template.
+    """
+    found: set[Path] = set()
+    missing: set[str] = set()
+    local_root = local_root.resolve()
+    for name in also:
+        path = (local_root / name).resolve()
+        if path.suffix != ".py" or path in members or path in found:
+            continue
+        starts = [path]
+        for folder in path.parents:
+            init = folder / "__init__.py"
+            if not folder.is_relative_to(local_root) or not init.is_file():
+                break
+            starts.append(init)
+        for start in starts:
+            try:
+                reached, unresolved = closure(start, [*search, path.parent], frozenset(members | found))
+            except SyntaxError as exc:
+                print(f"[parity] note: the imports of {name} are not followed: cannot parse {exc.filename}")
+                continue
+            found |= reached
+            missing |= unresolved
+    for head, where in sorted(unreachable_first_party(missing, local_root).items()) if missing else ():
+        print(f"[parity] note: a file of --also imports {head}, on no search root: --search {where.parent.relative_to(local_root)} covers it")
+    return found
+
+
 def search_roots(entry: Path, local_root: Path, extra: list[str]) -> list[Path]:
     """The import roots the closure walks, in order: `extra` (repo-relative), the entrypoint's folder, then `src`.
 
@@ -503,6 +540,7 @@ def plan_comparison(
     relatives = covered_files(members, local_root, arguments.also)
     if relatives is None:
         return None
+    relatives = covered_files(members | named_code(arguments.also, local_root, search, members), local_root, arguments.also)
     return entry, relatives, allowances
 
 
@@ -618,7 +656,8 @@ def main() -> int:
         action="append",
         default=[],
         help=(
-            "extra repo-relative file to cover (repeatable). The closure walks"
+            "extra repo-relative file to cover (repeatable), a Python file with all"
+            " it imports. The closure walks"
             " PYTHON imports, so a shell supervisor, a launcher or a config that"
             " the job depends on is invisible to it unless named here"
         ),

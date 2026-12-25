@@ -149,9 +149,12 @@ class SshMachine:
         """Everything before the command: the code, the data, what earlier machines produced, the set-up, and the checks."""
         inside = self._inside(work)
         try:
+            if not work.setup and Path(work.python[-1]).is_absolute():  # else the set-up or the data may bring the Python
+                self._send_code(work)
+                self._call(f"mkdir -p {shlex.quote(inside)}")
+                self._check_imports(work)  # seconds; the data below may take many minutes
             self._send_data(work)  # before the code: a data folder may hold code too, and the job runs the copy that was frozen
-            remote.sync(self.there, self.root, work.code, list(work.files), [])
-            remote.verify(self.there, self.root, work.code, list(work.files))
+            self._send_code(work)
             self._call(f"mkdir -p {shlex.join([inside, self._state, *(f'{self.root}/{folder}' for folder in work.made_first())])}")
             Arrivals.of(work).note_sent(Path(here) for _, here in work.fetch)
             self._send_results(work)  # the job finds what it would find here
@@ -160,8 +163,7 @@ class SshMachine:
                 self._call(f"cd {shlex.quote(self.root)} && {limited}", timeout=self.copy_timeout_s + self.call_timeout_s)
             if check:
                 self._call(check)
-            plan = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
-            remote.check_imports(self.there, inside, plan, list(work.python), os.path.relpath(self.root, inside))
+            self._check_imports(work)
             if work.check:
                 limited = shlex.join(["timeout", f"{CHECK_S}", "sh", "-c", work.check])
                 self._call(f"cd {shlex.quote(inside)} && {limited}", timeout=CHECK_S + self.call_timeout_s)
@@ -169,6 +171,15 @@ class SshMachine:
             raise Unreachable(str(error)) from None
         except (remote.RemoteRefused, NotCopied) as error:
             raise Refused(str(error)) from None
+
+    def _send_code(self, work: Work) -> None:
+        remote.sync(self.there, self.root, work.code, list(work.files), [])
+        remote.verify(self.there, self.root, work.code, list(work.files))
+
+    def _check_imports(self, work: Work) -> None:
+        inside = self._inside(work)
+        plan = remote.Plan(work.code, list(work.files), [], [], list(work.roots), list(work.names))
+        remote.check_imports(self.there, inside, plan, list(work.python), os.path.relpath(self.root, inside))
 
     def _send_data(self, work: Work) -> None:
         self._copy_data(work, self.root)
