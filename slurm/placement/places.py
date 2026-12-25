@@ -57,11 +57,13 @@ class Option:
 
 def short_of_memory(asked: Asked, card_gb: float | None, other_gb: float) -> str:
     """`card_gb`: the GPU's own memory, None where it works in the machine's."""
-    if asked.card_gb is None or asked.other_gb is None:
+    if asked.card_gb is None or asked.other_gb is None or asked.total_gb is None:
         return UNKNOWN_MEMORY
     if card_gb is None:
-        return "" if asked.card_gb + asked.other_gb <= other_gb else f"it needs {asked.card_gb + asked.other_gb:.0f} GB of memory, and that machine has {other_gb:.0f}"
+        return "" if asked.total_gb <= other_gb else f"it needs {asked.total_gb:.0f} GB of memory, and that machine has {other_gb:.0f}"
     if asked.card_gb > card_gb:
+        if not asked.split_known:
+            return f"that GPU has {card_gb:.0f} GB, and all {asked.card_gb:.0f} of --mem count as GPU memory until --card-gb N says what the job needs"
         return f"it needs {asked.card_gb:.0f} GB of GPU memory, and that GPU has {card_gb:.0f}"
     return "" if asked.other_gb <= other_gb else f"it needs {asked.other_gb:.0f} GB beside the GPU, and that machine has {other_gb:.0f}"
 
@@ -277,8 +279,8 @@ def table(options: Sequence[Option], paid: Paid, chosen: Option | None, *, waite
     return ["  ".join([*(cell.ljust(width) for cell, width in zip(row, widths, strict=False)), row[-1]]).rstrip() for row in rows]
 
 
-def needs(name: str | None, mem_mb: int | None, card_gb: float | None) -> tuple[float | None, float | None]:
-    """The GPU memory a job needs and what it needs beside it, in GB: as said, else the highest of its last clean runs here plus the
+def needs(name: str | None, mem_mb: int | None, card_gb: float | None) -> tuple[float | None, float | None, bool]:
+    """The GPU memory a job needs, what it needs beside it, in GB, and whether the two are told apart: as said, else the highest of its last clean runs here plus the
     usual margin, else all of `--mem` for either, since nobody knows how it is shared out. None: not known."""
     said = mem_mb * gpu_jobs.SLURM_MB / gpu_jobs.GB if mem_mb else None
     runs = [(float(leg["peak_gpu_mib"]) * gpu_jobs.SLURM_MB, float(leg.get("peak_mem_bytes") or 0))
@@ -287,7 +289,7 @@ def needs(name: str | None, mem_mb: int | None, card_gb: float | None) -> tuple[
     card, other = (max(column) * more for column in zip(*runs, strict=True)) if runs else (said, said)
     if card_gb is not None:
         other = other if runs else max(said - card_gb, 0.0) if said else None
-    return card_gb if card_gb is not None else card, other
+    return card_gb if card_gb is not None else card, other, bool(runs) or card_gb is not None
 
 
 def _newest(name: str | None) -> list[Mapping[str, object]]:

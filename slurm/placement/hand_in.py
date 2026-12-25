@@ -366,10 +366,10 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
             works[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, runs=runs, held=held)
         except Refused as error:
             out[each] = str(error)
-    card_gb, other_gb = places.needs(name, here.mem_mb or None, arguments.card_gb)
+    card_gb, other_gb, split_known = places.needs(name, here.mem_mb or None, arguments.card_gb)
     asked = Asked(work_id, arguments.project, arguments.name, arguments.job_class == gpu_jobs.JobClass.RESUME, here, bound, tuple(sorted(excluded)),
                   {each: str(files.folder_of(work)) for each, work in works.items()}, out, tuple(map(str, runs)), card_gb, other_gb, str(sent.plan.repo),
-                  tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, seconds(arguments.wait_first))
+                  tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, seconds(arguments.wait_first), split_known)
     places.look(mine, works, now)
     options = Now(mine, queue, now).options(asked, works)
     lines, ask = _not_found_there(known, sent.plan.files, words_to_find(arguments.command, arguments.check or ""), same_home=arguments.same_home) if works else [], ""

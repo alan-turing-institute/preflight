@@ -76,10 +76,13 @@ class Asked:
     network: Network = Network.LARGE
     named: tuple[str, ...] = ()  # the kinds `--accel` names
     wait_first_s: float = 0.0
+    split_known: bool = True  # False: nobody said or measured how `--mem` is shared out, so `card_gb` and `other_gb` are each all of it
 
     @property
     def total_gb(self) -> float | None:
-        return None if self.card_gb is None or self.other_gb is None else self.card_gb + self.other_gb
+        if self.card_gb is None or self.other_gb is None:
+            return None
+        return self.card_gb + self.other_gb if self.split_known else self.card_gb
 
 
 @dataclass(frozen=True)

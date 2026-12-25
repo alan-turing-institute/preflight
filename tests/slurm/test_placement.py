@@ -31,7 +31,7 @@ from outside.driver import End, Spell
 from outside.lenders import ANY_GPU, CORES
 from outside.provider import Credit
 from outside.slurm_job import WISH, SlurmJob
-from placement import hand_in, placer, record
+from placement import hand_in, placer, places, record
 from placement.placer import Pass
 from placement.rules import HOUR_S, Paid
 
@@ -909,3 +909,15 @@ def test_a_job_that_would_wait_says_where_its_results_go_or_why_it_stays(
     job = submit.submit(argv)
     assert (said or "not applicable") in capsys.readouterr().out
     assert gpu_jobs.read_sidecar(job).get("local_reason") == (extra[1] if "--local-reason" in extra else None)
+
+
+def test_memory_that_nobody_shared_out_is_counted_once_and_the_submitter_is_told(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    """25 December 2026: 60 GB asked was read as 60 of the GPU's and 60 beside it, so a machine of 117 GB whose GPU has none of its own was refused."""
+    world.gpu_free = False
+    big = world.hand_in(mem="40G")
+    asked = record.load_asked(record.of_job(gpu_jobs.read_sidecar(big)))
+    assert not asked.split_known and asked.total_gb == asked.card_gb == asked.other_gb
+    assert places.short_of_memory(asked, None, 50.0) == "" and "needs 43 GB of memory" in places.short_of_memory(asked, None, 40.0)
+    assert "until --card-gb N says what the job needs" in capsys.readouterr().out and world.where(big) != "free"
+    told = record.load_asked(record.of_job(gpu_jobs.read_sidecar(job := world.hand_in("--card-gb", "9", mem="40G"))))
+    assert told.split_known and told.total_gb == pytest.approx(42.9, abs=0.1) and world.where(job) == "free"
