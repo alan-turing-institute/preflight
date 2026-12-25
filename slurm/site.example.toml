@@ -186,6 +186,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # opens a machine there, runs the work, brings the results home and closes it. Keys and account names never go in this file.
 # [outside.colab]
 # kind = "colab"               # colab, kaggle or pull (a machine that fetches its own jobs)
+# owner = "alice"              # whose plan the next two keys describe; for everybody else, with an account of their own, they count as 0
 # renews_day = 14              # the day of the month its credit renews (31: the last day), where the service does not say
 # use_up_days = 0              # where unused credit is lost then: so many days before, a job may use it as if it cost nothing (README, section 7)
 # max_open = 2                 # machines the jobs of one user may have open at once

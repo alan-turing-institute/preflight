@@ -1,10 +1,26 @@
 # preflight
 
-Submit-time gates and job management for the shared compute this account uses.
-One repository, so a check written for one machine is reviewable, discoverable and
-reusable instead of being re-invented per study. Job management lives here, not in
-a project repository, for the same reason: in a project it ends up in gitignored
-trees where it is never reviewed and never checked in.
+Tools that run GPU jobs on the machines you have, as one pool. Slurm queues the work, and a job can start by itself on the best
+machine that is free: this one, another slurm, a laptop, your Google Colab or Kaggle account, or a cluster that somebody else runs.
+Its results come home. Jobs can be paused and resumed, and a web page shows everything that runs and why the rest waits.
+
+**Start here:** `slurm/README.md` is the guide.
+
+| You | Read there |
+|---|---|
+| have an account on a machine that already has these tools | "Quick start", or for your first day `slurm/NEW_USER_GUIDE.md` |
+| want to add your own Colab or Kaggle account | "Setting up Colab", "Setting up Kaggle" (section 7) |
+| want to add your laptop, a cluster, or another slurm you can log in to | "Your own machines" (section 7) |
+| want a pool of your own, on machines of your own | "Set up your own pool" (section 3) |
+
+The rest of this page is about the repository itself: the older checks that run before a job is submitted, the tools that keep a
+GPU machine alive, and why they stand here.
+
+## What this repository is for
+
+Submit-time gates and job management for shared compute, in one repository, so that a check written for one machine is reviewable,
+discoverable and reusable instead of being re-invented per study. Job management lives here, not in a project repository, for the
+same reason: in a project it ends up in gitignored trees where it is never reviewed and never checked in.
 
 ## Why this is not inside a project repository
 

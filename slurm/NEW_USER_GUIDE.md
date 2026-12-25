@@ -73,14 +73,15 @@ how it was checked, and gives the command after `--`:
 | `--log PATH` | where its log goes |
 | `--dry-run` | print the batch script and change nothing; add `--run-check` to run the check too |
 
-One of `--check` or `--no-check` is required. `gpujobs-submit` prints the job number and its log:
+One of `--check` or `--no-check` is required. A job with one GPU that would have to wait may be refused until it says where its results go (`--fetch-back DIR`, section 5,
+"A job for the best machine that is free") or why it must run here (`--local-reason 'why'`). `gpujobs-submit` prints the job number and its log:
 
     [submit] job 4012 (steady: ...); log /var/lib/gpujobs/logs/baseline-20261211-153000.log
 
 **Example 1, first job: see the GPU from inside slurm.**
 
     gpujobs-submit --project myproj --what 'first GPU test' --class restart --gpu --name gpu-hello --mem 4G \
-        --no-check 'the job is itself the test' -- nvidia-smi -L
+        --no-check 'the job is itself the test' --local-reason 'it looks at this machine' -- nvidia-smi -L
     gpujobs-wait <job number>       # returns when it has finished, with its final state and usage
     cat <the log path it printed>
 
@@ -143,7 +144,8 @@ A job with one GPU that names its results folder and no `--site` starts on the f
 this one or another, and may move while it runs (a job without a GPU: below):
 
     gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --name train1 --gpu --mem 24G \
-        --repo ~/myproj --entry train.py --data data/small --fetch-back runs/train1 -- python train.py
+        --repo ~/myproj --entry train.py --data data/small --fetch-back runs/train1 \
+        --check 'python train.py --dry-run' -- python train.py
 
 `--repo` and `--entry` may be left out when you stand in the project's git folder and the command starts Python. Folders outside the
 project work too: name each one the job writes with `--fetch-back` and each one it only reads with `--data`, and settings files with
@@ -157,7 +159,8 @@ A job without `--gpu` takes `--fetch-back` too. It starts here whenever there is
 while it would wait here and that one has room with no job waiting. It never moves once it has begun, and never goes to a
 service that lends machines, so the options below do not apply to it.
 
-A machine that costs credit is used only when you give `--spend N`, the most the job may use there. `--paid` then says when:
+A machine that costs credit is used only when you give `--spend N`, the most the job may use there. (One exception: an account whose entry says that unused credit is lost soon,
+`use_up_days`. In those days a job uses it unasked, and stops when it renews.) `--paid` then says when:
 
 - not given: a cheap kind, after the job has waited an hour.
 - `--paid now`: at once when no machine without a price is free; say what waits for the result with `--paid-why 'TEXT'`.
@@ -169,7 +172,7 @@ If your jobs could use much of what is left, you are asked first; `gpujobs-submi
 ### Using a machine a service lends (Google Colab, Kaggle)
 
 Where the site offers one, `--site colab` sends a job to a machine of your own Colab account and brings its results home. You
-sign in once with your own account (README, section 7, "Running a job on an outside machine"); it serves your jobs only.
+set it up once with your own account (README, section 7, "Setting up Colab", "Setting up Kaggle" and "A first job on a new machine"); it serves your jobs only.
 
     gpujobs-credit                       # what is left in your account, and what each kind of machine costs
     gpujobs-submit --project myproj --what 'train on a T4' --class resume --resume-ok --name train1 \

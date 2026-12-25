@@ -20,7 +20,11 @@ adds:
   efficiency, history and GPU-hours per project, with pause, resume and kill buttons.
 - **Per-job metrics** (Princeton Jobstats, with Prometheus and Grafana): CPU, memory and GPU use over time.
 
-It is for any Linux machine with NVIDIA GPUs, used by one person or by several. Everything that differs between
+- **One pool of all your machines.** A job can run on another slurm, on your own Colab or Kaggle account, on a laptop or on a cluster
+  somebody else runs, and starts by itself on the best one that is free (section 7).
+
+It is for any Linux machine with NVIDIA GPUs, used by one person or by several, and for one without a GPU that only queues work for
+other machines (section 3, "Set up your own pool"). Everything that differs between
 machines is a field in one site file (section 4); nothing is hard-coded to a machine name.
 
 The pieces are installed by one program, `slurm/install/install.py`, in eight components: `slurm`, `tools`, `agent`,
@@ -32,12 +36,18 @@ The pieces are installed by one program, `slurm/install/install.py`, in eight co
 every option; this is the short version.
 
     # run a command on the GPU. --class resume: running it again continues from its checkpoint; restart: it starts over.
-    gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --gpu --name train1 -- python train.py
+    # --check: a command of seconds that tries the job's steps, run before anything is queued; or --no-check 'why there is none'
+    gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --gpu --mem 24G --name train1 \
+        --check 'python train.py --dry-run' -- python train.py
     gpujobs-submit ... --dry-run -- python train.py     # print the batch script and submit nothing
     gpujobs-status                                      # the queue, who holds the GPU, and why jobs wait
     gpujobs-pause 123 --until-done myproj:train1                     # your own jobs only; it starts again by itself
     gpujobs-resume 123 ;  gpujobs-kill 123
     gpujobs-submit ... --level high -- ...              # wait ahead of normal jobs (levels: low, normal, high)
+
+Two refusals that a first job may meet, each of which names its remedy. Where the site asks for a check, a job that has neither `--check` nor `--no-check`
+is refused. And a job with one GPU that would have to wait may be asked to say where its results go (`--fetch-back DIR`: it then starts on the best machine that is
+free) or why it must run here (`--local-reason 'why'`). A small job to copy, for this machine or any other: section 7, "A first job on a new machine".
 
 What else the same command can do, each set out in section 7:
 
@@ -50,10 +60,12 @@ What else the same command can do, each set out in section 7:
 | A job on a machine a service lends, such as Google Colab or Kaggle | `--site NAME --accel KIND --spend N --fetch-back DIR` (the site file's `[outside.NAME]`); `gpujobs-credit` shows what is left |
 | Every machine you may use: free or not, what it is, what it costs | the jobs page, "Machines", or `gpujobs-pool list` (section 7, "The Machines page") |
 | What a machine is made of, and how fast it trains | the jobs page, "Specifications"; `gpujobs-pool measure NAME` times it again (section 7, "The Specifications page") |
-| Jobs on a machine or an account of your own | `gpujobs-pool add` once, then `--site NAME` as above (section 7, "Your own machines") |
+| Jobs on a machine or an account of your own | `gpujobs-pool add` once, then `--site NAME` as above (section 7, "Your own machines"; for a service, "Setting up Colab" or "Setting up Kaggle") |
 | Urgent work (administrators only) | use `gpujobs-urgent` instead |
 
-**If you are setting up a machine:** `python3 slurm/install/install.py detect > site.toml`, edit it against the commented
+**If you want a pool of your own**, with your own machines and accounts: section 3, "Set up your own pool".
+
+**If you are setting up a machine:** `sudo python3 slurm/install/install.py detect > site.toml`, edit it against the commented
 example `slurm/site.example.toml` (every field is explained in section 4; unknown keys are an error), then `render`,
 `check`, `apply` (section 3). The example shows each table: one `[[nodes]]` entry per machine with its `[[nodes.gpus]]`
 (add `shards` there to let jobs share a card), an optional part-time machine, `[lease]`, `[metrics]` and `[portal]`.
@@ -80,7 +92,7 @@ Add each user with `install.py ... user add USER`, and administrators with `admi
   over needs `apply --replace-existing-slurm`, after backing up `/etc/slurm`. Installing only this layer on top of
   someone else's slurm is not supported. To send jobs from here to a cluster that others run, nothing is installed
   there: section 7, "Running a job on somebody else's cluster".
-- **An NVIDIA driver** that provides `nvidia-smi` (hardware detection uses it).
+- **An NVIDIA driver** that provides `nvidia-smi` (hardware detection uses it), on a machine whose GPUs jobs are to use.
 - **Internet access during the install.** Packages come from apt. The metrics and portal components also add
   Grafana's and Open OnDemand's apt repositories and download exporters and Jobstats files from GitHub. Every
   download is pinned to a version or commit and checked against a recorded sha256 sum before use.
@@ -90,18 +102,24 @@ Add each user with `install.py ... user add USER`, and administrators with `admi
 
 ## 3. Install walk-through
 
-All commands run from a checkout of this repository. `--site PATH` names the site file; it defaults to
+All commands run from a checkout of this repository:
+
+    sudo apt-get install -y git curl
+    git clone https://github.com/alan-turing-institute/preflight.git && cd preflight
+
+`--site PATH` names the site file; it defaults to
 `/etc/gpujobs/site.toml`, or to the path in `$GPUJOBS_SITE`. The examples keep the draft in the current directory
 and pass `--site` each time.
 
 1. **Draft a site file** from what the machine reports (host name, CPUs, memory, GPUs, whether GPU memory is
    shared with the host):
 
-       python3 slurm/install/install.py detect > site.toml
+       sudo python3 slurm/install/install.py detect > site.toml
 
-   `detect` only reads; it writes the file to standard output. The draft sets `real_memory_mb` to the machine's
-   memory minus 12288 MB (change that with `python3 slurm/install/detect.py --reserve-mb N`), and leaves metrics
-   and the portal off.
+   `detect` only reads; it writes the file to standard output. Run it with `sudo`: without, and where `sudo` would ask for a
+   password, it takes you for an account that has no admin rights and drafts the smaller installation of section 10
+   (`mode = "user"`). The draft sets `real_memory_mb` to the machine's memory minus 12288 MB, or minus a quarter of it on a machine with less
+   than 48 GB (change that with `sudo python3 slurm/install/detect.py --reserve-mb N > site.toml`), and leaves metrics and the portal off.
 
 2. **Edit it.** Section 4 lists every field. `slurm/site.example.toml` is a commented example. An unknown key
    anywhere is an error, so a typo cannot silently fall back to a default.
@@ -121,7 +139,7 @@ and pass `--site` each time.
 
        sudo python3 slurm/install/install.py --site site.toml apply
 
-   Components run in a fixed order: `slurm`, `tools`, `agent`, `lease`, `metrics`, `portal` (only those the site
+   Components run in a fixed order: `slurm`, `tools`, `agent`, `lease`, `fetch`, `outside`, `metrics`, `portal` (only those the site
    file enables). First every component's refusals are collected and printed as `REFUSED:`; if there is any, nothing
    is changed. Then apt sources, packages, files, and the post-install steps (service restarts) run. The `slurm`
    component also gives slurm's accounting the cluster (`cluster_name`) and the site's `account`, between restarting
@@ -198,28 +216,52 @@ and pass `--site` each time.
 ### Set up your own pool
 
 A pool of your own is another installation of these tools, run by you and apart from everybody else's: its own queue, users and
-records. It needs one machine that does nothing but queue. That machine needs no GPU and no NVIDIA driver; the rest of
-section 2 holds for it. The machines that do the work are added afterwards, by each user for themselves.
+records. It needs one machine that is always on and queues the work. That machine needs no GPU and no NVIDIA driver (where it has a GPU,
+jobs can use it too); the rest of section 2 holds for it. The machines that do the work are added afterwards, by each user for themselves.
 
-1. **Draft the site file** on that machine, in a checkout of this repository:
+**You need admin rights (`sudo`) on that one machine.** An installation without them (section 10) queues work for that machine's own
+GPUs and can send a job to another slurm with `--site`, but it cannot use Colab, Kaggle, a laptop or somebody else's cluster, and no job
+there chooses its machine by itself. On the machines and accounts that you add, no admin rights are needed.
 
-       python3 slurm/install/install.py detect > site.toml
+1. **Draft the site file** on that machine, in a checkout of this repository (`sudo`, or the draft is for an installation without admin rights):
+
+       sudo apt-get install -y git curl
+       git clone https://github.com/alan-turing-institute/preflight.git && cd preflight
+       sudo python3 slurm/install/install.py detect > site.toml
 
 2. **Look at the keys that must be set.** They are `name` at the top and, under `[[nodes]]`, `name`, `cpus` and
    `real_memory_mb`; `detect` has filled in all four (`slurm/site.example.toml` explains them, and every other key has a
    default). A job on an outside machine, such as a Colab account, is driven from here and takes 1 core and 1 GB of this
    machine while it runs, so these figures also limit how many such jobs run at once.
 
+   **Take a newer slurm than Ubuntu's**, before the first installation: a job that chooses its machine by itself needs slurm 26.11, and Ubuntu
+   24.04 has 23.11, with which a job that is to run elsewhere must name the machine (`--site`). These lines make step 3 build SchedMD's release
+   and install that (the figures are those of 26.11.1, the release this was last run with; section 4, "`[slurm]`"):
+
+       printf '%s\n' '' '[slurm]' 'version = "26.11.1"' \
+           'sha256 = "1f08e84898d7dc37885f029571a7ff0e576e7724dee2d8ca2a41c9dc3ed597b4"' >> site.toml
+
 3. **Install**, and let each person submit (yourself too):
 
        sudo python3 slurm/install/install.py --site site.toml apply
        sudo python3 slurm/install/install.py --site site.toml user add USER
+       sudo loginctl enable-linger USER      # the user's timers run without a login: they give machines back that no job looks after
+       gpujobs-status                        # as USER: must answer without an error
 
    The walk-through above says what `apply` changes, how to look first (`render`, `check`) and how to make an administrator.
 
-4. **Add the machines and accounts.** Each user runs `gpujobs-pool add` once for each of theirs, without root; the options
-   are in "Your own machines (`gpujobs-pool`)" (section 7). Another pool like this one, on which you have a login of your
-   own, is added as another slurm:
+4. **Add the machines and accounts.** Each user does this once for each of theirs, without root. Where to read on, all in section 7:
+
+   | To add | Read |
+   |---|---|
+   | a Google Colab account | "Setting up Colab" |
+   | a Kaggle account | "Setting up Kaggle" |
+   | a laptop or desktop that nobody can log in to from here, a Mac too | "A machine that accepts no logins" |
+   | a cluster that somebody else runs | "Running a job on somebody else's cluster" |
+   | a cluster or server you can only log in to, where these tools are installed | "Another slurm" in "Your own machines" |
+
+   A machine *of your own* with a GPU, on which you have admin rights, gets an installation of its own (steps 1 to 3 on it). It, and any pool like this one on which you
+   have a login of your own, is then added here as another slurm:
 
        ssh -o BatchMode=yes ME@HOST true     # must work without a question: set up an ssh key first
        gpujobs-pool add other --kind slurm --host ME@HOST --shared-account no --yes
@@ -227,12 +269,8 @@ section 2 holds for it. The machines that do the work are added afterwards, by e
    `ME@HOST` is your login on the machine where that pool queues (an alias of `~/.ssh/config` also does). The tools must
    be installed there and `user add ME` run there, as in step 3.
 
-5. **Look, then send a job:**
-
-       gpujobs-pool list
-       gpujobs-submit --site other ...
-
-   The rest of the line is that of "Sending a job to another site" (section 7). Where the other pool has lent you an account,
+5. **Look, then send a job** to each: `gpujobs-pool list` names them, and "A first job on a new machine" (section 7) has a small job to copy, with what to add for
+   each kind of machine. All commands are typed on the machine that queues. Where the other pool has lent you an account,
    `gpujobs-pool list` there names it `ACCOUNT@OWNER`, and `--site other/ACCOUNT@OWNER` from your pool sends a job to it.
 
 ## 4. The site file
@@ -269,7 +307,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
 | `priority_users` | `{}` | Table `[priority_users]`, `unix_user = "level"`: the lowest level (`low`, `normal` or `high`) that user's jobs count at for placing, for the pause rule and for resuming. A job counts at the higher of its own level and its user's. Delete the line to remove the exception. The key is a Unix login name (lower case letters, digits, `_` and `-`, at most 32 characters; the account is not checked), the value one of the three levels. |
 | `refuse_jobs` | none | `[[refuse_jobs]]` tables: kinds of job this site does not queue. `submit` (with `--site` too) and `urgent` refuse a job of one of `projects` whose `--name` or `--what` matches `pattern`, and show `message`. `pattern` is a regular expression, upper and lower case alike. The optional `allow` is another: a `--what` that matches it is queued all the same, and a line says so. A rule sees only the job's own words, so the same job described differently passes. Install the new tools before adding a table: an older copy refuses a key it does not know. |
-| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle`, `pull`, or `cluster`, a slurm somebody else runs, whose `[outside.NAME.cluster]` table is in `site.example.toml`; its `max_open` is 10, its `poll_every_s` 120, and `spend_required` holds only with a budget), `max_open` (machines the jobs of one user may have open at once, 1: each user has an account of their own), `renews_day` (0: the day of the month its credit renews; 31 is the last day of any month), `use_up_days` (0: so many days before it, jobs use what is left as if it cost nothing, where it would be lost; section 7), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `cheap` (none: the kinds that cost credit and that a job may use without naming them; each is one of this table's accelerators), `paid_after_s` (3600: how long such a job waits before it may), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `uncollected_s` (3600: how long a machine whose job has ended waits for its results to be collected before it ends itself), `idle_stop_s` (900: how long a job may leave its GPU unused before it is stopped; 0: never), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). The keys of who may use it: "Who may use a machine" below. `[[outside.NAME.accelerators]]` tables say which kinds of machine to offer; without one, those measured for its `kind` (`slurm/outside/catalogue.toml`). Each: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `count` (1: how many GPUs of that memory a machine has), `rate` (units an hour; required with `spend_required`, since `--spend` is counted by it) and `check` (a shell line that must succeed there before the job starts; not for a cluster, whose kinds may have `options`, words for `sbatch`). A new table or another value counts at once: slurm's own settings do not change. A user may add one of their own (section 7, "Your own machines"). |
+| `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle`, `pull`, or `cluster`, a slurm somebody else runs, whose `[outside.NAME.cluster]` table is in `site.example.toml`; its `max_open` is 10, its `poll_every_s` 120, and `spend_required` holds only with a budget), `max_open` (machines the jobs of one user may have open at once, 1: each user has an account of their own), `renews_day` (0: the day of the month its credit renews; 31 is the last day of any month; with an `owner` in the table it is their plan's day, and for everybody else, who uses the table with an account of their own, it and `use_up_days` count as 0), `use_up_days` (0: so many days before it, jobs use what is left as if it cost nothing, where it would be lost; section 7), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `cheap` (none: the kinds that cost credit and that a job may use without naming them; each is one of this table's accelerators), `paid_after_s` (3600: how long such a job waits before it may), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `uncollected_s` (3600: how long a machine whose job has ended waits for its results to be collected before it ends itself), `idle_stop_s` (900: how long a job may leave its GPU unused before it is stopped; 0: never), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). The keys of who may use it: "Who may use a machine" below. `[[outside.NAME.accelerators]]` tables say which kinds of machine to offer; without one, those measured for its `kind` (`slurm/outside/catalogue.toml`). Each: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `count` (1: how many GPUs of that memory a machine has), `rate` (units an hour; required with `spend_required`, since `--spend` is counted by it) and `check` (a shell line that must succeed there before the job starts; not for a cluster, whose kinds may have `options`, words for `sbatch`). A new table or another value counts at once: slurm's own settings do not change. A user may add one of their own (section 7, "Your own machines"). |
 | `gpu_check_hint` | absent | Table with `pattern` (a regular expression, upper and lower case alike) and `message`. A GPU job whose `--check` command does not match `pattern`, or that has none, is shown `message` as a note by `submit` and `urgent`; it is queued all the same. For a site with its own test that GPU jobs should pass, such as one of a model's settings. Not shown for a `--site` job. |
 | `mode` | `system` | `system`: the root install this README describes. `user`: slurm for an account without admin rights, built and run under that account's own folders (section 10). Needs `[slurm]`, exactly one node and `[user]` settings left at their defaults or set; in user mode `constrain_devices` defaults to `false`. |
 | `user` | all defaults | Table, used only with `mode = "user"` (section 10). |
@@ -758,11 +796,11 @@ The commands below are the shims installed in `/usr/local/bin`; from a checkout 
 
     # submit: the job's command follows --; --class says whether re-running continues (resume) or redoes (restart);
     # --cpus N asks for N cores (a job without GPUs: at most the cap, cores_per_gpu); no ':' in --project
-    gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --gpu --name train1 -- python train.py
+    gpujobs-submit --project myproj --what 'train the model' --class resume --resume-ok --gpu --name train1 --check 'python train.py --dry-run' -- python train.py
 
     # the level: where it waits among the others (low, normal by default, high; open to everyone); it never stops a
     # running job, only urgent work does. Change a waiting job's level later with slurm itself:
-    gpujobs-submit --project myproj --what 'quick check' --class restart --gpu --level high -- python check.py
+    gpujobs-submit --project myproj --what 'quick check' --class restart --gpu --level high --no-check 'it is one' -- python check.py
     scontrol update jobid=123 qos=low
 
     # shrink a WAITING job's memory request without cancelling it (megabytes: a "G" suffix is refused). Only while
@@ -1076,8 +1114,8 @@ rsync patterns applied in the order given after the site's `fetch_exclude` (e.g.
 `--fetch-then CMD`, run once from `R` (no shell) after a successful fetch, its exit code kept and a failure told; it
 is stopped after `[tuning] fetch_then_timeout_s` (1 hour).
 
-`gpujobs-fetch-back run` does the work and is what the user's timer runs (enable it once with
-`gpujobs-fetch-back enable`; without user systemd, run it from cron). Each run takes a lock per remote host, asks that
+`gpujobs-fetch-back run` does the work and is what the user's timer runs. The first submission with `--fetch-back` starts that timer, and says so when it cannot
+(`gpujobs-fetch-back enable` does the same; without user systemd, run it from cron). It runs while you are not signed in only after `loginctl enable-linger`. Each run takes a lock per remote host, asks that
 site's `sacct` once for every waiting job over one ssh connection, and pulls the folders of the jobs that ended as
 asked with `rsync -rltE` from that site: nothing there is changed or removed, nothing here is deleted, an interrupted
 file waits in `.gpujobs-partial` and never appears under its own name, links pointing out of the folder are not made,
@@ -1136,11 +1174,11 @@ this machine which is not sent, a file of the repository that git does not track
 | `--paid default\|now\|no` | may it use a machine that costs credit (table below) |
 | `--paid-why TEXT` | needed with `--paid now`, or with a dear kind named by `--accel`: what waits for the result, or the owner's answer as `"owner: '...'"` |
 | `--accel KIND[,KIND]` | adds these kinds: a dear one is used only when it is named here |
-| `--spend N`, `--spend NAME=N` | the most it may use at a machine that costs credit, in that service's unit; without it such a machine is left out, except where the credit costs nothing or is to be used up (below) |
+| `--spend N`, `--spend NAME=N` | the most it may use at a machine that costs credit, in that service's unit; without it such a machine is left out, except where the credit costs nothing or is to be used up (below). A `restart` job always needs one there, small enough to end before the service ends the machine: the table that `gpujobs-submit` prints says how much |
 | `--only MACHINE[,MACHINE]` | run only on these: `here`, a name such as `turing`, or one kind of a service's machines such as `colab@A100`. It waits for them and is never moved off them: for runs that are compared with each other on equal hardware |
 | `--network large\|small` | which timed network the job is most like (default `large`, one that keeps the GPU busy); it ranks the machines |
 | `--card-gb GB` | the GPU memory it needs (default: as measured in earlier runs under `--name`, else all of `--mem`) |
-| `--runs KIND[,KIND]` | what its code can run on (default `cuda`) |
+| `--runs KIND[,KIND]` | what its code can run on (default `cuda`): `mps` is an Apple GPU, `xpu` an Intel one. The code must choose the device itself. A job that waits while such a GPU of yours is free, and does not say what it runs on, is told so in one line |
 | `--wait-first TIME` | wait up to this long, such as `2h`, for the fastest machine that can take it before it goes to another |
 | `--setup 'CMD'`, `--remote-python NAME=PATH` | what a fresh machine needs first, and the Python to use on the machine `NAME` (`~/...`: in the home folder there; no `$VARIABLE`) |
 
@@ -1180,7 +1218,7 @@ machine has room.
 | `now` | at once when no machine without a price is free, and the job stays there |
 | `no` | never; set while a `resume` job works on such a machine, it brings the job back to the line |
 
-A dear kind is used only when `--accel` names it. A machine whose credit fills up again by itself counts as without a
+The kinds an account of your own may give in this way stand in its `cheap` line: "Setting up Colab". A dear kind is used only when `--accel` names it. A machine whose credit fills up again by itself counts as without a
 price. The job's owner is asked first when the project's queued jobs could use over a tenth of what is left
 (`credit_ask_share`), or when at the rate of the last 7 days (`credit_rate_days`) it would be gone within 30
 (`credit_ask_days`). Until the answer the job uses none; `gpujobs-submit` and the job's page say so. Answer for one job or for a whole project:
@@ -1228,12 +1266,13 @@ other machine for that project (for a job with a GPU, none with a GPU).
 A slurm cluster that others run needs nothing of ours installed: `ssh`, `rsync` and `python3` on its login machine are enough. Add it once, as yourself:
 
     gpujobs-pool add hpc --kind cluster --host hpc-login --root /scratch/proj/me/gpujobs --account proj \
-        --budget 500 --since 2027-01-31 --renew-hint 'renew-login' --refuse-none
+        --budget 500 --since 2026-10-01 --renew-hint 'renew-login' --refuse-none
 
-`--host` is a name that `ssh` reaches without a question (`ssh -o BatchMode=yes hpc-login true`). `--root` is an absolute folder on its large
+`--budget` is what your allocation holds and `--since` the day it began (leave both out where nothing is counted), `--account` what the centre charges your jobs to.
+`--renew-hint` is the command that renews a login that expires; leave it out where none does. `--host` is a name that `ssh` reaches without a question (`ssh -o BatchMode=yes hpc-login true`). `--root` is an absolute folder on its large
 disk. `add` asks that slurm which GPUs it has, takes one GPU with its share of a node's cores and memory as one kind of machine, and has
 `sbatch --test-only` say whether such a job would be taken, which queues nothing. It shows the table before it saves it; correct it in the file
-where the centre's own rules differ, and add `memory_gb`, the GPU's own memory, which slurm does not tell. Then:
+where the centre's own rules differ, and add `memory_gb`, the GPU's own memory, which slurm does not tell. Try it with "A first job on a new machine". Then:
 
     gpujobs-submit --project myproj --what 'train there' --class resume --resume-ok --name train1 \
         --site hpc --accel h200 --spend 5 --repo ~/myproj --entry train.py --data data/small \
@@ -1302,9 +1341,8 @@ A job is refused when `--spend` is more than what is left after the shares promi
 book, `~/.local/state/gpujobs/outside/NAME.jsonl`, says which job and project used what. `gpujobs-credit` also counts
 machines opened elsewhere, such as in a browser.
 
-**The bigger GPUs of Colab** are lent through Google's public API: put `GPUJOBS_COLAB_PROJECT=ID` in the `env_file`, where `ID` is a
-Google Cloud project of the same account with `colaboratory.googleapis.com` switched on. Without it Colab mostly gives a T4 or no
-GPU. A kind that Google does not offer the account is refused when the job is sent.
+**The bigger GPUs of Colab** are lent through Google's public API, which needs a Google Cloud project of the same account ("Setting up
+Colab", step 2). A kind that Google does not offer the account is refused when the job is sent.
 
 **The leak guard.** A driver killed too soon cannot give its machine back. A timer of the user's own (`gpujobs-outside.timer`,
 started by the first submission) gives back every machine whose job has had no running driver for `unwatched_s` (15 minutes),
@@ -1328,18 +1366,61 @@ option of the job changes it: prepare data here, not there.
 idle limits apply only once nothing runs there. In a test on 24 December 2026 a detached job on a machine without a GPU, looked
 at every five minutes, ran for 100 minutes undisturbed; nothing longer was tested. `session_max_h` is the limit this layer plans by.
 
-**Setting up Colab**, once per user, with that user's own account:
+**Setting up Colab**, once per user, with that user's own account. The commands are typed on the machine that has these tools.
 
-    uv tool install google-colab-cli --with keyrings.alt     # Google's own command line; at least 0.8.1
-    mkdir -m 700 -p ~/.config/colab-pool
-    printf '%s\n' "PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring" "XDG_DATA_HOME=$HOME/.config/colab-pool" \
-        > ~/.config/colab-pool/env                           # for a machine without a desktop keyring; the site's env_file
-    env $(cat ~/.config/colab-pool/env) colab usage          # sign in: open the page it prints, paste the code it gives
-    gpujobs-credit colab                                     # must print the balance
+1. **Google's command line, and the sign-in.** It is installed with `uv`; where `uv --version` fails, `curl -LsSf https://astral.sh/uv/install.sh | sh` first, and
+   open a new shell.
 
-The tunnel uses `~/.ssh/id_ed25519` (or `id_ecdsa`), which must open without a passphrase: a job has no ssh agent. The
-lines of `env_file` are taken as they stand (no `$NAME` in them) and can be seen in the list of processes, so no key goes in
+       uv tool install google-colab-cli --with keyrings.alt     # at least 0.8.1
+       mkdir -m 700 -p ~/.config/colab-pool
+       printf '%s\n' "PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring" "XDG_DATA_HOME=$HOME/.config/colab-pool" \
+           > ~/.config/colab-pool/env                           # the `env_file` below; done again, it drops the line of step 2
+       env $(cat ~/.config/colab-pool/env) colab usage          # sign in: open the page it prints, paste the code it gives
+       ls ~/.ssh/id_ed25519 || ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
+
+   The last line makes the key of the tunnel to a machine, where you have none. It is `~/.ssh/id_ed25519` (or `id_ecdsa`) and must open without a
+   passphrase: a job has no ssh agent.
+2. **A Google Cloud project of your own, for the GPUs.** Through it Google's public API lends you its GPUs and says why when it does not; without it Colab mostly gives a
+   T4 or no GPU. It asked for no card and no billing on 24 December 2026 (leave the offer of a free trial alone). In a browser signed in to the
+   *same Google account*:
+
+   - open <https://console.cloud.google.com/projectcreate>, type a name such as `colab-pool`, click **Create**;
+   - open <https://console.cloud.google.com/apis/library>, choose that project at the top, search for `colaboratory.googleapis.com`, open what it finds and click **Enable**;
+   - open <https://console.cloud.google.com/welcome>, choose the project again, and copy its **project ID**. It is not always the name: Google may add a number.
+
+   Then, with that ID in place of `ID`:
+
+       printf '%s\n' "GPUJOBS_COLAB_PROJECT=ID" >> ~/.config/colab-pool/env
+
+   For the first minutes Google may still refuse with "403" or "USER_PROJECT_DENIED": wait five minutes and try again.
+3. **Tell the tools of the account.** Look at `gpujobs-pool list` first. A line that begins with `colab` and ends with "each with their own account" means that the site
+   file has Colab for everybody, each with their own sign-in: nothing need be added, and wherever this guide says `mycolab` you write `colab`. (Its settings file
+   is the `env_file` of `[outside.colab]` in `/etc/gpujobs/site.toml`; where that is another path than the one of step 1, put the same lines there.) Jobs then use your credit only
+   with `--spend`. Otherwise, or to have your own renewal day known (`--use-up-days` below), add an entry of your own:
+
+       gpujobs-pool add mycolab --kind colab --env-file ~/.config/colab-pool/env --max-open 1 \
+           --renews-day 30 --use-up-days 7 --set 'cheap=["T4", "L4"]' --refuse-none
+
+   | Option | What to say |
+   |---|---|
+   | `--max-open 1` | how many machines at once. Google gave the account measured here one GPU machine at a time, and refused a second beside it four times (December 2026) |
+   | `--renews-day 30` | the day of the month your plan renews; leave it out when you do not know, or have no plan |
+   | `--use-up-days 7` | so many days before that day, jobs use what is left as if it cost nothing. Only where unused credit is lost then; leave it out where it stays |
+   | `--set 'cheap=["T4", "L4"]'` | the kinds that a job which chooses its machine by itself may use without naming them, once it has waited an hour and with `--spend`. **Without this line no such job ever uses the account** unless it names the kind with `--accel`, or the credit is about to be lost |
+   | `--refuse-none` | any code may go there. Else `--refuse-repo TEXT`: code or data whose git remote or path holds that text never goes |
+
+   It tries the account, prints a line for each kind of GPU, shows the entry and asks whether to save it. The other keys, and how to change or remove an entry: "Your own machines".
+4. **Look, and switch the guard on:**
+
+       gpujobs-credit mycolab                                   # must print the balance
+       gpujobs-credit enable                                    # the guard that gives back a machine no job looks after
+       loginctl enable-linger                                   # so that it runs while you are not signed in
+
+The lines of `env_file` are taken as they stand (no `$NAME` in them) and can be seen in the list of processes, so no key goes in
 it. When the sign-in runs out, a waiting job goes on waiting and names the command that renews it.
+
+Then send it "A first job on a new machine" (below, after "Your own machines"): it uses a small part of one unit. A job that is to choose its machine by itself leaves `--site` out:
+"A job for the best machine that is free".
 
 **Kaggle** gives each account hours for nothing, renewed each week: 30 on a GPU and 20 on a TPU (24 December 2026), and runs on the
 processor alone without a limit. The options and the rules above hold, with `--spend` in hours, but a job there is one run that Kaggle
@@ -1369,24 +1450,43 @@ takes whole:
   a TPU name `TpuV5E8` with `runs = "xla"` and `session_max_h = 9`; no job of these tools has run on one yet (a hand-sent JAX test saw its 8 chips on 25 December 2026, after 30 hours in the queue), and users report 11 to 24 hours
   in its queue.
 
-Setting it up, once per user, with that user's own account, whose phone number Kaggle must have verified for GPUs and for internet access:
+**Setting up Kaggle**, once per user, with that user's own account, whose phone number Kaggle must have verified (kaggle.com, "Settings") for GPUs and for internet access.
+`uv` as for Colab, step 1:
 
     uv tool install kaggle                                   # Kaggle's own command line; at least 2.2.6
     kaggle auth login                                        # sign in
-    gpujobs-credit kaggle                                    # must print the hours left
+    gpujobs-pool list                                        # a `kaggle` "each with their own account"? Then leave out the next line, and write `kaggle` for `mykaggle`
+    gpujobs-pool add mykaggle --kind kaggle --max-open 2 --refuse-none
+    gpujobs-credit mykaggle                                  # must print the hours left
+    gpujobs-credit enable                                    # the guard, once per user, as for Colab
+    loginctl enable-linger
+
+Then send it "A first job on a new machine". Its hours come back every week, so they count as costing nothing: `resume` jobs that choose their machine by themselves use them without `cheap` and without `--spend`.
+A `restart` job needs a `--spend` below 12, since Kaggle ends a run after 12 hours and such a job would start from nothing.
 
 **A machine that accepts no logins** (`kind = "pull"`), such as a laptop whose firewall lets nobody in, fetches its jobs itself. A small
 program on it, its worker, calls this machine over ssh every half minute (every 10 s while it has a job), takes one job at a time, and
-sends the log and the results back. One command on that machine adds it, for a user who can already log in here from it:
+sends the log and the results back.
+
+First, that machine must be able to log in *here* without a question. On this machine, once: `sudo apt-get install -y openssh-server`. On the other one, in its terminal, with
+`ME@HOST` your account and this machine's name or address as seen from there (at home its address in the home network; from elsewhere it needs a private network
+such as Tailscale):
+
+    ls ~/.ssh/id_ed25519 || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
+    ssh-copy-id ME@HOST
+    ssh ME@HOST true                                         # must end without asking for a password
+
+Then one command, typed on that machine too, adds it:
 
     ssh HOST gpujobs-pool worker | python3 - install --host HOST --name mymac --title "My Mac"
 
-`HOST` is how ssh there reaches this machine. The command makes a key that can do nothing here but serve this worker (a `restrict,command=`
+`HOST` is how ssh there reaches this machine, `ME@HOST` as above. The command makes a key that can do nothing here but serve this worker (a `restrict,command=`
 line in `~/.ssh/authorized_keys`), adds the machine as that user's own ("Your own machines" below) with its processor, cores and memory,
 and starts the worker: under launchd on macOS, under your own systemd on Linux (`loginctl enable-linger` keeps it going while you are
-not signed in), by hand elsewhere. It needs Python 3.9 or newer there and no root. Then:
+not signed in), by hand elsewhere. It needs Python 3.9 or newer there and no root (on a Mac without Python, `python3` offers to install it). Then, back on the machine that
+has these tools, send it "A first job on a new machine", and after that your own work:
 
-    gpujobs-submit --site mymac --accel M2Pro --repo ~/myproj --entry train.py --setup 'uv sync' \
+    gpujobs-submit --site mymac --accel M2Pro --what 'train on the Mac' --repo ~/myproj --entry train.py --setup 'uv sync' \
         --fetch-back results --class resume --resume-ok --no-check 'why' --project myproj -- .venv/bin/python train.py
 
 - `gpujobs-pool list --now` names the kind for `--accel` and says whether the machine is ready. The code must support what it has: `mps` on an Apple GPU, `xpu` on an Intel one.
@@ -1455,9 +1555,9 @@ Any user can add a machine or an account of their own, without root and without 
 their own Colab or Kaggle account, or a machine that accepts no logins and fetches its jobs (it adds itself, see above). It serves their jobs only.
 
     gpujobs-pool list                     # every machine you may use, how busy it is, and whose entry it is; --now reads afresh
-    gpujobs-pool add lab --kind slurm --host lab-login --shared-account no --project ~/myproj
-    gpujobs-pool add mycolab --kind colab --env-file ~/.config/colab-pool/env --refuse-none
-    gpujobs-pool add mykaggle --kind kaggle --max-open 2 --refuse-none
+    gpujobs-pool add lab --kind slurm --host lab-login --shared-account no   # with --project ~/myproj it takes jobs of that project only
+    gpujobs-pool add mycolab --kind colab --env-file ~/.config/colab-pool/env --max-open 1 --set 'cheap=["T4", "L4"]' --refuse-none   # first "Setting up Colab"
+    gpujobs-pool add mykaggle --kind kaggle --max-open 2 --refuse-none   # first "Setting up Kaggle"
     gpujobs-pool add hpc --kind cluster --host hpc-login --root /scratch/proj/me/gpujobs --account proj --refuse-none   # a slurm somebody else runs
     gpujobs-pool test lab                 # is everything there that a job needs?
     gpujobs-pool measure lab              # time it again for the Specifications page; `add` does it once by itself
@@ -1470,11 +1570,51 @@ a terminal it asks for what is missing; a script gives every option and `--yes`.
 cannot be read, jobs already sent there wait, and the leak guard names the machines it cannot judge. Do not put another account in
 a file while a job or a machine of the first one is there: nobody would look after that machine any more. Add a second entry instead.
 
+**Another slurm** (`--kind slurm`) must have these tools, and you a login there that needs no question (`ssh -o BatchMode=yes HOST true`) and may submit there (`user add`,
+section 3, step 6).
+
+Where the tools were installed without admin rights (section 10), **only the one account that runs that slurm can submit**: `--host` must log in as that account, and a login of your own
+on the same machine cannot send jobs. Ask whoever installed it to let your ssh key in to that account. Its commands are on no path either, so ask also for three things and say
+them here: the shell file of the installation, its Python (3.12 or newer) and its checkout, the last two by their full paths:
+
+    gpujobs-pool add lab --kind slurm --host lab-login --shared-account yes --my-folder /scratch/me --setup 'source ~/.bashrc.d/slurm.sh' \
+        --submit-command '~/.local/bin/python3.12 ~/preflight/slurm/submit.py' --status-command '~/.local/bin/python3.12 ~/preflight/slurm/status.py'
+
+`--shared-account yes` is for a login that several people use, as that one is: only the jobs you sent, and those that run in your folders there (`--my-folder`), are then shown as yours.
+
 `remove` keeps the file while something needs it: a job there, a machine that may be open, or results still to come home. It
 then goes by itself: the timers of the leak guard and the fetch-back look, and so does every `gpujobs-pool` command. `--stop`
 cancels the jobs you sent there, after showing them. `--forget` drops the entry at once and names what is given up, for a site
 that is gone for good; it is refused while a machine that costs credit may be open. The use so far stays in the account book. A
 machine of the site file is an admin's to change.
+
+### A first job on a new machine
+
+The same small job for every kind of machine: it writes down which computer it ran on, and that file comes home. It needs no packages and is over in seconds, once it has started. Type it
+on the machine that has these tools, not on the one that is to do the work.
+
+    mkdir -p ~/hello/out && cd ~/hello && git init -q
+    printf '%s\n' 'import pathlib, platform, shutil' 'pathlib.Path("out").mkdir(exist_ok=True)' \
+        'gpu = "an NVIDIA GPU" if shutil.which("nvidia-smi") else "no NVIDIA GPU"' \
+        'pathlib.Path("out/where.txt").write_text(f"{platform.node()}, {platform.machine()}, {gpu}\n")' > hello.py
+    gpujobs-submit --project hello --what 'a first job' --class restart --name hello  WHERE  \
+        --repo ~/hello --entry hello.py --fetch-back out --no-check 'a first try' -- python3 hello.py
+
+In place of `WHERE`, with the name that `gpujobs-pool list` shows for the machine:
+
+| The machine | `WHERE` | Wait for it, `JOB` being the number that is printed last |
+|---|---|---|
+| Colab | `--site mycolab --accel T4 --spend 1` | `gpujobs-wait JOB` |
+| Kaggle | `--site mykaggle --accel NvidiaTeslaT4 --spend 1` | `gpujobs-wait JOB` |
+| a laptop that fetches its jobs | `--site mymac --accel KIND` (the list names the kind, `M2Pro` for one) | `gpujobs-wait JOB` |
+| somebody else's cluster | `--site hpc --accel KIND`, and `--spend 1` where you gave a budget | `gpujobs-wait JOB` |
+| another slurm that has these tools | `--site lab --gpu --mem 4G` | `gpujobs-fetch-back wait JOB` (the number is that slurm's) |
+| whichever is best and free | `--gpu --mem 4G --spend 1` | `gpujobs-wait JOB` |
+
+Then `cat ~/hello/out/where.txt`. Where Colab is your only machine with a GPU, the last row waits an hour before it uses the credit; `--paid now --paid-why 'a first try'` starts it at once. With `--dry-run` before the `--` it shows what would be done and queues nothing.
+
+For your own work, two things more. The other machine needs your packages: `--setup` makes the environment on one that is lent, and on another slurm the command names
+the Python of an environment that is there. And code for an Apple or Intel GPU must choose that device itself.
 
 ### Lending a machine or an account
 
@@ -1853,7 +1993,8 @@ records and the slurm accounting history) `state_dir` and the `slurm_acct_db` da
 
 ## 10. Installing without admin rights (`mode = "user"`)
 
-An account that has no root and no passwordless sudo can still run this job layer's slurm: `mode = "user"` builds slurm from
+An account that has no admin rights can still run this job layer's slurm (with admin rights, take section 3: this installation cannot use Colab, Kaggle,
+a laptop or somebody else's cluster, and none of its jobs chooses its machine by itself): `mode = "user"` builds slurm from
 SchedMD's tarball in a rootless container, runs its daemons as systemd user units of that account, and keeps the accounting
 database in a rootless MariaDB container. Everything lives under one folder (`[user] root`, default `~/slurm`).
 
