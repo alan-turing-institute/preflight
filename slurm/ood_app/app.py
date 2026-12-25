@@ -1916,7 +1916,8 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
     # one the accounting there never told of has no end: sent within the day, it ended within it
     over = [(name, job) for name, job in there if job.over and (job.ended or job.submitted) >= day_ago.timestamp()]
     titles = _titles(backend.pool_site() or backend.site())
-    ended = [_ended_row(item, backend, titles, query) for item in _ended(recent, over)]
+    queued = {str(r["id"]) for r in here}  # one that ended since the queue was read is told of once; the next refresh has it as finished
+    ended = [_ended_row(item, backend, titles, query) for item in _ended([r for r in recent if r.job_id not in queued], over)]
     per_node = backend.node_capacity() or []
     lines = _machine_lines(backend, per_node, here, root)
     ours = [who for x in lines if x.group == Group.OURS for who, _share in x.gpus]

@@ -671,6 +671,8 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert [(row["runs"], row["num res cores"], row["num res memory"]) for row in told] == [("GPU", "8 asked", "53.7 GB asked")] * 3  # its own size, never its driver's
     ended = jobs_view.HistoryRow("8", "p:resume:lid", "p", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 3600, 0, None, node="gpu-node-1")  # noqa: DTZ001
     done = app.replace(backend, queue=list, history=lambda *_: [ended], finished=lambda _: ended, record=lambda *_a, **_k: {"legs": [{"outside": "mac"}], gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}})
+    finished = [app.index_page(app.replace(done, queue=queue), "/r/").split('id="h-recent"')[1] for queue in (list, lambda: jobs)]
+    assert ">#8<" in finished[0] and ">#8<" not in finished[1]  # ended since the queue was read: told of once
     asked: list[object] = []
     app.history_page(app.replace(done, history=lambda *a: asked.append(a[:2]) or []), {"since": ["2026-10-18"], "until": ["2026-10-19"]})
     assert asked == [("2026-10-18", "2026-10-20")]  # the last day named counts whole
