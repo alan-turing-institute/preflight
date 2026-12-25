@@ -96,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
                 assert self.headers["Content-MD5"] == base64.b64encode(hashlib.md5(body).digest()).decode()
                 service.rules[name] = b"<LifecycleConfiguration/>" if service.forget_rules else body
                 return self.answer()
-            return self.answer(body=service.rules.get(name, b"<LifecycleConfiguration/>"))
+            return self.answer(body=service.rules[name]) if name in service.rules else self.answer(404, code="NoSuchLifecycleConfiguration")
         if kind == "bucket":
             return self.listing(objects, int(query.get("continuation-token", 0))) if query else self.answer()
         if self.command == "PUT":
@@ -335,9 +335,9 @@ def test_what_others_hold_counts_and_a_reservation_ends(service: Service, keys: 
 
 def test_the_months_calls(service: Service, keys: Path, tmp_path: Path) -> None:
     clock = Clock()
-    site = _site(service, keys, writes_max=6)
+    site = _site(service, keys, writes_max=7)
     held = _bucket(site, clock)
-    held.ready()  # 2 writes
+    held.ready()  # 2 writes, 1 list
     held.reserve("a", MB)  # 2 lists
     held.put("a", _file(tmp_path / "data.bin", MB), 0, MB)  # 1
     before = service.calls.total()
@@ -349,7 +349,7 @@ def test_the_months_calls(service: Service, keys: Path, tmp_path: Path) -> None:
         held.reserve("b", MB)
     with pytest.raises(storage.Spent):  # a second name for the same account shares the month
         _bucket(dataclasses.replace(site, name="again"), clock).reserve("c", MB)
-    assert service.calls.total() - before == 2 and held.use().writes == 6  # that listing, and the other's look for the bucket
+    assert service.calls.total() - before == 3 and held.use().writes == 7  # that listing, and the other's look at the bucket and its rules
     held.drop("a")  # deletes are never held back
     assert not service.held
     clock.now += 86400  # the first of February
@@ -371,6 +371,19 @@ def test_rules_that_do_not_read_back_stop_every_upload(service: Service, keys: P
     with pytest.raises(Refused, match="lifecycle"):
         crossing.send(held, _here(), _file(tmp_path / "data.bin", MB), str(tmp_path / "copy.bin"))
     assert not service.calls["PUT object"]
+
+
+def test_a_bucket_that_holds_something_else_is_left_as_it_is(service: Service, keys: Path) -> None:
+    """Its owner's files would be deleted after a day. One that is empty, or deletes by the same rules, is taken."""
+    service.buckets["moving"] = {"family-photo": b"x"}
+    with pytest.raises(Refused, match="bucket of its own"):
+        _bucket(_site(service, keys)).ready()
+    assert not service.rules and not service.calls["PUT lifecycle"]
+    service.buckets["moving"] = {}
+    _bucket(_site(service, keys)).ready()
+    service.buckets["moving"] = {"a-piece": b"x"}
+    _bucket(_site(service, keys)).ready()
+    assert service.calls["PUT lifecycle"] == 1
 
 
 @pytest.mark.parametrize("failing", ["after the upload", "the call there", "the line is lost"])

@@ -452,25 +452,37 @@ class Bucket:
     # --- the bucket ---
 
     def ready(self) -> None:
-        """See that the bucket is there and deletes everything by itself; once a process."""
+        """See that the bucket is there and deletes everything by itself; once a process. Its rules are set only while it is new or empty: in
+        a bucket that holds something else they would delete that."""
         if self._checked:
             return
-        path, days = f"/{self.storage.bucket}", self.storage.keep_days
+        path, rules = f"/{self.storage.bucket}", _rules(self.storage.keep_days)
+        wanted = _actions(rules)
         status, _ = self._ask("HEAD", path, cost=Cost.READ, what="look for the bucket", ok=(200, 404))
         if status == 404:
             status, body = self._ask("PUT", path, cost=Cost.WRITE, what="make the bucket", ok=(200, 409))
             if status == 409 and b"BucketAlreadyOwnedByYou" not in body:
                 raise _refusal("make the bucket", status, body)
-        rules = _rules(days)
+        elif self._deletes() == wanted:
+            self._checked = True
+            return
+        if self._objects(self.storage.bucket, locked=False):
+            raise Refused(f"bucket {self.storage.bucket} holds something and does not delete it after {self.storage.keep_days} day(s): name a "
+                          "bucket of its own in `bucket` (it is made when it is missing), or empty this one")
         md5 = base64.b64encode(hashlib.md5(rules, usedforsecurity=False).digest()).decode()
         self._ask("PUT", path, cost=Cost.WRITE, what="set the lifecycle rules", query=[("lifecycle", "")],
                   headers={"content-md5": md5}, body=lambda: rules, payload=hashlib.sha256(rules).hexdigest())
-        _, back = self._ask("GET", path, cost=Cost.READ, what="read the lifecycle rules back", query=[("lifecycle", "")])
-        found, wanted = _actions(back), _actions(rules)
-        if found != wanted:
+        if (found := self._deletes()) != wanted:
             raise Refused(f"bucket {self.storage.bucket}: the lifecycle rules read back are {sorted(found)}, not {sorted(wanted)}: "
                           "nothing is uploaded; set exactly these in the service's settings, or name another bucket")
         self._checked = True
+
+    def _deletes(self) -> set[tuple[str, str, str, str]]:
+        """What the bucket's lifecycle rules do now."""
+        status, body = self._ask("GET", f"/{self.storage.bucket}", cost=Cost.READ, what="read the lifecycle rules", query=[("lifecycle", "")], ok=(200, 404))
+        if status == 404 and b"NoSuchLifecycleConfiguration" not in body:
+            raise _refusal("read the lifecycle rules", status, body)
+        return _actions(body) if status == 200 else set()
 
     def _pages(self, path: str, query: list[tuple[str, str]], token: str, *, locked: bool) -> Iterator[ElementTree.Element]:
         """The pages of a listing; `token`: the answer's element that leads to the next one."""
