@@ -23,11 +23,12 @@ NO_LIMIT, YEARS_H = 10**6, 10**5
 
 
 def terms(there: Remote | Outside) -> Outside:
-    """The terms on which a machine is lent. Another slurm costs nothing here, lends one GPU a job or none, and is looked at as rarely as its link asks for."""
+    """The terms on which a machine is lent. Another slurm costs nothing here, lends one GPU a job or none, and is looked at as often as
+    any lent machine, for results come home once the end of the job is seen; over a link with a limit, as rarely as that asks for."""
     if isinstance(there, Outside):
         return there
     tuning = gpu_jobs.TUNING
-    pace = int(tuning.sites_metered_every_s if there.link_max_mb else tuning.sites_every_s)
+    pace = int(tuning.sites_metered_every_s) if there.link_max_mb else Outside.poll_every_s
     return Outside(OutsideKind.SLURM, (Accelerator(ANY_GPU, Runs.CUDA, cores=0, ram_gb=0.0), Accelerator(CORES, Runs.CPU, cores=0, ram_gb=0.0)), max_open=NO_LIMIT, session_max_h=YEARS_H, spend_required=False,
                    poll_every_s=min(pace, Outside.sync_every_s), sync_every_s=max(pace, Outside.sync_every_s), access=there.access, slurm=there)
 
