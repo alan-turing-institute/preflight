@@ -1333,7 +1333,7 @@ takes whole:
 - `NvidiaTeslaT4` is a machine with two T4. It leaves the second idle unless the command uses both.
 - The kinds of hours are counted apart, so each needs an `[outside.NAME]` table of its own with `kind = "kaggle"`. Without accelerators a
   table offers the GPU. For runs on the processor alone name one accelerator `CPU` with `runs = "cpu"`, and set `spend_required = false`. For
-  a TPU name `TpuV5E8` with `runs = "xla"` and `session_max_h = 9`; no job of these tools has run on one yet, and users report 11 to 24 hours
+  a TPU name `TpuV5E8` with `runs = "xla"` and `session_max_h = 9`; no job of these tools has run on one yet (a hand-sent JAX test saw its 8 chips on 25 December 2026, after 30 hours in the queue), and users report 11 to 24 hours
   in its queue.
 
 Setting it up, once per user, with that user's own account, whose phone number Kaggle must have verified for GPUs and for internet access:
