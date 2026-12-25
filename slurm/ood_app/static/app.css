@@ -188,7 +188,6 @@ svg.block { width: 13px; height: 13px; flex: none; }
 .block .jobs { fill: var(--accent); }
 .block .others { fill: var(--idle); }
 .block .edge { fill: none; stroke: var(--muted); stroke-width: 1.2; }
-.block .stripe { stroke: var(--surface); stroke-width: 2.5; }
 .res svg { display: block; width: 100%; height: 8px; border-radius: 4px; margin: 5px 0 3px; }
 .res .track { fill: var(--track); }
 .res .fill { fill: var(--accent); }
@@ -198,7 +197,7 @@ svg.block { width: 13px; height: 13px; flex: none; }
 .res span { font-size: 12.5px; color: var(--ink-2); }
 .legend .key { display: inline-block; width: 12px; height: 8px; border-radius: 2px; }
 .key.held { background: var(--accent); }
-.key.other { background: linear-gradient(135deg, var(--idle) 40%, var(--surface) 40% 58%, var(--idle) 58%); }  /* as on a GPU's square */
+.key.other { background: var(--idle); }
 .key.free { background: var(--track); border: 1px solid var(--muted); }
 .key.mark { background: var(--ink); width: 2px; height: 11px; vertical-align: -1px; }
 /* "Jobs" and "Last finished": one set of columns, so the two tables stand in one line. The widths hold "Completed",

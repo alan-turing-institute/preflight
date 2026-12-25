@@ -1257,9 +1257,8 @@ def _gpu_blocks(line: Line) -> str:
         return f'<div class="why">{esc(line.gpu)}</div>' if line.gpu else _NOTHING
     blocks = []
     for who, share in line.gpus:
-        stripe = '<path class="stripe" d="M2 14L14 2"/>' if who == Card.OTHERS else ""
         width = f'<rect class="{who}" x="1" y="1" width="{14 * share:.1f}" height="14"/>' if who != Card.FREE else ""
-        blocks.append(f'<svg class="block" viewBox="0 0 16 16" aria-hidden="true">{width}<rect class="edge" x="1" y="1" width="14" height="14"/>{stripe}</svg>')
+        blocks.append(f'<svg class="block" viewBox="0 0 16 16" aria-hidden="true">{width}<rect class="edge" x="1" y="1" width="14" height="14"/></svg>')
     count = Counter(who for who, _share_held in line.gpus)
     held = sum(share for who, share in line.gpus if who == Card.JOBS)
     if len(line.gpus) == 1:
