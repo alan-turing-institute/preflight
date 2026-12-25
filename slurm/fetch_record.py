@@ -7,12 +7,14 @@ I/O. Design: section 2 (record), 3 (job end), 4 (retries), 6 (failed jobs).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import fcntl
 import json
 import os
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -157,6 +159,19 @@ def _from_json(raw: dict) -> Record:
             "paths": paths,
         }
     )
+
+
+@contextlib.contextmanager
+def alone_in(folder: Path, *, wait: bool) -> Iterator[bool]:
+    """Whether no other process of this user works in this private folder of theirs now; with `wait`, once none does."""
+    folder.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR)
+    with (folder / ".lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 def path_of(record: Record, folder: Path) -> Path:

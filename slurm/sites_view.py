@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import fcntl
 import gzip
 import json
 import math
@@ -30,8 +29,9 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -464,17 +464,9 @@ def _balance(name: str, there: site_config.Outside, now: float) -> Balance:
         raise NoAnswer(str(error)) from None
 
 
-@contextlib.contextmanager
-def _alone(*, wait: bool) -> Iterator[bool]:
+def _alone(*, wait: bool) -> AbstractContextManager[bool]:
     """Whether this is the only refresh of this user now; with `wait`, once it is."""
-    _folder().mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
-    with (_folder() / ".lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
+    return fetch_record.alone_in(_folder(), wait=wait)
 
 
 def refresh(site: site_config.Site, names: Iterable[str] = (), *, accounts: bool = False, clock: Callable[[], float] = time.time,
