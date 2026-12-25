@@ -1172,6 +1172,11 @@ class Agent:
             paused.append(job_id)
         return paused
 
+    def _in_line(self, job: gpu_jobs.QueuedJob) -> bool:
+        """Whether a job that was pushed out has its place again without the hold: it waits for another job, or slurm
+        counts it among those that may start (not yet while the reason is BeginTime) and `_keep_turns` holds later ones behind it."""
+        return job.reason == gpu_jobs.Reason.DEPENDENCY or (self.site.sharing and job.reason in {gpu_jobs.Reason.RESOURCES, gpu_jobs.Reason.PRIORITY})
+
     # -- 3. restore order after urgent work -----------------------------------------------------------------
 
     def _restore_order(
@@ -1215,9 +1220,10 @@ class Agent:
             # victim slurm did not pre-empt never stopped. So: the urgent job gone, then each victim running, gone,
             # or held (a held one does not start by itself, and must not keep the waiting jobs held forever), or
             # waiting where a held job cannot take its place (a `cpu_fill` job waits for cores for as long as GPU
-            # jobs hold them, which was 55 minutes on 2026-11-29: that is not the order the hold protects).
+            # jobs hold them, which was 55 minutes on 2026-11-29: that is not the order the hold protects), or back in
+            # line (3 hours on 2026-12-25, behind jobs of a higher level: `_in_line`).
             if urgent in jobs or any(
-                v in jobs and not (jobs[v].active or jobs[v].held or _not_overtaken(jobs[v])) for v in victims
+                v in jobs and not (jobs[v].active or jobs[v].held or _not_overtaken(jobs[v]) or self._in_line(jobs[v])) for v in victims
             ):
                 self._urgent_held.update(_strings(order.get("held")))
                 continue

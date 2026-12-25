@@ -546,6 +546,20 @@ def test_restore_order_does_not_wait_for_a_victim_that_a_held_job_cannot_overtak
     assert world.writes == [] and path.exists()
 
 
+@pytest.mark.parametrize(("reason", "sharing", "released"), [("Dependency", False, True), ("Resources", True, True), ("Priority", True, True),
+                                                             ("Resources", False, False), ("BeginTime", True, False)])
+def test_restore_order_ends_once_the_victim_is_back_in_line(world: World, reason: str, sharing: bool, released: bool) -> None:
+    # 2026-12-25: the victim waited behind jobs of a higher level, and two jobs stayed held for over three hours after the urgent one
+    path = world.request("9", ["1"], ["7"])
+    world.admins = {gpu_jobs._owner(path)}
+    world.agent.site = dataclasses.replace(world.agent.site, nodes=tuple(
+        dataclasses.replace(node, gpus=tuple(dataclasses.replace(gpu, shards=4 if sharing else 0) for gpu in node.gpus)) for node in world.agent.site.nodes))
+    assert world.agent.site.sharing is sharing
+    world.queue = [job("1", "PENDING", reason), job("7", "PENDING", "JobHeldAdmin", 0)]
+    world.step()
+    assert ("release" in [w[0] for w in world.writes]) is released is not path.exists()
+
+
 def test_restore_order_releases_once_when_the_victim_left_and_the_file_cannot_be_deleted(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
