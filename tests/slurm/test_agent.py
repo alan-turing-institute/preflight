@@ -1037,9 +1037,13 @@ def test_a_higher_level_pauses_the_fewest_lower_jobs_fast_cores_first_and_never_
     assert room_for([*capped, lq("9", NORMAL, state="PENDING", partition="cpu", reason="Resources")], cap=4).suspend == ("1",)
 
 
-def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_never_for_a_look(pause_world: World) -> None:
+def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_never_for_a_look(
+    pause_world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """26 December 2026: 20 of 20 cores taken here, the other DGX idle, and no job could get the one core it takes to send its work there."""
     world = pause_world
+    monkeypatch.setattr(gpu_jobs, "SLURM_USER", gpu_jobs.current_user())  # the agent writes the events here
+    world.t = time.time()  # what a job's history is dated by
     world.agent.site = dataclasses.replace(world.agent.site, remotes={"far": site_config.Remote("box", "sync")})
     acts = lambda: [w for w in world.writes if w[0] in {"hold", "suspend", "requeue", "requeuehold", "resume", "release"}]  # noqa: E731
     full = [lq("1", LOW, "0,1", cpus=2), lq("2", LOW, "2,3,4,5", cpus=4), lq("3", NORMAL, "6,7", cpus=2)]
@@ -1062,9 +1066,24 @@ def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_
     world.queue = [full[0], away, full[2], *on_them, held]
     world.step()
     assert acts() == []
-    world.queue = [full[0], away, full[2], held]
+    late = dataclasses.replace(drivers[0], job_id="13")
+    world.queue = [full[0], away, full[2], *on_them, held, late]
     world.step()
-    assert acts() == [["resume", "2"], ["release", "6"]]
+    assert acts() == []  # it takes a core that is free there
+    world.t += world.agent.site.tuning.brief_pause_s + 1
+    world.step()
+    assert acts() == [["hold", "13"]]  # else one after another could keep job 2 paused all night
+    world.writes.clear()
+    world.queue = [full[0], away, full[2], held, dataclasses.replace(late, reason="JobHeldAdmin")]
+    world.step()
+    assert acts()[0] == ["resume", "2"] and ["release", "13"] in acts() and ["release", "6"] in acts()
+    world.writes.clear()
+    world.queue = [full[1], full[2], dataclasses.replace(full[1], job_id="5", cores=frozenset({"n1:0:0", "n1:0:1"}), cpus=2, level=HIGH), late]
+    world.step()
+    assert acts() == []  # job 2 has only just gone on
+    world.t += world.agent.site.tuning.brief_pause_s
+    world.step()
+    assert ["suspend", "2"] in acts()
 
 
 def test_priority_users_lifts_a_low_job_to_a_beneficiary_and_out_of_the_way() -> None:

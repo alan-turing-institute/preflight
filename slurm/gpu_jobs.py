@@ -760,6 +760,7 @@ class Underway:
     held_below: int | None = None
     stopping: frozenset[str] = frozenset()
     looking: frozenset[str] = frozenset()  # jobs that only look at their run elsewhere (`jobs_view.run_there`): nothing makes way for that
+    rested: frozenset[str] = frozenset()  # running jobs that went on only lately after such a pause: not paused for one again yet
 
 
 #: Partitions a level beneficiary may wait in, and whose running jobs a higher level may pause (a fact of the design:
@@ -880,7 +881,7 @@ def _driver_room(here: list[QueuedJob], suspended: set[str], rules: RoomRules, f
     if suspended:
         return None
     level, wanted = levels.effective(first.level, first.user, rules.floors), sum(j.cpus for j in drivers) - free_cores
-    pool = [j for j in here if makes_way_for_driver(j, level, rules.floors) and j.job_id not in now.stopping and j.cpus >= max(short.cores, short.cap)
+    pool = [j for j in here if makes_way_for_driver(j, level, rules.floors) and j.job_id not in now.stopping | now.rested and j.cpus >= max(short.cores, short.cap)
             and (not short.cap or j.partition == Partition.CPU)]
     if not pool:
         return None

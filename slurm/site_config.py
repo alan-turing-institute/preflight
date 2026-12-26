@@ -557,6 +557,7 @@ class Tuning:
     busy_after_s: float = 1200.0  # a run's busy share of the card is used by waiting jobs once it was seen this long (D82)
     busy_skip_s: float = 120.0  # ... its start left out; a run that ended cleanly counts once it was seen this long after it
     moved_again_after_s: float = 3600.0  # a low job put back for a higher one is left alone until its next run has lasted this long (D103)
+    brief_pause_s: float = 600.0  # a CPU job paused so that others can begin work elsewhere: after this long no new one of them keeps it paused, and once it goes on it is left alone for as long
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 

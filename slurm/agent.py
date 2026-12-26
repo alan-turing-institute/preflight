@@ -957,6 +957,16 @@ class Agent:
     def _drives_briefly(self, job: gpu_jobs.QueuedJob) -> bool:
         return job.outside in self.site.driven_briefly
 
+    def _changed_for_s(self, job_id: str, how: gpu_jobs.GaveWay) -> float:
+        """Since when the job is paused, or goes on again (`how`), by its own history; endless when it tells of none."""
+        at = [event.at for event in gpu_jobs.agent_notices(job_id, frozenset({gpu_jobs.EventAction.GAVE_WAY})) if event.fields.get("how") == how]
+        return self.clock() - max(at) / 1e9 if at else float("inf")
+
+    def _paused_long(self) -> bool:
+        """Whether a job paused for those that begin work elsewhere has been so for long enough: the ones that still wait then wait for it."""
+        return any(paused.level is None and self._changed_for_s(job_id, gpu_jobs.GaveWay.PAUSED) > self.site.tuning.brief_pause_s
+                   for job_id, paused in self.state.paused_for.items() if job_id in self.state.suspended)
+
     def _paused_level(self, job_id: str) -> levels.Level | None:
         """The level a suspended job was paused for; None for a service job, or when the state has no entry."""
         bar = self.state.paused_for.get(job_id)
@@ -989,7 +999,8 @@ class Agent:
                       "giving its room back", flush=True)
         bar = self._bar(jobs)
         underway = gpu_jobs.Underway(frozenset(s.helping), bar.rank if bar is not None else None, self._stopping(),
-                                     frozenset(j.job_id for j in queue if j.waiting and self._drives_briefly(j) and jobs_view.run_there(j, gpu_jobs.events(j.job_id))))
+                                     frozenset(j.job_id for j in queue if j.waiting and self._drives_briefly(j) and jobs_view.run_there(j, gpu_jobs.events(j.job_id))),
+                                     frozenset(j.job_id for j in queue if j.pausable and self._changed_for_s(j.job_id, gpu_jobs.GaveWay.RESUMED) < self.site.tuning.brief_pause_s))
         on_card = card_room.plan(queue, self._rules(), self._turn, s.turns, underway, frozenset(s.given_up), self._rests) if self._rules().node.gpus else gpu_jobs.Room()
         room = on_card
         if not on_card.requeue:
@@ -1118,10 +1129,10 @@ class Agent:
         return max(bars, key=lambda b: b.rank, default=None)
 
     def _holdable(self, job: gpu_jobs.QueuedJob, bar: HoldBar, exempt: set[str]) -> bool:
-        """Whether `bar` holds this job (never one that drives a machine elsewhere for some minutes: it is what the room is for): pending, CPU-only (`cpu` or `cpu_fill`, perhaps also `part_time`), not a job
+        """Whether `bar` holds this job (one that drives a machine elsewhere for some minutes only once the pause for it is long: it is what the room is for): pending, CPU-only (`cpu` or `cpu_fill`, perhaps also `part_time`), not a job
         being helped, and at a level below the bar's."""
         parts = job.partitions
-        return (job.state == gpu_jobs.State.PENDING and not job.uses_card and not self._drives_briefly(job) and parts <= HOLDABLE
+        return (job.state == gpu_jobs.State.PENDING and not job.uses_card and not (self._drives_briefly(job) and not self._paused_long()) and parts <= HOLDABLE
                 and bool(parts & gpu_jobs.PAUSABLE_PARTITIONS)
                 and job.job_id not in exempt and job.job_id not in self.state.helping
                 and (bar.level is None or levels.above(bar.level, self._level_of(job))))
