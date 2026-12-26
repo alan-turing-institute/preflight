@@ -329,12 +329,28 @@ def settle_check(arguments: argparse.Namespace, site: site_config.Site, *, dry_r
     return outcome
 
 
+def refuse_no_resume(arguments: argparse.Namespace) -> None:
+    if getattr(arguments, "job_class", None) == gpu_jobs.JobClass.RESUME and not arguments.resume_ok:  # an urgent job has no class yet
+        raise Refused("a resume job needs --resume-ok: running its command again must continue from its latest checkpoint")
+
+
 def settle_reading(arguments: argparse.Namespace, site: site_config.Site, said: str = "[submit]") -> None:
     """A long job is read by somebody else first (`reading.py`); `Refused` when it may not go."""
     if arguments.dry_run:
         return
+
+    def before() -> None:
+        refuse_no_resume(arguments)
+        if getattr(arguments, "site", None) not in site.remotes:  # another slurm settles the check itself, by its own policy
+            try:
+                checks.settle(arguments.check, arguments.no_check, site.require_check, arguments.workdir, dry_run=True)
+            except checks.CheckRefused as refusal:
+                raise Refused(str(refusal)) from None
+        print(f"{said} reading: somebody else reads this job now, 2 to 3 minutes and at most {site.reading.wait_minutes:g}; "
+              "do not cut this command off", flush=True)
+
     try:
-        lines = reading.settle(arguments, site.reading, seconds)
+        lines = reading.settle(arguments, site.reading, seconds, before=before)
     except reading.ReadingRefused as refusal:
         raise Refused(str(refusal)) from None
     for line in lines:
@@ -567,8 +583,6 @@ def sbatch_script(
         lines.append(f"#SBATCH --comment={shlex.quote(comment(arguments.what))}")
     if arguments.after:
         lines.append(f"#SBATCH --dependency=afterok:{':'.join(arguments.after)}")
-    if limit := getattr(arguments, "time_limit_min", None):  # let through unread as a short job
-        lines.append(f"#SBATCH --time={limit}")
     lines += [f"#SBATCH {directive}" for directive in extra]
     on_part_time = gpu_jobs.Partition.PART_TIME in partition.split(",") if part_time is None else part_time
     wrapper = [node_python if on_part_time and node_python else sys.executable, str(HERE / "job_wrapper.py"), "--wait-limit", str(seconds(arguments.wait_limit))]
@@ -1042,8 +1056,6 @@ def submit(argv: list[str]) -> str:
         site = own_machine(site, arguments.site)
     closed = refuse_by_access(arguments, site)
     settle_reading(arguments, here)
-    if arguments.site or arguments.fetch_back:  # the job here only waits for the work elsewhere
-        arguments.time_limit_min = None
     outside = drive_outside(arguments, site) if arguments.site in site.outside else None
     if arguments.onward and arguments.site not in site.remotes:
         raise Refused(f"--site {arguments.site}/{arguments.onward}: {arguments.site} is no other slurm ([remote.{arguments.site}])")
@@ -1082,9 +1094,7 @@ def submit(argv: list[str]) -> str:
         return out
     named = arguments.name
     arguments.name = arguments.name or Path(arguments.command[0]).name
-    if arguments.job_class == gpu_jobs.JobClass.RESUME and not arguments.resume_ok:
-        msg = "a resume job needs --resume-ok: running its command again must continue from its latest checkpoint"
-        raise Refused(msg)
+    refuse_no_resume(arguments)
     if arguments.entry and arguments.repo is None:
         msg = "--entry needs --repo (the project checkout)"
         raise Refused(msg)
@@ -1289,8 +1299,7 @@ def place(arguments: argparse.Namespace, site: site_config.Site, here: placement
     if not site.places_jobs:
         raise Refused("--fetch-back without --site: this install, made without admin rights, has nothing that moves a job between machines. "
                       "Name the machine with --site, or leave --fetch-back out to run here")
-    if arguments.job_class == gpu_jobs.JobClass.RESUME and not arguments.resume_ok:
-        raise Refused("a resume job needs --resume-ok: running its command again must continue from its latest checkpoint")
+    refuse_no_resume(arguments)
     try:
         handed = hand_in.prepare(arguments, machines.mine(site), here, name=named, queue=queue, now=time.time(), seconds=seconds, **more)
     except outside_provider.Refused as refusal:

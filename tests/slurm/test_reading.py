@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import subprocess
 from argparse import Namespace
@@ -11,6 +12,7 @@ import gpu_jobs
 import pytest
 import reading
 import submit
+import urgent
 from site_config import Policy, Reading
 
 KEEP = {"part": "the fit", "verdict": "KEEP", "reason": "it decides the count"}
@@ -82,10 +84,10 @@ def test_a_reader_without_an_answer_refuses(tmp_path: Path, out: str) -> None:
         reading.settle(job(tmp_path), settings(), submit.seconds, run=Reader(out=out))
 
 
-def test_a_short_job_is_not_read_but_ends_and_an_earlier_long_run_outweighs_the_statement(tmp_path: Path) -> None:
+def test_a_short_job_is_not_read_and_an_earlier_long_run_outweighs_the_statement(tmp_path: Path) -> None:
     reader, short = Reader(KEEP), job(tmp_path, expect="10m")
     reading.settle(short, settings(), submit.seconds, run=reader)
-    assert not reader.asked and short.time_limit_min == 120
+    assert not reader.asked
     ran(tmp_path, 3)
     reading.settle(job(tmp_path, expect="10m"), settings(), submit.seconds, run=reader)
     assert len(reader.asked) == 1
@@ -95,7 +97,7 @@ def test_an_urgent_job_is_judged_by_its_own_limit_and_a_run_counts_once(tmp_path
     assert [reading.slurm_time_s(t) for t in ("90", "30:00", "2:00:00", "1-0", "1-2:30", "UNLIMITED")] == [5400, 1800, 7200, 86400, 95400, 0]
     reader, loose = Reader(KEEP), job(tmp_path, expect="10m", time="10:00:00")
     reading.settle(loose, settings(), submit.seconds, run=reader)
-    assert not reader.asked and loose.time == "120"
+    assert not reader.asked and loose.time == "10:00:00"  # its own limit stays as given
     ran(tmp_path, 0.6)
     reading.settle(job(tmp_path), settings(), submit.seconds, run=reader)
     assert not reader.asked
@@ -123,3 +125,28 @@ def test_a_site_without_a_reader_takes_only_what_was_read_where_it_came_from(tmp
     with pytest.raises(reading.ReadingRefused):
         reading.settle(job(tmp_path, what="third", reading=sent.reading.replace("decides the count", "third")), settings(), submit.seconds, run=reader)
     assert reader.asked
+
+
+@pytest.mark.parametrize(("lacks", "told"), [({"job_class": "resume", "resume_ok": False}, "--resume-ok"), ({"no_check": None}, "requires a check"), ({}, "")])
+def test_what_is_refused_for_a_cheaper_reason_never_waits_for_the_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+                                                                         lacks: dict[str, object], told: str) -> None:
+    reader = Reader(KEEP)
+    monkeypatch.setattr(reading, "settle", functools.partial(reading.settle, run=reader))
+    here = Namespace(reading=settings(), require_check=Policy.ENFORCE, remotes={})
+    asked = job(tmp_path, **{"dry_run": False, "job_class": "restart", "resume_ok": False, "check": None, "no_check": "none is possible", **lacks})
+    if told:
+        with pytest.raises(submit.Refused, match=told):
+            submit.settle_reading(asked, here)
+    else:
+        submit.settle_reading(asked, here)
+        assert "do not cut this command off" in capsys.readouterr().out
+    assert bool(reader.asked) == (not told)
+
+
+@pytest.mark.parametrize(("given", "sent"), [([], "1800"), (["--expect", "20m"], "20m")])
+def test_an_urgent_job_handed_on_says_how_long_it_takes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, given: list[str], sent: str) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(submit, "submit", lambda argv: seen.append(argv) or "")
+    arguments = urgent.parser().parse_args(["--project", "p", "--what", "w", "--time", "30", "--repo", str(tmp_path), "--entry", "run.py", *given, "--", "python", "run.py"])
+    assert urgent.elsewhere(arguments, [], None) == 0
+    assert seen[0][seen[0].index("--expect") + 1] == sent

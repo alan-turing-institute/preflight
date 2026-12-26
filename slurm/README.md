@@ -1002,8 +1002,10 @@ take `stop_share` of the time together refuse the job, and the refusal names eac
 and the job goes. A reader that gives no answer refuses the job too.
 
 - **How long it takes** comes from the longest finished run of the same project and name and from `--expect 40m` (for
-  `gpujobs-urgent` else its `--time`), whichever is longer. A job of unknown length is read. A job let through as short ends
-  after twice `over_minutes`.
+  `gpujobs-urgent` else its `--time`), whichever is longer. A job of unknown length is read. A job let through as short
+  gets no time limit (with one, slurm keeps the whole node for the first GPU job in line): one that then runs long is read next time.
+- **Before the reader starts**, a missing `--check` or `--resume-ok` is refused, so that no job waits for the reader and is refused
+  for that afterwards.
 - **After a refusal**, leave the part out, or write what is missing into `--what` or the sheet, and submit again. The same job
   is not read twice within `keep_days`; a changed purpose, command or script is read anew. If the reader is wrong, ask the
   owner of the project.

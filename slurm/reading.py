@@ -8,8 +8,8 @@ not read twice within `keep_days`, refused or not: another answer needs another 
 
 Which jobs: longer than `over_minutes`, by the longest finished run of that project and name and by `--expect` (for `urgent.py` else its
 `--time`), whichever is longer; not known = read. A
-job let through as short gets a time limit of twice that, so a wrong figure ends by itself. A site without a reader of its own takes
-only jobs sent to it with `--site` from one that has, which sends the reading along. Every decision goes to `readings.log` in the
+figure that was too short lets one run through: from then on that run's own time counts. No time limit is set for it: with one, slurm
+keeps the whole node for the first GPU job in line (D4, D38, D83). A site without a reader of its own takes only jobs sent to it with `--site` from one that has, which sends the reading along. Every decision goes to `readings.log` in the
 user's cache. Stdlib only.
 """
 
@@ -137,9 +137,9 @@ def _log(line: str, now: float) -> None:
 
 
 def settle(arguments: argparse.Namespace, settings: Reading | None, seconds: Callable[[str], float], *, now: float | None = None,
-           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> tuple[str, ...]:
-    """Let the job through (the lines to print) or raise `ReadingRefused`. Sets `arguments.time_limit_min` for a job let through as
-    short and `arguments.reading` for the site it is sent to."""
+           before: Callable[[], None] = lambda: None, run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> tuple[str, ...]:
+    """Let the job through (the lines to print) or raise `ReadingRefused`. Sets `arguments.reading` for the site it is sent to.
+    `before` is called when the reader is about to start, which takes minutes: it may refuse the job for a cheaper reason."""
     now = time.time() if now is None else now
     sent_along, arguments.reading = arguments.reading, None
     who = f"{arguments.project}:{arguments.name or Path(arguments.command[0]).name}"
@@ -153,13 +153,10 @@ def settle(arguments: argparse.Namespace, settings: Reading | None, seconds: Cal
     ran, stated = longest_run_s(arguments.project, arguments.name), seconds(arguments.expect) if arguments.expect else slurm_time_s(limit or "")
     expected, bar = max(ran, stated), settings.over_minutes * 60
     if 0 < expected <= bar:
-        arguments.time_limit_min = round(2 * settings.over_minutes)
-        if limit and not 0 < slurm_time_s(limit) <= 60 * arguments.time_limit_min:
-            arguments.time = str(arguments.time_limit_min)
         _log(f"SHORT {who}: {expected / 60:.0f} min", now)
-        return (f"not read: about {expected / 60:.0f} minutes; it ends after {arguments.time_limit_min} minutes",)
+        return (f"not read: about {expected / 60:.0f} minutes",)
     try:
-        lines = _read(arguments, settings, sent_along, who, expected, now, run)
+        lines = _read(arguments, settings, sent_along, who, expected, now, before, run)
     except ReadingRefused as refusal:
         _log(f"REFUSED {who}: {refusal}", now)
         if settings.policy is Policy.RECOMMEND:
@@ -170,7 +167,7 @@ def settle(arguments: argparse.Namespace, settings: Reading | None, seconds: Cal
 
 
 def _read(arguments: argparse.Namespace, settings: Reading, sent_along: str | None, who: str, expected: float, now: float,
-          run: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[str, ...]:
+          before: Callable[[], None], run: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[str, ...]:
     if not settings.command:
         note = json.loads(sent_along) if sent_along else {}
         if note.get("project") == arguments.project and note.get("what") == arguments.what and 0 <= now - float(note.get("at", 0)) <= settings.keep_days * DAY_S:
@@ -182,6 +179,7 @@ def _read(arguments: argparse.Namespace, settings: Reading, sent_along: str | No
     place = cache_dir() / "readings" / f"{fingerprint(arguments.project, arguments.what, arguments.command, files)}.json"
     kept = gpu_jobs.read_json(place, gpu_jobs.current_user())
     if not kept or now - float(kept["at"]) > settings.keep_days * DAY_S:
+        before()
         answer = ask(settings, {"project": arguments.project, "name": arguments.name, "what": arguments.what, "command": arguments.command, "workdir": str(workdir),
                                 "files": [str(path) for path in files], "expected_hours": round(expected / 3600, 1) or None}, run)
         kept = {"at": now, "job": who, "what": arguments.what, "answer": answer}
