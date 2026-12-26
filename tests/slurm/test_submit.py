@@ -46,7 +46,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            idle_alternative=idle_alternative, say_where=site_config.Policy.OFF, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
                            fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs,
-                           gpu_check_hint=gpu_check_hint, outside={}, unified_memory=True, places_jobs=places_jobs)
+                           gpu_check_hint=gpu_check_hint, reading=None, outside={}, unified_memory=True, places_jobs=places_jobs)
     monkeypatch.setattr(site_config, "load", lambda *_p: site)
 
 

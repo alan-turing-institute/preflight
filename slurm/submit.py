@@ -120,6 +120,7 @@ import jobs_view
 import lend
 import machines
 import portability
+import reading
 import remote
 import site_config
 import sites_view
@@ -326,6 +327,18 @@ def settle_check(arguments: argparse.Namespace, site: site_config.Site, *, dry_r
     if told := checks.hint(site.gpu_check_hint, arguments.check, gpu=arguments.gpu):
         print(f"{said} check: note: {told}", file=sys.stderr)
     return outcome
+
+
+def settle_reading(arguments: argparse.Namespace, site: site_config.Site, said: str = "[submit]") -> None:
+    """A long job is read by somebody else first (`reading.py`); `Refused` when it may not go."""
+    if arguments.dry_run:
+        return
+    try:
+        lines = reading.settle(arguments, site.reading, seconds)
+    except reading.ReadingRefused as refusal:
+        raise Refused(str(refusal)) from None
+    for line in lines:
+        print(gpu_jobs.printable(f"{said} reading: {line}"))
 
 
 def room_for(need: jobs_view.Need, site: site_config.Site,
@@ -554,6 +567,8 @@ def sbatch_script(
         lines.append(f"#SBATCH --comment={shlex.quote(comment(arguments.what))}")
     if arguments.after:
         lines.append(f"#SBATCH --dependency=afterok:{':'.join(arguments.after)}")
+    if limit := getattr(arguments, "time_limit_min", None):  # let through unread as a short job
+        lines.append(f"#SBATCH --time={limit}")
     lines += [f"#SBATCH {directive}" for directive in extra]
     on_part_time = gpu_jobs.Partition.PART_TIME in partition.split(",") if part_time is None else part_time
     wrapper = [node_python if on_part_time and node_python else sys.executable, str(HERE / "job_wrapper.py"), "--wait-limit", str(seconds(arguments.wait_limit))]
@@ -949,6 +964,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--local-reason", default=None, metavar="TEXT",
                    help="why this GPU job must run here and on no other machine; printed, kept in the job's record and shown on its page")
     checks.add_arguments(p)
+    reading.add_arguments(p)
     p.add_argument("--dry-run", action="store_true", help="print the sbatch script and submit nothing")
     p.add_argument("command", nargs=argparse.REMAINDER)
     return p
@@ -1021,6 +1037,7 @@ def submit(argv: list[str]) -> str:
         raise Refused(str(refusal)) from None
     if ruled:
         print(gpu_jobs.printable(f"[submit] {ruled}"), file=sys.stderr)
+    settle_reading(arguments, site)
     if arguments.site:
         site = own_machine(site, arguments.site)
     closed = refuse_by_access(arguments, site)

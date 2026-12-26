@@ -156,7 +156,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(gpu_jobs, "STATE_DIR", state)
     node = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x"),))
     site = dataclasses.replace(site_config.load(), nodes=(node,), outside={"paid": PAID, "free": FREE}, remotes={}, lease=None, dgx_gate=False, idle_alternative="",
-                               require_check=site_config.Policy.OFF, refuse_jobs=())
+                               require_check=site_config.Policy.OFF, refuse_jobs=(), reading=None)
     world = World(repo, site)
     monkeypatch.setattr(gpu_jobs, "load_site", lambda: world.site)
     monkeypatch.setattr(gpu_jobs, "read_queue", world.queue)

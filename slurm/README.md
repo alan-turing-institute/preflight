@@ -309,6 +309,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `refuse_jobs` | none | `[[refuse_jobs]]` tables: kinds of job this site does not queue. `submit` (with `--site` too) and `urgent` refuse a job of one of `projects` whose `--name` or `--what` matches `pattern`, and show `message`. `pattern` is a regular expression, upper and lower case alike. The optional `allow` is another: a `--what` that matches it is queued all the same, and a line says so. A rule sees only the job's own words, so the same job described differently passes. Install the new tools before adding a table: an older copy refuses a key it does not know. |
 | `outside` | absent | `[outside.NAME]` tables: machines outside every slurm that `submit --site NAME` can use (section 7, "Running a job on an outside machine"). `kind` (`colab`, `kaggle`, `pull`, or `cluster`, a slurm somebody else runs, whose `[outside.NAME.cluster]` table is in `site.example.toml`; its `max_open` is 10, its `poll_every_s` 120, and `spend_required` holds only with a budget), `max_open` (machines the jobs of one user may have open at once, 1: each user has an account of their own), `renews_day` (0: the day of the month its credit renews; 31 is the last day of any month; with an `owner` in the table it is their plan's day, and for everybody else, who uses the table with an account of their own, it and `use_up_days` count as 0), `use_up_days` (0: so many days before it, jobs use what is left as if it cost nothing, where it would be lost; section 7), `session_max_h` (12), `spend_required` (true: a job says the most it may use), `cheap` (none: the kinds that cost credit and that a job may use without naming them; each is one of this table's accelerators), `paid_after_s` (3600: how long such a job waits before it may), `sync_every_s` (300), `retry_no_machine_s` (1800), `retry_no_credit_s` (21600), `projects_refused` (projects whose code and data may not go there), `repos_refused` (required, `[]` for none: texts matched against the git remotes and real path of `--repo` and the real path of each `--data` folder, so that a project under another name is refused too), `poll_every_s` (30), `max_lost` (3), `unwatched_s` (900: how long a machine may go without a running driver before the leak guard gives it back), `uncollected_s` (3600: how long a machine whose job has ended waits for its results to be collected before it ends itself), `idle_stop_s` (900: how long a job may leave its GPU unused before it is stopped; 0: never), `keep_work_days` (30: how long an ended job's frozen code stays here), `tool` and `env_file` (the service's command line and its settings, each user's own). The keys of who may use it: "Who may use a machine" below. `[[outside.NAME.accelerators]]` tables say which kinds of machine to offer; without one, those measured for its `kind` (`slurm/outside/catalogue.toml`). Each: `name`, `runs` (`cuda`, `xla`, `mps` or `cpu`), `cores`, `ram_gb`, and optionally `memory_gb`, `count` (1: how many GPUs of that memory a machine has), `rate` (units an hour; required with `spend_required`, since `--spend` is counted by it) and `check` (a shell line that must succeed there before the job starts; not for a cluster, whose kinds may have `options`, words for `sbatch`). A new table or another value counts at once: slurm's own settings do not change. A user may add one of their own (section 7, "Your own machines"). |
 | `gpu_check_hint` | absent | Table with `pattern` (a regular expression, upper and lower case alike) and `message`. A GPU job whose `--check` command does not match `pattern`, or that has none, is shown `message` as a note by `submit` and `urgent`; it is queued all the same. For a site with its own test that GPU jobs should pass, such as one of a model's settings. Not shown for a `--site` job. |
+| `reading` | absent | Table: a long job is read by somebody else before it is queued (section 7, "What is a job for"). `policy` (required), `command`, `over_minutes` (60), `wait_minutes` (20), `keep_days` (7), `stop_share` (0.25), `projects`, `users`, `leave_out`. |
 | `mode` | `system` | `system`: the root install this README describes. `user`: slurm for an account without admin rights, built and run under that account's own folders (section 10). Needs `[slurm]`, exactly one node and `[user]` settings left at their defaults or set; in user mode `constrain_devices` defaults to `false`. |
 | `user` | all defaults | Table, used only with `mode = "user"` (section 10). |
 | `nodes` | required | One `[[nodes]]` table per compute node; at least one. |
@@ -392,6 +393,7 @@ folder there for code and results) are required; the fetch-back keys are in `sit
 | `my_projects` | `[]` | On such an account: the projects whose jobs are ours, whoever sent them. |
 | `my_folders` | `[]` | On such an account: folders there (absolute paths); a job that runs in or below one is ours, also when it was sent on the machine itself. |
 | `storage` | `""` | The name of a `[storage.NAME]`. A job placed there then sends its data and earlier results, and brings its results home, through that storage, in a folder of its own run; only the code is copied over `host`, within `link_max_mb`. `data_root` is not needed. |
+| `takes_reading` | `false` | Its `submit.py` knows `--expect` and `--reading` (section 7, "What is a job for"), so they are sent with a job. |
 | `guests` | `false` | Take a job without a GPU of a project that `projects` does not name, for a user `users` admits, and leave nothing of it there afterwards. Needs `storage` and `projects`. |
 
 ### `[storage.NAME]`
@@ -990,6 +992,29 @@ failing check is found before any earlier job is queued.
 
 The site field `require_check` (section 4) decides what happens when a submission states neither flag: nothing
 (`off`), a warning (`recommend`), or a refusal naming both flags (`enforce`).
+
+### What is a job for
+
+With `[reading]` in the site file, a job over `over_minutes` is read by somebody else before it is queued. The launcher starts
+the site's reader itself, with the job's purpose, command, folder and files, and keeps its answer: for each part of the job,
+its share of the time, what it could change, and whether it can still get there (KEEP, CUT or ASK). Parts that are not kept and
+take `stop_share` of the time together refuse the job, and the refusal names each one with its number. A smaller share is said
+and the job goes. A reader that gives no answer refuses the job too.
+
+- **How long it takes** comes from the longest finished run of the same project and name and from `--expect 40m` (for
+  `gpujobs-urgent` else its `--time`), whichever is longer. A job of unknown length is read. A job let through as short ends
+  after twice `over_minutes`.
+- **After a refusal**, leave the part out, or write what is missing into `--what` or the sheet, and submit again. The same job
+  is not read twice within `keep_days`; a changed purpose, command or script is read anew. If the reader is wrong, ask the
+  owner of the project.
+- **A sheet is read once.** Jobs whose purpose names `sheet: PATH` share one reading of the whole sheet.
+- **Another site.** A job sent with `--site` is read here, and the reading goes with it when that site has `takes_reading`. A site whose
+  `[reading]` has no `command` takes only such jobs, and short ones.
+- `leave_out` names servers, backups and scheduled upkeep as `project:name`, shell patterns allowed; `--service` jobs are left
+  out as well.
+
+Every decision is a line in `~/.cache/gpujobs/readings.log`, and the readings are beside it. The reader is any program that takes the job
+as JSON on its input and prints `{"parts": [{"part", "share_of_time", "verdict", "reason", "missing"}], "in_one_sentence"}`.
 
 ### Chains
 

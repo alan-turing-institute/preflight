@@ -252,6 +252,18 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # pattern = "check_settings"
 # message = "does this job load a model? Then add check_settings.py to its --check: it tells whether the settings were measured"
 
+# Optional. A long job is read by somebody else before it is queued (README, 'What is a job for').
+# [reading]
+# policy = "enforce"           # "off", "recommend" (a warning) or "enforce" (refused)
+# command = ["python3", "~/bin/job_reader.py"]  # the reader; leave it out on a site that takes only jobs read where they came from
+# over_minutes = 60
+# wait_minutes = 20            # how long the reader may take
+# keep_days = 7                # how long a reading holds for the same job
+# stop_share = 0.25            # parts that change nothing refuse the job from this share of its time on
+# projects = []                # empty: every project
+# users = []                   # empty: every user
+# leave_out = ["shop:*backup*"]  # project:name of servers, backups and scheduled upkeep
+
 # Optional. A `service` partition for background services' CPU stand-ins (submit.py --service): started at once by
 # suspending CPU-only jobs, never touching GPU jobs. Leave the table out when no service has one.
 # [service]

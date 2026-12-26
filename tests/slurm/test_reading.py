@@ -1,0 +1,105 @@
+"""A long job is read by somebody else before it is queued: what is read, what passes, and that no option goes round it."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from argparse import Namespace
+from pathlib import Path
+
+import gpu_jobs
+import pytest
+import reading
+import submit
+from site_config import Policy, Reading
+
+KEEP = {"part": "the fit", "verdict": "KEEP", "reason": "it decides the count"}
+CUT = {"part": "four more fits", "verdict": "CUT", "reason": "0.025 can not reach 0.055"}
+
+
+def settings(**kept: object) -> Reading:
+    return Reading(**{"policy": Policy.ENFORCE, "command": ("reader",), "over_minutes": 60, "wait_minutes": 1, "keep_days": 7, "projects": frozenset(),
+                      "users": frozenset(), "leave_out": frozenset(), "stop_share": 0.25, **kept})
+
+
+class Reader:
+    def __init__(self, *parts: dict[str, str], out: str | None = None) -> None:
+        self.asked: list[dict] = []
+        self.out = json.dumps({"parts": parts, "job": "GO", "in_one_sentence": "so"}) if out is None else out
+
+    def __call__(self, argv: list[str], **given: object) -> subprocess.CompletedProcess[str]:
+        self.asked.append(json.loads(str(given["input"])))
+        return subprocess.CompletedProcess(argv, 0, self.out, "")
+
+
+@pytest.fixture(autouse=True)
+def own_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path / "state")
+    (tmp_path / "state" / "jobs").mkdir(parents=True)
+    (tmp_path / "run.sh").write_text("echo one")
+
+
+def job(tmp_path: Path, **kept: object) -> Namespace:
+    return Namespace(**{"project": "p", "name": "n", "what": "decides the count", "command": ["bash", "run.sh"], "workdir": tmp_path, "expect": None, "reading": None, **kept})
+
+
+def ran(tmp_path: Path, hours: float) -> None:
+    leg = {"started_at": 0.1, "ended_at": 0.1 + hours * 3600, "exit": 0}
+    (tmp_path / "state" / "jobs" / "1.json").write_text(json.dumps({"project": "p", "name": "n", "last_leg": leg}))
+
+
+def test_a_long_or_unknown_job_is_read_once_and_a_changed_script_again(tmp_path: Path) -> None:
+    reader = Reader(KEEP)
+    for _ in range(2):
+        reading.settle(job(tmp_path), settings(), submit.seconds, run=reader)
+    assert len(reader.asked) == 1
+    assert reader.asked[0]["files"] == [str(tmp_path / "run.sh")]
+    (tmp_path / "run.sh").write_text("echo two")
+    reading.settle(job(tmp_path), settings(), submit.seconds, run=reader)
+    assert len(reader.asked) == 2
+
+
+def test_a_cut_part_refuses_the_job_and_asking_again_changes_nothing(tmp_path: Path) -> None:
+    reader = Reader(KEEP, CUT)
+    for _ in range(2):
+        with pytest.raises(reading.ReadingRefused, match=r"0\.025 can not reach"):
+            reading.settle(job(tmp_path), settings(), submit.seconds, run=reader)
+    assert len(reader.asked) == 1
+
+
+def test_a_small_part_cut_does_not_stop_the_job(tmp_path: Path) -> None:
+    lines = reading.settle(job(tmp_path), settings(), submit.seconds, run=Reader(KEEP, {**CUT, "share_of_time": 0.1}))
+    assert "0.025 can not reach" in lines[1]
+    with pytest.raises(reading.ReadingRefused):
+        reading.settle(job(tmp_path, what="more"), settings(), submit.seconds, run=Reader(KEEP, {**CUT, "share_of_time": 0.1}, {**CUT, "share_of_time": 0.2}))
+
+
+@pytest.mark.parametrize("out", ["", "{}", '{"parts": []}', '{"parts": [{"part": "a", "verdict": "YES", "reason": "b"}]}'])
+def test_a_reader_without_an_answer_refuses(tmp_path: Path, out: str) -> None:
+    with pytest.raises(reading.ReadingRefused, match="gave no answer"):
+        reading.settle(job(tmp_path), settings(), submit.seconds, run=Reader(out=out))
+
+
+def test_a_short_job_is_not_read_but_ends_and_an_earlier_long_run_outweighs_the_statement(tmp_path: Path) -> None:
+    reader, short = Reader(KEEP), job(tmp_path, expect="10m")
+    reading.settle(short, settings(), submit.seconds, run=reader)
+    assert not reader.asked and short.time_limit_min == 120
+    ran(tmp_path, 3)
+    reading.settle(job(tmp_path, expect="10m"), settings(), submit.seconds, run=reader)
+    assert len(reader.asked) == 1
+
+
+def test_a_site_without_a_reader_takes_only_what_was_read_where_it_came_from(tmp_path: Path) -> None:
+    there = settings(command=())
+    with pytest.raises(reading.ReadingRefused, match="has no reader"):
+        reading.settle(job(tmp_path), there, submit.seconds)
+    sent = job(tmp_path)
+    reading.settle(sent, settings(), submit.seconds, run=Reader(KEEP))
+    assert "read before it was sent" in reading.settle(job(tmp_path, reading=sent.reading), there, submit.seconds)[0]
+    with pytest.raises(reading.ReadingRefused):
+        reading.settle(job(tmp_path, what="another", reading=sent.reading), there, submit.seconds)
+    reader = Reader(CUT)  # and one with a reader does not take a note
+    with pytest.raises(reading.ReadingRefused):
+        reading.settle(job(tmp_path, what="third", reading=sent.reading.replace("decides the count", "third")), settings(), submit.seconds, run=reader)
+    assert reader.asked

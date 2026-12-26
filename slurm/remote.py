@@ -320,7 +320,7 @@ def chosen_by_its_user(submit_command: str) -> str:
     return f"$({submit_command} --help 2>/dev/null | grep -q -- --local-reason && echo --local-reason=chosen-by-its-user)"
 
 
-def forwarded(arguments: argparse.Namespace, env: list[str] = ()) -> list[str]:
+def forwarded(arguments: argparse.Namespace, env: list[str] = (), takes_reading: bool = False) -> list[str]:
     """The options the other site's `submit.py` takes, from the parsed ones (the sync options stay here).
     `env` (the job's `env NAME=path` words) prefixes a check so it sees the same data path as the job."""
     out = ["--project", arguments.project, "--what", arguments.what, "--class", arguments.job_class,
@@ -343,6 +343,9 @@ def forwarded(arguments: argparse.Namespace, env: list[str] = ()) -> list[str]:
         out += ["--check", f"{shlex.join(env)} {arguments.check}" if env else arguments.check]
     if getattr(arguments, "no_check", None):
         out += ["--no-check", arguments.no_check]
+    for option in ("expect", "reading") if takes_reading else ():
+        if value := getattr(arguments, option, None):
+            out += [f"--{option}", value]
     return out
 
 
@@ -406,7 +409,7 @@ def submit(arguments: argparse.Namespace, site: site_config.Site, build: tuple[s
     further = onward(arguments, remote) if getattr(arguments, "onward", "") else []
     env = ["env", f"{arguments.data_env}={remote.data_root}"] if arguments.data_env and not further else []  # else the last machine's own folder counts
     chosen = f"{chosen_by_its_user(remote.submit_command)} " if arguments.gpus and not further else ""
-    line = f"{remote.submit_command} {chosen}{shlex.join([*forwarded(arguments, env), *further, '--', *env, *arguments.command])}"
+    line = f"{remote.submit_command} {chosen}{shlex.join([*forwarded(arguments, env, remote.takes_reading), *further, '--', *env, *arguments.command])}"
     command = there_line(remote.setup, line, inside)
     print(f"[remote] {len(files)} code file(s) and {len(data)} data folder(s) -> {remote.host}:{root}"
           + (f"; {len(outside)} outside it -> {remote.data_root}" if outside else ""))

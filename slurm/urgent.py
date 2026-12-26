@@ -42,6 +42,7 @@ import cores  # noqa: E402
 import gpu_jobs  # noqa: E402
 import jobs_view  # noqa: E402
 import site_config  # noqa: E402
+import reading  # noqa: E402
 import submit  # noqa: E402
 from gpu_jobs import mem_mb  # noqa: E402
 from placement.rules import Paid  # noqa: E402
@@ -191,6 +192,7 @@ def parser() -> argparse.ArgumentParser:
                         "for the best machine that is free")
     p.add_argument("--spend", action="append", default=[], metavar="N|NAME=N", help="with --fetch-back: the most it may use at a service that costs credit")
     checks.add_arguments(p)
+    reading.add_arguments(p)
     p.add_argument("--dry-run", action="store_true", help="print the plan and the job script; change nothing")
     p.add_argument("command", nargs=argparse.REMAINDER)
     return p
@@ -249,6 +251,11 @@ def run(argv: list[str]) -> int:
         return 1
     if ruled:
         print(gpu_jobs.printable(f"[urgent] {ruled}"), file=sys.stderr)
+    try:
+        submit.settle_reading(arguments, site, said="[urgent]")
+    except submit.Refused as refused:
+        print(f"[urgent] REFUSED: {refused}", file=sys.stderr)
+        return 1
     try:
         closed = submit.refuse_by_access(arguments, site, said="[urgent]") & {node.name for node in site.full_nodes}
         submit.refuse_without_node(site, closed)
