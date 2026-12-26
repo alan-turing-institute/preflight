@@ -163,8 +163,9 @@ def find_uv(wanted: str, left: Callable[[], float]) -> str:
     for one in (shutil.which("uv"), *(str(Path(place, "uv").expanduser()) for place in PLACES), str(own)):
         if one and (found := numbers(said([one, "--version"]))) and found >= numbers(wanted):
             return one
+    # plain_env: a machine's own UV_INSTALL_DIR, as Kaggle's, would go before our folder
     done = run(["sh", "-c", f"{download(INSTALLER.format(f'{wanted}/' if wanted else ''))} | sh"],
-               {**os.environ, "UV_UNMANAGED_INSTALL": str(own.parent)}, left)
+               {**plain_env(), "UV_UNMANAGED_INSTALL": str(own.parent)}, left)
     if not numbers(said([str(own), "--version"])):
         raise CannotBuild(f"uv could not be installed: {tail(done)}")
     return str(own)

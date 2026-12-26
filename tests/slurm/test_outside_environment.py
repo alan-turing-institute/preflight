@@ -220,3 +220,14 @@ def test_a_machine_for_which_a_package_has_no_build_is_known_before(repo: Path) 
 
 def test_the_text_for_the_machine_is_plain_json(repo: Path) -> None:
     assert {"folder", "words", "builds", "uv", "git", "away", "runs", "within_s", "prefix", "keep_days"} == json.loads(of(repo, "import base").text(Runs.CPU)).keys()
+
+
+def test_uv_comes_to_our_folder_whatever_folder_the_machine_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """uv's installer puts the machine's own UV_INSTALL_DIR first, which Kaggle sets."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("UV_INSTALL_DIR", str(tmp_path / "theirs"))
+    monkeypatch.setattr(environment_there, "PLACES", ())
+    monkeypatch.setattr(environment_there.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(environment_there, "download", lambda _address: (
+        "echo 'd=${UV_INSTALL_DIR:-$UV_UNMANAGED_INSTALL}; mkdir -p $d; printf \"#!/bin/sh\\necho uv 0.14.0\\n\" > $d/uv; chmod +x $d/uv'"))
+    assert environment_there.find_uv("0.14.0", lambda: 20.0) == str(tmp_path / "cache" / "gpujobs-uv" / "0.14.0" / "uv")
