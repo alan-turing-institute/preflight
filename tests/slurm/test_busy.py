@@ -121,8 +121,8 @@ def test_the_waiting_jobs_of_a_program_get_their_share_once_it_is_known(records:
     queue = [a_job("1", state="RUNNING"), *(a_job(n) for n in "2345"), a_job("6", state="RUNNING")]
     calls: list[list[str]] = []
     assert busy.tell_waiting("p", TRAIN, a_site(), queue=queue, run=lambda argv: calls.append(argv) or 0) == ["2", "3"]
-    assert calls == [["scontrol", "update", "JobId=2", "TresPerNode=gres/shard:5", "NumCPUs=4", "CPUsPerTask=4"],
-                     ["scontrol", "update", "JobId=3", "TresPerNode=gres/shard:5", "NumCPUs=2", "CPUsPerTask=2"]]
+    assert calls == [["scontrol", "update", "JobId=2", "TresPerNode=gres/shard:5", "NumCPUs=4", "CPUsPerTask=4", "MinCPUsNode=4"],
+                     ["scontrol", "update", "JobId=3", "TresPerNode=gres/shard:5", "NumCPUs=2", "CPUsPerTask=2", "MinCPUsNode=2"]]
     assert json.loads((tmp_path / "jobs" / "2.json").read_text())["shards"] == 5
     for quiet in (a_site(sharing_from_history="recommend"), a_site(sharing_from_history="off")):
         assert busy.tell_waiting("p", TRAIN, quiet, queue=queue, run=lambda _argv: pytest.fail("changed")) == []
@@ -132,4 +132,4 @@ def test_the_waiting_jobs_of_a_program_get_their_share_once_it_is_known(records:
     calls.clear()
     shared = [a_job("2", shards=5), a_job("8")]
     assert busy.tell_waiting("p", TRAIN, a_site(), queue=shared, run=lambda argv: calls.append(argv) or 0) == ["2"]
-    assert calls == [["scontrol", "update", "JobId=2", "TresPerNode=gres/gpu:1", "NumCPUs=10", "CPUsPerTask=10"]]
+    assert calls == [["scontrol", "update", "JobId=2", "TresPerNode=gres/gpu:1", "NumCPUs=10", "CPUsPerTask=10", "MinCPUsNode=10"]]

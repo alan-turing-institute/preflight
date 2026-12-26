@@ -45,7 +45,7 @@ class Shape:
     def words(self, site: str = "") -> list[str]:
         """What `scontrol update` is told to give a waiting job this shape; `site`: the machine it will drive, or `NOWHERE`."""
         tres = gpu_jobs.card_tres(self.gpus, self.shards) or (f"gres/{site_config.FILL_GRES_REQUEST}" if self.fills else "")
-        return [f"Partition={self.partition}", f"NumCPUs={self.cpus}", f"CPUsPerTask={self.cpus}", f"MinMemoryNode={self.mem_mb}",
+        return [f"Partition={self.partition}", *gpu_jobs.core_words(self.cpus), f"MinMemoryNode={self.mem_mb}",
                 f"TresPerNode={tres}", f"Extra={site_config.outside_mark(site) if site else ''}"]
 
 

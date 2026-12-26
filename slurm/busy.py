@@ -168,7 +168,7 @@ def _reshape(job: gpu_jobs.QueuedJob, record: Mapping[str, object], share: gpu_j
 def _ask(job_id: str, share: gpu_jobs.Packing, run: Callable[[list[str]], int]) -> bool:
     """Slurm refuses the change once the job has started."""
     return run(["scontrol", "update", f"JobId={job_id}", f"TresPerNode={gpu_jobs.card_tres(1, share.shards)}",
-                f"NumCPUs={share.cores}", f"CPUsPerTask={share.cores}"]) == 0
+                *gpu_jobs.core_words(share.cores)]) == 0
 
 
 def in_line(job: gpu_jobs.QueuedJob, behind: str = "") -> bool:

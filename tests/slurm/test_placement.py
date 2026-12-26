@@ -657,6 +657,7 @@ def test_a_node_that_slurm_bars_from_the_job_is_no_room_here(world: World, monke
 
 def test_the_way_back_to_its_own_shape_asks_for_the_fast_cores_again() -> None:
     own = record.Shape("cpu_fill,part_time", 4, 10_240, fills=True)
+    assert "MinCPUsNode=1" in record.DRIVER.words("lent")  # else its driver waits for all the cores the job itself asks for
     assert f"TresPerNode=gres/{site_config.FILL_GRES_REQUEST}" in own.words() and "TresPerNode=" in record.DRIVER.words("lent")
 
 

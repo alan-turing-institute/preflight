@@ -290,6 +290,12 @@ def card_tres(gpus: int, shards: int = 0) -> str:
     return f"gres/shard:{shards}" if shards else f"gres/gpu:{gpus}" if gpus else ""
 
 
+def core_words(cpus: int) -> list[str]:
+    """What `scontrol update` is told to give a waiting job of one task this many cores. All three: slurm keeps the least a node must have from
+    the submission, so a job given fewer cores by the other two alone still waits for the old number (jobs 1551 and 5256)."""
+    return [f"NumCPUs={cpus}", f"CPUsPerTask={cpus}", f"MinCPUsNode={cpus}"]
+
+
 def tres_count(tres: str, name: str) -> int:
     """The count of `gres/NAME` in a list as slurm's accounting writes it (`cpu=4,mem=8G,gres/gpu=2,gres/gpu:a100=2`), its types left out."""
     found = re.search(rf"(?:^|,)gres/{name}=(\d+)", tres)
