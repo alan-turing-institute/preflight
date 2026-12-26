@@ -1037,6 +1037,36 @@ def test_a_higher_level_pauses_the_fewest_lower_jobs_fast_cores_first_and_never_
     assert room_for([*capped, lq("9", NORMAL, state="PENDING", partition="cpu", reason="Resources")], cap=4).suspend == ("1",)
 
 
+def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_never_for_a_look(pause_world: World) -> None:
+    """26 December 2026: 20 of 20 cores taken here, the other DGX idle, and no job could get the one core it takes to send its work there."""
+    world = pause_world
+    world.agent.site = dataclasses.replace(world.agent.site, remotes={"far": site_config.Remote("box", "sync")})
+    acts = lambda: [w for w in world.writes if w[0] in {"hold", "suspend", "requeue", "requeuehold", "resume", "release"}]  # noqa: E731
+    full = [lq("1", LOW, "0,1", cpus=2), lq("2", LOW, "2,3,4,5", cpus=4), lq("3", NORMAL, "6,7", cpus=2)]
+    drivers = [dataclasses.replace(lq(n, LOW, state="PENDING", partition="cpu", cpus=1, reason=why), outside="far") for n, why in (("7", "Resources"), ("8", "Priority"), ("9", "Priority"))]
+    rules = gpu_jobs.RoomRules(NODE8, pause_lower=True, briefly=frozenset({"far"}))
+    plan_for = lambda queue, suspended=(), **more: gpu_jobs.plan_room(queue, set(suspended), rules, underway=gpu_jobs.Underway(**more))  # noqa: E731
+    assert plan_for([*full, *drivers]).suspend == ("2",) and plan_for([*full, drivers[0]]).suspend == ("1",)  # cores for all; the least that will do
+    assert plan_for([full[2], drivers[0], lq("4", HIGH, "0,1,2,3,4,5", cpus=6)]) == gpu_jobs.Room()  # nobody above it makes way
+    assert plan_for([*full, *drivers], looking=frozenset({"7", "8", "9"})) == gpu_jobs.Room()
+    away = dataclasses.replace(full[1], state="SUSPENDED")
+    on_them = [dataclasses.replace(d, state="RUNNING", cores=frozenset({f"n1:0:{at}"})) for at, d in enumerate(drivers, 2)]
+    more = [dataclasses.replace(drivers[0], job_id=str(n), cpus=1) for n in (10, 11)]
+    assert plan_for([full[0], away, full[2], *on_them, dataclasses.replace(on_them[0], job_id="12"), *more], {"2"}) == gpu_jobs.Room()  # one at a time
+    other = lq("6", NORMAL, state="PENDING", reason="Priority")
+    world.queue = [*full, *drivers, other]
+    world.step()
+    assert acts() == [["hold", "6"], ["suspend", "2"]]  # nobody else takes its cores, and the others that need one keep their place
+    world.writes.clear()
+    held = dataclasses.replace(other, reason="JobHeldAdmin")
+    world.queue = [full[0], away, full[2], *on_them, held]
+    world.step()
+    assert acts() == []
+    world.queue = [full[0], away, full[2], held]
+    world.step()
+    assert acts() == [["resume", "2"], ["release", "6"]]
+
+
 def test_priority_users_lifts_a_low_job_to_a_beneficiary_and_out_of_the_way() -> None:
     full = [lq("1", LOW, "0,1,2,3", user="alice", cpus=4), lq("2", LOW, "4,5,6,7", cpus=4)]
     wait = lq("9", LOW, state="PENDING", user="alice", reason="Resources")

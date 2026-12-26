@@ -729,6 +729,7 @@ class RoomRules:
     pause_lower: bool = False  # the site's `pause_lower_levels`
     cpu_cap: int | None = None  # the `cpu` partition's MaxCPUsPerNode (`Site.cpu_job_cap`)
     floors: Mapping[str, Level] = field(default_factory=dict)  # the site's `priority_users`
+    briefly: frozenset[str] = frozenset()  # the machines elsewhere whose jobs need a core here for minutes only (`Site.driven_briefly`)
 
 
 @dataclass(frozen=True)
@@ -758,6 +759,7 @@ class Underway:
     helping: frozenset[str] = frozenset()
     held_below: int | None = None
     stopping: frozenset[str] = frozenset()
+    looking: frozenset[str] = frozenset()  # jobs that only look at their run elsewhere (`jobs_view.run_there`): nothing makes way for that
 
 
 #: Partitions a level beneficiary may wait in, and whose running jobs a higher level may pause (a fact of the design:
@@ -852,6 +854,38 @@ def _service_room(
         picked.append(victim.job_id)
         freed += victim.cpus
     return Room(suspend=tuple(picked), helping=job.job_id) if freed >= short else None
+
+
+def makes_way_for_driver(job: QueuedJob, level: Level, floors: Mapping[str, Level]) -> bool:
+    """Whether a running job may be paused for some minutes for one of `level` that only begins or ends its work on another machine: also at the
+    same level, for it loses nothing, and a whole machine would stand idle for want of one core here."""
+    return job.pausable and not levels.above(levels.effective(job.level, job.user, floors), level)
+
+
+def _driver_room(here: list[QueuedJob], suspended: set[str], rules: RoomRules, free_cores: int, free_mb: int | None, given_up: frozenset[str],
+                 now: Underway) -> Room | None:
+    """Room for the jobs that drive a machine elsewhere: ONE running CPU job is paused, the smallest that has cores for them all, else the one
+    with the most. Never a second while any is paused. None when no such job waits, or nothing may make way."""
+    if not rules.pause_lower or free_mb is None:
+        return None
+    drivers = sorted((j for j in here if j.outside in rules.briefly and j.waiting and j.reason in {Reason.RESOURCES, Reason.PRIORITY}
+                      and j.partition == Partition.CPU and not j.uses_card and j.job_id not in given_up | now.looking and (j.mem_mb or 0) <= free_mb),
+                     key=lambda j: (-levels.BAND[levels.effective(j.level, j.user, rules.floors)], int(j.job_id)))
+    if not drivers:
+        return None
+    first = drivers[0]
+    short = _shortfall(first, here, rules, free_cores, free_mb)
+    if not short:
+        return Room(fits=first.job_id)
+    if suspended:
+        return None
+    level, wanted = levels.effective(first.level, first.user, rules.floors), sum(j.cpus for j in drivers) - free_cores
+    pool = [j for j in here if makes_way_for_driver(j, level, rules.floors) and j.job_id not in now.stopping and j.cpus >= max(short.cores, short.cap)
+            and (not short.cap or j.partition == Partition.CPU)]
+    if not pool:
+        return None
+    victim = min(pool, key=lambda j: (-min(j.cpus, wanted), j.cpus, -int(j.job_id)))
+    return Room(suspend=(victim.job_id,), helping=first.job_id)
 
 
 def _level_beneficiaries(
@@ -979,6 +1013,7 @@ def plan_room(
     a limit, is not cores), not in `given_up`, that fits in the free memory and in `service_cores` (room from the `cpu`
     jobs `may_suspend[job]` allows: absent or None: any; empty: none, the owner's consent, D9; suspending frees no
     memory); then, when `rules.pause_lower`, the level beneficiaries (`_level_beneficiaries`) by effective level then id.
+    Last come the jobs that begin or end work on another machine (`_driver_room`).
     A beneficiary that already fits is `Room.fits`: slurm starts it. With nobody to help, suspended jobs are resumed
     (`_resume_room`). With memory unknown nobody is given room. `paused_level[job]` is the level a suspended job was
     paused for (None: a service job, or unknown)."""
@@ -1002,6 +1037,8 @@ def plan_room(
         if isinstance(made, Room):
             return replace(made, unhelped=tuple(unhelped))
         unhelped.append((job.job_id, made))
+    if (room := _driver_room(here, suspended, rules, free_cores, free_mb, given_up, now)) is not None:
+        return replace(room, unhelped=tuple(unhelped))
     return replace(_resume_room(here, suspended, rules, paused_level or {}), unhelped=tuple(unhelped))
 
 

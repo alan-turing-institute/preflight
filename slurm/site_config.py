@@ -410,6 +410,11 @@ class OutsideKind(StrEnum):
     CLUSTER = "cluster"  # a slurm cluster somebody else runs: plain batch jobs in its own queue
     SLURM = "slurm"  # another slurm, as one of the machines a job may run on (`outside/lenders.py` makes it of a [remote.NAME])
 
+    @property
+    def runs_alone(self) -> bool:
+        """A run there is not watched (`Provider.goes_on_alone`): the job that drives it keeps a core here for minutes only."""
+        return self is not OutsideKind.COLAB
+
 
 class Runs(StrEnum):
     """What a job's code must support to use an accelerator."""
@@ -658,6 +663,11 @@ class Site:
     reading: Reading | None = None  # None: no job is read before it is queued
     mode: InstallMode = InstallMode.SYSTEM  # who installs: root (`system`) or an account without admin rights (`user`)
     user: UserMode = field(default_factory=UserMode)  # `[user]`: the user-mode settings (used only with mode = "user")
+
+    @property
+    def driven_briefly(self) -> frozenset[str]:
+        """The machines elsewhere whose jobs need a core here only to begin and to end (`OutsideKind.runs_alone`)."""
+        return frozenset({*self.remotes, *(name for name, there in self.outside.items() if there.kind.runs_alone)})
 
     @property
     def cpu_job_cap(self) -> int | None:

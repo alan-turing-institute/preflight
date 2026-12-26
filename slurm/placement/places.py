@@ -16,6 +16,7 @@ from pathlib import Path
 
 import gpu_jobs
 import jobs_view
+import levels
 import machines
 import site_config
 import sites_view
@@ -144,7 +145,7 @@ class Now:
             found = [option if admitted(asked.only, option) else replace(option, place=replace(option.place, out=option.place.out or f"it is to run only on {', '.join(asked.only)}"))
                      for option in found]
         if not (drives or found[0].place.out) and (none := self._no_core(asked)):  # one that cannot run here waits for its core in its turn
-            found = [replace(option, busy=option.busy or none) if option.site else option for option in found]
+            found = [replace(option, busy=option.busy or none) if option.site and not self._core_comes(option.site, job) else option for option in found]
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
         return sorted(found, key=lambda option: (bool(option.place.out), order[option.place.name]))
 
@@ -157,6 +158,18 @@ class Now:
         """Why the job could not drive a machine elsewhere now, "" when it could or slurm does not say."""
         need = jobs_view.Need(DRIVER.mem_mb, DRIVER.cpus, partitions=DRIVER.partition, excluded=frozenset(asked.excluded))
         return "no core is free here for the job that drives it" if self.rooms and all(room.lacks for room in self.rooms(need)) else ""
+
+    def _core_comes(self, name: str, job: str) -> bool:
+        """Whether the agent would pause a running job here so that this one can begin its work there (`gpu_jobs._driver_room`). Not at a machine
+        of the user's own: the agent does not know those."""
+        site = self.mine.site
+        there = {**site.remotes, **site.outside}.get(name)
+        if there is None or there.access.file or not site.pause_lower_levels or name not in site.driven_briefly:
+            return False
+        mine = next((one for one in self.queue if one.job_id == job), None)
+        level = levels.effective(mine.level, mine.user, site.priority_users) if mine else levels.Level.LOW
+        nodes = {node.name for node in site.full_nodes}
+        return any(one.node in nodes and gpu_jobs.makes_way_for_driver(one, level, site.priority_users) for one in self.queue)
 
     def _ms(self, asked: Asked, name: str, machine: site_config.Node | machines.Machine, kind: str = "", known: specs.Facts | None = None) -> float | None:
         """None for a job without a GPU: what is timed is a GPU's work, and such a job goes elsewhere only for room."""

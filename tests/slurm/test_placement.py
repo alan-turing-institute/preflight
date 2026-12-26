@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import busy
 import gpu_jobs
 import jobs_view
+import levels
 import machines
 import pauses
 import pytest
@@ -690,6 +691,21 @@ def test_a_job_that_finds_no_core_to_drive_with_takes_our_free_gpu(world: World)
     world.core_free = False
     world.step()
     assert not (world.folder(job) / WISH).exists()  # it has its core
+
+
+def test_a_full_machine_here_rules_no_other_out_when_a_running_job_can_make_way(world: World) -> None:
+    lend(world, gpus_free=1)
+    world.gpu_free = world.core_free = False
+    job = world.hand_in()
+    assert world.where(job) == "here"
+    node = world.site.full_nodes[0].name
+    world.jobs["50"] = gpu_jobs.QueuedJob("50", "cpu_fill", "RUNNING", "None", "q:resume:other", user="sam", cpus=5, level=levels.Level.HIGH, node=node)
+    world.site = dataclasses.replace(world.site, pause_lower_levels=True)
+    world.step()
+    assert world.where(job) == "here"  # that one ranks above it
+    world.change("50", level=levels.Level.NORMAL)
+    world.step()
+    assert world.where(job) == "lent"
 
 
 def test_a_job_that_cannot_run_here_waits_for_its_core_in_its_turn(world: World) -> None:
