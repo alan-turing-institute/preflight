@@ -329,8 +329,8 @@ def _busy(gpus: int, gpus_free: int, cores_free: int) -> tuple[State, str]:
 
 
 def gpu_name(name: str) -> str:
-    """What `nvidia-smi` calls a GPU, without its maker and its size."""
-    return SIZE.sub("", name.removeprefix("NVIDIA "))
+    """What a machine calls its GPU, without NVIDIA's name, its size and the marks of a trade name."""
+    return SIZE.sub("", name.removeprefix("NVIDIA ")).replace("(R)", "").replace("(TM)", "")
 
 
 def _cards(cards: Sequence[gpu_jobs.Card]) -> dict[str, object]:

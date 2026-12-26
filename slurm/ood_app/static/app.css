@@ -112,6 +112,7 @@ code, pre, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
 .card-body > p:first-child { margin-top: 0; }
 .card-body > p:last-child { margin-bottom: 0; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+.grid.own { align-items: start; }  /* a short card stays short beside a long one */
 
 /* GPU now */
 .now { display: grid; grid-template-columns: auto 1fr auto; gap: 18px; align-items: center; padding: 18px; }
@@ -215,6 +216,10 @@ table.jobs th.queued, table.jobs th.started { width: 8%; }
 table.jobs th.took { width: 8%; }
 table.jobs th.cores { width: 7.5%; }
 table.jobs th.memory { width: 9.5%; }
+table.history th.sent { width: 9%; }
+table.history td.sent { white-space: normal; }
+table.history th.job { width: 13%; }
+table.history th.where { width: 9%; }
 @media (min-width: 1150px) and (max-width: 1299px) {  /* "Completed", a dated time and a job named in a reason need their width */
   table.jobs th.state { width: 10%; }
   table.jobs th.job { width: 14%; }
@@ -231,7 +236,7 @@ table.jobs td.waited { color: var(--muted); }
 table.jobs td.state .exit-bad { margin-top: 2px; font-size: 11.5px; white-space: nowrap; }  /* "ended by signal 15" on one line */
 table.jobs td.state .badge { white-space: normal; overflow-wrap: normal; }  /* "Out of memory" goes on two lines rather than into the name; no word is cut */
 /* The state at a glance: an edge on every row, a band over each part, a tint on what runs. The badge says it in words. */
-tr.job { --edge: var(--idle); }
+tr.job { --edge: var(--border-strong); }
 tr.job.running { --edge: var(--good); }
 tr.job.waiting { --edge: var(--warn); }
 tr.job.cancelled, tr.job.preempted, tr.job.requeued { --edge: var(--serious); }
@@ -282,7 +287,8 @@ details.waits > summary { cursor: pointer; color: var(--accent-ink); }
 .badge.running { color: var(--good); background: var(--good-bg); }
 .badge.running::before { box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }
 .badge.waiting { color: var(--warn); background: var(--warn-bg); }
-.badge.completed, .badge.paused, .badge.other { color: var(--idle); background: var(--idle-bg); }
+.badge.paused, .badge.other { color: var(--idle); background: var(--idle-bg); }
+.badge.completed { color: var(--muted); font-weight: 450; padding-inline: 0; }
 .badge.cancelled, .badge.preempted, .badge.requeued { color: var(--serious); background: var(--serious-bg); }
 .badge.failed, .badge.timeout, .badge.oom, .badge.node-fail { color: var(--bad); background: var(--bad-bg); }
 .badge.completed::before { display: none; }  /* only what runs is green and has the dot */
@@ -366,6 +372,7 @@ pre.log { background: var(--log-bg); color: var(--log-ink); max-height: 32rem; b
 /* Charts */
 .chart { padding: 8px 18px 4px; position: relative; }
 .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart svg.narrow { display: none; }
 .chart .grid-line { stroke: var(--border); stroke-width: 1; }
 .chart .axis { fill: var(--muted); font-size: 11px; }
 .chart .bar:hover { opacity: 0.85; }
@@ -424,6 +431,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs tr.job > td, table.jobs tbody tr.job:hover > td { display: inline; background: none; }
   table.jobs tr.job > td:first-child { float: right; margin-left: 8px; box-shadow: none; padding: 0; text-align: right; }
   table.jobs tr.job td.state .exit-bad { margin: 0; font-size: 12px; line-height: 1.3; }  /* no taller than two lines, so the run time stays on the third */
+  table.jobs tr.job > td.state:not(:has(.exit-bad)) { height: 20px; }  /* the badge narrows the first line only */
   table.jobs tr.job > td.lead { display: block; font-size: 14px; }
   table.jobs td .project { display: inline; }
   table.jobs td .project .dot { display: inline-block; margin-right: 6px; }
@@ -439,6 +447,10 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   table.jobs td.queued::before { content: attr(data-k) " "; }
   table.jobs td.started::before { content: " · " attr(data-k) " "; }
   table.jobs tr.job > td.res { display: none; }
+  table.jobs td.sent { color: var(--muted); font-size: 12.5px; }
+  table.jobs td.sent::before { content: "queued at "; }
+  table.jobs td.sent::after { content: " · "; }
+  table.jobs td.sent .why { display: inline; margin-left: 4px; }
   table.jobs .jobid, table.jobs .place { white-space: nowrap; }  /* a machine's name goes to the next line whole */
   table.jobs td.where ul.waits, table.jobs td.where ul.waits li { display: inline; margin: 0 8px 0 0; }
 }
@@ -497,43 +509,99 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   .page:has(#h-queue) > section[aria-labelledby="h-recent"] { order: 2; }
   .summary p { font-size: 16px; }
   table.done tbody tr:nth-child(n+6) { display: none; }  /* the last five finished; History has them all */
-  .hbars { grid-template-columns: minmax(96px, max-content) 1fr max-content; gap: 10px; }
-  .chart { overflow-x: auto; }
-  .chart svg { min-width: 640px; }
+  .hbars { grid-template-columns: minmax(0, 1fr) max-content; grid-auto-flow: dense; gap: 4px 10px; }  /* the bar under its name and figure, as wide as the card */
+  .hbars > * { grid-column: 1; min-width: 0; }
+  .hbars > .num { grid-column: 2; text-align: right; }
+  .cols .speed { gap: 6px; }
+  .tiles { grid-template-columns: 1fr; gap: 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+  .tile { display: grid; grid-template-columns: 1fr auto; align-items: baseline; padding: 7px 14px; background: none; border: 0; border-radius: 0; box-shadow: none; }
+  .tile + .tile { border-top: 1px solid var(--border); }
+  .tile .v { font-size: 16px; margin: 0; }
+  .tile .note { grid-column: 1 / -1; font-size: 12px; line-height: 1.3; }
+  .hbars .project { white-space: normal; overflow-wrap: anywhere; }
+  .hbars > svg { grid-column: 1 / -1; margin-bottom: 8px; }
+  table.jobs tr.job > td.sent { display: none; }  /* its page tells it */
+  .chart svg.wide { display: none; }
+  .chart svg.narrow { display: block; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 
-/* Machines page */
-.accounts > * + * { margin-top: 20px; }
-.account { border-bottom: 1px solid var(--border); }
-.account .meta { color: var(--muted); }
-.account > p { margin: 14px 0 0; }
-.account ul.waits { list-style: none; margin: 4px 0 0; padding: 0; font-size: 12.5px; }
-.accounts .notice { margin: 12px 18px 0; }
-.who-may { font-size: 14px; }
+/* Machines and Specifications: a machine is one line, and everything else about it opens under it */
+.fleet { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+.cols { display: grid; grid-template-columns: minmax(180px, 1.5fr) minmax(80px, 0.8fr) 100px minmax(220px, 2.4fr) 90px 120px 12px; gap: 16px; align-items: center; padding: 0 16px; min-height: 40px; }
+.specs .cols { grid-template-columns: minmax(180px, 1.5fr) minmax(260px, 3.4fr) minmax(80px, 0.8fr) 100px 60px 80px 12px; }
+.cols.head { color: var(--muted); font-size: 12.5px; line-height: 1.25; }
+.cols .r { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+.group h2 { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 650; padding: 10px 16px; background: var(--surface-2); border-top: 1px solid var(--border); }
+.group h2::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.group.free h2::before { background: var(--good); }
+.group.busy h2::before { background: var(--c4); }
+.group.away h2::before { background: var(--bad); }
+.group.asks h2::before { background: none; border: 2px solid var(--muted); }
+.row > summary, .service > summary { cursor: pointer; list-style: none; border-top: 1px solid var(--border); }
+.row > summary::-webkit-details-marker, .service > summary::-webkit-details-marker { display: none; }
+.row > summary:hover, .service > summary:hover, .row[open] > summary, .row .more { background: var(--surface-2); }
+.row b, .service > summary b { font-weight: 600; }
+.fleet summary:focus-visible { outline-offset: -3px; }  /* inside the card, which cuts what stands out of it */
+.told .pill { white-space: normal; }
+.service > summary, .account > summary { display: flex; align-items: center; gap: 12px; padding: 0 16px; min-height: 40px; }
+.service > summary span, .account > summary span { margin-left: auto; color: var(--ink-2); }
+.service > summary .warns { color: var(--bad); }
+.service > .notice { margin: 8px 16px; }
+.name { min-width: 0; overflow-wrap: break-word; }
+.name small { display: block; font-size: 12px; color: var(--muted); }
+.name:has(small) { padding-block: 6px; }
+.service > .row > summary > :first-child { padding-left: 16px; }
+.go { width: 7px; height: 7px; border: solid var(--muted); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); justify-self: end; flex: none; }
+details[open] > summary > .go { transform: rotate(135deg); }
+.cols .speed { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.gauge { flex: 1; max-width: 320px; }  /* its figure stands right after it */
+.fleet .narrow, .scale.narrow { display: none; }
+.gauge svg { display: block; width: 100%; height: 8px; border-radius: 0 4px 4px 0; }
+.gauge .track { fill: none; }
+.gauge.pale .series { opacity: 0.45; }
+.speed > b.num { min-width: 34px; text-align: right; }
+.without { color: var(--muted); }
+.dot.paid { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--c2); margin: 0 5px; }
+.more { padding: 4px 16px 14px; }
+.told { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px 24px; margin: 0; }
+.told > div { min-width: 0; overflow-wrap: anywhere; }
+.told dt { color: var(--muted); font-size: 12.5px; font-weight: 400; }
+.told dd { margin: 0; }
+.told .meta { display: block; color: var(--muted); font-size: 12.5px; }
+.type { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 640px; margin: 12px 0 0; padding: 6px 6px 6px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.type code { overflow-wrap: anywhere; }
+.type button { flex: none; }
+.more ul.waits { list-style: none; margin: 4px 0 0; padding: 0; font-size: 12.5px; }
+.row.stale > summary > *, .service.stale > summary > b { color: var(--muted); }
+.row.stale .gauge { opacity: 0.45; }
+.scale { display: flex; justify-content: space-between; gap: 12px; margin: 14px 2px 8px; color: var(--ink-2); font-size: 12.5px; }
+.scale + .fleet { margin-top: 0; }
+.scale span:last-child:not(:first-child) { flex: none; }
+.measures a[aria-current="true"]:hover { background: var(--pressed); }
+p.how { max-width: 90ch; color: var(--ink-2); font-size: 13px; }
+details.rest > p { max-width: 90ch; }
+@media (min-width: 641px) { .told .dup { display: none; } }
+@media (max-width: 640px) {
+  .cols { grid-template-columns: 118px 80px minmax(0, 1fr) 10px; gap: 8px; padding: 0 12px; min-height: 42px; }
+  .specs .cols { grid-template-columns: 162px minmax(0, 1fr) 10px; }
+  .cols .wide, .specs .cols.head { display: none; }
+  .fleet .narrow, .scale.narrow { display: flex; }
+  .service[open] > summary { background: var(--surface-2); }
+  .fleet { background: none; border: 0; box-shadow: none; border-radius: 0; overflow: visible; }
+  .rows { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  .rows > :first-child > summary { border-top: 0; }
+  .group h2 { background: none; border: 0; padding: 14px 6px 6px; }
+  .cols.head { min-height: 0; padding: 4px 12px 0; font-size: 12px; }
+  .cols.head + .group h2 { padding-top: 8px; }
+  .service > summary, .account > summary { padding: 0 12px; min-height: 42px; }
+  .more { padding: 4px 12px 14px; }
+  .told { grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+  .segmented.measures { display: flex; }
+  .segmented.measures a { flex: 1; padding: 6px 4px; font-size: 12.5px; line-height: 1.2; text-align: center; display: grid; place-items: center; }
+}
 td .pill { margin-top: 2px; }
 @media (min-width: 1280px) { td code { white-space: nowrap; } }
-@media (max-width: 1279px) { .table-wrap[tabindex] th { white-space: normal; } }
-.pt-fact { max-width: 34rem; }
-/* figures of a machine or an account that does not answer, or takes no job: all in the quiet colour */
-tr.stale > td:not(.state, .lead), tr.stale > td.state .why + .why + .why, .card.stale table, .card.stale .pt-facts { --ink: var(--muted); --ink-2: var(--muted); color: var(--muted); }
-
-/* Specifications page */
-table.specs td { vertical-align: top; }
-table.side td.speed { min-width: 120px; }
-@media (min-width: 641px) { table.side th:nth-child(n+2):nth-child(-n+4) { width: 14%; } }  /* alike, so that bars compare across them */
-td.speed svg { display: block; width: 100%; height: 8px; margin-top: 6px; border-radius: 4px; }
-td.speed .track { fill: none; }
-td.speed.borrowed .series { opacity: 0.45; }
-table.specs code { white-space: normal; overflow-wrap: anywhere; }
-@media (max-width: 640px) {  /* a machine is three speeds above three facts */
-  table.stack.side tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px; }
-  table.stack.side td.lead { grid-column: 1 / -1; padding: 0; }
-  table.stack.side td.speed { min-width: 0; }
-  table.stack.side td[data-k]::before { display: block; }
-}
-p.how { margin: 14px 18px; max-width: 90ch; color: var(--ink-2); font-size: 13px; }
-tr:target > td { background: var(--surface-2); }
 
 /* Part-time machines card */
 .pt-facts { display: flex; flex-wrap: wrap; gap: 8px 36px; }

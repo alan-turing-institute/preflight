@@ -14,12 +14,12 @@ function swap(part, next) {
   if (part.querySelector("form[data-part-time][data-typed]")) return; // a limit half typed is not wiped
   const chosen = window.getSelection();
   if (chosen && !chosen.isCollapsed && chosen.containsNode(part, true)) return;
-  const name = (e) => e.getAttribute("href") || e.getAttribute("aria-label");
+  const name = (e) => e.getAttribute("href") || e.getAttribute("aria-label") || (e.tagName === "SUMMARY" ? e.parentElement.dataset.key : null);
   const focused = part.contains(document.activeElement) ? name(document.activeElement) : null;
   const scrolled = [...part.querySelectorAll(".table-wrap")].map((t) => t.scrollLeft);
   part.replaceChildren(...next.childNodes);
   part.querySelectorAll(".table-wrap").forEach((t, i) => { t.scrollLeft = scrolled[i] || 0; });
-  if (focused) [...part.querySelectorAll("a[href], [tabindex][aria-label]")].find((e) => name(e) === focused)?.focus({ preventScroll: true });
+  if (focused) [...part.querySelectorAll("a[href], [tabindex][aria-label], summary")].find((e) => name(e) === focused)?.focus({ preventScroll: true });
 }
 
 async function refreshLive() {
@@ -36,11 +36,11 @@ async function refreshLive() {
     }
     // a list the viewer opened (details with data-key) stays open across the swap
     const open = new Set([...document.querySelectorAll("details[data-key][open]")].map((d) => d.dataset.key));
+    for (const d of fresh.querySelectorAll("details[data-key]")) d.open = open.has(d.dataset.key);  // before the swap, so an opened row alone is no change
     for (const part of document.querySelectorAll("[data-live]")) {
       const next = fresh.querySelector('[data-live="' + part.dataset.live + '"]');
       if (next) swap(part, next);
     }
-    for (const d of document.querySelectorAll("details[data-key]")) if (open.has(d.dataset.key)) d.open = true;
     if (note) note.textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " · refreshes every 10 s";
   } catch (_) {
     if (note) note.textContent = "Could not refresh; retrying in 10 s";
@@ -229,7 +229,54 @@ function maintenanceControls() {
   }
 }
 
+// A wide window has room for the kinds of machine at each service; a link to one machine opens its row.
+function openRows() {
+  if (window.matchMedia("(min-width: 641px)").matches) for (const d of document.querySelectorAll("details[data-wide]")) d.open = true;
+  const show = () => {
+    const wanted = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    for (let d = wanted?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+    if (wanted?.matches("details")) wanted.scrollIntoView({ block: "center" });
+  };
+  show();
+  window.addEventListener("hashchange", show);
+  // the browser's back button finds the page as it was left
+  const rows = document.querySelectorAll(".fleet details[data-key]").length ? "open:" + location.pathname : null;
+  if (rows === null) return;
+  const [way] = performance.getEntriesByType("navigation");
+  const left = JSON.parse(sessionStorage.getItem(rows) || "null");
+  if (left && way?.type === "back_forward") {
+    for (const d of document.querySelectorAll(".fleet details[data-key]")) d.open = left.open.includes(d.dataset.key);
+    window.scrollTo(0, left.top);
+  }
+  window.addEventListener("pagehide", () => sessionStorage.setItem(rows, JSON.stringify({
+    open: [...document.querySelectorAll(".fleet details[data-key][open]")].map((d) => d.dataset.key), top: window.scrollY })));
+}
+
+// A job opened from History leads back there, its filters kept.
+function wayBack() {
+  const link = document.querySelector("a.back");
+  if (!link || !document.referrer) return;
+  const from = new URL(document.referrer);
+  if (from.origin === location.origin && from.pathname.endsWith("/history")) Object.assign(link, { href: from.href, textContent: "← History" });
+}
+
+function copying() {
+  document.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-copy]");
+    if (button === null) return;
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy);
+      button.textContent = "Copied";
+    } catch (_) {
+      button.textContent = "Select it to copy";
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  openRows();
+  wayBack();
+  copying();
   partTimeControls();
   maintenanceControls();
   if (document.querySelector("[data-live]")) setInterval(refreshLive, REFRESH_MS);

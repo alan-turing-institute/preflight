@@ -151,10 +151,11 @@ def test_every_get_route_answers(path: str) -> None:
         # a finished job: how long it waited to start; one cancelled before it started, until it ended
         at = lambda h, m: datetime(2026, 10, 19, h, m)  # noqa: DTZ001, E731 - local, like the times sacct prints
         row = jobs_view.HistoryRow("5", "p:normal:x", "p", "ann", "normal", "COMPLETED", "0:0", at(9, 0), at(10, 30), at(11, 0), 1800, 1, None)
-        assert "Today 09:00<div class=\"why\">(queued for 1 h 30 min)</div>" in app._finished_rows([row], "/", noon)
-        assert 'data-k="ended">Today 11:00</td>' in app._finished_rows([row], "/", noon)  # when it finished, beside Started
+        history = lambda one: app.history_page(app.replace(fake.backend, history=lambda *_a: [one], now=lambda: noon), {})  # noqa: E731
+        assert "09:00<div class=\"why\">waited 1 h 30 min</div>" in history(row)
+        assert re.search(r'data-k="started"[^>]*>10:30</td><td[^>]*data-k="ended"[^>]*>11:00</td>', history(row))  # when it finished, beside Started
         never = dataclasses.replace(row, state="CANCELLED", start=None, elapsed_s=0)
-        assert "(queued for 2 h 00 min)" in app._finished_rows([never], "/", noon)
+        assert "waited 2 h 00 min" in history(never)
         # D48: a finished job's memory is accounting's (an `scontrol update` never reaches the record's 4G), and a job
         # waiting for room is told, per node, what it lacks and who holds it
         gone = jobs_view.HistoryRow("12", "proj:normal:train", "proj", "alice", "normal", "COMPLETED", "0:0", at(9, 0),
@@ -326,16 +327,6 @@ def test_buttons_follow_can_act(viewer: str, admin: bool, shown: bool) -> None:
     assert f'href="{MOUNT}/static/app.css?v={app._assets_version()}"' in page
 
 
-def test_the_tables_show_each_measure_on_its_own_line_in_one_order() -> None:
-    from datetime import datetime
-
-    line = lambda label, value: f'<div><span class="muted">{label}</span> {value}</div>'  # noqa: E731
-    row = jobs_view.HistoryRow("5", "p:normal:x", "p", "ann", "normal", "COMPLETED", "0:0", datetime(2026, 1, 1), datetime(2026, 1, 1),
-                               datetime(2026, 1, 1), 100, 0, 4 * 1024**3, 2 * 1024**3, avg_rss_bytes=1024**3, cpus=4, cpu_s=150.0)
-    assert app._cores_used(row) == line("avg", "1.5") + line("asked", "4")
-    assert app._finished_memory(row) == line("avg", app._size(1024**3)) + line("peak", app._size(2 * 1024**3)) + line("asked", app._size(4 * 1024**3))
-
-
 def test_a_running_jobs_cpu_seconds_are_read_from_the_agents_metrics_file(tmp_path: Path) -> None:
     (tmp_path / "metrics").mkdir()
     (tmp_path / "metrics" / "job_7.prom").write_text('gpujobs_job_cpu_seconds_total{jobid="7"} 90.500\n', encoding="utf-8")
@@ -375,6 +366,7 @@ def test_both_tables_sort_search_and_filter_from_the_address() -> None:
     took = history("/history?since=2026-10-01&sort=took&order=desc")
     assert took.index('jobid">#6') < took.index('jobid">#5') < took.index('jobid">#4')  # never started: last either way
     assert 'jobid">#4' in history("/history?since=2026-10-01&q=never") and 'jobid">#5' not in history("/history?since=2026-10-01&q=never")
+    assert "No jobs match" in history("/history?since=2026-10-01&q=nobody") and 'class="pager"' not in history("/history?since=2026-10-01&q=nobody")
     assert "q=never" in history("/history?since=2026-10-01&q=never&sort=job").split('class="pager"')[0]  # headings keep the search
     assert "#h-queue" not in history("/history?since=2026-10-01&q=never&sort=job").split('<a class="skip"')[1].split("</a>", 1)[1]
 
@@ -390,9 +382,9 @@ def test_a_colour_follows_its_project_and_the_rest_share_one_grey() -> None:
     app._SLOTS.set({"old": 0})
     rows = [app.usage.Period(day(1), p, 1.0) for p in ("old", "p1", "p2")]
     chart = app._chart(rows, [day(1)], ["old", "p1", "p2"], app.usage.Bucket.DAY)
-    assert chart.count("other projects|") == 1 and "2.00 GPU-hours" in chart and "p1" not in chart  # one grey block
+    assert chart.count("other projects|") == 2 and "2.00 GPU-hours" in chart and "p1" not in chart  # one grey block, in the wide drawing and in the narrow one
     thin = app._chart([app.usage.Period(day(1), "old", 100.0), app.usage.Period(day(1), "p1", 0.1)], [day(1)], ["old", "p1"], app.usage.Bucket.DAY)
-    assert thin.count("<rect") == 1 and "other projects</span>" not in thin and "old</span>" in thin  # a sliver whose colour nobody could tell is not drawn, nor named
+    assert thin.count("<rect") == 2 and "other projects</span>" not in thin and "old</span>" in thin  # a sliver whose colour nobody could tell is not drawn, nor named
 
 
 def test_a_site_that_pauses_lower_levels_says_so_to_everyone_and_marks_the_jobs_that_give_way() -> None:
@@ -556,67 +548,70 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, view.Spec(gpu=specs.OnGpu("NVIDIA A100-SXM4-40GB", 1.0, 20.0, 1500.0))), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
     account = view.Account("lent", "colab", view.Terms("Lent <it>", "everyone"), offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), date(2026, 10, 30), at - 86400, 10.0, "", at)
     pool = view.Pool(machines, (account,), ("/x/old.toml is not used: <why>",), ends_warn_days=30, storages=("NAS <b>: 5 GB free",))
-    page = app.machines_page(app.replace(fake.backend, pool=lambda: pool), "/r/")
-    assert 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
-    box, silent, lent = page[page.index(">box<"):page.index("&lt;far&gt; one<")], page[page.index("&lt;far&gt; one<"):page.index("h-account")], page[page.index("h-account"):]
-    assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs waiting" in box and "<code>gpujobs-submit</code>" in box
+    show = lambda **more: app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, **more)), "/r/")  # noqa: E731
+    page = show()
+    group = lambda page, title: page.split(f"<h2>{title}</h2>")[1].split("</section>")[0]  # noqa: E731
+    box, silent, lent = opened(page, "box"), opened(page, "far"), opened(page, "lent")
+    assert 'id="box"' in group(page, "In use") and 'id="far"' in group(page, "Not available") and 'id="lent"' in group(page, "Opens when a job asks") and "<h2>Available now" not in page
+    assert "Speed of a training step, box = 1 (50 ms)" in page and 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
+    assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs waiting" in box and "<code>gpujobs-submit</code>" in box and "50 ms for large networks, 2.0 ms for small" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
     assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
-    assert '<tr class="stale" id="far"><td class="lead"><span class="title"><a href="/r/specifications#far">The &lt;far&gt; one</a></span><div class="why">far, another cluster (lab)' in page and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100, 86 GB each" in silent
-    assert "Only you" in silent and "only projects ~/dev/&lt;x&gt;" in silent and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
-    assert "110.0 units" in lent and "as of today 09:06" in lent and "p&lt;b&gt; 1.2" in lent and lent.index("--accel T4 --spend N") < lent.index("--accel A100")
-    assert "10.0 of it promised to queued jobs, 100.0 free" in lent and "30 Oct 2026" in lent and "in 11 days" in lent and "Paid with credit: Lent &lt;it&gt;" in lent and "from our price list" in lent and "Speed, box = 1" in lent
-    first = page[page.index("Free now"):page.index("h-machines")]
-    assert "none on the machines at no cost; Lent &lt;it&gt; opens a machine (T4, A100)" in first and "13 on box. Jobs already waiting" in first and "The &lt;far&gt; one: what to do" in first and "72" not in first
-    assert "50 h" in lent and "10 h" in lent and "2.5×" in lent  # what is promised to queued jobs is not left
-    assert '<p class="muted small">NAS &lt;b&gt;: 5 GB free</p>' in page
-    assert "/x/old.toml is not used: &lt;why&gt;" in page
-    assert "At the rate of" not in page and "Jobs that use it" not in page
-    assert "at most 2 at once" in page and "you lend the account to" not in page and "large networks: " in page.lower()
-    shared = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(app.replace(account, open_here=1, open_lent=1, offers=(offers[0], app.replace(offers[1], lent=("<sam>",)))),))))
-    assert "1 open</span> for &lt;sam&gt;" in shared
-    assert '<b class="num">2</b><span class="meta">at most 2 at once; 1 of them for people you lend the account to' in shared and "opens a machine" not in shared  # both places are taken
-    spent = app.replace(account, lasts_days=12.4, rate_days=7.0, spenders=(view.Spender(view.Holder("7", "p: <b>", True), 2.25, "it is <faster>", "the paper"),))
-    spending = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(spent,))), "/r/")
-    assert "At the rate of the last 7 days it lasts 12 days." in spending and 'href="/r/job/7"' in spending and "p:<wbr> &lt;b&gt;" in spending
+    line = silent.split("</summary>")[0]  # what is wrong, and that it goes away soon, is seen without opening the row
+    assert "<b>The &lt;far&gt; one</b>" in line and "No answer" in line and "goes in 13 days" in line and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
+    assert "far, another cluster (lab)" in silent and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100" in silent and "4 × 86 GB" in silent
+    assert "Only you" in silent and "only projects ~/dev/&lt;x&gt;" in silent
+    assert "110.0 units" in lent and "As of today 09:06" in lent and "p&lt;b&gt; 1.2" in lent and lent.index("--accel A100 --spend N") < lent.index("--accel T4")  # the fastest first
+    assert "10.0 of it promised to queued jobs, 100.0 free" in lent and "30 Oct 2026" in lent and "in 11 days" in lent and "<b>Lent &lt;it&gt;</b><span class=\"\"><i class=\"dot paid\"></i>paid, 110.0 units left<" in lent and "from our price list" in lent
+    assert "<dd>50 h</dd>" in lent and "<dd>10 h</dd>" in lent and "2.5×" in lent  # what is promised to queued jobs is not left
+    assert '<p class="muted small">NAS &lt;b&gt;: 5 GB free</p>' in page and "/x/old.toml is not used: &lt;why&gt;" in page
+    assert "At the rate of" not in page and "Jobs that use it" not in page and "at most 2 at once" in page and "you lend the account to" not in page
+    shared = show(accounts=(app.replace(account, open_here=1, open_lent=1, offers=(offers[0], app.replace(offers[1], lent=("<sam>",)))),))
+    assert "1 open</span> for &lt;sam&gt;" in opened(shared, "lent-T4").split("</summary>")[0] and "units left, in use</span>" in shared  # both places are taken
+    assert '<b class="num">2</b><span class="meta">at most 2 at once; 1 of them for people you lend the account to' in shared
+    spent = app.replace(account, lasts_days=9.4, rate_days=7.0, spenders=(view.Spender(view.Holder("7", "p: <b>", True), 2.25, "it is <faster>", "the paper"),))
+    spending = show(accounts=(spent,))
+    assert "At the rate of the last 7 days it lasts 9 days." in spending and 'href="/r/job/7"' in spending and "p:<wbr> &lt;b&gt;" in spending
     assert "2.2 units used" in spending and "it is &lt;faster&gt;" in spending and "waits for its result: the paper" in spending
-    short = app.replace(spent, lasts_days=0.3, spenders=())
-    assert "it lasts under 1 day." in app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(short,))))
+    assert "At the rate of" not in show(accounts=(app.replace(spent, lasts_days=11.5),))  # it renews before that
+    assert "it lasts under 1 day." in show(accounts=(app.replace(spent, lasts_days=0.3, spenders=()),))
     broken = app.replace(account, failure="No answer since 09:20: sign in", promised=None, promised_why="slurm is silent")
-    page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(broken, app.replace(broken, name="new", credit=None, read_at=None, failure="")))))
-    broken, new = page[page.index("h-account-lent"):page.index("h-account-new")], page[page.index("h-account-new"):]
-    assert "sign in" in broken and "110.0 units" in broken and "slurm is silent" in broken and " h</td>" not in broken  # no hours to buy while it does not answer
-    assert "opens a machine (" not in page and "The &lt;far&gt; one, Lent &lt;it&gt;: what to do" in page and "being asked now" in new and "not known" in new
-    free = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, machines=(app.replace(machines[0], state=view.State.FREE, label="GPU free"),))))
-    assert "a GB10 on box; Lent &lt;it&gt; opens" in free
-    given = app.replace(account, name="gift", offers=(view.Offer("T4x2", "cuda", 16, 4, 33, 1.0, False, count=2),), credit=app.pool_view.Credit(29.0, "hours", 0, free=True))
-    theirs = app.replace(account, name="hpc", kind="cluster", renews=None)
-    page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(theirs,))))
-    assert "takes a job into its own queue (" in page and "its own queue decides when" in page and "Jobs there now" in page and "Credit renews" not in page and "opens" not in page[page.index("h-account-hpc"):]
-    endless = app.replace(given, name="open", credit=app.pool_view.Credit(float("inf"), "hours", 0, free=True))
-    page = app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(given, endless))))
-    gift, unlimited = page[page.index("h-account-gift"):page.index("h-account-open")], page[page.index("h-account-open"):]
-    assert "(T4x2) when a job asks for one, at no cost" in page and "Paid with credit" not in page and "an hour (" not in page
-    free_spent = app.replace(given, spenders=spent.spenders, lasts_days=3.0)
-    assert "Jobs that use it" not in app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(free_spent,))))
-    assert "Lent for nothing" in gift and "free of charge" in gift and "2 × 16 GB" in gift and "19 h" in gift and "Credit renews" in gift
+    page = show(accounts=(broken, app.replace(broken, name="new", credit=None, read_at=None, failure="")))
+    first, new = opened(page, "lent"), opened(page, "new")
+    assert "sign in" in first and '<span class="warns">No answer</span>' in first and "110.0 units" in first and "slurm is silent" in first and " h</dd>" not in first  # no hours to buy while it does not answer
+    assert "Being asked now" in new and "not known" in new and " data-soon" in page
+    assert 'id="box"' in group(show(machines=(app.replace(machines[0], state=view.State.FREE, label="GPU free"),)), "Available now")
+    given = app.replace(account, name="gift", terms=view.Terms("Gift (<slow> to start)", "everyone"), offers=(view.Offer("T4x2", "cuda", 16, 4, 33, 1.0, False, count=2),), credit=app.pool_view.Credit(29.0, "hours", 0, free=True))
+    theirs = opened(show(accounts=(app.replace(account, name="hpc", kind="cluster", renews=None),)), "hpc")
+    assert "Jobs there now" in theirs and "Credit renews" not in theirs
+    page = show(accounts=(given, app.replace(given, name="open", credit=app.pool_view.Credit(float("inf"), "hours", 0, free=True))))
+    gift, unlimited = opened(page, "gift"), opened(page, "open")  # one kind of machine: one row tells of the service and of it
+    assert "<b>Gift</b>" in gift.split("</summary>")[0] and "<dd>&lt;slow&gt; to start</dd>" in gift and gift.count("<details") == 1 and "dot paid" not in page
+    assert "free of charge" in gift and "2 × 16 GB" in gift and "<dd>19 h</dd>" in gift and "Credit renews" in gift and "an hour (" not in page
     assert unlimited.count("no limit") == 2 and "Credit renews" not in unlimited and "inf" not in unlimited
-    assert "for credit" not in app.specifications_page(app.replace(fake.backend, pool=lambda: app.replace(pool, accounts=(given,))))
+    assert "Jobs that use it" not in show(accounts=(app.replace(given, spenders=spent.spenders, lasts_days=3.0),))
     unread = view.Machine("new", view.Terms("new", "everyone"), view.State.UNREAD, "Not read yet", host="n")
-    page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,))))
-    assert "no GPU" not in page and "Being asked now:</strong> new." in page and " data-soon" in page  # what it has is not known
-    for lent, shown in ((True, "none for jobs"), (False, ">none<")):  # a lent computer's own GPU is not ours to deny
-        page = app.machines_page(app.replace(fake.backend, pool=lambda b=lent: view.Pool((view.Machine("pc", terms, view.State.FREE, "Free", lent=b, cores=8),))))
-        assert shown in page and ("no GPU for jobs" in page) is lent
-    page = app.machines_page(app.replace(fake.backend, pool=lambda: view.Pool((), (app.replace(account, renews=None),))))
-    assert "nobody has told us; the balance last went up yesterday 09:06" in page
+    page = show(machines=(unread,), accounts=())
+    assert "no GPU" not in page and "Not read yet" in opened(page, "new").split("</summary>")[0] and " data-soon" in page  # what it has is not known
+    for lends, shown in ((True, "none for jobs"), (False, ">none<")):  # a lent computer's own GPU is not ours to deny
+        page = show(machines=(view.Machine("pc", terms, view.State.FREE, "Free", lent=lends, cores=8),), accounts=())
+        assert shown in page and "no GPU" in page
+    assert "nobody has told us; the balance last went up yesterday 09:06" in show(accounts=(app.replace(account, renews=None),))
     old = app.replace(machines[0], state=view.State.OLD, label="Being asked", host="n", read_at=at - 864000)
-    for credit, more, shown in ((account, {"old": True}, "not known"), (account, {"promised": None, "promised_why": "slurm is silent"}, "not known"), (account, {"promised": 110.0}, "none free")):
-        page = app.machines_page(app.replace(fake.backend, pool=lambda c=credit, m=more: view.Pool((old,), (app.replace(c, **m),))))
-        first = page[page.index("Free now"):page.index("h-machines")]
-        assert "opens a machine" not in first and "13 on box" not in first and "last known figures, 10 d 2 h old" in page  # old news, or credit that may be spoken for
-        assert f'data-k="credit lasts">{shown}<' in page
+    for more, shown in (({"old": True}, "not known"), ({"promised": None, "promised_why": "slurm is silent"}, "not known"), ({"promised": 110.0}, "none free")):
+        page = show(machines=(old,), accounts=(app.replace(account, **more),))
+        assert 'id="box"' in group(page, "Not available") and "last known figures, 10 d 2 h old" in page and f"<dt>Credit lasts</dt><dd>{shown}</dd>" in page  # old news, or credit that may be spoken for
     assert "the site file cannot be read" in app.machines_page(app.replace(fake.backend, pool=lambda: None))
+
+
+def opened(page: str, anchor: str) -> str:
+    """Everything one row of Machines or Specifications tells, up to its own end."""
+    text, depth = page[page.index(f'id="{anchor}"') - 1:], 1
+    for found in re.finditer(r"<details|</details>", text):
+        depth += 1 if found[0] == "<details" else -1
+        if depth == 0:
+            return "<details " + text[:found.end()]
+    raise AssertionError(anchor)
 
 
 def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -680,7 +675,7 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     asked: list[object] = []
     app.history_page(app.replace(done, history=lambda *a: asked.append(a[:2]) or []), {"since": ["2026-10-18"], "until": ["2026-10-19"]})
     assert asked == [("2026-10-18", "2026-10-20")]  # the last day named counts whole
-    assert "on Mac &lt;b&gt;" in app.history_page(done, {}) and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
+    assert cells(row_of(app.history_page(done, {}), "8"))["where"] == "Mac <b>" and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
     other = app.replace(backend, viewer=lambda: "alice", site=lambda: gpu_jobs.load_site())  # her own machine has the same name; his is private to him
     page = app.index_page(other, "/r/")
     assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<span class="place">a machine only bob may use</span>' in page
@@ -748,44 +743,36 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
                      spec=spec(base, gpu=None, facts=app.replace(base.facts, cards=(), other_gpu="Arc <G>", cores=(specs.CoreKind(6, 12, "Kept", 5.0), *base.facts.cores)))))
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, spec(big)), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
     account = view.Account("lent", "colab", view.Terms("Colab", "everyone"), offers, 2, 0)
-    page = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool(machines, (account,))), "/r/")
-    rows = {part.partition('"')[0]: part for part in page.split('<tr id="')[1:]}
-    assert list(rows) == ["box", "twin", "far", "pc", "lent-T4", "lent-A100"]
-    box, twin, far, laptop = rows["box"], rows["twin"], rows["far"], rows["pc"]
-    assert "Speed of training: Our &lt;box&gt; = 1×; pale: from a machine with the same parts" in page
-    assert box.count("<b>1.0×</b>") == 3 and "GB10, shared memory" in box and "memory speed 200 of 273 GB/s" in box and "20 threads" in box and "up to 3.0 GHz" in box and "87 GB" in box and "90 GB/s" in box
-    assert "borrowed" not in box and twin.count('class="speed borrowed" title="the figure of Our &lt;box&gt;, which has the same') == 3 and "117 GB" in twin
-    assert far.count("not timed yet") == 3 and "<svg" not in far and "4 × A100, 86 GB each" in far and "96 threads" in far and '<div class="why">2.8 GHz' in far
-    assert laptop.count(">no GPU</td>") == 2 and laptop.count("<svg") == 1 and "none for jobs" in laptop and "not timed" not in laptop
-    assert '<div class="why">up to 3.0 GHz' in laptop.split("</table>")[0]  # the cores it lends, not the faster ones it keeps
-    paid = rows["lent-A100"].split("</table>")[0]
-    assert "<b>2.9×</b>" in paid and "<b>1.2×</b>" in paid and '<b>0.5×</b> <span class="muted small">on 2 threads</span>' in paid and "costs 10 credit units an hour" in paid and "memory speed 1,500 of 1,555 GB/s" in paid
-    assert 'width="100.0"' in paid and 'width="35.0"' in box  # one scale for all bars: the fastest of all fills its own
-    assert rows["lent-T4"].split("</table>")[0].count("not timed yet") == 3
-    details = page[page.index("<summary>"):page.index("</details>")]
-    mine, twins, fars, *_ = details.split("<tr>")[2:]
-    assert "4 × Fast, 3.0 GHz" in mine and "<div>40</div>" in mine and "50.0" in mine and "100 GB" in mine
-    assert "9 Sep 2001" in mine and "PyTorch 2.15.0+cu132, driver 580.1" in mine and "rounds differed by up to 40%" in mine
-    assert "no: figures of Our &lt;box&gt;" in twins and "2001" not in twins and "48 × Xeon &lt;9&gt;, 2.8 GHz" in fars and "job 7 there" in fars and "not yet" in fars
-    assert '<a href="https://docs.nvidia.com/dgx/dgx-spark/hardware.html">273 GB/s</a>' in mine and ">57 tokens/s</a>" in mine
-    assert 'data-k="published">—</td>' in fars  # a GPU nobody has published anything of
+    show = lambda by="", machines=machines, accounts=(account,): app.specifications_page(  # noqa: E731
+        app.replace(fake.backend, pool=lambda: view.Pool(tuple(machines), tuple(accounts))), {"by": [by]} if by else {}, "/r/")
+    order = lambda page: re.findall(r'data-key="row-([^"]+)"', page)  # noqa: E731
+    line = lambda page, one: opened(page, one).split("</summary>")[0]  # noqa: E731
+    page = show()
+    assert order(page) == ["lent-A100", "box", "twin", "far", "lent-T4", "pc"]  # the fastest first; not timed, then without a GPU
+    assert order(show("cores")) == ["box", "twin", "pc", "lent-A100", "far", "lent-T4"] and order(show("memory"))[:4] == ["twin", "box", "far", "lent-A100"] and show("<x>") == page
+    assert "Speed of a training step, Our &lt;box&gt; = 1 (50 ms); pale: from a machine with the same parts" in page and "Memory one GPU has for a job" in show("memory") and "117 GB</b>" in line(show("memory"), "twin") and "4 × 86 GB</b>" in line(show("memory"), "far")
+    assert '?by=small" aria-current="true"' in show("small") and "= 1 (2.0 ms)" in show("small")
+    box, twin, far, laptop, paid = (opened(page, one) for one in ("box", "twin", "far", "pc", "lent-A100"))
+    assert '<b class="num">1.0×</b>' in line(page, "box") and "GB10, shared memory" in box and "memory speed 200 of 273 GB/s" in box and "20 threads, up to 3.0 GHz" in box and "87 GB" in box and "speed 90 GB/s" in box
+    assert "gauge pale" in line(page, "twin") and "gauge pale" not in line(page, "box") and "117 GB" in twin and "no: figures of Our &lt;box&gt;" in twin and "2001" not in twin
+    assert "not timed" in line(page, "far") and "<svg" not in far and "4 × A100, 86 GB each" in far and "96 threads, 2.8 GHz" in far and "48 × Xeon &lt;9&gt;, 2.8 GHz" in far and "job 7 there" in far and "not yet" in far and "Published" not in far
+    assert "no GPU" in line(page, "pc") and "none for jobs" in laptop and "not timed" not in laptop and "1.0×" in line(show("cores"), "pc") and ", up to 3.0 GHz" in laptop  # the cores it lends, not the faster ones it keeps
+    assert "2.9×" in line(page, "lent-A100") and "(paid)" in line(page, "lent-A100") and "series c2" in line(page, "lent-A100") and "series c1" in line(page, "box") and 'width="100.0"' in line(page, "lent-A100") and 'width="35.0"' in line(page, "box")  # the fastest fills its bar
+    assert "Small networks: 1.2× Our &lt;box&gt;, 1.7 ms<" in paid and "Without a GPU on 2 threads: 0.5× Our &lt;box&gt;" in paid and "costs 10 credit units an hour" in paid and "memory speed 1,500 of 1,555 GB/s" in paid
+    assert "4 × Fast, 3.0 GHz, 40 ms a step alone" in box and "50.0 ms<" in box and "100 GB in the whole machine" in box
+    assert "9 Sep 2001" in box and "PyTorch 2.15.0+cu132, driver 580.1" in box and "rounds differed by up to 40%" in box
+    assert '<a href="https://docs.nvidia.com/dgx/dgx-spark/hardware.html">273 GB/s</a>' in box and ">57 tokens/s</a>" in box
     untimed = app.SpecRow("a", "a", "", view.Spec(facts=app.replace(base.facts, cards=(gpu_jobs.Card("Tesla T4", 16.0, "1"),))), 1, "T4", 16.0, False, 2, 13.0)
     assert app._gpu_memory_speed(untimed) == "memory speed up to 320 GB/s" and app._gpu_memory_speed(app.replace(untimed, gpus=0)) == ""
-    assert "12 at once, 820,000 weights each" in details and "240 at once, 5,300 weights each" in details
-    best = page[page.index("Best for"):page.index("h-specs")]
-    assert "<strong>Large networks:</strong> Our &lt;box&gt;, Twin; faster, for credit: Colab A100 (2.9 times as fast as Our &lt;box&gt;, 10 Colab units an hour)." in best
-    assert "<strong>The largest model on one GPU:</strong> Twin." in best and "<strong>Work without a GPU:</strong> Our &lt;box&gt;, Twin, Laptop." in best
-    unread = view.Machine("new", view.Terms("new", "alice"), view.State.UNREAD, "Not read yet", host="n")
-    new = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((unread,)))).split('<tr id="new"')[1].split("</table>")[0]
-    assert new.count("not read yet") == 3 and "none for jobs" not in new  # what it has is not known
-    only = app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((), (account,))))
-    assert "Speed of training: Colab A100 = 1×<" in only  # somebody who has an account and no machine
+    assert "12 at once, 820,000 weights each" in page and "240 at once, 5,300 weights each" in page
+    new = opened(show(machines=(view.Machine("new", view.Terms("new", "alice"), view.State.UNREAD, "Not read yet", host="n"),)), "new")
+    assert "not read yet" in new and "none for jobs" not in new and "not timed" not in new  # what it has is not known
+    assert "step, Colab A100 = 1 (" in show(machines=())  # somebody who has an account and no machine
     plain = app.replace(base.facts, cores=(specs.CoreKind(4, 4, "Fast", 3.0),))  # one of several machines there; its cores have one thread each
-    several = app.replace(machines[0], spec=app.replace(machines[0].spec, facts=plain))
-    assert "20 cores" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((several,))))
-    apart = app.replace(machines[0], spec=app.replace(machines[0].spec, cores=None))
-    assert "Our &lt;box&gt; = 1× on the GPU, Laptop = 1× without it" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool((apart, machines[3]))))
-    assert "No machine is open to you" in app.specifications_page(app.replace(fake.backend, pool=lambda: view.Pool()))
+    assert "20 cores" in show(machines=(app.replace(machines[0], spec=app.replace(machines[0].spec, facts=plain)),))
+    apart = (app.replace(machines[0], spec=app.replace(machines[0].spec, cores=None)), machines[3])
+    assert "Our &lt;box&gt; = 1 (" in show(machines=apart) and "Laptop = 1 (" in show("cores", machines=apart)
+    assert "No machine is open to you" in show(machines=(), accounts=())
 
 
 def queue_page(*jobs: gpu_jobs.QueuedJob, fake: Fake | None = None, query: str = "", **backend: object) -> str:
@@ -1049,10 +1036,11 @@ def test_how_a_job_ended_in_words(code: str, words: str) -> None:
 HEADINGS = {
     "/": ["State", "Job", "Project", "User", "Runs on", "Queued", "Started", "Run for", "Cores used", "Memory used",
           "Ended", "Cores, average", "Memory, peak", "Machine", "GPU", "Cores", "Memory", "What runs there"],
-    "/history": ["Job", "Project", "Result", "Queued at", "Started", "Ended", "Took", "GPUs", "Memory", "Cores used", "User"],
+    "/history": ["Job", "Project", "Result", "Queued at", "Started", "Ended", "Took", "Runs on", "Machine", "Memory, peak", "Cores, average", "User"],
     "/projects": ["By person", "By machine"],
-    "/machines": ["Machine", "Now", "GPU", "Cores free", "Memory free", "Who may use it", "Kind of machine", "GPU memory", "Cost", "Credit lasts"],
-    "/specifications": ["Machine", "Large networks", "Many small networks", "GPU", "Processor", "Memory", "Published", "Timed"],
+    "/machines": ["In use", "Opens when a job asks", "Now", "GPU", "Cores free", "Memory free", "Who may use it", "Where", "Cost", "Credit lasts",
+                  "Credit left", "Credit renews", "Machines open now", "Used in the last 0 days"],
+    "/specifications": ["GPU", "Processor", "Memory", "Timed"],
 }
 JOB_PAGE = ("Description", "Class", "User", "Level", "Partition", "GPUs", "Memory asked", "Project", "Timeline", "Dependencies", "Log")
 
@@ -1073,7 +1061,7 @@ def test_no_page_loses_anything_it_told(monkeypatch: pytest.MonkeyPatch) -> None
                                                         record=lambda *_a, **_k: {"what": "a study", "job_class": "restart"}))
     pages = {path: call(fake, path)[1] for path in (*HEADINGS, "/job/7")}
     for path, headings in HEADINGS.items():
-        there = {re.sub(r"<[^>]+>", "", text).strip() for text in re.findall(r"<(?:th|h2|h3)\b[^>]*>(.*?)</(?:th|h2|h3)>", pages[path], flags=re.DOTALL)}
+        there = {re.sub(r"<[^>]+>", "", text).strip() for text in re.findall(r"<(?:th|h2|h3|dt)\b[^>]*>(.*?)</(?:th|h2|h3|dt)>", pages[path], flags=re.DOTALL)}
         assert not (gone := [h for h in headings if h not in there]), f"{path} no longer tells: {gone}; it has {sorted(there)}"
     assert not [word for word in JOB_PAGE if f">{word}<" not in pages["/job/7"]]
     queue, (mine, ended) = pages["/"], (row_of(pages["/"], i) for i in ("7", "20"))

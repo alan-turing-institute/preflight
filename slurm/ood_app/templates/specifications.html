@@ -1,13 +1,10 @@
 <div class="page-head">
-<div><h1>Specifications</h1><p class="sub">What each machine is, and how fast it trains.</p></div>
+<h1>Specifications</h1>
+<p class="live-note">Press a row for more</p>
 </div>
 $problems
-$best
-<section class="card" aria-labelledby="h-specs">
-<div class="card-head"><h2 id="h-specs">Side by side</h2><span class="meta">$scale</span></div>
+<nav class="segmented measures" aria-label="Rank by">$switch</nav>
 $table
-<details class="code"><summary>Times, versions and how it is timed</summary>
-$details
+<details class="rest"><summary>How it is timed</summary>
 <p class="how">A job of about a minute times a training step of two sets of networks, large ($large) and small ($small): the best of $rounds rounds. Memory speeds are those reached, by the GPU and by $cores cores; "of" gives the maker's maximum. Published figures are others', each linked to its source: that maximum, and the text a second that Llama 2 7B (4-bit) writes in llama.cpp; we time no language model ourselves. A new machine is timed by itself; <code>gpujobs-pool measure NAME</code> times one again.</p>
 </details>
-</section>

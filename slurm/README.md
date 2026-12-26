@@ -1506,7 +1506,10 @@ has these tools, send it "A first job on a new machine", and after that your own
 ### The Machines page
 
 The jobs page lists every machine the signed-in person may use: those of this slurm, the other slurm sites and their accounts at a
-service. For each it shows whether it is free, who holds its GPUs (our jobs by name, others only counted), its GPU, cores and
+service. A machine is one line, under the heading that says whether a job could start there now (available, in use, not available,
+opens when a job asks), the fastest first; pressing the line opens the rest. A service with several kinds of machine is one line that
+opens into them, open from the start in a wide window. What the owner adds to a machine's title in brackets is shown when its line is
+opened. For each machine the page tells whether it is free, who holds its GPUs (our jobs by name, others only counted), its GPU, cores and
 memory, its speed, who may use it, the day it goes away (`ends`) and the command that sends a job there; for an account also what
 is left, which queued and running jobs use its credit, with what each has used and why it is there, how long what is left lasts at the rate of the last `credit_rate_days`, what each kind of machine costs an hour and how long the credit that is not promised to queued jobs would last, and the day it renews: as the service says, else from
 `renews_day` in its table, which `gpujobs-pool add` asks for; "not known" when neither says, with the day the balance last went up. That comes from
@@ -1524,8 +1527,8 @@ machine. `gpujobs-pool list` and `gpujobs-credit` print the same figures.
 
 ### The Specifications page
 
-What each machine of the Machines page is made of (cores and their clock, memory, GPU) and how fast it is: first which machine suits
-which work, then one table with the speeds as bars, and the times, versions and kinds of core behind a closed line. Nobody types any of it. The facts are read from the machine: in the call that reads another
+What each machine of the Machines page is made of (cores and their clock, memory, GPU) and how fast it is: one line a machine, ranked by
+the measure chosen at the top (large networks, small networks, without a GPU, GPU memory), with the parts, times, versions and kinds of core behind a press on the line. Nobody types any of it. The facts are read from the machine: in the call that reads another
 slurm's queue, every `facts_every_s`, and by the measuring job elsewhere. The speeds come from that job, `slurm/measure.py`, which
 takes about a minute, holds one GPU and 8 cores, and reports the best of 5 rounds of each figure:
 
@@ -1548,7 +1551,7 @@ for one of your own. Only an admin can time a machine of the site file, since ev
 
 Beside our own figures the page shows what others have published of a GPU: the maker's maximum memory speed, and the text a second that
 Llama 2 7B writes in llama.cpp. They stand in `slurm/published.toml`, by the GPU's name and each with its source; a GPU that is not
-there shows a dash.
+there shows nothing.
 
 `submit.py --node NAME` keeps a job to one machine of this slurm; the timing uses it.
 
