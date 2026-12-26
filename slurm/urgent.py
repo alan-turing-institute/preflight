@@ -207,7 +207,7 @@ def elsewhere(arguments: argparse.Namespace, blocked: list[str], named: str | No
             "--paid", Paid.NOW.value, "--paid-why", f"urgent: {arguments.what}"]
     several = {"--search": arguments.search, "--fetch-back": arguments.fetch_back, "--spend": arguments.spend}
     argv += [word for flag, values in several.items() for value in values for word in (flag, value)]
-    single = {"--name": named, "--mem": arguments.mem, "--log": arguments.log, "--check": arguments.check, "--no-check": arguments.no_check}
+    single = {"--name": named, "--mem": arguments.mem, "--log": arguments.log, "--check": arguments.check, "--no-check": arguments.no_check, "--expect": arguments.expect}
     argv += [word for flag, value in single.items() if value is not None for word in (flag, str(value))]
     try:
         print(submit.submit([*argv, *(["--dry-run"] if arguments.dry_run else []), "--", *arguments.command]))

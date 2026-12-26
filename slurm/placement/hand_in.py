@@ -310,7 +310,7 @@ def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | N
     env = ["env", f"{arguments.data_env}={data}"] if arguments.data_env else []
     level = arguments.level if arguments.gpus else gpu_jobs.Level.LOW  # there it takes only what nobody else waits for
     its_own = argparse.Namespace(**{**vars(arguments), "after": [], "max_jobs": None, "check": check, "mem": mem, "size": None, "level": level})
-    return tuple(remote.forwarded(its_own, env))
+    return tuple(remote.forwarded(its_own, env, there.takes_reading))
 
 
 class Wording(Refused):

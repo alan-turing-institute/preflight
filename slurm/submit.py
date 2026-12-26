@@ -1037,10 +1037,13 @@ def submit(argv: list[str]) -> str:
         raise Refused(str(refusal)) from None
     if ruled:
         print(gpu_jobs.printable(f"[submit] {ruled}"), file=sys.stderr)
-    settle_reading(arguments, site)
+    here = site
     if arguments.site:
         site = own_machine(site, arguments.site)
     closed = refuse_by_access(arguments, site)
+    settle_reading(arguments, here)
+    if arguments.site or arguments.fetch_back:  # the job here only waits for the work elsewhere
+        arguments.time_limit_min = None
     outside = drive_outside(arguments, site) if arguments.site in site.outside else None
     if arguments.onward and arguments.site not in site.remotes:
         raise Refused(f"--site {arguments.site}/{arguments.onward}: {arguments.site} is no other slurm ([remote.{arguments.site}])")

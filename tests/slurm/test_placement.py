@@ -575,7 +575,7 @@ def test_a_project_the_machine_is_not_for_goes_there_only_as_a_guest(world: Worl
     closed_to_us(world, **changed)
     checks_under: list[list[str]] = []
     forwarded = remote.forwarded
-    monkeypatch.setattr(remote, "forwarded", lambda asked, env=(): (checks_under.append(list(env)), forwarded(asked, env))[1])
+    monkeypatch.setattr(remote, "forwarded", lambda asked, env=(), takes_reading=False: (checks_under.append(list(env)), forwarded(asked, env))[1])
     job = world.hand_in("--data-env", "DATA_ROOT", gpu=False, job_class=job_class)
     assert (cores(world, job) == "lent") is guest and ("as a guest" in capsys.readouterr().out) is guest
     if guest:
