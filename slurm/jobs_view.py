@@ -344,6 +344,13 @@ def run_there(job: QueuedJob, events: Iterable[Event]) -> gpu_jobs.RunThere | No
     return gpu_jobs.RunThere.parse(newest.fields.get(gpu_jobs.RUN)) if newest and newest.actor == job.user else None
 
 
+def own_wait(job: QueuedJob, events: Iterable[Event]) -> tuple[pauses.PauseEnd, str] | None:
+    """When a job that holds itself tries again by itself, and why it waits; None when somebody paused it, or nothing holds it."""
+    held = pause_in_force(job.job_id, events) if job.reason in {Reason.HELD_USER, Reason.HELD_REQUEUE} else None
+    end = pauses.PauseEnd.parse(held.fields.get("until")) if held and held.actor == job.user else None
+    return (end, str(held.fields.get("reason") or "")) if held and end and end.own else None
+
+
 def room_hold(job_id: str, events: Iterable[Event]) -> Event | None:
     """The agent's hold that keeps room for a higher job, while that is the job's newest hold, release or resume."""
     held = [e for e in events if e.job == job_id and (e.action in _HOLD_ACTIONS or _held_for_room(e))]
@@ -465,6 +472,8 @@ def waiting_reason(
     if reason in {Reason.HELD_REQUEUE, Reason.HELD_ADMIN} and (room_kept := room_hold(job.job_id, events)):
         return (f"held since {_when(room_kept.at)} so a job that ranks above it keeps the room made for it (levels pause "
                 "lower CPU jobs); released automatically")
+    if wait := own_wait(job, events):
+        return f"tries again {wait[0].text()}" + (f"; {wait[1]}" if wait[1] else "")
     if reason in {Reason.HELD_USER, Reason.HELD_REQUEUE}:
         paused = pause_in_force(job.job_id, events)
         by = f" by {paused.actor} at {_when(paused.at)}" if paused else ""

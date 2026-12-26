@@ -990,7 +990,7 @@ def test_a_job_whose_run_goes_on_elsewhere_is_shown_as_running_while_it_holds_it
     one = app.replace(queued("9", "alice"), state="PENDING", reason="job requeued in held state", node="", outside="colab", start=0)
 
     def look(actor: str = "alice", works: bool = True) -> list[gpu_jobs.Event]:
-        return [gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, actor, 5, {"until": app.pauses.PauseEnd(at=int(now.timestamp()) + 600).saved(),
+        return [gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, actor, 5, {"until": app.pauses.PauseEnd(at=int(now.timestamp()) + 600, own=True).saved(),
                                                                             "run": {"since": began, "works": works, "stays": False}})]
 
     def row(events: list[gpu_jobs.Event], job: gpu_jobs.QueuedJob = one) -> dict[str, object]:
@@ -1005,6 +1005,12 @@ def test_a_job_whose_run_goes_on_elsewhere_is_shown_as_running_while_it_holds_it
     by_hand = [*look(), gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, "alice", 6, {})]
     assert row(by_hand)["kind"] == app.Kind.PAUSED
     assert row([*look(), gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, "mallory", 6, {})])["kind"] == app.Kind.RUNNING
+    until = app.pauses.PauseEnd(at=int(now.timestamp()) + 600, own=True)
+    tries = lambda actor, end=until: [gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, actor, 5, {"until": end.saved(), "reason": "none of T4 is free"})]
+    waits = row(tries("alice"))  # it held itself until its next try, and nobody paused it
+    assert (waits["kind"], waits["waiting"]) == (app.Kind.WAITING, f"tries again {until.text()}; none of T4 is free")
+    assert row(tries("mallory"))["kind"] == row(tries("alice", app.replace(until, own=False)))["kind"] == app.Kind.PAUSED
+    assert "Paused by" not in app._timeline_html(None, tries("alice"), now) and "none of T4 is free" in app._timeline_html(None, tries("alice"), now)
     let_go = [*look(), gpu_jobs.Event("9", gpu_jobs.EventAction.RELEASE, "root", 6, {})]
     assert row(let_go, app.replace(one, reason="Resources"))["kind"] == app.Kind.WAITING  # its run has ended
     buttons = app._buttons_html(one, False, runs=True)

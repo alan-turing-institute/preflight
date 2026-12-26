@@ -416,7 +416,7 @@ def _job_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[tuple[dict
     for job in _ordered(queue):
         record = records.get(job.job_id, {})
         run = jobs_view.run_there(job, events)
-        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None, run=run)
+        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None, run=run, tries_again=jobs_view.own_wait(job, events) is not None)
         since = int(run.since) if run and run.works else 0
         ran = f"{int(max(0.0, backend.now().timestamp() - since)) // MINUTE_S}:00" if since else elapsed.get(job.job_id, "")
         outside = seen_as(job.user, job.outside)
@@ -666,10 +666,11 @@ def _badge(kind: str, label: str) -> str:
     return f'<span class="badge {kind}">{esc(label)}</span>'
 
 
-def _queue_state(job: QueuedJob | sites_view.Job, *, urgent_held: bool = False, run: gpu_jobs.RunThere | None = None) -> tuple[str, str]:
+def _queue_state(job: QueuedJob | sites_view.Job, *, urgent_held: bool = False, run: gpu_jobs.RunThere | None = None, tries_again: bool = False) -> tuple[str, str]:
     """(css kind, words) for a queued job. `urgent_held`: the hold on it is urgent work's (`jobs_view.urgent_hold`), so no
-    person is said to have held it. `run`: its run on another machine; the job here may hold itself meanwhile."""
-    if run and not run.works and job.state == gpu_jobs.State.PENDING:
+    person is said to have held it. `run`: its run on another machine; the job here may hold itself meanwhile.
+    `tries_again`: the job holds itself until its next try (`jobs_view.own_wait`)."""
+    if (run and not run.works and job.state == gpu_jobs.State.PENDING) or (tries_again and not run):
         return Kind.WAITING, "Waiting"
     if run or job.state in {gpu_jobs.State.RUNNING, gpu_jobs.State.CONFIGURING, gpu_jobs.State.COMPLETING}:
         return Kind.RUNNING, "Running"
@@ -2130,6 +2131,9 @@ def _timeline_html(row: jobs_view.HistoryRow | None, events: list[gpu_jobs.Event
             items.append((moment, "Last looked at its run on the other machine; it keeps no core here between two looks"))
             continue
         end = pauses.PauseEnd.parse(event.fields.get("until")) if event.action == gpu_jobs.EventAction.PAUSE else None
+        if end and end.own:  # the job held itself: nobody paused it
+            items.append((moment, esc(f"Waits for its next try, {end.text()}: {event.fields.get('reason') or 'no machine was free'}")))
+            continue
         ends = f", to start again {end.text()}" if end else ""
         because = (f": {event.fields['message']}" if gpu_jobs.is_agent_notice(event, frozenset({gpu_jobs.EventAction.RELEASE}))
                    else "")
@@ -2216,7 +2220,7 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
     if job is not None:
         events = backend.events(None)
         run = jobs_view.run_there(job, events)
-        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None, run=run)
+        kind, label = _queue_state(job, urgent_held=jobs_view.urgent_hold(job.job_id, events) is not None, run=run, tries_again=jobs_view.own_wait(job, events) is not None)
         why = jobs_view.waiting_reason(job, by_id, records, events, _rooms(backend, by_id))
     elif row is not None:
         (kind, label), why = _result(row.state), ""
