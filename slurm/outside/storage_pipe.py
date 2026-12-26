@@ -129,6 +129,7 @@ def connect(bucket: Bucket, port: int, command: list[str], here: int = 0, out: i
 
 def main(argv: list[str]) -> int:
     signal.signal(signal.SIGHUP, signal.SIG_IGN)  # ssh sends it when it ends; the end of its input says the same, and the other end is told first
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(255))  # a service that ends takes its ssh along: what is in the storage is still cleared
     name, port, *command = argv
     try:
         return 0 if connect(Bucket(site_config.load().storages[name]), int(port), command) else 255
