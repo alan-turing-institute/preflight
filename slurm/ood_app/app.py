@@ -3264,7 +3264,10 @@ def _levels_note(backend: Backend) -> str:
          "carry on once it has finished and their cores are free."),
         "When it is short of memory, lower-level CPU jobs that can continue from a checkpoint go back to the queue instead.",
         "Lower-level CPU jobs still waiting may be held until it has started. They are released by themselves.",
-        "GPU, urgent and service jobs are never paused this way.",
+        ("On the GPU, a running low job that can continue from a checkpoint goes back in the line when that lets a normal or high job "
+         f"start, then runs at least {site.tuning.moved_again_after_s / 60:.0f} minutes before it can be moved again. Normal and high GPU jobs are never moved "
+         "for one another."),
+        "Urgent and service jobs are never paused this way.",
     ]
     if floors:
         rules.append(f"Some people's jobs count as at least {' or '.join(floors)}, whatever level they asked for.")

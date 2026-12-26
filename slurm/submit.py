@@ -48,7 +48,8 @@ ask: they keep slow cores first.
 LEVEL (D18): where the job waits among the others, `normal` by default; `high` goes ahead of normal and low, `low`
 behind them. Open to everyone. It orders the waiting line; on a site with `pause_lower_levels` (D59) a waiting CPU-only
 job also pauses running CPU-only jobs of a lower level (they keep their memory and resume when it ends), and the
-site's `priority_users` count as at least the level it gives them. GPU, urgent and service jobs are never paused.
+site's `priority_users` count as at least the level it gives them. A waiting GPU job of a higher level sends running GPU
+jobs of level `low` and class `resume` back in the line when that lets it start (D103); no other GPU job is moved for it.
 The job is submitted with that level as its QOS; it waits behind every placed job until the agent gives it its
 place, at most 5 s later.
 
@@ -725,7 +726,7 @@ def place_on_part_time(arguments: argparse.Namespace, site: site_config.Site, me
 
 def priority_line(site: site_config.Site, user: str, *, cpu_only: bool) -> str | None:
     """For a submitter the site lists in `priority_users` (D59): what that means for this job, in one line; None for
-    anyone else. GPU jobs get no promise: the pause rule covers CPU-only jobs, and a GPU job waits for the card."""
+    anyone else."""
     floor = site.priority_users.get(user)
     if floor is None:
         return None
@@ -735,7 +736,7 @@ def priority_line(site: site_config.Site, user: str, *, cpu_only: bool) -> str |
     if cpu_only:
         return line + ("; it pauses running CPU-only jobs of a lower level and starts within about a minute when they hold "
                        "the room it needs, on fast cores where it can")
-    return line + "; the pause covers CPU-only jobs, so this one waits for the card as before"
+    return line + "; running low-level GPU jobs that continue from a checkpoint make way for it, others do not"
 
 
 def share_by_busy_time(arguments: argparse.Namespace, asked: int | None, mem: str | None, site: site_config.Site, node: site_config.Node) -> gpu_jobs.Packing | None:
@@ -927,7 +928,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--resume-ok", action="store_true", help="running the command again resumes it")
     p.add_argument("--level", choices=[level.value for level in gpu_jobs.Level], default=gpu_jobs.Level.NORMAL.value,
                    help="where it waits among the others (default normal); where the site pauses lower levels (pause_lower_levels), "
-                        "a waiting CPU-only job also pauses running CPU-only jobs of a lower level")
+                        "a waiting CPU-only job also pauses running CPU-only jobs of a lower level, and a running GPU job of level low and class "
+                        "resume goes back in the line for a waiting GPU job of a higher level")
     p.add_argument(
         "--max-jobs",
         type=int,

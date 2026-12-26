@@ -320,6 +320,7 @@ def test_parse_shards_and_a_shard_job_holds_the_card(gres: str, count: int) -> N
     # slurm 26.05.5's own text for three running `--gres=shard:2` jobs (recorded by the container's `sharing` stage)
     real = gpu_jobs.parse_squeue((Path(__file__).parent / "fixtures" / "squeue_shard.json").read_text())
     assert [(j.shards, j.gpus, gpu_jobs.needs_the_card(j)) for j in real] == [(2, 0, True)] * 3
+    assert [j.gpu_indices for j in real] == [frozenset({3})] * 3  # the one card of four that is cut into shards
 
 
 def test_measured_sharing_is_this_users_newest_and_a_probe_never_sizes_a_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

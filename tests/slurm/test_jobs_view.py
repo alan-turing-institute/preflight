@@ -288,7 +288,7 @@ def test_room_per_node_names_what_is_short_and_who_holds_it() -> None:
         return QueuedJob(job_id, partition, state, "None", f"p{job_id}:resume:x", mem_mb=mem, cpus=cpus, gpus=gpus,
                          shards=shards, node="n1", start=int(start))
 
-    site = SimpleNamespace(nodes=[SimpleNamespace(name="n1", fast_cpus="")], cpu_job_cap=8, service=None)
+    site = SimpleNamespace(nodes=[SimpleNamespace(name="n1", fast_cpus="")], cpu_job_cap=8, service=None, pause_lower_levels=True)
     tiers = {"cpu": gpu_jobs.PartitionTier(1, False), "cpu_fill": gpu_jobs.PartitionTier(1, True),
              "normal": gpu_jobs.PartitionTier(2, True)}
     big, small = job("1", "cpu_fill", mem=60000), job("2", "normal", mem=16000, start=0)
@@ -302,6 +302,13 @@ def test_room_per_node_names_what_is_short_and_who_holds_it() -> None:
     text = jobs_view.room_text([only], need, queued=True)[0]
     assert text.startswith("n1: 6.3 GB of 86.0 GB and 14 of 20 cores free; it lacks 18.9 GB memory, held by #1 p1 62.9 GB")
     assert "running 1 h 0 min, only its owner or an admin can move it" in text
+
+    low = dataclasses.replace(job("3", "normal", shards=2), level=gpu_jobs.Level.LOW)
+    card = jobs_view.Need(100, 1, shards=11, partitions="normal")
+    held = jobs_view.room(card, {"3": low}, [row("n1", mem_used=0, gpus=1, shards=12, shards_used=2)], site, tiers, now)
+    assert "goes back in the line for a higher level" in jobs_view.room_text(held, card, queued=True)[0]  # D103
+    short = jobs_view.room(need, {"3": low}, [row("n1")], site, tiers, now)
+    assert "only its owner or an admin can move it" in jobs_view.room_text(short, need, queued=True)[0]  # not for a job without a GPU
 
     whole = {"9": job("9", "normal", mem=0)}  # a whole-box job holds the node's jobs memory, not 0
     assert jobs_view.room(need, whole, [row("n1")], site)[0].holders[0].amount == "86.0 GB"
@@ -337,7 +344,9 @@ def test_a_running_cpu_job_a_higher_level_may_pause_is_marked_so_a_full_machine_
     assert jobs_view.pauses_for(low, site) == "pauses for higher-level or priority jobs"
     assert jobs_view.pauses_for(running(gpu_jobs.Level.NORMAL, "cpu"), site) == "pauses for higher-level jobs"
     assert jobs_view.pauses_for(running(gpu_jobs.Level.LOW, user="guest"), site) == jobs_view.pauses_for(low, site)  # names no one
-    for never in (running(gpu_jobs.Level.HIGH), running(gpu_jobs.Level.LOW, "normal", gpus=1), running(gpu_jobs.Level.LOW, "service"),
+    card = running(gpu_jobs.Level.LOW, "normal", shards=2)
+    assert jobs_view.pauses_for(card, site) == "goes back in the line for higher-level or priority jobs"  # D103
+    for never in (running(gpu_jobs.Level.HIGH), running(gpu_jobs.Level.NORMAL, "normal", gpus=1), running(gpu_jobs.Level.LOW, "steady", gpus=1), running(gpu_jobs.Level.LOW, "service"),
                   dataclasses.replace(low, state="PENDING"), dataclasses.replace(low, node="laptop")):
         assert jobs_view.pauses_for(never, site) == "", never
     assert jobs_view.pauses_for(low, dataclasses.replace(site, pause_lower_levels=False)) == ""

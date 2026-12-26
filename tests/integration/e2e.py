@@ -1741,6 +1741,65 @@ def stage_sharing() -> None:
     clear_queue()
 
 
+LIVE_SITE = "/etc/gpujobs/site.toml"
+
+
+def low_gives_way(on: bool) -> None:
+    """Turn the pause rule on or off in the installed site file (the other stages run without it)."""
+    sh(f"sed -i '/^pause_lower_levels/d' {LIVE_SITE}" + (f" && sed -i '1i pause_lower_levels = true' {LIVE_SITE}" if on else "")
+       + " && systemctl restart gpujobs-agent")
+
+
+def stage_gives_way() -> None:
+    section("gives_way: a low job on the shared card makes way for a normal one (D103)")
+    clear_queue()
+    low_gives_way(on=True)
+    try:
+        def job(name: str, level: Level, shards: int, cls: str = "resume") -> str:
+            # as submit.py queues a job that shares the card, whose measured share these have none of
+            done = cl("sbatch", "--parsable", "-p", "normal" if cls == "resume" else "steady", "--qos", str(level), "-J", f"e2e:{cls}:{name}",
+                      f"--gres=shard:{shards}", "--mem=200M", "-c", "1", "--wrap", "sleep 600", user="alice")
+            return done.out.strip().split(";")[0] if done.rc == 0 else ""
+
+        low, equal = job("gw-low", Level.LOW, 2), job("gw-equal", Level.NORMAL, 1)
+        ran = wait_state(low, "RUNNING", 60) and wait_state(equal, "RUNNING", 60)
+        too_big = job("gw-too-big", Level.NORMAL, SHARD_CARD_SHARDS)
+        wait_for(lambda: jobinfo(too_big).get("Reason") == "Resources", 60)
+        time.sleep(SCHEDULER_PASSES_S)
+        check("G1: a job that would not start all the same moves nobody", ran and state(low) == "RUNNING" == state(equal) and state(too_big) == "PENDING",
+              f"low {state(low)}, equal {state(equal)}, waiting {state(too_big)} {jobinfo(too_big).get('Reason')}")
+        cl("scancel", too_big)
+        first = job("gw-first", Level.NORMAL, SHARD_CARD_SHARDS - 1)
+        began = time.monotonic()
+        started = wait_state(first, "RUNNING", 120)
+        took = time.monotonic() - began
+        wait_for(lambda: state(low) == "PENDING", 60)  # it may still be stopping
+        log = sh("journalctl -u gpujobs-agent --since -10min --no-pager | grep -E 'requeued for job|released' | tail -5").out
+        check("G2: the low job goes back in the line, the normal one starts, the other normal job is not touched",
+              started and state(low) == "PENDING" and state(equal) == "RUNNING" and f"job {low} requeued for job {first}" in log,
+              f"started after {took:.0f} s; low {state(low)}, equal {state(equal)}; {log}")
+        free = wait_for(lambda: jobinfo(low).get("Reason") not in {"JobHeldAdmin", "JobHeldUser", "job_requeued_in_held_state"}, 60)
+        check("G3: the low job is let go once the other runs, and waits for its turn", bool(free) and state(low) == "PENDING", f"{state(low)} {jobinfo(low).get('Reason')}")
+        cl("scancel", first)
+        again = wait_state(low, "RUNNING", 180)
+        second = job("gw-second", Level.NORMAL, SHARD_CARD_SHARDS - 1)
+        wait_for(lambda: jobinfo(second).get("Reason") == "Resources", 60)
+        time.sleep(SCHEDULER_PASSES_S)
+        check("G4: it runs again by itself, and is then left alone although another normal job waits",
+              again and state(low) == "RUNNING" and state(second) == "PENDING", f"low {state(low)}, second {state(second)} {jobinfo(second).get('Reason')}")
+        clear_queue()
+        restarts = job("gw-restarts", Level.LOW, 2, cls="restart")
+        ran = wait_state(restarts, "RUNNING", 60)
+        third = job("gw-third", Level.NORMAL, SHARD_CARD_SHARDS - 1)
+        wait_for(lambda: jobinfo(third).get("Reason") == "Resources", 60)
+        time.sleep(SCHEDULER_PASSES_S)
+        check("G5: a low job that would start again from nothing is left alone", ran and state(restarts) == "RUNNING" and state(third) == "PENDING",
+              f"restarts {state(restarts)} in {jobinfo(restarts).get('Partition')}, third {state(third)} {jobinfo(third).get('Reason')}")
+    finally:
+        low_gives_way(on=False)
+        clear_queue()
+
+
 def late_shard_job_jumps(wait_s: int) -> tuple[bool, str]:
     """Whether a shard job queued AFTER a whole-card job starts in the shards freed under it (the D31 starvation), within `wait_s`."""
     clear_queue()
@@ -2951,6 +3010,7 @@ STAGES: dict[str, Callable[[], None]] = {
     "host": stage_host,
     "part_time": stage_part_time,
     "sharing": stage_sharing,
+    "gives_way": stage_gives_way,
     "sched_switch": stage_sched_switch,
     "shards_reconfigure": stage_shards_reconfigure,
     "fast_cores": stage_fast_cores,

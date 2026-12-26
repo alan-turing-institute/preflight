@@ -116,10 +116,12 @@ One of `--check` or `--no-check` is required. A job with one GPU that would have
   from running CPU-only jobs of a lower level: the scheduler's agent pauses them (they keep their memory and lose no
   work) and resumes them when the waiting job has finished, choosing fast cores first on a machine whose cores differ.
   If memory rather than cores is short, it requeues a lower-level job that continues from its checkpoint instead
-  (never a `restart` job). GPU, urgent and service jobs are never paused, and a job never pauses one of its own level.
+  (never a `restart` job). Urgent and service jobs are never paused, and a job never pauses one of its own level.
   A site may name priority users (`priority_users`), whose jobs count as at least the level it gives them, whatever
   they asked for. So a full machine is not always taken: `gpujobs-status` and the jobs page mark the running jobs that
-  pause for higher-level work. GPU jobs are not covered: they wait for the card as before.
+  pause for higher-level work. **On the GPU** only a running job of level `low` and class `resume` makes way: it goes back
+  in the line when that lets a waiting `normal` or `high` job start, continues from its checkpoint later, and is then left
+  alone until it has run an hour. Submit GPU work at `low` when it may wait for others'; all other GPU jobs run to their end.
 - To shrink a **waiting** job's memory without resubmitting: `scontrol update jobid=J MinMemoryNode=12288`
   (megabytes). Details in the README, section 7.
 

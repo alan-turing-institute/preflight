@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
+import card_room
 import gpu_jobs
 import levels
 import pauses
@@ -72,6 +73,7 @@ class Holder:
     job_class: str
     movable: bool  # a resume job in a partition whose jobs are requeued without losing work
     running_s: int = 0  # how long it has run; 0 when not known
+    leaves: bool = False  # the agent puts it back in the line for a job of a higher level (D103)
     slurm_moves_it: bool | None = None  # slurm pre-empts it for the waiting job; None when not judged
 
     @property
@@ -81,7 +83,7 @@ class Holder:
 
 
 def holder(job: QueuedJob, amount: str, now: float = 0.0, tiers: Mapping[str, gpu_jobs.PartitionTier] | None = None,
-           for_partitions: str = "") -> Holder:
+           for_partitions: str = "", *, leaves: bool = False) -> Holder:
     """`job` as a holder of `amount`. With `tiers`: whether slurm pre-empts it for a job waiting in `for_partitions`
     (its partition requeues and one of those partitions has a higher `PriorityTier`)."""
     cls = job.job_class
@@ -91,7 +93,7 @@ def holder(job: QueuedJob, amount: str, now: float = 0.0, tiers: Mapping[str, gp
     if tiers is not None:
         own = tiers.get(job.partition)
         moves = bool(own and own.requeues and any(p in tiers and tiers[p].tier > own.tier for p in for_partitions.split(",")))
-    return Holder(job.job_id, project_of(job.name), amount, cls.value if cls else "unknown class", movable, running, moves)
+    return Holder(job.job_id, project_of(job.name), amount, cls.value if cls else "unknown class", movable, running, leaves, moves)
 
 
 def counted(number: int, noun: str) -> str:
@@ -101,17 +103,19 @@ def counted(number: int, noun: str) -> str:
 
 def pauses_for(job: QueuedJob, site: site_config.Site) -> str:
     """For `status.py` and the jobs page: "pauses for higher-level jobs" (or "... or priority jobs" when a priority floor
-    lies above it) for a running CPU-only job the agent may pause on a site with `pause_lower_levels` (D59), so a full
+    lies above it) for a running CPU-only job the agent may pause on a site with `pause_lower_levels` (D59), and "goes back in
+    the line for ..." for a GPU job it may requeue (D103), so a full
     machine does not read as taken; "" for any other job. Judged on the level the job asked for, which the page shows,
     never on its user's floor: the marks then name no priority user (whose own job may read as giving way when its
     floor keeps it)."""
-    if (not site.pause_lower_levels or job.state != State.RUNNING or job.uses_card
-            or job.partition not in gpu_jobs.PAUSABLE_PARTITIONS or job.node not in {"", *(node.name for node in site.full_nodes)}):
+    leaves = card_room.may_leave(job, job.level)
+    if (not site.pause_lower_levels or job.state != State.RUNNING or (job.uses_card and not leaves)
+            or not (leaves or job.partition in gpu_jobs.PAUSABLE_PARTITIONS) or job.node not in {"", *(node.name for node in site.full_nodes)}):
         return ""
     if not any(levels.above(other, job.level) for other in levels.Level):
         return ""  # nothing ranks above it
     above = any(levels.above(floor, job.level) for floor in site.priority_users.values())
-    return "pauses for higher-level or priority jobs" if above else "pauses for higher-level jobs"
+    return f"{'goes back in the line' if leaves else 'pauses'} for higher-level{' or priority' if above else ''} jobs"
 
 
 def free_fast_cores(queue: Iterable[QueuedJob], node: site_config.Node) -> int:
@@ -223,7 +227,7 @@ def room(need: Need, queue: Mapping[str, QueuedJob], rows: list[dict[str, int | 
         if lacks:
             held = [(amount, text, job) for job in here
                     for amount, text in [_held(job, lacks[0], jobs_mb, per_card, node, wanted)] if amount > 0]
-            holders = tuple(holder(job, text, now, tiers, need.partitions)
+            holders = tuple(holder(job, text, now, tiers, need.partitions, leaves=(need.gpus or need.shards) > 0 and site.pause_lower_levels and card_room.may_leave(job, job.level))
                             for _, text, job in sorted(held, key=lambda h: -h[0])[:HOLDERS_NAMED])
         out.append(NodeRoom(name, jobs_mb, free_mb, int(row["cpus"]), free_cpus, free_gpus, free_shards, free_fast,
                             free_capped, lacks, holders))
@@ -284,7 +288,9 @@ def _holder_text(h: Holder) -> str:
     if h.running_s:
         hours, minutes = divmod(h.running_s // SECONDS_PER_MINUTE, SECONDS_PER_MINUTE)
         parts.append(f"running {hours} h {minutes} min" if hours else f"running {minutes} min")
-    if h.slurm_moves_it is not None:
+    if h.leaves and not h.slurm_moves_it:
+        parts.append("goes back in the line for a higher level")
+    elif h.slurm_moves_it is not None:
         parts.append("slurm pre-empts it for this job" if h.slurm_moves_it else "only its owner or an admin can move it")
     return f"#{h.job} {h.project} {h.amount} ({', '.join(parts)})"
 

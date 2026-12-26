@@ -51,6 +51,9 @@ Plan 3.5 (`plan notes`). One system service, run as SlurmUser
    own suspending pre-emption (PreemptMode=SUSPEND) is not used:
    it needs gang scheduling, whose second pre-emption pass killed a `normal` job slurm had just requeued (harness,
    2026-10-23; slurm 23.11.4 `gang.c` `_preempt_job_dequeue` kills a job it cannot requeue, unchanged upstream).
+   ROOM ON THE GPU (D103; `card_room.plan`), same switch: when the first job in line for the GPU is above the lowest level and
+   short of room, the fewest running `resume` jobs of the lowest level whose leaving lets it start are requeued, held until it has
+   started. One moved before is left alone until its next run has lasted `[tuning] moved_again_after_s`.
 3c. THE END OF A PAUSE MADE BY HAND (D62): `requests/pause-<job>-<ns>.json`, written by `pause.py` before it pauses the job,
    says what ends the pause (`pauses.PauseEnd`: work that is done, or a time). The job is released then, in its place.
    Only its owner's or an admin's record counts, the newest one; a job resumed by hand, or gone, ends its record.
@@ -96,6 +99,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import busy
+import card_room
 import gpu_jobs  # the path is set just above
 import jobs_view
 import levels
@@ -889,7 +893,7 @@ class Agent:
     def _keep_turns(self, queue: list[gpu_jobs.QueuedJob], errors: list[str]) -> None:
         """Step 2a."""
         turns, node = self.state.turns, site_config.gpu_node(self.site)
-        wanted = busy.behind(queue, node, lambda job: (-levels.rank(self._level_of(job)), _by_id(job.job_id)), turns) if self.site.sharing and node else {}
+        wanted = busy.behind(queue, node, self._turn, turns) if self.site.sharing and node else {}
         for job in queue:
             first, last = wanted.get(job.job_id, ""), turns.get(job.job_id, "")
             if job.state != gpu_jobs.State.PENDING or job.depends_on == ((first,) if first else ()) and (first or job.free_of_others):
@@ -913,6 +917,16 @@ class Agent:
             print(f"[agent] job {job.job_id} {said}", flush=True)
         here = {job.job_id for job in queue if job.state == gpu_jobs.State.PENDING}
         self.state.turns = {job_id: other for job_id, other in turns.items() if job_id in here}
+
+    def _turn(self, job: gpu_jobs.QueuedJob) -> tuple[int, tuple[int, str]]:
+        """Its place in the line for the card, the first the smallest."""
+        return -levels.rank(self._level_of(job)), _by_id(job.job_id)
+
+    def _rests(self, job: gpu_jobs.QueuedJob) -> bool:
+        """Whether a running job was put back for a higher level before and has not run long enough since to be moved again (D103)."""
+        moved = any(event.fields.get("how") == gpu_jobs.GaveWay.REQUEUED
+                    for event in gpu_jobs.agent_notices(job.job_id, frozenset({gpu_jobs.EventAction.GAVE_WAY})))
+        return moved and self.clock() - job.start < self.site.tuning.moved_again_after_s
 
     def _level_of(self, job: gpu_jobs.QueuedJob) -> levels.Level:
         """The level a job waits and ranks at: a service job's is high (a person waits on it), any other's its own or its
@@ -960,8 +974,8 @@ class Agent:
         completing = any(j.state == gpu_jobs.State.COMPLETING and j.node in {node, ""} for j in queue)
         for job_id, since in list(s.helping.items()):
             job = jobs.get(job_id)
-            if job is None or job.state in gpu_jobs.ON_CORES:
-                del s.helping[job_id]  # started, or gone
+            if job is None or job.state in gpu_jobs.ON_CORES or job.outside or job.nowhere:
+                del s.helping[job_id]  # started, gone, or sent to another machine (`placement`)
             elif completing:
                 s.helping[job_id] = now  # a requeued job still saving holds the room: the wait counts from its end
             elif now - since > ROOM_WAIT_S:
@@ -971,12 +985,16 @@ class Agent:
                 print(f"[agent] {kind} {job_id} did not start {ROOM_WAIT_S:.0f} s after room was made; "
                       "giving its room back", flush=True)
         bar = self._bar(jobs)
-        room = gpu_jobs.plan_room(
-            queue, set(s.suspended), self._rules(),
-            {j.job_id: may_suspend(j) for j in queue if j.partition == gpu_jobs.Partition.SERVICE},
-            frozenset(s.given_up), {j: self._paused_level(j) for j in s.suspended},
-            gpu_jobs.Underway(frozenset(s.helping), bar.rank if bar is not None else None, self._stopping()),
-        )
+        underway = gpu_jobs.Underway(frozenset(s.helping), bar.rank if bar is not None else None, self._stopping())
+        on_card = card_room.plan(queue, self._rules(), self._turn, s.turns, underway, frozenset(s.given_up), self._rests) if self._rules().node.gpus else gpu_jobs.Room()
+        room = on_card
+        if not on_card.requeue:
+            room = gpu_jobs.plan_room(
+                queue, set(s.suspended), self._rules(),
+                {j.job_id: may_suspend(j) for j in queue if j.partition == gpu_jobs.Partition.SERVICE},
+                frozenset(s.given_up), {j: self._paused_level(j) for j in s.suspended}, underway,
+            )
+            room = dataclasses.replace(room, unhelped=on_card.unhelped + room.unhelped)
         self._tell_unhelped(room, jobs)
         held_now: set[str] = set()  # held in this step: the queue read does not show it yet
         if room.suspend or room.requeue:
@@ -1032,9 +1050,11 @@ class Agent:
         fails: a job not held could take the room."""
         s = self.state
         helped = room.helping or ""
-        bar = self._bar(jobs, HoldBar(helped, room.level))
-        if bar is None or not self._hold_waiting(queue, errors, bar, {helped}, held_now):  # None: never, extra is given
-            return
+        on_card = jobs[helped].uses_card
+        if not on_card:  # slurm starts a GPU job before any CPU job (partition tiers): nothing is held for one
+            bar = self._bar(jobs, HoldBar(helped, room.level))
+            if bar is None or not self._hold_waiting(queue, errors, bar, {helped}, held_now):  # None: never, extra is given
+                return
         s.helping.setdefault(helped, now)
         self._save_state()
         node = self.site.full_nodes[0]
@@ -1049,7 +1069,8 @@ class Agent:
                 del s.helping[helped]  # the memory is still short: pausing would not let it start; planned again next step
                 self._save_state()
                 return
-            short = f"{room.memory_short} MB memory short; it resumes from its checkpoint"
+            lacked = "the GPU had too little room" if on_card else f"{room.memory_short} MB memory short"
+            short = f"{lacked}; it resumes from its checkpoint"
             self._gave_way(job_id, gpu_jobs.GaveWay.REQUEUED, helped,
                            f"job {job_id} requeued for job {helped} ({above}{self._level_of(victim)}, {short})", errors,
                            f"job {job_id} requeued for job {helped}, which ranks above it ({short})")
@@ -1080,7 +1101,7 @@ class Agent:
         bars = [extra] if extra is not None else []
         for job_id in s.helping:
             job = jobs.get(job_id)
-            if job is not None and job.state == gpu_jobs.State.PENDING:
+            if job is not None and job.state == gpu_jobs.State.PENDING and not (job.uses_card or job.outside or job.nowhere):
                 bars.append(HoldBar(job_id, None if job.partition == gpu_jobs.Partition.SERVICE else self._level_of(job)))
         for job_id in s.suspended:
             paused = s.paused_for.get(job_id)
@@ -1128,8 +1149,11 @@ class Agent:
         bar = self._bar(jobs, extra)
         if bar is not None:
             self._hold_waiting(queue, errors, bar, set(), done)
+        # a GPU job put back stays held until the one it made way for has started
+        still_waits = any(j in jobs and jobs[j].state == gpu_jobs.State.PENDING for j in self.state.helping)
         if self.state.held:
-            self._release_held(jobs, errors, lambda job: bar is None or not self._holdable(job, bar, set()), done)
+            self._release_held(jobs, errors, lambda job: not (job.uses_card and still_waits)
+                               and (bar is None or not self._holdable(job, bar, set())), done)
 
     def _release_held(self, jobs: dict[str, gpu_jobs.QueuedJob], errors: list[str],
                       release: Callable[[gpu_jobs.QueuedJob], bool], fresh: set[str]) -> None:

@@ -14,7 +14,8 @@ from enum import StrEnum
 class Level(StrEnum):
     """Where a job waits among the others: a slurm QOS name, open to everyone. It orders the waiting line; on a site with
     `pause_lower_levels` (D59) a waiting CPU-only job also pauses running CPU-only jobs of a lower level (suspended, never
-    ended). `urgent` (its own partition) is the one push-out."""
+    ended), and a waiting GPU job sends running GPU jobs of the lowest level that go on from a checkpoint back in the line (D103).
+    `urgent` (its own partition) is the one push-out."""
 
     LOW = "low"
     NORMAL = "normal"

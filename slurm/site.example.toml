@@ -40,7 +40,8 @@ state_dir = "/var/lib/gpujobs"
 # ways, queue it here) or "enforce" (refuse it). It concerns only users who have another machine with a GPU. Default: off
 # say_where = "off"
 # The pause rule (README, 'The pause rule'): a waiting CPU job of a higher level gets room from running CPU jobs of a
-# lower level, which the agent pauses (fast cores first; memory short: it requeues resume-class jobs). Only on a site of
+# lower level, which the agent pauses (fast cores first; memory short: it requeues resume-class jobs), and a waiting
+# GPU job sends running resume-class GPU jobs of the lowest level back in the line. Only on a site of
 # one full node. Default: false
 # pause_lower_levels = false
 # CPU fill jobs (`resume` class, no GPU) take the fast cores first while they are free, slow ones when not (README,
@@ -349,6 +350,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # pause_settle_s = 120            # a hand pause's work is done once none of it was queued this long (D62)
 # busy_after_s = 1200.0           # a run's busy share of the card is used by waiting jobs once it was seen this long
 # busy_skip_s = 120.0             # ... its start left out; a run that ended cleanly counts once it was seen this long after it
+# moved_again_after_s = 3600.0    # a low GPU job put back for a higher one is left alone until its next run has lasted this long
 # room_search_sets = 5000         # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 # move_cost_s = 360               # what moving a job to another machine takes, until the job has made such a copy and set-up itself
 # credit_ask_share = 0.1          # its owner is asked before a project's queued jobs may use over this share of an account's credit

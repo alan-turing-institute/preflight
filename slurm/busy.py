@@ -181,6 +181,21 @@ _FOR_ROOM = (gpu_jobs.Reason.RESOURCES, gpu_jobs.Reason.PRIORITY)
 _NOT_YET = (gpu_jobs.Reason.NONE, gpu_jobs.Reason.BEGIN_TIME)
 
 
+def parts_per_card(node: site_config.Node) -> int:
+    """What a whole card counts as: a node may cut only some of its cards into shards."""
+    return max(gpu.shards for gpu in node.gpus) or 1
+
+
+def _line(queue: Sequence[gpu_jobs.QueuedJob], order: Callable[[gpu_jobs.QueuedJob], tuple[object, ...]], ours: Mapping[str, str]) -> list[gpu_jobs.QueuedJob]:
+    mine = [job for job in queue if job.uses_card and job.partition != gpu_jobs.Partition.URGENT]
+    return sorted((job for job in mine if in_line(job, ours.get(job.job_id, "")) and (job.reason in _FOR_ROOM + _NOT_YET or job.depends_on)), key=order)
+
+
+def first_in_line(queue: Sequence[gpu_jobs.QueuedJob], order: Callable[[gpu_jobs.QueuedJob], tuple[object, ...]], ours: Mapping[str, str]) -> gpu_jobs.QueuedJob | None:
+    """The job the others wait for (`behind`, whose arguments these are)."""
+    return next((job for job in _line(queue, order, ours) if not job.depends_on), None)
+
+
 def behind(queue: Sequence[gpu_jobs.QueuedJob], node: site_config.Node, order: Callable[[gpu_jobs.QueuedJob], tuple[object, ...]],
            ours: Mapping[str, str]) -> dict[str, str]:
     """The waiting jobs that want the card and must not start yet, each with the job it waits for: the first in line. Slurm lets a later
@@ -188,14 +203,13 @@ def behind(queue: Sequence[gpu_jobs.QueuedJob], node: site_config.Node, order: C
     beside all that passed already, once the jobs before them end. `order`: the smaller the earlier. `ours`: what this said last time, which
     stands while slurm has not looked at the first one. Urgent jobs are nobody's to hold, and a job that cannot start for another reason
     than room holds nobody."""
-    per_card = max(gpu.shards for gpu in node.gpus) or 1  # a node may cut only some of its cards
+    per_card = parts_per_card(node)
 
     def size(job: gpu_jobs.QueuedJob) -> tuple[int, int, int]:
         return job.shards or job.gpus * per_card, job.cpus, node.jobs_mb if job.mem_mb in (None, 0) else job.mem_mb
 
     mine = [job for job in queue if job.uses_card and job.partition != gpu_jobs.Partition.URGENT]
-    line = sorted((job for job in mine if in_line(job, ours.get(job.job_id, "")) and (job.reason in _FOR_ROOM + _NOT_YET or job.depends_on)), key=order)
-    first = next((job for job in line if not job.depends_on), None)
+    line, first = _line(queue, order, ours), first_in_line(queue, order, ours)
     if first is None:
         return {}
     if first.reason in _NOT_YET:

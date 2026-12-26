@@ -75,7 +75,7 @@ subtree) and tmpfs on `/run`, `/run/lock` and `/tmp`. The only host path mounted
 `run.sh e2e` installs every component into the container through the real installer from `harness.site.toml`, runs the
 scenarios below as alice, bob and carol, and exits 1 if any check failed. Each check prints `PASS` or `FAIL` with its evidence
 as it happens; the summary lists the failures and any `NOTE` (something that could not be exercised). `--only` takes
-`install,jobs,urgent,service,failure,recovery,portal,github,proxy,ssh,lease,host,part_time,placement,upgrade`; later stages need `install` to have run once on that cluster.
+`install,jobs,urgent,service,failure,recovery,portal,github,proxy,ssh,lease,host,part_time,sharing,gives_way,placement,upgrade`; later stages need `install` to have run once on that cluster.
 
 The `upgrade` stage goes from the image's slurm through 25.05.9 to 26.05.5; `UPGRADE_TO=<version>:<sha256>` goes
 straight to that release instead (the release watch's test, `slurm/slurm_release.py test`, which also sets

@@ -551,6 +551,7 @@ class Tuning:
     pause_settle_s: float = 120.0  # a hand pause's work is done once none of it was queued this long: a failed run is sent again (D62)
     busy_after_s: float = 1200.0  # a run's busy share of the card is used by waiting jobs once it was seen this long (D82)
     busy_skip_s: float = 120.0  # ... its start left out; a run that ended cleanly counts once it was seen this long after it
+    moved_again_after_s: float = 3600.0  # a low job put back for a higher one is left alone until its next run has lasted this long (D103)
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 

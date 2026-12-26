@@ -1189,12 +1189,12 @@ def test_a_dry_run_runs_the_check_only_with_run_check_and_a_failing_one_is_refus
 
 
 def test_a_priority_user_is_told_what_the_floor_means_for_this_job_and_nobody_else_is() -> None:
-    """D59: say where a priority user would hesitate; promise nothing for a GPU job."""
+    """D59: say where a priority user would hesitate; tell a GPU job which jobs make way."""
     site = site_config.parse({"name": "t", "nodes": [{"name": "n1", "cpus": 8, "real_memory_mb": 60000}],
                               "pause_lower_levels": True, "priority_users": {"guest": "normal"}})
     assert submit.priority_line(site, "someone", cpu_only=True) is None
     cpu = submit.priority_line(site, "guest", cpu_only=True) or ""
     assert cpu.startswith("[submit] priority user: this job counts as at least normal") and "within about a minute" in cpu
-    assert "waits for the card as before" in (submit.priority_line(site, "guest", cpu_only=False) or "")
+    assert "make way for it, others do not" in (submit.priority_line(site, "guest", cpu_only=False) or "")
     assert (submit.priority_line(dataclasses.replace(site, pause_lower_levels=False), "guest", cpu_only=True) or "").endswith(
         "whatever --level says")

@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import agent as agent_module
+import card_room
 import gpu_jobs
 import levels
 import memory_guard
@@ -1212,6 +1213,115 @@ def test_the_agent_requeues_for_memory_and_a_suspended_job_with_no_record_holds_
                    lq("5", HIGH, state="PENDING", cpus=4, reason="Resources")]  # nothing below it to pause
     world.step()
     assert ["hold", "5"] in world.writes
+
+
+# -- room on the GPU (D103): a low job that goes on from its checkpoint makes way for a higher one ------------------------
+
+SHARED = site_config.Gpu(index=0, uuid="GPU-x", device="/dev/nvidia0", type="t", shards=12)
+CARD_NODE = dataclasses.replace(NODE8, gpus=(SHARED,))
+
+
+def gq(job_id: str, level: levels.Level, shards: int, state: str = "RUNNING", **more: object) -> gpu_jobs.QueuedJob:
+    """A job on the shared GPU, 1 core and 100 MB of the node's 1000."""
+    reason = "Resources" if state == "PENDING" else "None"
+    fields = {"partition": "normal", "kind": "resume", "cpus": 1, "mem": 100, "reason": reason, **more}
+    extra = {key: fields.pop(key) for key in ("start", "gpus", "gpu_indices", "bound", "outside") if key in fields}
+    return dataclasses.replace(lq(job_id, level, state=state, **fields), shards=shards, **extra)
+
+
+def card_plan(*queue: gpu_jobs.QueuedJob, node: site_config.Node = CARD_NODE, rests: tuple[str, ...] = (), pause: bool = True,
+              given_up: tuple[str, ...] = (), underway: gpu_jobs.Underway | None = None) -> gpu_jobs.Room:
+    return card_room.plan(queue, gpu_jobs.RoomRules(node, pause_lower=pause), lambda job: (-levels.rank(job.level), int(job.job_id)), {},
+                          underway or gpu_jobs.Underway(), frozenset(given_up), lambda job: job.job_id in rests)
+
+
+def test_only_low_jobs_that_go_on_make_way_on_the_gpu_and_only_when_that_lets_the_first_in_line_start() -> None:
+    wait = gq("9", NORMAL, 11, "PENDING")
+    low = gq("1", LOW, 2)
+    room = card_plan(low, wait)
+    assert (room.requeue, room.helping, room.level) == (("1",), "9", NORMAL)  # jobs 5297 and 5452 of 26 December 2026
+    assert card_plan(low, gq("9", NORMAL, 10, "PENDING")) == gpu_jobs.Room()  # it fits beside it
+    for stays in (gq("1", NORMAL, 2), gq("1", HIGH, 2), gq("1", LOW, 2, partition="steady"), gq("1", LOW, 2, kind="restart"),
+                  gq("1", LOW, 2, partition="urgent"), gq("1", LOW, 2, outside="c")):
+        assert card_plan(stays, wait).requeue == (), stays  # an equal or higher level, or a run that would be lost
+    assert card_plan(low, gq("9", LOW, 11, "PENDING")) == gpu_jobs.Room()
+    assert card_plan(low, wait, pause=False) == gpu_jobs.Room()
+    assert card_plan(low, gq("2", NORMAL, 2), wait).unhelped  # moving it would not let job 9 start: it goes on
+    assert card_plan(low, gq("2", NORMAL, 2), wait).requeue == ()
+    # the first in line decides, not a later one that a move would help
+    assert card_plan(low, gq("2", NORMAL, 4), gq("8", NORMAL, 9, "PENDING"), gq("9", NORMAL, 7, "PENDING")).requeue == ()
+    assert card_plan(low, wait, gq("8", NORMAL, 12, "PENDING", partition="urgent")) == gpu_jobs.Room()  # slurm makes room for that
+    assert card_plan(low, wait, underway=gpu_jobs.Underway(helping=frozenset({"9"}))) == gpu_jobs.Room()
+    assert card_plan(low, gq("2", LOW, 1, "COMPLETING"), wait) == gpu_jobs.Room()
+    assert card_plan(low, wait, given_up=("9",)) == gpu_jobs.Room()
+    assert card_plan(low, wait, underway=gpu_jobs.Underway(stopping=frozenset({"1"}))).requeue == ()
+    assert card_plan(low, gq("9", NORMAL, 11, "PENDING", partition="cpu_fill")) == gpu_jobs.Room()  # not a line for the GPU
+    assert "left alone" in card_plan(low, wait, rests=("1",)).unhelped[0][1]
+
+
+def test_the_fewest_jobs_make_way_then_the_shortest_run_and_cores_and_memory_count_too() -> None:
+    many = [gq("1", LOW, 4, start=100), gq("2", LOW, 4, start=300), gq("3", LOW, 4, start=200)]
+    assert card_plan(*many, gq("9", HIGH, 4, "PENDING")).requeue == ("2",)
+    assert set(card_plan(*many, gq("9", HIGH, 8, "PENDING")).requeue) == {"2", "3"}
+    assert card_plan(gq("1", LOW, 2), gq("2", LOW, 6), gq("3", LOW, 4), gq("9", HIGH, 6, "PENDING")).requeue == ("2",)
+    big = gq("9", NORMAL, 2, "PENDING", mem=800)
+    assert card_plan(gq("1", LOW, 2), gq("2", LOW, 2, mem=300), big).requeue == ("2",)  # memory is what is short
+    hog = lq("5", NORMAL, "0,1", mem=300)
+    assert card_plan(gq("1", LOW, 2), gq("2", LOW, 2), hog, big).requeue == ()  # slurm puts the fill job back by itself
+    both = gq("9", NORMAL, 11, "PENDING", mem=800)  # short of the GPU too: the low job goes, slurm sees to the fill job
+    assert card_plan(gq("1", LOW, 2), hog, both).requeue == ("1",)
+    assert card_plan(gq("1", LOW, 2), dataclasses.replace(hog, partition="cpu"), big).requeue == ()  # nobody moves that one
+    unknown = dataclasses.replace(gq("2", NORMAL, 1), mem_mb=None)
+    assert card_plan(gq("1", LOW, 2), unknown, gq("9", NORMAL, 11, "PENDING")).requeue == ()  # nobody can say whether it would fit
+    full = lq("5", NORMAL, "0,1", partition="cpu", cpus=5)
+    assert card_plan(gq("1", LOW, 2), full, gq("9", NORMAL, 11, "PENDING", cpus=4)).requeue == ()  # 8 cores: they would not fit
+    assert card_plan(gq("1", LOW, 2), full, gq("9", NORMAL, 10, "PENDING", cpus=3)).requeue == ("1",)
+    fast = gq("9", NORMAL, 2, "PENDING", cpus=4, bound=True)
+    assert card_plan(gq("1", LOW, 2, cores="4"), fast).requeue == ("1",)
+    assert card_plan(gq("1", LOW, 2, cores="4"), lq("5", NORMAL, "5", partition="cpu", cpus=1), fast).requeue == ()
+    two = dataclasses.replace(CARD_NODE, gpus=(SHARED, dataclasses.replace(SHARED, index=1, uuid="GPU-y")))
+    here, there = gq("1", LOW, 4, gpu_indices=frozenset({0})), gq("2", LOW, 4, gpu_indices=frozenset({1}), start=9)
+    held = gq("3", NORMAL, 4, gpu_indices=frozenset({1}))
+    assert card_plan(here, there, held, gq("9", NORMAL, 0, "PENDING", gpus=1), node=two).requeue == ("1",)  # 16 parts free, no whole GPU
+    unlisted = dataclasses.replace(held, gpu_indices=frozenset())  # slurm does not say which GPU it is on
+    assert card_plan(here, there, unlisted, gq("9", NORMAL, 0, "PENDING", gpus=1), node=two).requeue == ()
+    uncut = dataclasses.replace(two, gpus=(dataclasses.replace(SHARED, shards=0), two.gpus[1]))
+    assert card_plan(there, held, gq("9", NORMAL, 6, "PENDING"), node=uncut).requeue == ("2",)  # only a card that is cut has shards
+
+
+def test_the_agent_puts_a_low_gpu_job_back_holds_it_until_the_other_runs_and_then_leaves_it_alone(
+    pause_world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(gpu_jobs, "SLURM_USER", gpu_jobs.current_user())  # the agent writes the events here
+    world, s = pause_world, pause_world.agent.state
+    world.agent.site = dataclasses.replace(world.agent.site, nodes=(CARD_NODE,))
+    acts = lambda: [w for w in world.writes if w[0] in {"hold", "requeuehold", "suspend", "release"}]
+    cpu = lq("7", LOW, state="PENDING", reason="Priority")
+    wait = gq("9", NORMAL, 11, "PENDING")
+    world.queue = [gq("1", LOW, 2, start=int(world.t) - 60), cpu, wait]
+    world.step()
+    assert acts() == [["requeuehold", "1"]] and "1" in s.held and s.helping.keys() == {"9"}  # no CPU job is held for it
+    [event] = [e for e in gpu_jobs.events("1") if e.action == gpu_jobs.EventAction.GAVE_WAY]
+    assert event.fields["message"] == ("job 1 requeued for job 9, which ranks above it (the GPU had too little room; "
+                                       "it resumes from its checkpoint)")
+    back = gq("1", LOW, 2, "PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE)
+    world.writes, world.queue = [], [back, cpu, wait]
+    world.step()
+    assert acts() == []  # job 9 has not started: job 1 could take its room
+    world.queue = [back, cpu, gq("9", NORMAL, 11)]
+    world.step()
+    assert acts() == [["release", "1"]]
+    world.writes, again = [], gq("10", NORMAL, 11, "PENDING")
+    world.queue = [gq("1", LOW, 2, start=int(world.t) - 60), again]
+    world.step()
+    assert acts() == [] and "job 10 (level normal) waits for room; not helped: a low job in its way was moved before" in capsys.readouterr().out
+    s.helping = {"10": world.t}  # room was made for it, and the placer has sent it to another machine since
+    world.queue = [world.queue[0], dataclasses.replace(again, partition="cpu", shards=0, outside="c")]
+    world.step()
+    assert s.helping == {}
+    world.queue = [gq("1", LOW, 2, start=int(world.t) - int(world.agent.site.tuning.moved_again_after_s) - 1), again]
+    world.step()
+    assert acts() == [["requeuehold", "1"]]
 
 
 # -- the end of a pause made by hand (D62) ---------------------------------------------------------------------------

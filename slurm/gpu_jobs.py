@@ -210,7 +210,7 @@ class QueuedJob:
         """A running CPU job the agent may suspend. One that drives a machine outside this node is none: that machine goes on
         (and may cost money) while nobody watches it."""
         return self.partition in PAUSABLE_PARTITIONS and self.state == State.RUNNING and not self.uses_card and not self.outside
-    gpu_indices: frozenset[int] = frozenset()  # the GPU numbers slurm gave it (`gres_detail`, "gpu:1(IDX:2)"); empty when not listed
+    gpu_indices: frozenset[int] = frozenset()  # the GPU numbers slurm gave it (`gres_detail`, "gpu:1(IDX:2)"), or of the card whose shards it holds; empty when not listed
     folder: str = ""  # where it runs (its working folder)
     comment: str = ""  # what its submission said it is for
 
@@ -386,6 +386,8 @@ def _marked(raw: dict) -> str:
 
 #: `gres_detail` is a list with one string per node, from slurm's gres_stepmgr.c: `gpu:<type>:<count>(IDX:<bit list>)`.
 _GPU_IDX = re.compile(r"\bgpu(?::[^:(),]+)?:\d+\(IDX:([0-9,\-]+)\)")
+#: Shards are listed as held/all for each card in turn: `shard:2(0/0,0/0,0/0,2/6)`.
+_SHARD_CARDS = re.compile(r"\bshard(?::[^:(),]+)?:\d+\(([0-9/,]+)\)")
 
 
 def _gpu_indices(raw: dict) -> frozenset[int]:
@@ -394,6 +396,8 @@ def _gpu_indices(raw: dict) -> frozenset[int]:
     for detail in raw.get("gres_detail") or []:
         for spec in _GPU_IDX.findall(str(detail)):
             found.update(site_config.cpu_ids(spec))
+        for cards in _SHARD_CARDS.findall(str(detail)):
+            found.update(at for at, held in enumerate(cards.split(",")) if int(held.partition("/")[0]))
     return frozenset(found)
 
 
@@ -766,15 +770,15 @@ PAUSABLE_PARTITIONS = frozenset({Partition.CPU, Partition.CPU_FILL})
 ROOM_SEARCH_SETS = TUNING.room_search_sets
 
 
-def _fewest_jobs(
+def fewest_jobs(
     pool: list[QueuedJob], amount: Callable[[QueuedJob], int], need: int, covers: Callable[[tuple[QueuedJob, ...]], bool],
-    shape: Callable[[QueuedJob], Hashable], fast: Callable[[tuple[QueuedJob, ...]], int],
+    shape: Callable[[QueuedJob], Hashable], prefer: Callable[[tuple[QueuedJob, ...]], int],
 ) -> tuple[QueuedJob, ...] | None:
-    """The set of `pool` that `covers` the need with the fewest jobs; among those the most `fast` cores, then the least
+    """The set of `pool` that `covers` the need with the fewest jobs; among those the highest `prefer`, then the least
     `amount` freed, then the newest jobs. Sets are tried by size, from the fewest jobs whose `amount` could add up to
     `need` (the biggest first), to the first size with any set that covers.
 
-    Jobs of one `shape` are alike to `covers`, `fast` and `amount`, so of each shape only its newest n are tried: they win
+    Jobs of one `shape` are alike to `covers`, `prefer` and `amount`, so of each shape only its newest n are tried: they win
     the last tie-break against any other n of that shape. The search then grows with the ways to split a count over the
     shapes, not with the sets of jobs (20 one-core jobs of which 10 are needed: 184,756 sets, measured 26 s, where an
     agent step is 5 s). Jobs whose shapes all differ (each asked its own memory) still give that many, so at most
@@ -794,7 +798,7 @@ def _fewest_jobs(
     for count in range(max(fewest, 1), len(pool) + 1):
         found = [c for c in itertools.islice(_picks(groups, count), ROOM_SEARCH_SETS) if covers(c)]
         if found:
-            return min(found, key=lambda c: (-fast(c), sum(amount(j) for j in c), _newest(c)))
+            return min(found, key=lambda c: (-prefer(c), sum(amount(j) for j in c), _newest(c)))
     return None
 
 
@@ -907,7 +911,7 @@ def _level_room(
     requeued: tuple[QueuedJob, ...] = ()
     if mem_short:
         pool = [j for j in lower if j.partition == Partition.CPU_FILL and j.job_class is JobClass.RESUME and j.mem_mb]
-        found = _fewest_jobs(
+        found = fewest_jobs(
             pool, lambda j: j.mem_mb or 0, mem_short, lambda c: sum(j.mem_mb or 0 for j in c) >= mem_short,
             lambda j: (j.mem_mb, fast_cores_held(j, node)), fast)
         if found is None:
@@ -916,7 +920,7 @@ def _level_room(
     paused: tuple[QueuedJob, ...] = ()
     if core_short or cap_short:
         pool = [j for j in lower if j not in requeued]
-        found = _fewest_jobs(
+        found = fewest_jobs(
             pool, lambda j: j.cpus, max(core_short, cap_short),
             lambda c: sum(j.cpus for j in c) >= core_short
             and sum(j.cpus for j in c if j.partition == Partition.CPU) >= cap_short,
