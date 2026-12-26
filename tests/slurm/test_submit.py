@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import checks
 import cores
 import gpu_jobs
+import jobs_view
 import portability
 import pytest
 import remote
@@ -862,6 +863,42 @@ def test_the_keeper_and_gate_are_checked_only_where_the_site_has_them(
     assert (record["gpu"], record["gpus"]) == (True, 2)
     if not gate:
         assert record["manifest"] is None
+
+
+def test_a_job_that_asked_for_a_share_is_told_when_it_waits_for_a_card_that_others_share(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """26 December 2026: jobs asked for a sixth of the card, got all of it and sat behind five others that shared it; nothing said so."""
+    monkeypatch.setattr(gpu_jobs, "measured_peak_bytes", lambda name, **_k: 10**9 if name == "measured" else None)
+
+    def told(name: str = "n", *, shards: int = 2, state: str = "RUNNING", lack: jobs_view.Lack = jobs_view.Lack.GPUS) -> bool:
+        queue = [gpu_jobs.QueuedJob("5", "normal", state, "None", "q:resume:other", shards=shards, gpus=0 if shards else 1)]
+        submit.tell_unshared(name, [SimpleNamespace(lacks=(lack,))], queue)
+        return submit.WHOLE_FOR_A_SHARE in capsys.readouterr().out
+
+    assert told()
+    assert not told("measured") and not told(shards=0) and not told(state="PENDING") and not told(lack=jobs_view.Lack.MEMORY)
+
+
+def test_a_trial_that_runs_the_check_meets_the_gate_too_and_leaves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """26 December 2026: a job passed its trial and was refused by the gate at submission, after others of its sheet were queued."""
+    fake_site(monkeypatch, lease=None, dgx_gate=True)
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path / "state")
+    repo, code = tmp_path / "repo", [3]
+    (repo / "outputs").mkdir(parents=True)
+    (repo / "outputs" / "kept.csv").write_text("1")
+
+    def gate(_argv: list[str], env: dict[str, str], **_k: object) -> SimpleNamespace:
+        (stage := repo / env["AUTOCAST_DGX_STAGE"]).mkdir(parents=True)
+        (stage / "manifest.json").write_text("{}")
+        return SimpleNamespace(returncode=code[0])
+
+    monkeypatch.setattr(submit.subprocess, "run", gate)
+    job = ["--project", "p", "--what", "w", "--class", "restart", "--mem", "1G", "--entry", "a.py", "--repo", str(repo), "--no-check", "x", "--", "x"]
+    dry(*job)
+    with pytest.raises(submit.Refused, match="gate refused"):
+        dry("--run-check", *job)
+    code[0] = 0
+    dry("--run-check", *job)
+    assert [path.name for path in repo.rglob("*")] == ["outputs", "kept.csv"] and not (tmp_path / "state").exists()
 
 
 def test_search_roots_reach_the_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

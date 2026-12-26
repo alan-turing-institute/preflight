@@ -1062,6 +1062,37 @@ def test_memory_that_nobody_shared_out_is_counted_once_and_the_submitter_is_told
     assert told.split_known and told.total_gb == pytest.approx(42.9, abs=0.1) and world.where(job) == "free"
 
 
+def test_a_waiting_job_is_told_of_a_free_machine_that_only_its_wording_rules_out(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    """26 December 2026: a job's Python stood inside `bash -c`, so it waited here beside a free machine, and only the table of a submission said why."""
+    lend(world, gpus_free=1)
+
+    def told(*command: str) -> list[str]:
+        submit.submit(["--project", "p", "--what", "w", "--class", "resume", "--resume-ok", "--gpu", "--mem", "10G", "--repo", str(world.repo), "--entry", "run.py", "--workdir", str(world.repo),
+                       "--fetch-back", "results", "--no-check", "x", "--name", "n", "--dry-run", "--", *command])
+        return [line for line in capsys.readouterr().out.splitlines() if hand_in.ONLY_THE_WORDING in line]
+
+    hidden = ("bash", "-c", "python run.py && python run.py")
+    assert told(*hidden) == []  # the GPU here is free
+    world.gpu_free = False
+    (line,) = told(*hidden)
+    assert "lent" in line and "--remote-python NAME=PATH" in line
+    assert told("python", "run.py") == []  # it goes there
+    world.lent = dataclasses.replace(world.lent, gpus_free=0)
+    assert told(*hidden) == []  # not free either
+    world.lent = dataclasses.replace(world.lent, gpus_free=1)
+    others = dataclasses.replace(world.site.remotes["lent"], access=site_config.Access(owner="ann", projects=("its-own",)))
+    world.site = dataclasses.replace(world.site, remotes={"lent": others})
+    assert told(*hidden) == []  # no other wording would open it
+    world.site = dataclasses.replace(world.site, remotes={}, outside={"free": FREE})
+    assert len(told(*hidden)) == 1
+    files.note_refusal("free", FREE.accelerators[0].name, world.now)
+    assert told(*hidden) == []  # it had no machine a while ago
+    named = dataclasses.replace(FREE, kind=site_config.OutsideKind.CLUSTER, max_open=9)
+    world.site = dataclasses.replace(world.site, outside={"named": named})
+    world.left["named"] = 100.0
+    assert told(*hidden) == []  # only for a job that names it
+
+
 def test_a_waiting_job_is_told_once_of_a_free_gpu_that_nvidia_code_does_not_run_on(world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     mac = site_config.Outside(site_config.OutsideKind.PULL, (site_config.Accelerator("M2", site_config.Runs.MPS, 10, 34.0, rate=1),),
                               spend_required=False, access=site_config.Access(title="My Mac"))

@@ -390,6 +390,11 @@ def test_a_first_party_import_off_the_search_path_is_refused(
     )
     assert main() == CANNOT_RUN
     assert "add --search elsewhere" in capsys.readouterr().err
+    # a package is found from the folder above its own: the folder named first was its own, and following it was refused again (26 December 2026)
+    (study / "elsewhere" / "helper.py").unlink()
+    write(study / "elsewhere" / "helper" / "__init__.py", "VALUE = 3\n")
+    assert main() == CANNOT_RUN
+    assert "add --search elsewhere\n" in capsys.readouterr().err
 
 
 def test_a_class_imported_from_a_module_is_not_a_missing_module(

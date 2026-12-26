@@ -138,7 +138,8 @@ class Now:
             elif isinstance(there, Remote):
                 found.append(self._slurm(name, there, asked, left, job))
             else:
-                found += self._service(name, there, asked, work, job, left)
+                mine = None if work.spend is None else work.spend - book.used_by(book.read(book.path_of(name)).values(), work.id)
+                found += self._service(name, there, asked, mine, files.folder_of(work), job, left)
         if asked.only:
             found = [option if admitted(asked.only, option) else replace(option, place=replace(option.place, out=option.place.out or f"it is to run only on {', '.join(asked.only)}"))
                      for option in found]
@@ -237,16 +238,16 @@ class Now:
         last = files.spells(folder)[1][-1:] if folder else []
         return not last or (not last[0].ended and (not last[0].begun or last[0].begun > read_at)) or (bool(last[0].ended) and not (folder / slurm_job.PARKED).exists())
 
-    def _service(self, name: str, there: Outside, asked: Asked, work: Work, job: str, left: str) -> list[Option]:
+    def _service(self, name: str, there: Outside, asked: Asked, mine: float | None, folder: Path, job: str, left: str) -> list[Option]:
+        """`mine`: what is left of the job's --spend there, None without one; `folder`: that of its work there."""
         good = sites_view.saved(name, sites_view.identity(there)).good
         credit = good.credit if isinstance(good, sites_view.Balance) else None
         entries = book.read(book.path_of(name)).values()
-        mine = None if work.spend is None else work.spend - book.used_by(entries, work.id)
-        busy, last = self._account(name, there, credit, mine, job, files.folder_of(work))
+        busy, last = self._account(name, there, credit, mine, job, folder)
         free_credit = credit is not None and (credit.free or math.isinf(credit.left))
         lapses = not free_credit and there.use_up_until(self.now) is not None
         out = left or ("it has used all it may (--spend)" if mine is not None and mine <= 0 else
-                       f"say the most it may use there: --spend {name}=N" if there.spend_required and work.spend is None and not (free_credit or lapses) else "")
+                       f"say the most it may use there: --spend {name}=N" if there.spend_required and mine is None and not (free_credit or lapses) else "")
         found = []
         for kind in there.accelerators:
             rate = book.rate(entries, kind.name)
@@ -260,6 +261,11 @@ class Now:
             left_s = max(mine, 0.0) / place.price * HOUR_S if place.paid and mine is not None else math.inf
             found.append(Option(replace(place, out=why), name, kind.name, busy or self._refused(name, kind.name, there), last, there.paid_after_s, left_s, lapses))
         return found
+
+    def could_take(self, name: str, there: machines.Machine, asked: Asked) -> bool:
+        """Whether a machine that the job, as it is written, cannot use would take it now, at no cost, if it were written in another way."""
+        found = [self._slurm(name, there, asked, "", "")] if isinstance(there, Remote) else self._service(name, there, asked, None, Path(), "", "")
+        return not self._no_core(asked) and any(option.free and not option.place.paid for option in found)
 
     def stands_free(self, name: str, there: Outside) -> bool:
         """Whether an account whose machines cost nothing has one for one more job now."""

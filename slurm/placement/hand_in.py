@@ -5,13 +5,14 @@ this user may use is judged, and the job is queued in the shape its first place 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import itertools
 import os
 import re
 import shlex
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +35,9 @@ from placement.placer import Choice, points_at, ready, settle
 from placement.places import Now, Option
 from placement.record import DRIVER, Asked, Shape, State
 from placement.rules import DAY_S, Network, Paid
+
+#: How the line for a machine that is free, costs nothing and is left out only for how the job is written begins; tools that try a job first look for it.
+ONLY_THE_WORDING = "free now, and this job waits only for how it is written"
 
 #: The owner's own words in `--paid-why`: their answer to the question whether credit may be used.
 OWNERS_WORDS = re.compile(r"""\bowner:\s*(['"]).+\1""")
@@ -309,8 +313,21 @@ def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | N
     return tuple(remote.forwarded(its_own, env))
 
 
+class Wording(Refused):
+    """The machine takes such jobs, but not with the command line of this one. The message names what to add."""
+
+
+@contextlib.contextmanager
+def _as_written() -> Iterator[None]:
+    try:
+        yield
+    except Refused as why:
+        raise Wording(str(why)) from None
+
+
 def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, runs: Sequence[Runs], held: str) -> tuple[Work, environment.Recipe | None]:
-    """The job's work at one machine and the environment built for it there (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go there."""
+    """The job's work at one machine and the environment built for it there (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go
+    there, `Wording` when another command line would do."""
     terms, user = lenders.terms(there), gpu_jobs.current_user()
     guest = _guest(arguments, there, user, sent.plan.repo)
     if not guest and (why := there.access.refusal(name, user, arguments.project, sent.plan.repo)):
@@ -320,15 +337,17 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
         raise Refused(f"it has no folder for data from outside the project (data_root in [remote.{name}])")
     if held:
         raise Refused(held)
-    places_.refuse_left(words_to_find(arguments.command, arguments.check or ""))
+    with _as_written():
+        places_.refuse_left(words_to_find(arguments.command, arguments.check or ""))
     kinds, recipe, workdir = [kind for kind in terms.accelerators if kind.runs in runs], None, sent.plan.repo / sent.workdir
     if not python and arguments.setup:
         python = submission.made_python(arguments.setup, sent.plan.repo, workdir) if isinstance(there, site_config.Outside) else ""
     elif not python and (recipe := submission.recipe_of(arguments.command, sent.plan, sent.workdir, kinds[0].runs, submission.system_of(name, there, kinds[0].name))):
         python = recipe.python(sent.plan.repo, workdir, kinds[0].runs)
-    words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
-                                  translate_word=places_.word,
-                                  home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
+    with _as_written():
+        words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
+                                      translate_word=places_.word,
+                                      home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     work = submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
                               kinds=tuple(kind.name for kind in kinds), spend=spend, check="" if asks else words.check, asks=asks, placed=True, guest=guest,
@@ -379,18 +398,20 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
     mem = mem if arguments.gpus or mem else f"{here.mem_mb}M"
     (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
-    works, recipes, out = {}, {}, {}
+    works, recipes, out, wording = {}, {}, {}, {}
     held = unfit(Path(here) for _, here in sent.folders)
     for each, found in there.items():
         try:
             works[each], recipes[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, runs=runs, held=held)
         except Refused as error:
             out[each] = str(error)
+            if isinstance(error, Wording):
+                wording[each] = found
     card_gb, other_gb, split_known = places.needs(name, here.mem_mb or None, arguments.card_gb)
     asked = Asked(work_id, arguments.project, arguments.name, arguments.job_class == gpu_jobs.JobClass.RESUME, here, bound, tuple(sorted(excluded)),
                   {each: str(files.folder_of(work)) for each, work in works.items()}, out, tuple(map(str, runs)), card_gb, other_gb, str(sent.plan.repo),
                   tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, _only(arguments.only, there), seconds(arguments.wait_first), split_known)
-    places.look(mine, works, now)
+    places.look(mine, {**works, **wording}, now)
     options = Now(mine, queue, now).options(asked, works)
     lines, ask = _not_found_there(known, sent.plan.files, words_to_find(arguments.command, arguments.check or ""), same_home=arguments.same_home) if works else [], ""
     set_for_all = record.projects()
@@ -410,6 +431,8 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     waits = not arguments.after and (choice.to is None or bool(choice.to.busy))
     if waits and arguments.gpus and runs == (Runs.CUDA,) and not arguments.only:
         lines += another_gpu(mine, arguments.project, sent.plan.repo, asked.total_gb, queue, now)
+    if waits and not arguments.only and (shut := [name for name, found in wording.items() if Now(mine, queue, now).could_take(name, found, asked)]):
+        lines.append(f"{ONLY_THE_WORDING}: " + "; ".join(f"{there[name].access.title or name}: {out[name]}" for name in shut))
     guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]
     lines += submission.not_locked(recipes.values())
     lines = [*places.table(options, paid, choice.to), *guests, *lines, choice.why]

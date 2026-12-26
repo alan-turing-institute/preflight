@@ -92,6 +92,7 @@ requeued job keeps its first leg's log). The job name is `P:class:NAME`.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import json
 import math
@@ -343,6 +344,19 @@ def print_room(need: jobs_view.Need, rooms: list[jobs_view.NodeRoom] | None) -> 
         print(gpu_jobs.printable(f"[submit] room: {line}"))  # names and projects are what their submitters typed
 
 
+#: How the line of `tell_unshared` begins; tools that try a job first look for it.
+WHOLE_FOR_A_SHARE = "waits for the whole card though it asked for a share"
+
+
+def tell_unshared(name: str | None, rooms: list[jobs_view.NodeRoom] | None, queue: list[gpu_jobs.QueuedJob] | None) -> None:
+    """For a job whose `--max-jobs` got it no share: say so where it was never measured and waits only because others share the card now."""
+    measured = name and (gpu_jobs.measured_peak_bytes(name) or gpu_jobs.measured_peak_bytes(name, clean=False))
+    sharing = any(job.shards and job.state == gpu_jobs.State.RUNNING for job in queue or ())
+    if not measured and sharing and rooms and all(jobs_view.Lack.GPUS in room.lacks for room in rooms):
+        print(f"[submit] {WHOLE_FOR_A_SHARE}: no run of it was measured, so it gets all of the card, which other jobs share now. With --fetch-back RESULTS it may run on "
+              "another machine; without --max-jobs its share comes from how busy its program kept the card in earlier runs")
+
+
 def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: site_config.Site,
                         rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> turing_first.Decision:
     """The module docstring's TURING FIRST and SAY WHERE: print the decision line (a dry run too), `Refused` when it is a refusal.
@@ -458,24 +472,34 @@ def known_to_slurm(job_id: str) -> bool:
     return done.returncode == 0
 
 
-def run_gate(repo: Path, entry: str, command: list[str], manifest_copy: Path, searches: list[str] = ()) -> None:
-    env = dict(os.environ, AUTOCAST_DGX_GATE_CHECK_ONLY="1", AUTOCAST_DGX_HOST="localhost", AUTOCAST_DGX_ROOT=str(repo))
-    done = subprocess.run(
-        [
-            "bash", str(GATE), "--repo", str(repo), "--entry", entry,
-            *(arg for root in searches for arg in ("--search", root)),
-            "--gpu-leg-at-launch", "slurm: the job wrapper checks the card when the job starts",
-            "--", *command,
-        ],
-        env=env,
-        check=False,
-    )
+def run_gate(repo: Path, entry: str, command: list[str], manifest_copy: Path | None, searches: list[str] = ()) -> None:
+    """`manifest_copy`: where the job reads what was verified; None for a trial, which queues no job and leaves nothing in the project."""
+    stage = Path("outputs", "dgx_gate", Path(entry).stem if manifest_copy else f"trial-{os.getpid()}")
+    made = [folder for folder in (repo / stage.parent, repo / stage.parent.parent) if not folder.exists()]
+    env = dict(os.environ, AUTOCAST_DGX_GATE_CHECK_ONLY="1", AUTOCAST_DGX_HOST="localhost", AUTOCAST_DGX_ROOT=str(repo), AUTOCAST_DGX_STAGE=str(stage))
+    try:
+        done = subprocess.run(
+            [
+                "bash", str(GATE), "--repo", str(repo), "--entry", entry,
+                *(arg for root in searches for arg in ("--search", root)),
+                "--gpu-leg-at-launch", "slurm: the job wrapper checks the card when the job starts",
+                "--", *command,
+            ],
+            env=env,
+            check=False,
+        )
+    finally:
+        if manifest_copy is None:
+            shutil.rmtree(repo / stage, ignore_errors=True)
+            for folder in made:
+                with contextlib.suppress(OSError):  # another trial is in it
+                    folder.rmdir()
     if done.returncode != 0:
         msg = f"the DGX gate refused (exit {done.returncode}); nothing was queued"
         raise Refused(msg)
-    manifest = repo / "outputs" / "dgx_gate" / Path(entry).stem / "manifest.json"
-    manifest_copy.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(manifest, manifest_copy)
+    if manifest_copy is not None:
+        manifest_copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / stage / "manifest.json", manifest_copy)
 
 
 def sbatch_script(
@@ -1138,6 +1162,8 @@ def submit(argv: list[str]) -> str:
                           partition, frozenset(excluded))
     rooms = room_for(need, site, queue)
     print_room(need, rooms)
+    if shares_by_hand and card_gpus:
+        tell_unshared(named, rooms, queue)
     if handed:  # it goes to the idle one by itself
         first = turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "it may run on any machine")
     else:
@@ -1156,6 +1182,8 @@ def submit(argv: list[str]) -> str:
     warn_chain(arguments, card_gpus, packing.shards, queue)
     if arguments.dry_run:
         settle_check(arguments, site, dry_run=not arguments.run_check)  # --run-check: the check runs, its pass is kept
+        if gated and arguments.run_check:  # all that a real submission tries before it queues
+            run_gate(arguments.repo.resolve(), arguments.entry, arguments.command, None, arguments.search)
         if arguments.service:
             print(f"[submit] service room: {json.dumps(service_room(site, arguments.cpus, gpu_jobs.mem_mb(mem), consent))}")
         return script

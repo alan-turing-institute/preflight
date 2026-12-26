@@ -148,7 +148,7 @@ echo "[dgx] gate for $entry on $HOST (project: $REPO)"
 # ---- LEG 1 -------------------------------------------------------------------
 echo "[dgx] leg 1/4: checking the box runs the same code as this clone ..."
 stem="$(basename "$entry" .py)"
-STAGE="outputs/dgx_gate/$stem"
+STAGE="${AUTOCAST_DGX_STAGE:-outputs/dgx_gate/$stem}"  # a trial names a folder of its own and removes it
 manifest="$REPO/$STAGE/manifest.json"
 if ! python3 "$HERE/assert_code_parity.py" "$REPO/$entry" \
         --host "$HOST" --remote-root "$REMOTE_ROOT" --local-root "$REPO" \
@@ -189,7 +189,7 @@ import_ok=1
 import_log="$(on_box \
         "cd '$REMOTE_ROOT' && PYTHONPATH='$search_paths' \
          .venv/bin/python -c 'import $entry_mod'" 2>&1)" || import_ok=0
-if [[ -n "$import_log" ]]; then tail -20 <<< "$import_log"; fi
+if [[ -n "$import_log" ]]; then tail -20 <<< "$import_log" >&"$((2 - import_ok))"; fi  # why it does not import stands with the refusal
 if [[ "$import_ok" == 0 ]]; then
     echo "[dgx] REFUSED by leg 2: the entrypoint does not import on $HOST." >&2
     exit 3

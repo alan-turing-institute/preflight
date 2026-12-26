@@ -207,6 +207,11 @@ def repo_module_index(local_root: Path) -> dict[str, Path]:
     return index
 
 
+def root_of(path: Path) -> Path:
+    """The folder to search for the module or package that `repo_module_index` found in this file: a package is found from the folder above its own."""
+    return path.parent.parent if path.name == "__init__.py" else path.parent
+
+
 def installed_in_venv(head: str, local_root: Path) -> bool:
     """True when `head` is a package installed in the project's own `.venv`.
 
@@ -463,7 +468,7 @@ def named_code(also: list[str], local_root: Path, search: list[Path], members: s
             found |= reached
             missing |= unresolved
     for head, where in sorted(unreachable_first_party(missing, local_root).items()) if missing else ():
-        print(f"[parity] note: a file of --also imports {head}, on no search root: --search {where.parent.relative_to(local_root)} covers it")
+        print(f"[parity] note: a file of --also imports {head}, on no search root: --search {root_of(where).relative_to(local_root)} covers it")
     return found
 
 
@@ -530,9 +535,8 @@ def plan_comparison(
             file=sys.stderr,
         )
         for name, path in sorted(stranded.items()):
-            root = path.parent
             print(
-                f"[parity]   {name}  ->  add --search {root.relative_to(local_root)}",
+                f"[parity]   {name}  ->  add --search {root_of(path).relative_to(local_root)}",
                 file=sys.stderr,
             )
         return None

@@ -984,7 +984,8 @@ code and data are copied and before the job is queued there (so it sees what the
 A dry run (`--dry-run`) only prints the check (`would run ... before queuing`). `--run-check`, valid only with
 `--dry-run` (and in `submit` not with another slurm as `--site`, whose check runs after the sync), runs it as a real submission does: the same
 limit, folder, hidden GPU and pass cache, so the real submission right after reuses the pass, and a failing check is
-refused the same way. A caller that submits a chain of jobs dry-runs every job with `--run-check` first, so one job's
+refused the same way. `submit` then runs the code gate too (`dgx_gate`, for a job with `--entry`), so a dry run with `--run-check` meets every
+refusal that a real submission would. A caller that submits a chain of jobs dry-runs every job with `--run-check` first, so one job's
 failing check is found before any earlier job is queued.
 
 The site field `require_check` (section 4) decides what happens when a submission states neither flag: nothing
