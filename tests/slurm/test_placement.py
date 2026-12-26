@@ -802,6 +802,27 @@ def test_what_a_job_asks_for_never_changes_while_a_machine_may_be_open_or_result
     assert not world.asked and world.where(job) == "free"
 
 
+def test_a_job_whose_run_is_done_is_never_run_again(world: World) -> None:
+    """The guard brought its results home while no core was free here (jobs 5376, 5413 and 5415, 26 December 2026)."""
+    lend(world, gpus_free=1, cpus=20, cpus_free=20)
+    world.cores_free = False
+    job = world.hand_in(gpu=False)
+    world.at_work(job, CORES, for_s=9999)
+    folder, before = world.folder(job), world.jobs[job]
+    files.save_spells(folder, job, [dataclasses.replace(files.spells(folder)[1][0], ended=End.DONE, exit=3)])
+    world.change(job, state="PENDING", reason="Priority", start=0)
+    world.core_free = False
+    world.step()
+    world.cores_free = True  # room for all of it, here
+    world.step()
+    assert cores(world, job) == "lent" and world.jobs[job].cpus == before.cpus == 1
+    assert SlurmJob(job, folder, "lent", placed=True).spells()[0].exit == 3
+    world.run(["scontrol", "update", f"JobId={job}", *record.load_asked(record.of_job(gpu_jobs.read_sidecar(job))).here.words()])  # put in line here before this was mended
+    gpu_jobs.update_sidecar(job, **{gpu_jobs.OUTSIDE: None})
+    world.step()
+    assert cores(world, job) == "lent" and world.folder(job) == folder and world.jobs[job].cpus == 1
+
+
 def test_a_change_that_slurm_refuses_leaves_the_record_as_slurm_shows_the_job(world: World) -> None:
     world.gpu_free, world.left["free"] = False, 0.0
     job = world.hand_in()

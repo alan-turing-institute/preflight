@@ -74,6 +74,14 @@ def all_home(works: Mapping[str, There]) -> bool:
     return all(spell.ended and spell.ended is not End.NOT_HOME for there in works.values() for spell in there.spells)
 
 
+def finished_at(works: Mapping[str, There]) -> str | None:
+    """The machine where the job's command has ended by itself, None while there is work left. The guard may have brought its results home
+    without the job, which then only has to end, with the command's own code: its driver does that."""
+    newest = max(((spell.opened_at, name, spell) for name, there in works.items() for spell in there.spells if spell.ended is not End.NOT_OPENED),
+                 key=lambda found: found[0], default=None)
+    return newest[1] if newest and newest[2].ended is End.DONE else None
+
+
 def checkpoint_age(results: Sequence[str], since: float, now: float, brought: Collection[Path] | None = None) -> float | None:
     """How old the newest large file of the results is; None when none was written since then: all the work would be done again.
     `brought`: only these files are the job's own (it runs elsewhere, and others may write into the same folder)."""
@@ -199,6 +207,11 @@ class Pass:
                 self._move(one, works)
             return
         held = self._own_pause(one, works)
+        if at := finished_at(works):
+            to = next((option for option in self._options(one, works) if option.site == at), None)
+            if to:
+                self._send(one, works, to, works[at].work.accelerators, "its run there has ended and its results are home, so it only has to end", held)
+            return
         if held is None and not in_line(one.job, one.state.behind):
             self._settle(one, waiting_since=0.0)  # paused by hand, or it waits for another job
             if one.job.outside and all_home(works):  # its driver would open a machine there as soon as it starts, whatever holds by then
