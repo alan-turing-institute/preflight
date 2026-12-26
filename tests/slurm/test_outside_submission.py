@@ -42,7 +42,7 @@ def repo(tmp_path: Path) -> Path:
 @pytest.fixture
 def send(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    site = SimpleNamespace(outside={"c": COLAB}, remotes={}, refuse_jobs=(), gpu_check_hint=None, require_check=site_config.Policy.OFF, lease=None,
+    site = SimpleNamespace(outside={"c": COLAB}, remotes={}, refuse_jobs=(), gpu_check_hint=None, reading=None, require_check=site_config.Policy.OFF, lease=None,
                            dgx_gate=True, nodes=(), cpu_job_cap=None, service=None, part_time_nodes=(), node_python="/usr/bin/python3",
                            sharing_memory_fraction=None, cpus_from_history=site_config.Policy.OFF, memory_from_size=site_config.Policy.OFF,
                            idle_alternative="", say_where=site_config.Policy.OFF, part_time_group="", admin_group="a", pause_lower_levels=False, priority_users={},

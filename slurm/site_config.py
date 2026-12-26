@@ -384,6 +384,7 @@ class Remote:
     my_folders: tuple[str, ...] = ()  # folders there: jobs that run in or below them count as ours, however they were sent
     access: Access = Access()  # who may use it, and from which projects (`access.py`)
     storage: str = ""  # a `[storage.NAME]`: what a job needs and writes crosses through it, not through `root`
+    takes_reading: bool = False  # its `submit.py` knows `--expect` and `--reading` (`[reading]`); false: they are not sent
     guests: bool = False  # a project `projects` does not name may send a job without a GPU there, leaving nothing behind
 
 
@@ -571,6 +572,21 @@ class CheckHint:
     message: str  # the question to put to the submitter, and the command that answers it
 
 
+@dataclass(frozen=True)
+class Reading:
+    """`[reading]`: a long job is read by somebody else before it is queued (`reading.py`)."""
+
+    policy: Policy
+    command: tuple[str, ...]  # argv of the reader: the job as JSON on stdin, its answer as JSON on stdout; empty: this site has none
+    over_minutes: float
+    wait_minutes: float  # how long the reader may take
+    keep_days: float  # how long a reading holds for the same job
+    projects: frozenset[str]  # empty: every project
+    users: frozenset[str]  # empty: every user
+    leave_out: frozenset[str]  # `project:name` (shell patterns) of servers, backups and scheduled upkeep, which answer no question
+    stop_share: float  # parts not kept refuse the job when they take this share of its time together
+
+
 #: `[tuning]` keys that multiply a measured figure or bound one by a multiple of it: below 1 they would shrink or invert
 #: the rule they belong to, so they are refused there.
 TUNING_AT_LEAST_ONE = frozenset({"oom_bump_ratio", "cores_margin", "size_extrapolation_limit", "cores_over_ask"})
@@ -638,6 +654,7 @@ class Site:
     priority_users: dict[str, levels.Level] = field(default_factory=dict)  # Unix user -> the lowest level their jobs count at
     refuse_jobs: tuple[RefusedJobs, ...] = ()  # kinds of job a site does not queue, by project and the job's own words
     gpu_check_hint: CheckHint | None = None  # a line for a GPU job whose --check leaves out the site's own test; None = no line
+    reading: Reading | None = None  # None: no job is read before it is queued
     mode: InstallMode = InstallMode.SYSTEM  # who installs: root (`system`) or an account without admin rights (`user`)
     user: UserMode = field(default_factory=UserMode)  # `[user]`: the user-mode settings (used only with mode = "user")
 
@@ -920,7 +937,7 @@ def _parse_remotes(raw: Any) -> dict[str, Remote]:
             raise SiteError(f"{where}.fetch_retry_s = {retry!r}; expected a list of whole seconds above 0")
         if not _whole(t["fetch_lost_after_s"]) or t["fetch_lost_after_s"] <= 0:
             raise SiteError(f"{where}.fetch_lost_after_s = {t['fetch_lost_after_s']!r}; expected whole seconds above 0")
-        for key in ("shared_account", "guests"):
+        for key in ("shared_account", "guests", "takes_reading"):
             if not isinstance(t[key], bool):
                 raise SiteError(f"{where}.{key} = {t[key]!r}; expected true or false")
         if t["guests"] and not t["storage"]:
@@ -1326,6 +1343,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "priority_users": {},
             "refuse_jobs": [],
             "gpu_check_hint": None,
+            "reading": None,
             "hostguard": False,
             "dgx_gate": False,
             "mode": InstallMode.SYSTEM.value,
@@ -1451,6 +1469,7 @@ def parse(raw: dict[str, Any]) -> Site:
         priority_users=floors,
         refuse_jobs=_parse_refuse_jobs(top["refuse_jobs"]),
         gpu_check_hint=_parse_check_hint(top["gpu_check_hint"]),
+        reading=_parse_reading(top["reading"]),
         mode=mode,
         user=_parse_user(top["user"]),
     )
@@ -1534,6 +1553,20 @@ def _parse_check_hint(raw: object) -> CheckHint | None:
         return None
     hint = _table(raw, "gpu_check_hint", {"pattern", "message"}, {})
     return CheckHint(_job_pattern(hint["pattern"], "gpu_check_hint.pattern"), _shown_text(hint["message"], "gpu_check_hint.message"))
+
+
+def _parse_reading(raw: object) -> Reading | None:
+    if raw is None:
+        return None
+    given = _table(raw, "reading", {"policy"}, {"command": [], "over_minutes": 60, "wait_minutes": 20, "keep_days": 7, "projects": [], "users": [], "leave_out": [], "stop_share": 0.25})
+    for key in ("command", "projects", "users", "leave_out"):
+        if not isinstance(given[key], list) or not all(isinstance(word, str) and word.strip() for word in given[key]):
+            raise SiteError(f"site file: reading.{key} = {given[key]!r}; expected a list of words")
+    for key in ("over_minutes", "wait_minutes", "keep_days", "stop_share"):
+        if isinstance(given[key], bool) or not isinstance(given[key], int | float) or given[key] <= 0:
+            raise SiteError(f"site file: reading.{key} = {given[key]!r}; expected a number above 0")
+    return Reading(_enum(Policy, given["policy"], "reading.policy"), tuple(given["command"]), float(given["over_minutes"]), float(given["wait_minutes"]),
+                   float(given["keep_days"]), frozenset(given["projects"]), frozenset(given["users"]), frozenset(given["leave_out"]), float(given["stop_share"]))
 
 
 def _check_part_time_group(group: object, nodes: tuple[Node, ...]) -> None:
