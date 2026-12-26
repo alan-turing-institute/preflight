@@ -7,7 +7,9 @@ import dataclasses
 import hashlib
 import io
 import json
+import os
 import shlex
+import socket
 import subprocess
 import sys
 import threading
@@ -489,3 +491,44 @@ def test_settings_that_could_cost_are_refused() -> None:
         with pytest.raises(Refused):
             storage.Storage(**{**good, **change})
     assert ElementTree.fromstring(storage._rules(1)).findall(".//{*}Days")[0].text == "1"
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_connection_crosses_the_storage_and_leaves_nothing(answers: bool, service: Service, keys: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from outside import storage_pipe, storage_pipe_there
+
+    monkeypatch.setattr(storage_pipe, "PLACES", 4)  # so that each ring is written over many times
+    monkeypatch.setattr(storage_pipe_there, "FRAME", 20_000)
+    given = hashlib.shake_256(b"there and back").digest(400_000)
+    taken, back = bytearray(), bytearray()
+    with socket.create_server(("127.0.0.1", 0)) as listening:
+
+        def answer() -> None:  # like a program that answers while it is still being told, and closes last
+            there, _ = listening.accept()
+            with there:
+                while data := there.recv(50_000):
+                    if answers:
+                        there.sendall(data[::-1])
+                    else:
+                        taken.extend(data)
+
+        threading.Thread(target=answer, daemon=True).start()
+        (here, say), (hear, out) = os.pipe(), os.pipe()
+
+        def talk() -> None:
+            for start in range(0, len(given), 8_000):  # each waits for the answer to the one before
+                os.write(say, given[start:start + 8_000])
+                got = b""
+                while answers and len(got) < len(given[start:start + 8_000]):
+                    got += os.read(hear, 65_536)
+                back.extend(sorted(got))
+            os.close(say)
+
+        threading.Thread(target=talk, daemon=True).start()
+        bucket = storage.Bucket(_site(service, keys), opener=storage.no_redirects(urllib.request.ProxyHandler({})))
+        assert storage_pipe.connect(bucket, listening.getsockname()[1], ["sh", "-c"], here, out)
+    in_order = b"".join(bytes(sorted(given[start:start + 8_000])) for start in range(0, len(given), 8_000))
+    assert (bytes(back), bytes(taken)) == ((in_order, b"") if answers else (b"", given))
+    assert service.held == []
+    used, sent = bucket.use(), service.calls
+    assert used.reads >= sent["GET object"] and used.writes >= sent["PUT object"]

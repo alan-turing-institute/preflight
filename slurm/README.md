@@ -416,6 +416,19 @@ everything in it after `keep_days`.
 `gpujobs-credit` and the Machines page show one line for each storage: what is held and what is used of the month's limits.
 The guard deletes pieces a broken run left there once their links have long run out, and says which.
 
+**A way in through the storage.** A machine that for now can only be handed commands (a relay past its monthly limit, a job that
+polls for work) can still be reached by ssh and rsync: `outside/storage_pipe.py` carries the connection through the storage. In
+`~/.ssh/config`, for that host:
+
+```
+ProxyCommand python3 /opt/gpujobs/slurm/outside/storage_pipe.py STORAGE 22 COMMAND...
+ServerAliveInterval 30
+```
+
+`COMMAND` gets one shell line as its last word, and input, and must run it there. That machine needs Python 3.9 and https. A first
+login takes about 8 seconds, a call that shares its connection one to two. An open connection makes up to about one read a second,
+booked for both ends within the limits above. A script that tries the direct way first may be the `ProxyCommand` instead.
+
 ### `[[nodes]]`
 
 | Field | Default | Meaning |

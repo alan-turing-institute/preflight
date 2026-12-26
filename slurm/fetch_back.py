@@ -39,7 +39,7 @@ from outside import guard
 #: real name, so a reader of the folder never sees a truncated file (measured with plain --partial: it does, design 4).
 PARTIAL_DIR = ".gpujobs-partial"
 #: ssh gives up on an unreachable host after this many seconds (ssh_config(5) ConnectTimeout).
-CONNECT_TIMEOUT_S = 10
+CONNECT_TIMEOUT_S = 30  # through `outside/storage_pipe.py` a login takes about 8 s
 #: What each overwrite rule adds to rsync (design 7).
 EXISTING_FLAGS = {Existing.UPDATE: ["-u"], Existing.KEEP: ["--ignore-existing"], Existing.REPLACE: []}
 FILTER_FLAGS = {"+": "--include", "-": "--exclude"}

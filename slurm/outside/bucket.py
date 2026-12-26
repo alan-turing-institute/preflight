@@ -372,6 +372,11 @@ class Bucket:
                         "until the next calendar month (UTC), except deletes")
         self._save(dataclasses.replace(ledger, **{cost: getattr(ledger, cost) + uses}))
 
+    def book(self, cost: Cost, uses: int) -> None:
+        """Count calls that go out by links, before they do."""
+        with self._locked():
+            self._count(cost, uses)
+
     def use(self) -> Use:
         with self._locked():
             account = self._account()
