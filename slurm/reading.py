@@ -19,6 +19,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import math
 import re
 import subprocess
 import time
@@ -46,6 +47,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--reading", default=None, help=argparse.SUPPRESS)  # written by `submit.py --site` for a site without a reader
 
 
+def slurm_time_s(text: str) -> float:
+    """Seconds of slurm's `--time`: minutes, minutes:seconds, hours:minutes:seconds or days-hours[:minutes[:seconds]]; 0 when it names no length."""
+    days, dash, rest = text.strip().rpartition("-")
+    try:
+        parts, day = [int(word) for word in rest.split(":")], int(days or 0)
+    except ValueError:
+        return 0.0
+    if dash:
+        hours, minutes, secs = (*parts, 0, 0)[:3]
+    else:
+        hours, minutes, secs = {1: (0, *parts, 0), 2: (0, *parts), 3: tuple(parts)}.get(len(parts), (0, 0, 0))
+    return float(((day * 24 + hours) * 60 + minutes) * 60 + secs)
+
+
 def longest_run_s(project: str, name: str | None) -> float:
     """The longest finished run of this project and name on record, in seconds; 0 when there is none."""
     longest = 0.0
@@ -54,7 +69,7 @@ def longest_run_s(project: str, name: str | None) -> float:
         if not record or record.get("name") != name or record.get("project") != project:
             continue
         last = record.get("last_leg")
-        legs = [leg for leg in [*(record.get("legs") or []), *([last] if last else [])] if isinstance(leg, dict)]
+        legs = [leg for leg in record.get("legs") or [last] if isinstance(leg, dict)]  # the last is among them
         if last and last.get("exit") == 0:
             longest = max(longest, sum(float(leg.get("ended_at") or 0) - float(leg.get("started_at") or 0) for leg in legs if leg.get("ended_at") and leg.get("started_at")))
     return longest
@@ -63,16 +78,22 @@ def longest_run_s(project: str, name: str | None) -> float:
 def job_files(what: str, command: list[str], workdir: Path) -> list[Path]:
     """The files that make the job: its sheet and every file its command names."""
     words = [*SHEET.findall(what), *(part for word in command for part in (word, word.partition("=")[2]) if part)]
-    return sorted({path.resolve() for word in words if (path := workdir / Path(word).expanduser()).is_file()})
+    found = set()
+    for word in words:
+        try:
+            if (path := workdir / Path(word).expanduser()).is_file():
+                found.add(path.resolve())
+        except (OSError, ValueError, RuntimeError):  # a whole script as one word is no path
+            continue
+    return sorted(found)
 
 
 def fingerprint(project: str, what: str, command: list[str], files: list[Path]) -> str:
     """A sheet's jobs share one: the sheet holds every command, so theirs is left out."""
-    seen = hashlib.sha256(json.dumps([project, what] if not SHEET.search(what) else [project]).encode())
-    if not SHEET.search(what):
-        seen.update(json.dumps(command).encode())
-    else:
-        files = [path for path in files if str(path) in {str(Path(s).expanduser().resolve()) for s in SHEET.findall(what)}]
+    named = {Path(s).expanduser() for s in SHEET.findall(what)}
+    sheets = [path for path in files if any(path == s.resolve() or (not s.is_absolute() and path.match(str(s))) for s in named)]
+    seen = hashlib.sha256(json.dumps([project] if sheets else [project, what, command]).encode())
+    files = sheets or files
     for path in files:
         size = path.stat().st_size
         seen.update(path.read_bytes() if size <= MAX_FILE_BYTES else f"{path} {size}".encode())
@@ -80,9 +101,12 @@ def fingerprint(project: str, what: str, command: list[str], files: list[Path]) 
 
 
 def _not_kept(answer: dict[str, object]) -> tuple[list[dict[str, object]], float]:
-    """The parts that are not kept, and their share of the time; a part without a share counts whole."""
-    parts = [part for part in answer["parts"] if part["verdict"] != "KEEP"]
-    return parts, sum(float(part.get("share_of_time", 1.0)) for part in parts)
+    """The parts that are not kept, and their share of the time of all parts; a part without a share counts whole."""
+    shares = [float(part.get("share_of_time", 1.0)) for part in answer["parts"]]
+    if not all(math.isfinite(share) and share >= 0 for share in shares) or not sum(shares):
+        raise ValueError(f"shares of the time that are none: {shares}")
+    dropped = [(part, share) for part, share in zip(answer["parts"], shares, strict=True) if part["verdict"] != "KEEP"]
+    return [part for part, _ in dropped], sum(share for _, share in dropped) / sum(shares)
 
 
 def _said(parts: list[dict[str, object]]) -> str:
@@ -125,11 +149,13 @@ def settle(arguments: argparse.Namespace, settings: Reading | None, seconds: Cal
     if getattr(arguments, "service", False) or any(fnmatch.fnmatchcase(who, pattern) for pattern in settings.leave_out):
         _log(f"LEFT OUT {who}: a server or backup", now)
         return ("left out: a server or backup answers no question",)
-    told = arguments.expect or getattr(arguments, "time", None)  # an urgent job's own limit ends it
-    ran, stated = longest_run_s(arguments.project, arguments.name), seconds(told) if told else 0.0
+    limit = getattr(arguments, "time", None)  # an urgent job's own, in slurm's form
+    ran, stated = longest_run_s(arguments.project, arguments.name), seconds(arguments.expect) if arguments.expect else slurm_time_s(limit or "")
     expected, bar = max(ran, stated), settings.over_minutes * 60
     if 0 < expected <= bar:
         arguments.time_limit_min = round(2 * settings.over_minutes)
+        if limit and not 0 < slurm_time_s(limit) <= 60 * arguments.time_limit_min:
+            arguments.time = str(arguments.time_limit_min)
         _log(f"SHORT {who}: {expected / 60:.0f} min", now)
         return (f"not read: about {expected / 60:.0f} minutes; it ends after {arguments.time_limit_min} minutes",)
     try:
@@ -162,7 +188,7 @@ def _read(arguments: argparse.Namespace, settings: Reading, sent_along: str | No
         gpu_jobs.write_json(place, kept)
     answer = kept["answer"]
     parts, share = _not_kept(answer)
-    if share >= settings.stop_share:
+    if share >= settings.stop_share or answer.get("job") == "BACK":
         raise ReadingRefused(f"the reader does not let this job through; nothing was queued.\n{_said(parts)}\nLeave out what it cut, or put what is missing into the purpose or "
                              f"the sheet, and send it again. The whole reading: {place}. If the reader is wrong, ask the owner of the project ({HOW_TO})")
     arguments.reading = json.dumps({"project": arguments.project, "what": arguments.what, "at": kept["at"], "said": str(answer.get("in_one_sentence", ""))[:300]})
