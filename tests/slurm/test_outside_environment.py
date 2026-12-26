@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -167,6 +168,39 @@ mkdir -p git/bin; printf "#!/bin/sh\\necho 1" > git/bin/git; chmod +x git/bin/gi
         done = there(tmp_path / "p", texts[True])
         assert done.returncode == 0, done.stderr
     assert f"{tmp_path}/cache/gpujobs-git/git/bin" in (tmp_path / "uv-env").read_text() and len((tmp_path / "cache" / "asked").read_text().splitlines()) == 1
+
+
+def test_pytorch_gets_a_compiler_where_the_machine_has_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ours, packages, asked = tmp_path / "cache" / "gpujobs-gxx" / "gxx" / "bin", tmp_path / "packages", []
+    packages.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    for name in environment_there.COMPILERS:
+        monkeypatch.delenv(name, raising=False)
+
+    def fetched(argv: list[str], *_: object) -> subprocess.CompletedProcess[str]:
+        asked.append(argv[-1])
+        ours.mkdir(parents=True)
+        (ours / "g++").write_text("#!/bin/sh\necho 1\n")
+        (ours / "g++").chmod(0o755)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(environment_there, "run", fetched)
+    give = functools.partial(environment_there.give_compilers, packages, lambda: 60.0)
+    assert give() == "" and not asked  # no PyTorch
+    (packages / "torch").mkdir()
+    assert "ours" in give() and "ours" in give() and asked == ["gxx"]  # the second time it is there
+    code = f"import os, site; site.addsitedir({str(packages)!r}); print(os.environ['CC'], os.environ['CXX'])"
+    started = subprocess.run([sys.executable, "-c", code], env={"CXX": "mine"}, capture_output=True, text=True, check=True)
+    assert started.stdout.split() == [f"{ours}/gcc", "mine"]  # one the job names itself stays
+    (tmp_path / "bin").mkdir()
+    for name in ("clang", "g++"):
+        (tmp_path / "bin" / name).symlink_to("/bin/true")
+    assert give() == "" and not (packages / environment_there.COMPILERS_FILE).exists()  # the machine has got its own
+    (tmp_path / "bin" / "clang").unlink()
+    monkeypatch.setattr(environment_there, "said", lambda _: "")
+    monkeypatch.setattr(environment_there, "run", lambda argv, *_: subprocess.CompletedProcess(argv, 1, "", "no network"))
+    assert "no network" in give()  # told, and the environment stands
 
 
 def test_a_project_that_cannot_be_built_is_told_and_a_missing_package_ends_it(tmp_path: Path, built_by: Callable[..., str]) -> None:

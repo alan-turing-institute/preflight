@@ -1513,6 +1513,8 @@ Nothing installed there is used, nor its user's settings of `uv`. It takes about
   the newest CUDA build of the driver's major version or older, on an Intel GPU `xpu`, else `cpu`.
 - A machine for which a package has no build is left out, and the package named. So is one the code imports, installed here but not locked (`uv add NAME`).
 - Without `uv.lock`, standard-library code runs with the machine's `python3`; other code is refused there (`uv lock`).
+- PyTorch may need a C compiler while it runs, compiled or not (2.14 gives some ordinary operations to Triton). A Linux machine with none gets `gcc` (1 GB in `~/.cache`,
+  seconds, once), which `CC` and `CXX` then name in that environment; those the job names itself stay.
 - `--setup` or `--remote-python` switches this off. For the machine's own packages: `--remote-python python3` with `--site`, `NAME=python3` without.
 
 ### The Machines page
