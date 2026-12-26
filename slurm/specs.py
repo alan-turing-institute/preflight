@@ -36,6 +36,8 @@ GPU_MAKERS = ("NVIDIA", "Advanced Micro Devices", "Intel")
 #: What a processor's name carries beside the name.
 NAME_NOISE = re.compile(r"\((?:R|TM|r|tm)\)|\bCPU\b|\bProcessor\b|@.*$")
 BASE_CLOCK = re.compile(r"@\s*([\d.]+)\s*GHz")
+#: The processors `lscpu` may name that packages are built for.
+ARCHITECTURE = re.compile(r"^Architecture:\s*(x86_64|aarch64)\s*$", re.MULTILINE)
 #: Rounds that differ by more than this say that others worked on the machine meanwhile.
 DISTURBED = 1.25
 DAY_S = 86400
@@ -62,6 +64,7 @@ class Facts:
     memory_gb: float = 0.0
     cards: tuple[gpu_jobs.Card, ...] = ()
     other_gpu: str = ""  # a GPU `nvidia-smi` does not know, by the name on the bus
+    system: str = ""  # "x86_64-linux", "aarch64-linux", "aarch64-darwin"; "": not told
 
 
 @dataclass(frozen=True)
@@ -175,7 +178,8 @@ def _mac(said: str, displays: str) -> Facts:
     chip, gpu_cores = told.get("machdep.cpu.brand_string", ""), re.search(r"Total Number of Cores: (\d+)", displays)
     kinds = (int(told.get(f"hw.perflevel{level}.physicalcpu", 0)) for level in (0, 1))
     return Facts(tuple(CoreKind(number, number, f"{chip} {kind}", None) for number, kind in zip(kinds, ("performance", "efficiency"), strict=True) if number),
-                 int(told.get("hw.memsize", 0)) / GB, (), f"{chip} GPU{f' ({gpu_cores[1]} cores)' if gpu_cores else ''}")
+                 int(told.get("hw.memsize", 0)) / GB, (), f"{chip} GPU{f' ({gpu_cores[1]} cores)' if gpu_cores else ''}",
+                 f"{'aarch64' if chip.startswith('Apple') else 'x86_64'}-darwin")
 
 
 def facts(raw: Mapping[str, str]) -> Facts:
@@ -184,8 +188,10 @@ def facts(raw: Mapping[str, str]) -> Facts:
         return _mac(raw["mac"], raw.get("mac_gpu", ""))
     memory = re.search(r"MemTotal:\s*(\d+) kB", raw.get("memory", ""))
     cards = gpu_jobs.parse_cards(raw.get("cards", ""))
+    architecture = ARCHITECTURE.search(raw.get("lscpu", ""))
     return Facts(core_kinds(raw.get("cores", ""), raw.get("lscpu", "")), int(memory[1]) * KIB / GB if memory else 0.0, cards,
-                 "" if cards else _other_gpu(raw.get("devices", "")))
+                 "" if cards else _other_gpu(raw.get("devices", "")),
+                 f"{architecture[1]}-linux" if architecture else "")
 
 
 def here() -> Facts:

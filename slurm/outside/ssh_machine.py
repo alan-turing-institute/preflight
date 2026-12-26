@@ -23,7 +23,7 @@ from pathlib import Path
 import gpu_jobs
 import remote
 
-from outside import packages
+from outside import environment
 from outside.arrivals import ASIDE as ASIDE_HERE
 from outside.arrivals import PARTS, SHOWN, Arrivals
 from outside.provider import NotCopied, Phase, Refused, Status, Unreachable, Work
@@ -152,9 +152,10 @@ class SshMachine:
         """Everything before the command: the code, the data, what earlier machines produced, the set-up, and the checks."""
         inside = self._inside(work)
         try:
-            if not work.setup and Path(work.python[-1]).is_absolute():  # else the set-up or the data may bring the Python
+            if work.environment or (not work.setup and Path(work.python[-1]).is_absolute()):  # else the set-up or the data may bring the Python
                 self._send_code(work)
                 self._call(f"mkdir -p {shlex.quote(inside)}")
+                self._build_environment(work)
                 self._check_imports(work)  # seconds; the data below may take many minutes
             self._send_data(work)  # before the code: a data folder may hold code too, and the job runs the copy that was frozen
             self._send_code(work)
@@ -164,8 +165,6 @@ class SshMachine:
             if work.setup:
                 limited = shlex.join(["timeout", f"{self.copy_timeout_s:.0f}", "sh", "-c", work.setup])  # ended there, not only given up here
                 self._call(f"cd {shlex.quote(self.root)} && {limited}", timeout=self.copy_timeout_s + self.call_timeout_s)
-            if work.packages:
-                self._add_packages(work)
             if check:
                 self._call(check)
             self._check_imports(work)
@@ -177,12 +176,11 @@ class SshMachine:
         except (remote.RemoteRefused, NotCopied) as error:
             raise Refused(str(error)) from None
 
-    def _add_packages(self, work: Work) -> None:
-        """What the machine lacks of the packages the code imports."""
-        line = packages.line(work.python, work.packages)
-        said = self._call(f"cd {shlex.quote(self._inside(work))} && {{ {line}; }}", timeout=packages.ADD_S + self.call_timeout_s, stdin=packages.THERE.read_bytes())
-        if text := said.decode(errors="replace").strip():
-            self.out(f"[outside] {text}")
+    def _build_environment(self, work: Work) -> None:
+        if work.environment:
+            line = remote.there_line(self.there.setup, environment.line("python3", work.environment, self.root))
+            said = self._call(line, timeout=environment.BUILD_S + self.call_timeout_s, stdin=environment.THERE.read_bytes())
+            self.out(f"[outside] {said.decode(errors='replace').strip()}")
 
     def _send_code(self, work: Work) -> None:
         remote.sync(self.there, self.root, work.code, list(work.files), [])
@@ -206,7 +204,7 @@ class SshMachine:
         state = shlex.quote(self._state)
         self._call(end.ready)
         given = json.dumps({"ends_in_s": max(until - time.time(), 0) + SELF_END_AFTER_S, "copy_s": self.copy_timeout_s, "unseen_s": end.unseen_s,
-                            "start_s": max(end.unseen_s, self.copy_timeout_s + packages.ADD_S + 4 * self.call_timeout_s),  # the set-up, the packages, then two checks
+                            "start_s": max(end.unseen_s, self.copy_timeout_s + environment.BUILD_S + 4 * self.call_timeout_s),  # the set-up, the environment, then two checks
                             "idle_s": end.idle_s if end.use else 0, "use": end.use, "give_back": end.go})
         self._call(f"mkdir -p {state} && cat > {state}/warden.py", stdin=WARDEN.read_bytes())
         # one at a time: a start that is tried again brings its own

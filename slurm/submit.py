@@ -1016,7 +1016,15 @@ def submit(argv: list[str]) -> str:
         began = time.time()
         try:  # the check runs on that site, after the sync and before the job is queued there (D47)
             pairs = remote.fetch_pairs(arguments, remote.pick(site, arguments.site)) if arguments.fetch_back else []
-            out = remote.submit(arguments, site)
+            if arguments.onward and arguments.repo:  # the tools there build it on the last machine, from the files that go with the code
+                arguments.also = list(dict.fromkeys([*arguments.also, *submission.uv_files("", arguments.repo.resolve())]))
+            if built := submission.build_for(arguments, site):
+                arguments.command, arguments.also = list(built.words.command), list(dict.fromkeys([*arguments.also, *built.files]))
+                arguments.check = built.words.check or arguments.check
+                print("\n".join(["[environment] built there from uv.lock before the job is queued", *(f"[environment] {line}" for line in built.lines)]))
+            out = remote.submit(arguments, site, built and (built.line, built.program))
+        except outside_provider.Refused as refusal:
+            raise Refused(str(refusal)) from None
         except remote.RemoteRefused as error:
             if isinstance(error, remote.AnswerLost):
                 note_sent(arguments, site, "", began)

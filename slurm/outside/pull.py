@@ -17,7 +17,7 @@ from pathlib import Path
 import fetch_record
 import remote
 
-from outside import aside, kaggle_run, packed, pull_run, spool
+from outside import aside, environment, kaggle_run, packed, pull_run, spool
 from outside.arrivals import Arrivals
 from outside.provider import (
     Credit,
@@ -33,7 +33,7 @@ from outside.ssh_machine import LOG_BYTES
 
 UNIT = "hours"
 #: What travels with the work: the runner, and what it uses.
-TOOLS = (*(Path(module.__file__).resolve() for module in (pull_run, kaggle_run, aside)), remote.IMPORT_CHECK)
+TOOLS = (*(Path(module.__file__).resolve() for module in (pull_run, kaggle_run, aside)), remote.IMPORT_CHECK, environment.THERE)
 #: Beyond the command's grace: the worker calls every 10 s while it has work, and the last results travel.
 STOP_TRAVEL_S = 25.0
 LOOK_S = 0.5

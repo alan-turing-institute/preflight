@@ -68,6 +68,7 @@ def test_the_facts_of_three_real_machines() -> None:
     assert [round(one.memory_gb) for one in (arm, laptop, xeon)] == [131, 33, 270]
     assert (arm.cards[0].memory_gb, len(xeon.cards), round(xeon.cards[0].memory_gb or 0), xeon.cards[0].driver) == (None, 4, 86, "620.70.10")
     assert (laptop.other_gpu, arm.other_gpu, xeon.other_gpu) == ("Intel Arc Graphics", "", "")
+    assert [one.system for one in (arm, laptop, xeon)] == ["aarch64-linux", "x86_64-linux", "x86_64-linux"]
     assert specs.facts({"devices": "01:00.0 VGA compatible controller: ASPEED Technology, Inc. ASPEED Graphics Family (rev 41)"}) == specs.Facts()
 
 
@@ -320,3 +321,5 @@ def test_a_mac_tells_its_chip_its_cores_and_its_memory() -> None:
     found = specs.facts({"mac": said, "mac_gpu": "      Chipset Model: Apple M2 Pro\n      Total Number of Cores: 16\n", "cores": ""})
     assert [(kind.number, kind.name, kind.ghz) for kind in found.cores] == [(6, "Apple M2 Pro performance", None), (4, "Apple M2 Pro efficiency", None)]
     assert round(found.memory_gb, 1) == 34.4 and found.other_gpu == "Apple M2 Pro GPU (16 cores)"
+    intel = specs.facts({"mac": "machdep.cpu.brand_string: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz\n"})
+    assert (found.system, intel.system) == ("aarch64-darwin", "x86_64-darwin")

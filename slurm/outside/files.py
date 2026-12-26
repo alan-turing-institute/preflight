@@ -51,7 +51,8 @@ def _tuples(value: object) -> object:
 
 
 def load_work(path: Path) -> Work:
-    raw = {key: _tuples(value) for key, value in json.loads(path.read_text(encoding="utf-8")).items()}
+    known = {field.name for field in dataclasses.fields(Work)}  # an older submission may have a field that is no more
+    raw = {key: _tuples(value) for key, value in json.loads(path.read_text(encoding="utf-8")).items() if key in known}
     return Work(**{**raw, "code": Path(raw["code"]), "repo": Path(raw["repo"])})
 
 

@@ -14,8 +14,7 @@ import shlex
 import shutil
 import sys
 import time
-import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,9 +24,12 @@ import fetch_record
 import gpu_jobs
 import remote
 import site_config
+import sites_view
+import specs
 from access import git, tracked
+from site_config import Runs
 
-from outside import book, files, lenders, packages
+from outside import book, environment, files, lenders
 from outside.arrivals import refuse_programs, unfit
 from outside.provider import Credit, Provider, Refused, Unreadable, Work
 
@@ -150,8 +152,8 @@ def new_id(name: str) -> str:
 
 #: A `--setup` line in which `uv` makes the project's own environment, and what makes it another one than `.venv` at the top of the project.
 _UV_SYNC, _ELSEWHERE = re.compile(r"\buv\s+sync\b"), re.compile(r"UV_PROJECT_ENVIRONMENT|--active\b|--project\b|--directory\b")
-#: Where that environment's Python is (docs.astral.sh/uv, "Project environment"), and what `uv sync` reads beside `pyproject.toml`.
-UV_PYTHON, UV_READS = ".venv/bin/python", ("uv.lock", ".python-version")
+#: Where that environment's Python is (docs.astral.sh/uv, "Project environment").
+UV_PYTHON = ".venv/bin/python"
 
 
 def makes_environment(setup: str) -> bool:
@@ -164,16 +166,8 @@ def made_python(setup: str, repo: Path, workdir: Path) -> str:
 
 
 def uv_files(setup: str, repo: Path) -> list[str]:
-    """The files of the project that such a `--setup` reads there, which no program imports: its settings, its lock file, and the texts that
-    building the project itself needs."""
-    if not makes_environment(setup):
-        return []
-    try:
-        project = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        raise Refused(f"--setup runs `uv sync`, which needs a pyproject.toml at the top of {repo}: {error}") from None
-    texts = [found.get("file") if isinstance(found, dict) else found if key == "readme" else None for key in ("readme", "license") for found in (project.get(key),)]
-    return ["pyproject.toml", *(name for name in (*UV_READS, *texts) if isinstance(name, str) and (repo / name).is_file())]
+    """The files of the project that uv reads there, which no program imports: where it has a lock file, or `--setup` makes its environment."""
+    return environment.project_files(repo) if makes_environment(setup) or (repo / environment.LOCK).is_file() else []
 
 
 def parcel(arguments: argparse.Namespace) -> Parcel:
@@ -194,16 +188,72 @@ def parcel(arguments: argparse.Namespace) -> Parcel:
     return Parcel(shipped, tuple(folders), str(workdir.relative_to(shipped.repo)))
 
 
-def packages_of(arguments: argparse.Namespace, sent: Parcel) -> packages.Packages:
-    plan = sent.plan
-    return packages.of(plan.repo, tuple(plan.files), tuple(plan.roots), tuple(arguments.command), plan.repo / sent.workdir)
+def brings_its_own(arguments: argparse.Namespace) -> bool:
+    """Whether the submitter of a job for one named machine sees to its Python there: with `--setup` or `--remote-python`, or a command that starts
+    with the whole path of a Python this machine does not have."""
+    word = Path(arguments.command[command_words.program_index(arguments.command)])
+    return bool(arguments.setup or arguments.remote_python or (word.is_absolute() and not word.exists()) or not word.name.startswith(remote.INTERPRETER_PREFIX))
 
 
-def only_here(arguments: argparse.Namespace, sent: Parcel) -> list[str]:
-    """What to tell the submitter of packages that a machine new each time cannot get; nothing where `--setup` may see to them."""
-    names = () if arguments.setup else packages_of(arguments, sent).only_here
-    return [f"{', '.join(names)}: installed here from a folder, a private index or an address with a sign-in, so Colab or Kaggle cannot add it. If the job uses it, "
-            "send its code (--search DIR in the repository) or install it with --setup"] if names else []
+@dataclass(frozen=True)
+class Build:
+    """The environment of a job that another site's `submit.py` queues, built in the project's folder there before."""
+
+    line: str  # the shell line that builds it, from the login's home
+    program: str  # its standard input
+    words: Words
+    files: tuple[str, ...]  # sent with the code
+    lines: tuple[str, ...]  # what to tell the submitter
+
+
+def build_for(arguments: argparse.Namespace, site: site_config.Site) -> Build | None:
+    """None when the job needs none, or its submitter sees to it."""
+    try:
+        there = site.remotes.get(arguments.site)
+        if there is None or arguments.onward or not arguments.repo or brings_its_own(arguments):  # an account of that site's gets it from the tools there
+            return None
+        shipped, workdir, runs = remote.plan(arguments, there), arguments.workdir.resolve(), Runs.CUDA if arguments.gpus else Runs.CPU
+        if not workdir.is_relative_to(shipped.repo):
+            return None  # `remote.submit` refuses it
+        recipe = recipe_of(arguments.command, shipped, str(workdir.relative_to(shipped.repo)), runs, system_of(arguments.site, there, ""))
+    except (remote.RemoteRefused, ValueError) as error:
+        raise Refused(str(error)) from None
+    if recipe is None:
+        return None
+    words = words_there(arguments.command, arguments.check or "", recipe.python(shipped.repo, workdir, runs))
+    line = environment.line("python3", recipe.text(runs), remote.project_root(there, arguments.project))
+    return Build(line, environment.THERE.read_text(encoding="utf-8"), words, recipe.files, tuple(not_locked([recipe])))
+
+
+def recipe_of(command: Sequence[str], plan: remote.Plan, workdir: str, runs: Runs, system: str) -> environment.Recipe | None:
+    """The environment to build for the job on a machine whose accelerator runs that, on that system (`specs.Facts.system`, "" when not known);
+    None for a job that needs none. Raises `Refused` when that machine cannot have it."""
+    try:
+        if not Path(command[command_words.program_index(command)]).name.startswith(remote.INTERPRETER_PREFIX):
+            return None  # another program would run with the machine's own packages: `words_there` asks for --remote-python
+    except ValueError as error:
+        raise Refused(str(error)) from None
+    recipe = environment.of(plan.repo, tuple(plan.files), tuple(plan.roots), tuple(command), plan.repo / workdir)
+    if recipe and (missing := environment.without_build(recipe, plan.repo, system, runs)):
+        raise Refused(f"{missing} has no build for its system ({system}) in {environment.LOCK}")
+    return recipe
+
+
+def not_locked(recipes: Collection[environment.Recipe | None]) -> list[str]:
+    """What to tell the submitter of packages that only this machine has."""
+    away = sorted({name for recipe in recipes if recipe for name in recipe.away})
+    names = sorted({name for recipe in recipes if recipe for name in recipe.not_locked})
+    return [f"{', '.join(names)}: the code imports it and {environment.LOCK} does not hold it, so no other machine has it. If the job uses it: uv add {' '.join(names)}"] * bool(names) + [
+        f"{', '.join(away)}: {environment.LOCK} takes it from a folder outside the repository, which no other machine has. If the job uses it, name its git address in {environment.PROJECT_FILE}"] * bool(away)
+
+
+def system_of(name: str, there: site_config.Remote | site_config.Outside, kind: str) -> str:
+    """The system and processor of a machine, "" when they are not known."""
+    good = sites_view.saved(name, sites_view.identity(there)).good
+    known = good.facts if isinstance(good, sites_view.Reading) else None
+    kind = kind if isinstance(there, site_config.Outside) else ""
+    found = specs.figures(specs.load(), specs.key(name, there, kind), specs.identity(name, there, kind), known).facts
+    return found.system if found else ""
 
 
 def refuse_private_parcel(there: site_config.Outside, name: str, project: str, sent: Parcel) -> None:
@@ -235,14 +285,15 @@ def words_there(command: list[str], check: str, python: str, *, named: str = "",
 
 
 def work_of(arguments: argparse.Namespace, name: str, there: site_config.Outside, sent: Parcel, words: Words, *, work_id: str, code: Path,
-            kinds: tuple[str, ...], spend: float | None, **more: object) -> Work:
+            kinds: tuple[str, ...], spend: float | None, built: str = "", **more: object) -> Work:
+    """`built`: `Work.environment`."""
     plan = sent.plan
     return Work(
         id=work_id, project=arguments.project, site=name, command=words.command, accelerators=kinds, code=code, files=tuple(plan.files),
         roots=tuple(plan.roots), names=tuple(plan.names), python=words.python, repo=plan.repo, workdir=sent.workdir, data=tuple(plan.data),
         data_outside=tuple((str(parent), d) for parent, d in plan.outside), data_env=arguments.data_env or "", fetch=sent.folders,
         setup=arguments.setup, spend=spend, resumes=arguments.job_class == gpu_jobs.JobClass.RESUME, machine_file=there.access.file, carried=sent.carried,
-        packages=packages_of(arguments, sent).needs if lenders.new_each_time(there.kind) else (), **more)
+        environment=built, **more)
 
 
 def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: bool,
@@ -276,11 +327,15 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     if why := unfit(Path(here) for _, here in sent.folders):
         raise Refused(why)
     refuse_private_parcel(there, name, arguments.project, sent)
+    runs, recipe = there.accelerator(wanted[0]).runs, None
+    words = Words(tuple(arguments.command), tuple(python), "")
+    if not brings_its_own(arguments) and (recipe := recipe_of(arguments.command, sent.plan, sent.workdir, runs, system_of(name, there, wanted[0]))):
+        words = words_there(arguments.command, "", recipe.python(sent.plan.repo, sent.plan.repo / sent.workdir, runs))
     provider = lender(name, there)
     work_id = new_id(arguments.name)
     folder = files.site_dir(name) / work_id
-    work = work_of(arguments, name, there, sent, Words(tuple(arguments.command), tuple(python), ""), work_id=work_id, code=folder / "code",
-                   kinds=wanted, spend=spend)
+    work = work_of(arguments, name, there, sent, words, work_id=work_id, code=folder / "code",
+                   kinds=wanted, spend=spend, built=recipe.text(runs) if recipe else "")
     try:
         refuse_not_offered(provider, name, wanted)
         said = enough(provider.credit(), work.spend, rivals() if rivals else promised(name))
@@ -289,7 +344,7 @@ def prepare(arguments: argparse.Namespace, site: site_config.Site, *, dry_run: b
     if not dry_run:
         freeze(work)
     lines = ((f"{len(work.files)} code file(s) frozen now; they and {len(work.data) + len(work.data_outside)} data folder(s) are sent "
-             f"when a machine opens: {', '.join(wanted)}"), said, *(only_here(arguments, sent) if lenders.new_each_time(there.kind) else ()))
+             f"when a machine opens: {', '.join(wanted)}"), said, *not_locked([recipe]))
     return Prepared(work, folder, [sys.executable, str(RUNNER), str(folder / "work.json")], lines)
 
 

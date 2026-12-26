@@ -301,7 +301,7 @@ TOML. Tables: the top level, `[[nodes]]` with `[[nodes.gpus]]`, `[lease]` with `
 | `say_where` | `off` | A job with one GPU that would wait here, and could run on another machine of its user, names its results folder or says why it stays; one without a GPU is only advised (section 7, "The best machine by default"). `off`: nothing. `recommend`: it is told so and queued. `enforce`: it is refused. Install the new tools before adding it. |
 | `idle_alternative` | `""` | The name of a `[remote.NAME]` table that takes jobs (it has a `submit_command`), or `""` for none. Turing first (section 7, "Sending a job to another site"): a GPU job submitted here that cannot start now on this box is refused while that site is idle. Each `[remote.NAME]` also takes `status_timeout_s` (default 30, above 0): how long that read of its queue may take before the site counts as unreachable. |
 | `require_check` | `recommend` | A submission that states neither `--check` nor `--no-check` (section 7, "Checks before queuing"). `off`: accepted silently. `recommend`: accepted with a warning. `enforce`: refused, with the two flags named. |
-| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), how long a rented machine may spend adding packages (`packages_timeout_s`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`; what its machine is made of only every `facts_every_s`) and how many days a job sent to one is shown (`sent_days`), how often what is left on an account is asked (`credit_every_s`) and written down (`balance_record_s`) and over how many days its use is counted (`credit_use_days`), after how many times that pace a reading counts as old (`stale_after`), how many days before its `ends` date a machine is marked (`ends_warn_days`), when a run's busy share of the card is known (`busy_after_s`, `busy_skip_s`), the pause rule's search bound `room_search_sets`, for a job that may move between machines what a move takes (`move_cost_s`, used until the job has made such a copy and set-up itself) and when its owner is asked about credit (`credit_ask_share`, `credit_ask_days`, `credit_rate_days`), and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
+| `tuning` | all defaults | Optional table of the numbers a site may tune: sizing margins and history (`auto_margin`, `unclean_margin`, `oom_bump_ratio`, `oom_min_bump_mb`, `cores_margin`, `history_runs`, `unclean_min_s`, `size_extrapolation_limit`, `cores_over_ask`), the longest an environment may take to build elsewhere (`environment_timeout_s`), check limits (`check_timeout_s`, `check_reuse_s`, `check_heavy_gb`) and the agent's pace and memory (`idle_every_s`, `idle_notice_every_s`, `copy_every_s`, `outside_keep_days`, `ended_kept`, and the memory guard's `memory_guard_min_excess_gb`) the fetch-back timer's `fetch_every_s` and `fetch_then_timeout_s`, how often other sites are read (`sites_every_s`, and `sites_metered_every_s` over a link with `link_max_mb`; what its machine is made of only every `facts_every_s`) and how many days a job sent to one is shown (`sent_days`), how often what is left on an account is asked (`credit_every_s`) and written down (`balance_record_s`) and over how many days its use is counted (`credit_use_days`), after how many times that pace a reading counts as old (`stale_after`), how many days before its `ends` date a machine is marked (`ends_warn_days`), when a run's busy share of the card is known (`busy_after_s`, `busy_skip_s`), the pause rule's search bound `room_search_sets`, for a job that may move between machines what a move takes (`move_cost_s`, used until the job has made such a copy and set-up itself) and when its owner is asked about credit (`credit_ask_share`, `credit_ask_days`, `credit_rate_days`), and `pause_settle_s`, how long a hand pause's work must be out of the queue to count as done (section 7, "Pausing a job"). Each default and meaning is in `site.example.toml`; a value must be above 0. The tools read it when they start: the agent after `apply --component agent`. Install the new tools on every node (part-time ones too) before adding the table: an older copy refuses a key it does not know. |
 | `part_time_group` | `""` | Unix group allowed to use the part-time machines (`AllowGroups=` on the `part_time` partition, with the admin group). `""`: every user may. Needs a `part_time` node. A user outside it keeps their jobs on the full machines (section 8, "Part-time machines"). `install.py part-time-user add USER` adds one; `apply` creates the group on the controller. |
 | `pause_lower_levels` | `false` | The pause rule (below): a waiting CPU job of a higher level gets room from running CPU jobs of a lower level, which the agent pauses (or, for memory, requeues). Must be `true` or `false`; `true` only with one full (not `part_time`) node. |
 | `fill_fast_cores` | `false` | `cpu_fill` jobs (`resume` jobs without GPUs) take the GPU node's fast cores first while they are free, slow ones when not, never waiting for them; a GPU job that needs those cores requeues them as before. Needs `fast_cpus` on a node (section 8, "A GPU job holds a fast core"). Must be `true` or `false`. |
@@ -1060,8 +1060,8 @@ A site file may name other sites it sends jobs to (`[remote.NAME]`: `host`, `roo
 builds the import closure of `E` with `dgx/assert_code_parity.py` (an import in the repo that sits on no search root is
 a refusal); copies the closure and each `--data` folder (inside `R`) to `root/<project>/` there with `rsync --checksum`,
 so what is already there is skipped; reads the closure's checksums back and refuses if they differ; runs
-`remote_import_check.py` there with the job's Python (the command's first word when it is a Python, else
-`--remote-python PATH`, relative to `--workdir`) and refuses if Python would load a name of the closure from outside the
+`remote_import_check.py` there with the job's Python ("The packages a job needs there"; without an environment, the command's first
+word when it is a Python, else `--remote-python PATH`, relative to `--workdir`) and refuses if Python would load a name of the closure from outside the
 synced folder (a package copied without its `__init__.py` is replaced by a regular package of the same name on the path,
 such as a venv's editable install of another checkout; the closure includes every parent package's `__init__.py`); and
 runs that site's own `gpujobs-submit` over ssh from the same relative folder. Nothing is queued unless every step passed.
@@ -1180,7 +1180,7 @@ this machine which is not sent, a file of the repository that git does not track
 | `--card-gb GB` | the GPU memory it needs (default: as measured in earlier runs under `--name`, else all of `--mem`) |
 | `--runs KIND[,KIND]` | what its code can run on (default `cuda`): `mps` is an Apple GPU, `xpu` an Intel one. The code must choose the device itself. A job that waits while such a GPU of yours is free, and does not say what it runs on, is told so in one line |
 | `--wait-first TIME` | wait up to this long, such as `2h`, for the fastest machine that can take it before it goes to another |
-| `--setup 'CMD'`, `--remote-python NAME=PATH` | what a fresh machine needs first, and the Python to use on the machine `NAME` (`~/...`: in the home folder there; no `$VARIABLE`) |
+| `--setup 'CMD'`, `--remote-python NAME=PATH` | a shell line for each fresh machine; the Python on `NAME` (`~/...`: home folder there; no `$VARIABLE`). Either replaces the environment from `uv.lock` |
 
 It is refused with two GPUs or more, and with `--service`, `--anywhere`, `--node`, `--size`, `--max-jobs` above 1,
 `--fetch-to` or the other `--fetch-*` options.
@@ -1276,7 +1276,7 @@ where the centre's own rules differ, and add `memory_gb`, the GPU's own memory, 
 
     gpujobs-submit --project myproj --what 'train there' --class resume --resume-ok --name train1 \
         --site hpc --accel h200 --spend 5 --repo ~/myproj --entry train.py --data data/small \
-        --setup 'uv sync -q --frozen' --fetch-back runs/train1 --check 'python train.py --dry-run' -- python train.py
+        --fetch-back runs/train1 --check 'python train.py --dry-run' -- python train.py
 
 It is a job for an outside machine like those of the next section, whose options and rules hold, with these differences:
 
@@ -1289,7 +1289,8 @@ It is a job for an outside machine like those of the next section, whose options
 - **Only by name.** No job goes there by itself: it names the cluster with `--site`, or the kind with `--accel`. To let jobs choose it, list the kind under `cheap`.
 - **A login that expires.** The jobs wait and name the command that renews it (`renew_hint`). A refused login is tried again after ten minutes, one try
   for all jobs, since centres shut out a login that goes on failing; `gpujobs-pool test hpc` tries at once. A run there goes on meanwhile.
-- **On the login machine** run only the copy, `--setup` and a check that the imports are found. A `--check` that must run there runs at the start of the job.
+- **PyTorch for its GPUs** is the newest CUDA build of the project's when the login machine has no GPU to ask; `--setup` where its machines have an older driver.
+- **On the login machine** run only the copy, the building of the environment (or `--setup`) and a check that the imports are found. A `--check` that must run there runs at the start of the job.
 - An unused GPU is not noticed there (`idle_stop_s` does nothing).
 
 ### Running a job on an outside machine (Colab, Kaggle, a laptop that accepts no logins)
@@ -1303,7 +1304,7 @@ it is listed as `NAME@SITE`, `train1@colab` below.
     gpujobs-credit                       # what is left at each outside machine, what a machine costs, and who used it
     gpujobs-submit --project myproj --what 'train on a T4' --class resume --resume-ok --name train1 \
         --site colab --accel T4 --spend 5 --repo ~/myproj --entry train.py --data data/small \
-        --setup 'pip install -q einops' --fetch-back runs/train1 --check 'python train.py --dry-run' -- python train.py
+        --fetch-back runs/train1 --check 'python train.py --dry-run' -- python train.py
 
 | Option | Meaning |
 |---|---|
@@ -1311,7 +1312,7 @@ it is listed as `NAME@SITE`, `train1@colab` below.
 | `--spend N` | the most the job may use, in the service's own unit. A limit, not an estimate: the command is stopped there when it is used up, even while this machine is off |
 | `--repo`, `--entry`, `--search` | the project and its entry script. The script's import closure is copied when the job is queued, so later edits do not reach it |
 | `--data DIR`, `--data-base`, `--data-env` | data folders, as for another site (above); read when a machine opens, not when the job is queued |
-| `--setup 'CMD'` | a shell line run once on each fresh machine, in the project folder, before the command: install what the machine lacks. **Often it is not needed:** at Colab and Kaggle the packages the sent code imports are looked for before the command starts, and those not found are added at the version the job's Python has here (from PyPI, or a public https git address at the same commit). What the machine has stays as it is, also where its version is another one: when the job needs the very versions used here, give `--setup`. A package installed here from a folder or a private index is not looked for there, and the submission says so. Of names several packages share (`google`, `azure`) only the first part is looked for, so give those with `--setup`. The log names what was added and what could not be. For a project with a `uv.lock`: `--setup 'pip install -q uv && uv sync -q --frozen'` (with the project's own `--extra`). `pyproject.toml`, `uv.lock`, `.python-version` and the readme are then sent, and the job runs with the Python that line makes, unless `--remote-python` names another. Other files a program loads by name, such as Hydra's settings, need `--also` |
+| `--setup 'CMD'` | a shell line run once on each fresh machine, in the project folder, before the command. Switches off "The packages a job needs there" |
 | `--fetch-back DIR` | required: the folder, inside `--repo`, the job writes its results to. It comes home every few minutes (every half hour where the run goes on by itself, below) and at the end, always as whole files: one the job is writing at that moment waits for the next time, and one it keeps open, such as a log it adds to, until nothing was added for two minutes or the job ends (`--fetch-to` puts it elsewhere). It may not hold source files. What is in the folder is also sent there, so that the job finds what it would find here; what the command does not write there never comes back |
 
 What happens to the job:
@@ -1489,8 +1490,8 @@ and starts the worker: under launchd on macOS, under your own systemd on Linux (
 not signed in), by hand elsewhere. It needs Python 3.9 or newer there and no root (on a Mac without Python, `python3` offers to install it). Then, back on the machine that
 has these tools, send it "A first job on a new machine", and after that your own work:
 
-    gpujobs-submit --site mymac --accel M2Pro --what 'train on the Mac' --repo ~/myproj --entry train.py --setup 'uv sync' \
-        --fetch-back results --class resume --resume-ok --no-check 'why' --project myproj -- .venv/bin/python train.py
+    gpujobs-submit --site mymac --accel M2Pro --what 'train on the Mac' --repo ~/myproj --entry train.py \
+        --fetch-back results --class resume --resume-ok --no-check 'why' --project myproj -- python train.py
 
 - `gpujobs-pool list --now` names the kind for `--accel` and says whether the machine is ready. The code must support what it has: `mps` on an Apple GPU, `xpu` on an Intel one.
 - **A closed lid loses nothing.** The run sleeps with the machine and goes on when it wakes, and its time limit stands still
@@ -1502,6 +1503,17 @@ has these tools, send it "A first job on a new machine", and after that your own
   `uninstall` do what they say. `gpujobs-pool remove mymac` here takes the machine out, with its key.
 - Results come here every `sync_every_s`, and into the job's folder at its next look (`retry_no_machine_s`, which `worker install` sets to 10 minutes): files unchanged for a minute, and newer ones no program has open for writing.
 - The worker renews itself from the tools installed here. An unused GPU is not noticed there, so nothing is stopped for it.
+
+#### The packages a job needs there
+
+On another machine, a repository with a `uv.lock` gets that whole environment built in the job's folder, and the command and `--check` run with its Python.
+Nothing installed there is used, nor its user's settings of `uv`. It takes about a minute the first time (74 s for 6.7 GB at a Colab T4), then seconds; at most `[tuning] environment_timeout_s` (600).
+
+- Extras and groups holding a package the code imports are added. Of PyTorch extras (indexes ending `cu132`, `cu126`, `xpu`, `cpu`) the fitting one is taken: on NVIDIA
+  the newest CUDA build of the driver's major version or older, on an Intel GPU `xpu`, else `cpu`.
+- A machine for which a package has no build is left out, and the package named. So is one the code imports, installed here but not locked (`uv add NAME`).
+- Without `uv.lock`, standard-library code runs with the machine's `python3`; other code is refused there (`uv lock`).
+- `--setup` or `--remote-python` switches this off. For the machine's own packages: `--remote-python python3` with `--site`, `NAME=python3` without.
 
 ### The Machines page
 
@@ -1619,8 +1631,7 @@ In place of `WHERE`, with the name that `gpujobs-pool list` shows for the machin
 
 Then `cat ~/hello/out/where.txt`. Where Colab is your only machine with a GPU, the last row waits an hour before it uses the credit; `--paid now --paid-why 'a first try'` starts it at once. With `--dry-run` before the `--` it shows what would be done and queues nothing.
 
-For your own work, two things more. The other machine needs your packages: `--setup` makes the environment on one that is lent, and on another slurm the command names
-the Python of an environment that is there. And code for an Apple or Intel GPU must choose that device itself.
+For your own work, packages come from its `uv.lock`, and code for an Apple or Intel GPU must choose that device itself.
 
 ### Lending a machine or an account
 

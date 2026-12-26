@@ -11,6 +11,7 @@ import math
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -168,11 +169,10 @@ def test_results_that_cannot_be_saved_there_take_no_others_with_them(service: Se
     assert (Path(work.fetch[0][1]) / "x").exists()
 
 
-def test_missing_packages_are_seen_to_there_and_end_no_run(service: Service, work: Work, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PIP_NO_INDEX", "1")
-    run = run_of(service)
-    run.start(dataclasses.replace(work, packages=(("zz_no_such", "zz-no-such==1"),)), check="", until=time.time() + 100)
-    assert b"not added: zz-no-such==1 (" in run.log(0) and run.poll().exit == 3
+@pytest.mark.parametrize(("how", "said"), [("exit 0", "environment built there from uv.lock"), ("echo no wheel >&2; exit 2", "could not be built there from uv.lock: no wheel")])
+def test_the_environment_is_built_there_first_and_a_run_without_it_never_starts(service: Service, work: Work, built_by: Callable[[str], str], how: str, said: str) -> None:
+    run_of(service).start(dataclasses.replace(work, environment=built_by(how)), check="", until=time.time() + 100)
+    assert said in run_of(service).log(0).decode() and (service.outcome.get("exit") == 3) == (how == "exit 0")
 
 
 def test_a_package_of_the_machine_does_not_stand_in_for_the_jobs(service: Service, work: Work) -> None:

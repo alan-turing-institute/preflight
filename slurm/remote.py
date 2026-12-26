@@ -389,7 +389,8 @@ def fetch_folders(arguments: argparse.Namespace) -> list[tuple[str, str]]:
     return pairs
 
 
-def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
+def submit(arguments: argparse.Namespace, site: site_config.Site, build: tuple[str, str] | None = None) -> str:
+    """`build`: the shell line that makes the job's environment there once the code has gone, and what it reads."""
     remote = pick(site, arguments.site)
     if not remote.submit_command:
         raise RemoteRefused(f"[remote.{arguments.site}] has no submit_command: jobs are not sent there; for a job queued "
@@ -419,6 +420,8 @@ def submit(arguments: argparse.Namespace, site: site_config.Site) -> str:
     print(f"[remote] copied {changed} changed item(s); code on {remote.host} matches this clone")
     if further:  # it runs elsewhere, and the imports are checked on that machine
         return _queued(arguments, remote, command)
+    if build:
+        print(f"[remote] {_run([*there.ssh, there.host, there_line(there.setup, build[0])], f'building the environment on {there.host}', build[1]).strip()}")
     check_imports(there, inside, shipped, python, os.path.relpath(repo, workdir))
     print(f"[remote] Python on {remote.host} loads the code's {len(shipped.names)} top-level name(s) from {root}")
     return _queued(arguments, remote, command)

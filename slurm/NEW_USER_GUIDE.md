@@ -186,6 +186,8 @@ service: ask whoever owns them first.
 `--site kaggle --accel NvidiaTeslaT4` does the same with the free GPU hours Kaggle gives your account each week; there `--spend` is in
 hours, and the results come home only when the run has ended.
 
+Packages there come from your `uv.lock` (README, section 7).
+
 ### Adding a machine of your own
 
 You can add another slurm machine you have an ssh login for, or your own Colab or Kaggle account, without asking an admin. It serves your

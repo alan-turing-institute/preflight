@@ -23,7 +23,7 @@ import site_config
 import sites_view
 import slurm_release
 from access import git
-from outside import book, carried, files, lenders, submission
+from outside import book, carried, environment, files, lenders, submission
 from outside.arrivals import unfit
 from outside.provider import DATA, PROJECT, Refused, Work
 from outside.slurm_job import submissions
@@ -309,8 +309,8 @@ def _asks(arguments: argparse.Namespace, there: Remote, check: str, mem: str | N
     return tuple(remote.forwarded(its_own, env))
 
 
-def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, runs: Sequence[Runs], held: str) -> Work:
-    """The job's work at one machine (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go there."""
+def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, runs: Sequence[Runs], held: str) -> tuple[Work, environment.Recipe | None]:
+    """The job's work at one machine and the environment built for it there (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go there."""
     terms, user = lenders.terms(there), gpu_jobs.current_user()
     guest = _guest(arguments, there, user, sent.plan.repo)
     if not guest and (why := there.access.refusal(name, user, arguments.project, sent.plan.repo)):
@@ -321,14 +321,19 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     if held:
         raise Refused(held)
     places_.refuse_left(words_to_find(arguments.command, arguments.check or ""))
-    if not python and isinstance(there, site_config.Outside):  # a machine that is new each time has the packages only where --setup puts them
-        python = submission.made_python(arguments.setup or "", sent.plan.repo, sent.plan.repo / sent.workdir)
+    kinds, recipe, workdir = [kind for kind in terms.accelerators if kind.runs in runs], None, sent.plan.repo / sent.workdir
+    if not python and arguments.setup:
+        python = submission.made_python(arguments.setup, sent.plan.repo, workdir) if isinstance(there, site_config.Outside) else ""
+    elif not python and (recipe := submission.recipe_of(arguments.command, sent.plan, sent.workdir, kinds[0].runs, submission.system_of(name, there, kinds[0].name))):
+        python = recipe.python(sent.plan.repo, workdir, kinds[0].runs)
     words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
                                   translate_word=places_.word,
                                   home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
-    return submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
-                              kinds=tuple(kind.name for kind in terms.accelerators if kind.runs in runs), spend=spend, check="" if asks else words.check, asks=asks, placed=True, guest=guest)
+    work = submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
+                              kinds=tuple(kind.name for kind in kinds), spend=spend, check="" if asks else words.check, asks=asks, placed=True, guest=guest,
+                              built=recipe.text(kinds[0].runs) if recipe else "")
+    return work, recipe
 
 
 def _must_ask(mine: machines.Mine, options: Sequence[Option], works: Mapping[str, Work], project: str, queue: Sequence[gpu_jobs.QueuedJob], now: float) -> str:
@@ -374,11 +379,11 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
     mem = mem if arguments.gpus or mem else f"{here.mem_mb}M"
     (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
-    works, out = {}, {}
+    works, recipes, out = {}, {}, {}
     held = unfit(Path(here) for _, here in sent.folders)
     for each, found in there.items():
         try:
-            works[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, runs=runs, held=held)
+            works[each], recipes[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, runs=runs, held=held)
         except Refused as error:
             out[each] = str(error)
     card_gb, other_gb, split_known = places.needs(name, here.mem_mb or None, arguments.card_gb)
@@ -406,8 +411,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     if waits and arguments.gpus and runs == (Runs.CUDA,) and not arguments.only:
         lines += another_gpu(mine, arguments.project, sent.plan.repo, asked.total_gb, queue, now)
     guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]
-    if any(lenders.new_each_time(lenders.terms(there[each]).kind) for each in works):
-        lines += submission.only_here(arguments, sent)
+    lines += submission.not_locked(recipes.values())
     lines = [*places.table(options, paid, choice.to), *guests, *lines, choice.why]
     return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
 

@@ -300,7 +300,8 @@ def _words(target: Target, site: site_config.Site, level: str, folder: Path) -> 
         python, program = site.node_python, [str(TOOLS / "slurm" / "measure.py")]
     else:
         out += ["--site", target.name, "--repo", str(TOOLS), "--workdir", str(TOOLS), "--entry", "slurm/measure.py",
-                "--fetch-back", specs.MEASURED, "--fetch-to", str(folder)]
+                "--fetch-back", specs.MEASURED, "--fetch-to", str(folder),
+                "--remote-python", "python3"]  # it times the PyTorch that machine has
         python = "python3"
     if isinstance(there, Remote) and not gpu:
         seen = sites_view.saved(target.name, there.host).good

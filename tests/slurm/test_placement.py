@@ -278,14 +278,27 @@ def test_a_setup_that_makes_the_projects_environment_brings_its_files_and_its_py
         world.hand_in("--setup", setup)
     (world.repo / "pyproject.toml").write_text('[project]\nname = "x"\nreadme = "README.md"\nlicense = {file = "GONE"}\n')
     for name in ("uv.lock", "README.md"):
-        (world.repo / name).write_text("x")
+        (world.repo / name).write_text("version = 1")
     work = files.load_work(world.folder(world.hand_in("--setup", setup)) / "work.json")
     assert work.command[0] == work.python[0] == ".venv/bin/python" and {"pyproject.toml", "uv.lock", "README.md"} <= set(work.files) and "GONE" not in work.files
     named = files.load_work(world.folder(world.hand_in("--setup", setup, "--remote-python", "free=mine/python")) / "work.json")
     other = files.load_work(world.folder(world.hand_in("--setup", "pip install -q einops")) / "work.json")
-    assert (named.command[0], other.command[0]) == ("mine/python", "python3") and "uv.lock" not in other.files
+    assert (named.command[0], other.command[0]) == ("mine/python", "python3") and not other.environment
     assert submission.made_python(setup, world.repo, world.repo / "a" / "b") == "../../.venv/bin/python"
     assert submission.made_python("UV_PROJECT_ENVIRONMENT=/x uv sync", world.repo, world.repo) == ""
+
+
+def test_each_machine_gets_the_environment_of_the_lock_file_and_one_that_cannot_is_left_out(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.gpu_free, world.site = False, dataclasses.replace(world.site, outside={"free": dataclasses.replace(FREE, max_open=9)})
+    monkeypatch.setattr(submission.environment, "of", lambda *_: submission.environment.Recipe(".gpujobs-env-x", (), ()))
+    work = files.load_work(world.folder(world.hand_in()) / "work.json")
+    assert work.command[0] == work.python[0] == ".gpujobs-env-x/bin/python" and work.environment
+    old = world.folder(world.hand_in("--remote-python", "free=mine/python")) / "work.json"
+    old.write_text(json.dumps(json.loads(old.read_text()) | {"packages": [["a", "a==1"]]}))  # as older tools queued it
+    assert not files.load_work(old).environment and files.load_work(old).command[0] == "mine/python"
+    assert submission.recipe_of(["torchrun", "run.py"], None, "", None, "") is None  # else it would run with that machine's own packages
+    monkeypatch.setattr(submission.environment, "without_build", lambda *_: "jaxlib")
+    assert world.where(world.hand_in()) != "free"
 
 
 def test_a_service_that_gives_its_hours_for_nothing_needs_no_spend(world: World) -> None:

@@ -78,6 +78,25 @@ def make_cgroup(tmp_path: Path) -> Callable[..., Path]:
     return make
 
 
+@pytest.fixture
+def built_by(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
+    """`make(BODY)`: a uv that notes each call in `uv-calls` and runs that shell line for it, first on the PATH; the text for `Work.environment`."""
+    from outside import environment
+    from site_config import Runs
+
+    def make(body: str, **fields: object) -> str:
+        uv = tmp_path / "uv-bin" / "uv"
+        uv.parent.mkdir(exist_ok=True)
+        uv.write_text(f'#!/bin/sh\n[ "$1" = --version ] && {{ echo uv 9.9.9; exit; }}\necho "$@" >> {tmp_path}/uv-calls\nenv > {tmp_path}/uv-env\n'
+                      f'mkdir -p "$UV_PROJECT_ENVIRONMENT"\n{body}\n')
+        uv.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{uv.parent}{os.pathsep}{os.environ['PATH']}")
+        recipe = environment.Recipe(**{"folder": environment.FOLDER + "new", "files": (), "words": ("--extra", "plots"), "uv": "1.0.0", **fields})
+        return recipe.text(Runs.CUDA)
+
+    return make
+
+
 def with_folders_from_here(work: object, base: Path) -> object:
     """`work` (an outside `Work`) with a folder it reads and one it writes, neither in its repository, and a command that names their parent."""
     from outside.carried import FROM_HERE, landing, sent_whole

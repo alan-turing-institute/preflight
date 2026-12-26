@@ -17,6 +17,7 @@ import pytest
 import remote
 import site_config
 import submit
+from outside import submission
 
 REMOTE = site_config.Remote("box", "sync", data_root="/data/ds")
 
@@ -359,3 +360,22 @@ def test_a_connection_lost_while_queuing_says_the_job_may_be_there(repo: Path, m
                         if "gpujobs-submit" in argv[-1] else box(argv, **kw))
     with pytest.raises(remote.AnswerLost, match="gpujobs-status --site turing"):
         remote.submit(arguments(repo), SimpleNamespace(remotes={"turing": REMOTE}))
+
+
+def test_the_environment_is_built_there_after_the_copy_and_before_the_job_is_queued(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = Box(repo)
+    monkeypatch.setattr(remote.subprocess, "run", box)
+    remote.submit(arguments(repo), SimpleNamespace(remotes={"turing": REMOTE}), ("python3 - text sync/p", "the program"))
+    calls = [call[-1] for call in box.calls]
+    assert calls.index("python3 - text sync/p") > next(at for at, call in enumerate(calls) if "md5sum" in call) and box.sent[0] == "the program" and "gpujobs-submit" in calls[-1]
+
+
+def test_a_job_for_another_site_starts_with_the_python_of_its_lock_file(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(submission.environment, "of", lambda *_: submission.environment.Recipe(".gpujobs-env-x", ("uv.lock",), ()))
+    site = SimpleNamespace(remotes={"turing": REMOTE})
+    more = {"onward": "", "setup": "", "remote_python": None, "check": "python run.py --dry"}
+    built = submission.build_for(arguments(repo, **more), site)
+    assert built.words.command == (".gpujobs-env-x/bin/python", "run.py", "a b") and built.words.check == ".gpujobs-env-x/bin/python run.py --dry"
+    assert built.files == ("uv.lock",) and built.line.startswith("python3 - ") and built.line.endswith(" sync/p")
+    for own in ({"remote_python": "x/python"}, {"command": ["/no/such/python", "run.py"]}, {"onward": "colab"}):  # its submitter sees to it
+        assert submission.build_for(arguments(repo, **{**more, **own}), site) is None
