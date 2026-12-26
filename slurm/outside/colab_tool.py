@@ -231,13 +231,17 @@ def names(*ours: str) -> dict[str, object]:
     before, by which one is known whose answer never came."""
     from colab_cli.common import state
 
-    known = {s.endpoint: s.name for s in state.store.list().values()}
+    known, addresses = {s.endpoint: s.name for s in state.store.list().values()}, {}
     if _public():
         ids = {_runtime(name): name for name in ours}
         for found in (_call("GET", "runtimes") or {}).get("runtimes", []):
             if found["name"] in ids:
-                known[(found.get("connectionInfo") or {}).get("endpoint") or found["name"].removeprefix("runtimes/")] = ids[found["name"]]
-    return {a.endpoint: known.get(a.endpoint, "") for a in state.client.list_assignments()}
+                link = found.get("connectionInfo") or {}
+                known[link.get("endpoint") or found["name"].removeprefix("runtimes/")] = ids[found["name"]]
+                addresses[link.get("url") or ""] = ids[found["name"]]
+    # the two lists may give one machine two ids; then its address in the one holds its id in the other (seen 26 December 2026)
+    return {a.endpoint: known.get(a.endpoint) or next((name for url, name in addresses.items() if f"-{a.endpoint}-" in url), "")
+            for a in state.client.list_assignments()}
 
 
 def credit() -> dict[str, object]:

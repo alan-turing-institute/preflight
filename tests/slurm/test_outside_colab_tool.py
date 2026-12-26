@@ -54,6 +54,8 @@ class Google:
             if "error" not in self.answer:
                 self.runtimes[f"runtimes/{params['runtimeId']}"] = {"runtimeSpec": json["runtimeSpec"], "connectionInfo": LINK, "name": f"runtimes/{params['runtimeId']}"}
             body = {"name": "operations/1", **self.answer}
+        elif path == "runtimes":
+            body = {"runtimes": list(self.runtimes.values())}
         elif path == "operations/1":
             body = {"name": path, **self.answer}
         elif method == "DELETE":
@@ -155,3 +157,13 @@ def test_a_machine_is_found_and_closed_after_the_setting_changed(google: Google,
     assert colab_tool.find("gj-2", "T4") == {"endpoint": endpoint} and colab_tool.offered() == {"offered": None}
     colab_tool.close("gj-2", "T4")
     assert not google.listed and not google.records
+
+
+def test_a_machine_of_ours_that_the_list_shows_under_another_id_keeps_its_name(google: Google) -> None:
+    """Else the page tells the owner to close, as opened elsewhere, the machine our own job works on (job 5460, 26 December 2026)."""
+    colab_tool.open_machine("gj-1", "A100")
+    found = next(iter(google.runtimes.values()))
+    found["connectionInfo"] = {**found["connectionInfo"], "url": "https://8080-gpu-a100-x1-b.region.example"}
+    google.lend("gpu-a100-x1")
+    google.lend("gpu-a100-x")  # opened in a browser
+    assert colab_tool.names("gj-1", "gj-2") == {"gpu-a100-x1": "gj-1", "gpu-a100-x": ""}
