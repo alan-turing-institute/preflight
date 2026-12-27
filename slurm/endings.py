@@ -7,10 +7,17 @@ import signal
 from enum import StrEnum
 
 #: The most letters of a cause; it is cut at a word.
-LONGEST = 70
+LONGEST = 90
+#: A failure in the code's own words that do not fit: the opened job tells them.
+OWN_CHECK = "A long error message: open a job to read it"
+#: The name of a function or a set before the reason ("ours_folds: ..."), or the same word twice ("abalone: abalone/x.csv is missing").
+_CODE_NAME = re.compile(r"^(?:\w+_\w+:\s+|(\w+):\s+(?=\1\b))")
+#: Where a reason ends and advice or detail begins.
+_REASON_ENDS = re.compile(r"[.:;]\s+(?=[Rr]un\b)|\.\s+(?=[A-Z])|;\s+")
 #: A shell's code for a command it cannot find (POSIX, sh: Exit Status for Commands).
 NOT_FOUND = "127:0"
-NO_ERROR, NO_LOG = "No error in the log", "No log"
+NOT_KNOWN = "Reason not known"
+NO_ERROR, NO_LOG = f"{NOT_KNOWN}: no error in its log", f"{NOT_KNOWN}: no log"
 
 #: slurm's words for an end that says by itself why (sacct(1), JOB STATE CODES).
 BY_STATE = {"OUT_OF_MEMORY": "Ran out of memory", "TIMEOUT": "Ran out of time", "NODE_FAIL": "The machine went down", "BOOT_FAIL": "The machine did not start"}
@@ -48,8 +55,9 @@ def _tail(path: str) -> str:
 
 
 def _cut(text: str) -> str:
-    words = " ".join(text.split())
-    return words if len(words) <= LONGEST else words[: LONGEST + 1].rsplit(" ", 1)[0].rstrip(",;:(") + " ..."
+    """The reason alone; one that is still too long is told in the opened job, never in half."""
+    words = _REASON_ENDS.split(_CODE_NAME.sub("", " ".join(text.split())), maxsplit=1)[0].rstrip(".")
+    return words if 0 < len(words) <= LONGEST else OWN_CHECK
 
 
 def _signal(exit_code: str) -> str:

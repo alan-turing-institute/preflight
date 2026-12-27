@@ -179,6 +179,7 @@ class Account:
     lasts_days: float | None = None  # what is left, at the rate of the last `rate_days`; None: not paid with, or nothing was used
     rate_days: float = 0.0
     open_lent: int = 0  # machines open for people the account is lent to; each takes a place too
+    asked_here: int = 0  # of `open_here`, those the service has not given yet
 
     @property
     def queues(self) -> bool:
@@ -325,7 +326,7 @@ def _gpus_label(free: int, gpus: int) -> str:
 def _busy(gpus: int, gpus_free: int, cores_free: int) -> tuple[State, str]:
     if gpus:
         if gpus_free and not cores_free:  # a job needs a core as well as the GPU
-            return State.BUSY, "No core free"
+            return State.BUSY, "All cores taken"
         return State.FREE if gpus_free else State.BUSY, _gpus_label(gpus_free, gpus)
     return (State.FREE, "Free") if cores_free else (State.BUSY, "In use")
 
@@ -512,9 +513,9 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
         rate = book.rate(entries, kind.name)
         return Offer(kind.name, kind.runs, kind.memory_gb, kind.cores, kind.ram_gb, kind.rate if rate is None else rate, rate is not None,
                      measured.spec(measuring.Target(name, there, kind.name)),
-                     _ours(entries, opened, kind.name), kind.count, tuple(run.user for run in others if run.spell.accelerator == kind.name))
+                     _ours(entries, set(opened) - set(asked), kind.name), kind.count, tuple(run.user for run in others if run.spell.accelerator == kind.name))
 
-    opened, others = guard.left_open(name, there.access.file), _open_for_others(name)
+    opened, asked, others = guard.left_open(name, there.access.file), guard.not_given(name, there.access.file), _open_for_others(name)
     promised, why = _promised(name)
     good, failure = view.good, view.failure
     rate_days = mine.site.tuning.credit_rate_days
@@ -524,7 +525,7 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
         balances.last_rise(balances.read(name, there.access.file)), promised, why,
         good.at if good else None, _silence(failure),
         bool(good) and _old(mine.site, there, good.at, now),
-        _spenders(name, measured.queue, entries), _lasts_days(good.credit if good else None, entries, rate_days, now), rate_days, len(others))
+        _spenders(name, measured.queue, entries), _lasts_days(good.credit if good else None, entries, rate_days, now), rate_days, len(others), len(asked))
 
 
 # -- all of it ----------------------------------------------------------------------------------------------------------

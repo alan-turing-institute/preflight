@@ -119,6 +119,9 @@ class Used:
     started: float
     ended: float
     elapsed_s: float
+    state: str = ""  # how it ended; "" in what was kept before 27 December 2026, until it is read once more
+    what: str = ""
+    submitted: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -213,8 +216,15 @@ def sent(name: str, host: str) -> list[Sent]:
 
 
 def used(name: str) -> list[Used]:
-    """What has ended there of ours, on whatever hosts its name has meant."""
-    return _records(fetch_record.user_state_home() / USED / f"{name}.jsonl", Used)
+    """What has ended there of ours, on whatever hosts its name has meant; of a job written twice, what was written last."""
+    return list({(entry.host, entry.job, entry.name): entry for entry in _records(fetch_record.user_state_home() / USED / f"{name}.jsonl", Used)}.values())
+
+
+def ended(name: str, reading: Reading | None) -> tuple[Job, ...]:
+    """Ours that have ended there, of any age: a reading forgets them after `sent_days`."""
+    found = {(entry.job, entry.name): Job(entry.job, entry.name, entry.state or GONE, gpus=entry.gpus, cpus=entry.cpus, what=entry.what, submitted=entry.submitted,
+                                          started=entry.started, ended=entry.ended, elapsed_s=entry.elapsed_s if entry.started else 0.0) for entry in used(name)}
+    return tuple((found | {(job.job, job.name): job for job in (reading.jobs if reading else ()) if job.over}).values())
 
 
 def used_names() -> list[str]:
@@ -224,11 +234,12 @@ def used_names() -> list[str]:
 
 def _keep_used(name: str, reading: Reading) -> None:
     """Write each job of the reading that has ended, once. One the accounting never told of (`GONE`) has no times to count."""
-    kept = {(entry.host, entry.job, entry.name) for entry in used(name)}
+    kept = {(entry.host, entry.job, entry.name) for entry in used(name) if entry.state}
     for job in reading.jobs:
         if job.over and job.state != GONE and (reading.host, job.job, job.name) not in kept:
             _append(fetch_record.user_state_home() / USED / f"{name}.jsonl",
-                    Used(reading.host, job.job, job.name, job.gpus, job.cpus, job.started, job.ended, job.elapsed_s or max(job.ended - job.started, 0.0)))
+                    Used(reading.host, job.job, job.name, job.gpus, job.cpus, job.started, job.ended, job.elapsed_s or (max(job.ended - job.started, 0.0) if job.started else 0.0),
+                         job.state, job.what, job.submitted))
 
 
 # -- one reading --------------------------------------------------------------------------------------------------------

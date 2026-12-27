@@ -1,0 +1,16 @@
+<div class="lists">
+<section class="card" aria-labelledby="h-projects"><div class="card-head"><h2 id="h-projects">Projects</h2></div>$projects</section>
+<div>
+<section class="card" aria-labelledby="h-machines"><div class="card-head"><h2 id="h-machines">Machines</h2></div>$machines</section>
+<section class="card" aria-labelledby="h-people"><div class="card-head"><h2 id="h-people">People</h2></div>$people</section>
+</div>
+</div>
+<section class="card more-use" aria-label="More">
+<details class="tap" data-key="use-days"><summary><span>By day</span></summary>
+<div class="card-head"><h3 id="h-chart">GPU-hours by project</h3><span class="segmented" aria-label="Group by">$buckets</span></div>$chart
+<div class="card-head"><h3>Core-hours by project</h3></div>$core_chart</details>
+<details class="tap" data-key="use-cores"><summary><span>Processor cores</span></summary>$cores</details>
+<details class="tap" data-key="use-table"><summary><span>All numbers as a table</span></summary>
+<div class="table-wrap"><table class="uses"><thead><tr><th scope="col">Project</th><th scope="col" class="r">GPU-hours</th><th scope="col" class="r">core-hours</th><th scope="col" class="r" title="Of the core-hours of ended jobs, those they really used">used</th></tr></thead><tbody>$table</tbody></table></div></details>
+<details class="tap" data-key="use-counted"><summary><span>What is counted</span></summary><p>What jobs held: one GPU for an hour is a GPU-hour, four cores for an hour are 4 core-hours. Of machines outside this cluster, your own jobs. Other people's own accounts are private to them and not in this.</p></details>
+</section>

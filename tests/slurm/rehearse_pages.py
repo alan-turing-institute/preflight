@@ -59,7 +59,7 @@ def backend(app: ModuleType, shown: Shown, requests: Path, *, moving: bool) -> o
             pool, silent = real.pool(), app.pool_view.State.SILENT
             return pool and dataclasses.replace(pool, machines=tuple(dataclasses.replace(m, state=silent, label="No answer") if m.host else m for m in pool.machines))
 
-        instead = {"queue": lambda: None, "history": lambda *_a, **_k: [], "pool": quiet}
+        instead = {"queue": lambda: None, "history": lambda *_a, **_k: None, "used": lambda *_a, **_k: [], "recorded": lambda _name: None, "pool": quiet}
     changed = dataclasses.replace(real, **instead)
     if moving:
         return changed

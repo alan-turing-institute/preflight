@@ -11,6 +11,7 @@ Work is named by its submission (`Entry.work`), never by its job number, which s
 from __future__ import annotations
 
 import contextlib
+import functools
 import dataclasses
 import fcntl
 import json
@@ -81,11 +82,18 @@ def write(path: Path, entry: Entry) -> None:
 def read(path: Path) -> dict[str, Entry]:
     """The newest entry of each machine, in the order they were opened. A line that cannot be read (a write cut by a
     crash) is named and skipped: the machine's line before it still counts."""
-    found: dict[str, Entry] = {}
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        now = path.stat()
     except FileNotFoundError:
-        return found
+        return {}
+    return dict(_read(path, now.st_mtime_ns, now.st_size))
+
+
+@functools.lru_cache(maxsize=32)
+def _read(path: Path, _changed: int, _size: int) -> dict[str, Entry]:
+    """A page reads every book several times over; one that has not changed is read once."""
+    found: dict[str, Entry] = {}
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for number, line in enumerate(lines, 1):
         try:
             entry = gpu_jobs.typed(Entry(**json.loads(line)))

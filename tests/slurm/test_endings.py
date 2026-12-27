@@ -23,11 +23,13 @@ from endings import Outcome
     ("FAILED", "1:0", "KeyError: 'today'", "KeyError: 'today'"),
     ("FAILED", "1:0", "AssertionError", "AssertionError"),
     ("FAILED", "1:0", "campaign.readout.CheckpointUnresolvable: /a/seed0/x.json picks /b/y", "Checkpoint unresolvable"),
-    ("FAILED", "1:0", "ValueError: a rather long message that goes on well past what a list can show in a line", "a rather long message that goes on well past what a list can show in a ..."),
+    ("FAILED", "1:0", "ValueError: a rather long message that goes on and on, well past what any list could ever show in one line of it, and further", endings.OWN_CHECK),
+    ("FAILED", "1:0", "ValueError: our_folds: the largest fits need the GPU; run it with --gpu", "the largest fits need the GPU"),
+    ("FAILED", "1:0", "SystemExit: abalone: abalone/data.csv is missing: run `python -m fetch abalone`", "abalone/data.csv is missing"),
 ])
 def test_a_cause_is_short_and_plain(state: str, exit_code: str, line: str | None, said: str) -> None:
     found = endings.cause(state, exit_code, line)
-    assert found == said and len(found) <= endings.LONGEST + len(" ...")
+    assert found == said and len(found) <= endings.LONGEST
 
 
 def test_what_differs_only_by_the_run_is_one_cause() -> None:

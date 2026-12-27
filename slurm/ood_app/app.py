@@ -21,9 +21,10 @@ import subprocess
 import sys
 import time
 from bisect import bisect_left, bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -33,6 +34,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import agent
+import endings
 import fetch_record
 import gpu_jobs
 import jobs_view
@@ -48,6 +50,7 @@ import site_config
 import sites_view
 import specs
 import usage
+from endings import Outcome
 from gpu_jobs import QueuedJob
 from outside import borrowed, guard, lenders, other_slurm
 from placement import record as placed
@@ -65,6 +68,12 @@ ACTION_TIMEOUT_S = 60
 DEFAULT_WINDOW_DAYS = 7
 PROJECTS_DEFAULT_DAYS = 7
 PRESET_DAYS = (7, 30, 90)
+DAY = timedelta(days=1)  # what History shows unasked, and what "Last finished" does
+DAY_WORDS = "24 hours"
+CAUSES_IN_SIGHT, CAUSES_SHOWN, JOBS_OF_A_CAUSE = 5, 25, 8
+LAST_LINE_CHARS = 400
+NO_RECORDS = "Slurm's records do not answer"
+LOG_READERS = 8  # reading a log is waiting for a disk or the network
 HISTORY_PAGE = 50
 RECENT_ROWS, RECENT_ON_A_PHONE = 10, 5  # the queue page's last finished jobs; History has them all
 #: The queue page's list of jobs: where a heading, Apply, Clear and the skip link lead.
@@ -237,6 +246,9 @@ class OtherSite:
 
     name: str
     jobs: tuple[sites_view.Job, ...] = ()  # ours there
+    ended: tuple[sites_view.Job, ...] = ()  # and those that have ended, of any age
+    silent: bool = False  # it does not answer now
+    read_at: float = 0.0  # its last answer
 
 
 def _other_sites() -> list[OtherSite]:
@@ -247,7 +259,7 @@ def _other_sites() -> list[OtherSite]:
     with contextlib.suppress(OSError):  # the page is worth more than a fresh figure
         sites_view.start_refresh(site)
     views = [(name, sites_view.saved(name, there.host)) for name, there in sites_view.viewed(site).items()]
-    return [OtherSite(name, view.good.jobs if view.good else ()) for name, view in views]
+    return [OtherSite(name, view.good.jobs if view.good else (), sites_view.ended(name, view.good), bool(view.failure), view.good.at if view.good else 0.0) for name, view in views]
 
 
 def _pool() -> pool_view.Pool | None:
@@ -308,7 +320,9 @@ class Backend:
     events: Callable[[str | None], list[gpu_jobs.Event]] = gpu_jobs.events
     elapsed: Callable[[], Mapping[str, str]] = _elapsed_by_job
     efficiency: Callable[..., jobs_view.Efficiency] = jobs_view.efficiency
-    history: Callable[..., list[jobs_view.HistoryRow]] = jobs_view.history
+    history: Callable[..., list[jobs_view.HistoryRow] | None] = jobs_view.history  # None: slurm does not answer
+    recorded: Callable[[str], float | None] = usage.recorded_since  # (a machine outside this slurm, or ""): since when its jobs are kept
+    failures: dict[tuple[object, ...], tuple[str, str]] = field(default_factory=dict)  # why each job failed, once read: its log no longer changes
     log_tail: Callable[..., str] = jobs_view.log_tail
     viewer: Callable[[], str] = _viewer
     is_admin: Callable[[str], bool] = _is_admin
@@ -476,7 +490,7 @@ def _page(backend: Backend, title: str, body: str, *, root: str, tab: Tab | None
     return _template("layout.html").substitute(
         title=esc(title), root=root, body=body, viewer=esc(viewer), role=role, sign_out=sign_out, tabs=tabs, host=esc(backend.host()),
         assets=_assets_version(),
-        jobs=f"#{QUEUE_ANCHOR}" if tab is Tab.QUEUE else f"{root}{Tab.QUEUE}#{QUEUE_ANCHOR}",
+        jobs=f"#{QUEUE_ANCHOR}" if tab is Tab.QUEUE else f"#{HISTORY_ANCHOR}" if tab is Tab.HISTORY else f"{root}{Tab.QUEUE}#{QUEUE_ANCHOR}",
     )
 
 
@@ -641,7 +655,7 @@ def project_slots(jobs: Iterable[tuple[datetime, str, float]], now: datetime) ->
 
 
 def _project_slots() -> dict[str, int]:
-    """`project_slots` from slurm's accounting (`sacct -X -P`; a name with `|` stays whole: it is the last field)."""
+    """`project_slots` from what ended of ours at other slurms, and this slurm's accounting (`sacct -X -P`; a name with `|` stays whole: it is the last field)."""
     now = datetime.now()  # noqa: DTZ005 - local, like the times sacct prints
     since = (now - SLOT_REPLAY - timedelta(days=max(PRESET_DAYS))).strftime("%Y-%m-%dT%H:%M:%S")
     out = jobs_view.run_command(["sacct", "-a", "-n", "-X", "-P", "-S", since, "-o", "Submit,ElapsedRaw,AllocCPUS,JobName"])
@@ -652,6 +666,8 @@ def _project_slots() -> dict[str, int]:
             jobs.append((datetime.fromisoformat(submit), jobs_view.project_of(name), int(elapsed or 0) * int(cpus or 0) / 3600))
         except ValueError:
             continue  # a field slurm left "Unknown"
+    jobs += [(_at(job.started) or now, jobs_view.project_of(job.name), job.cpus * job.elapsed_s / jobs_view.SECONDS_PER_HOUR)
+             for name in sites_view.used_names() for job in sites_view.used(name) if job.started]
     return project_slots(jobs, now)
 
 
@@ -769,7 +785,7 @@ def _stamp(when: datetime | None) -> float | None:
 def _matches(text: str, *fields: object) -> bool:
     """Whether every word of the search `text` appears in the fields, case ignored; an empty search matches all."""
     hay = " ".join(str(f) for f in fields if f).casefold()
-    return all(word in hay for word in text.casefold().split())
+    return all(word.removeprefix("#") in hay for word in text.casefold().split())  # a number may be written as the pages write it
 
 
 @dataclass(frozen=True)
@@ -1220,7 +1236,8 @@ def _account_line(a: pool_view.Account, there: list[dict[str, object]], queued: 
     state, label = a.now
     kinds = dict.fromkeys(_offered(o) for o in sorted(a.offers, key=lambda o: o.rate) if o.runs != site_config.Runs.CPU)
     left = f"credit left: {a.left:.1f} {a.credit.unit}{f', renews {a.renews:%-d %b}' if a.renews else ''}" if a.left is not None and not a.endless and a.credit else ""
-    opened = f"{jobs_view.counted(a.open_here + a.open_lent, 'machine')} open" if a.open_here + a.open_lent else ""
+    given = a.open_here - a.asked_here + a.open_lent
+    opened = ", ".join(filter(None, (f"{jobs_view.counted(given, 'machine')} open" if given else "", f"{a.asked_here} asked for" if a.asked_here else "")))
     if queued and not there and a.open_here and not a.open_lent and state in {pool_view.State.BUSY, pool_view.State.FREE}:
         state, label, opened = pool_view.State.BUSY, "Queued there", f"{a.open_here} asked for"  # the service has not given them yet
     return Line(
@@ -1500,13 +1517,6 @@ def _share(used: float, total: float) -> float | None:
     return used / total if total else None
 
 
-def _tiles(items: list[tuple[str, str, str]]) -> str:
-    return '<div class="tiles">' + "".join(
-        f'<div class="card tile"><div class="k">{esc(k)}</div><div class="v num">{esc(v)}</div><div class="note">{esc(n) or "&nbsp;"}</div></div>'
-        for k, v, n in items
-    ) + "</div>"
-
-
 _REQUEUE_HINT = ' title="A requeued job counts from when it went back into the queue"'
 
 
@@ -1559,6 +1569,7 @@ class JobLine:
     runs_title: str = ""
     where_title: str = ""
     exit_words: str = ""
+    cause: str = ""  # why it failed, in a list that says it
     waited: int | None = None  # seconds it has waited, when it has not started: told in place of the start and the run time
     sent_html: str = ""  # the cell that says when it was queued and for how long, in a list that has that column
 
@@ -1752,6 +1763,12 @@ def _elsewhere_rows(there: Sequence[tuple[str, sites_view.Job]], titles: Mapping
     return rows
 
 
+def _all_rows(backend: Backend, now: datetime) -> list[dict[str, object]]:
+    """Every unfinished job, of this slurm and ours at the others, under the machine it stands at on every page."""
+    titles = _titles(backend.pool_site() or backend.site())
+    return _queue_rows(backend, backend.events(None)) + _elsewhere_rows(_our_jobs_elsewhere(backend), titles, now, backend.viewer())
+
+
 def _why_waits(r: Mapping[str, object], root: str) -> str:
     """Why a queued job is not running, in a few words of its `cause`; the jobs it waits for by name."""
     match r["cause"]:
@@ -1874,8 +1891,9 @@ def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: T
             used = r.cpu_s / r.elapsed_s if r.start and r.cpu_s is not None and r.elapsed_s else None
             cores = Figure(f"{r.cpus} asked") if used is None or not r.cpus else Figure(f"{used:.1f} of {r.cpus}", used / r.cpus, warns=False)
         if r.req_mem_bytes:
-            memory = (Figure(_of(r.max_rss_bytes, r.req_mem_bytes), r.max_rss_bytes / r.req_mem_bytes,
-                             title=_others(average=_size(r.avg_rss_bytes) if r.avg_rss_bytes else "")) if r.start and r.max_rss_bytes
+            peak = jobs_view.peak_memory(record) or r.max_rss_bytes
+            memory = (Figure(_of(peak, r.req_mem_bytes), peak / r.req_mem_bytes,
+                             title=_others(average=_size(r.avg_rss_bytes) if r.avg_rss_bytes else "")) if r.start and peak
                       else Figure(f"{_size(r.req_mem_bytes)} asked"))
     about = _about(told.what, str(record.get("job_class") or _class_of(r.name)))
     return JobLine(r.job_id, _job_link(root, r.job_id, _short(r.name), about), kind, label, r.project, r.user,
@@ -1917,15 +1935,21 @@ def _job_row(line: JobLine, now: datetime, labels: Mapping[str, str]) -> str:
         return f' title="{esc(text)}"' if text else ""
 
     code = f'<div class="exit-bad small">{esc(line.exit_words)}</div>' if line.exit_words else ""
+    why = f'<div class="{_bad(line.cause)} small">{_wraps(line.cause)}</div>' if line.cause else ""
     level = f'<td class="level">{_priority(line.level)}</td>' if not line.sent_html else ""  # History has no such column
     times = (moment("started", "started", line.second, line.first) + f'<td class="num took">{esc(_duration(line.run_for))}</td>' if line.waited is None
              else f'<td class="num waited" colspan="2">queued {esc(_duration(line.waited))}</td>')
     return (f'<tr class="job {line.kind}"><td class="state"{hover(line.badge_title)}>{_badge(line.kind, line.badge)}{code}</td>'
-            f'<td class="lead">{line.name_html}</td>{level}<td class="pj">{_project(line.project)}</td>'
+            f'<td class="lead">{line.name_html}{why}</td>{level}<td class="pj">{_project(line.project)}</td>'
             f'<td class="user">{esc(line.user)}</td>'
             f'<td class="runs"{hover(line.runs_title)}>{esc(line.runs_on)}</td><td class="where"{hover(line.where_title)}>{line.where_html}</td>{line.sent_html}'
             f"{moment('queued', 'queued', line.first)}{times}"
             f"{_figure_cell('cores', 'cores', line.cores)}{_figure_cell('memory', 'memory', line.memory)}</tr>")
+
+
+def _bad(cause: str) -> str:
+    """The class of a reason: one that is not known is no alarm."""
+    return "muted" if cause.startswith(endings.NOT_KNOWN) else "exit-bad"
 
 
 def _priority(level: str) -> str:
@@ -1939,17 +1963,18 @@ def _job_card(line: JobLine, now: datetime, labels: Mapping[str, str], key: str 
         return esc(_short_clock(moment, now)) if moment else ""
 
     comma = "" if line.kind != Kind.PAUSED or line.said.startswith("by ") else ","
-    exit_words = f', <span class="exit-bad">{esc(line.exit_words)}</span>' if line.exit_words else ""
+    place = f" · {line.place_html}" if key != "job" and line.place_html else ""  # an unfinished one stands under its machine
+    exit_words = f', <span class="{_bad(line.cause)}">{_wraps(line.cause or line.exit_words)}</span>' if line.cause or line.exit_words else ""
     facts = (("Number", f"#{esc(line.job)}"), ("User", esc(line.user)), ("Runs on", esc(line.runs_title or line.runs_on)), ("Machine", line.place_html),
              (labels["queued"], when(line.first)), (labels["started"], when(line.second)), (labels["running"], esc(_duration(line.run_for)) if line.run_for is not None else ""),
              *((name, esc(figure.words) + (f" ({esc(figure.title)})" if figure.title else "")) for name, figure in (("Cores", line.cores), ("Memory", line.memory))),
-             *line.about, ("How", esc(line.badge_title)))
+             *line.about, ("Ended with", esc(line.exit_words) if key != "over" else ""), ("How", esc(line.badge_title)))
     wide = {label for label, _value in line.about}  # sentences: they take the whole width
     told = "".join(f'<dt class="long">{esc(label)}</dt><dd class="long">{value}</dd>' if label in wide else f"<dt>{esc(label)}</dt><dd>{value}</dd>" for label, value in facts if value)
     link = f'<p><a class="go-to" href="{esc(line.page)}">Log{", pause, cancel" if line.kind in {k for k, _title in PARTS} else " and details"} →</a></p>' if line.page else ""
     level = f'<span class="priority {esc(line.level)}"><span class="sr-only">Priority </span>{esc(line.level.capitalize())}</span>' if line.level in LEVEL_HELP else "<span></span>"
     return (f'<details class="jcard {line.kind}" data-key="{key}-{esc(line.job)}"><summary><span><b>{_wraps(line.short)}</b>'
-            f'<small><i>{esc(line.badge)}</i>{comma} {line.said}{exit_words}<br>{esc(line.project)}</small></span>{level}</summary><dl class="facts">{told}</dl>{link}</details>')
+            f'<small><i>{esc(line.badge)}</i>{comma} {line.said}{exit_words}<br>{esc(line.project)}{place}</small></span>{level}</summary><dl class="facts">{told}</dl>{link}</details>')
 
 
 def _sections(lines: Sequence[Line], rows: Sequence[Mapping[str, object]], root: str, now: datetime, cores_free: int | None, parts_of: int) -> str:
@@ -1999,9 +2024,9 @@ def _no_match(words: str, query: Mapping[str, list[str]], root: str) -> str:
     return (f'<div class="empty"><strong>{words}</strong>Clear a filter or the search. {QUEUE_VIEW.clear(query, root)}</div>')
 
 
-def _filters(words: list[str], key: str, form: str, clear: str) -> str:
+def _filters(words: list[str], key: str, form: str, clear: str, unset: str = "Filters and search") -> str:
     """The search and the filters (`form`) behind one button that says what is set (`words`), with the link that clears them beside it."""
-    return f'<details class="filters{" set" if words else ""}" data-key="{key}"><summary>{esc(", ".join(words) or "Filters and search")}</summary>{form}</details>{clear}'
+    return f'<details class="filters{" set" if words else ""}" data-key="{key}"><summary>{esc(", ".join(words) or unset)}</summary>{form}</details>{clear}'
 
 
 Ended = jobs_view.HistoryRow | tuple[str, sites_view.Job]  # a job that is over: of this slurm, or (machine, job) of another
@@ -2017,12 +2042,12 @@ def _ended(finished: Sequence[jobs_view.HistoryRow], there: Sequence[tuple[str, 
 
 def _ended_row(item: Ended, backend: Backend, titles: Mapping[str, str], query: Mapping[str, list[str]]) -> dict[str, object]:
     """A job that is over as the search and the filters read a row. Its record is read only for a search, which looks in
-    its description."""
+    its description and its machine, and to sort."""
     if isinstance(item, jobs_view.HistoryRow):
-        record = (backend.record(item.job_id, user=item.user) or {}) if QUEUE_VIEW.setting(query, "q") else {}
+        told = _told(backend)(item) if any(QUEUE_VIEW.setting(query, key) for key in ("q", "sort")) else Told()
         job_id, name, user, node, project = item.job_id, item.name, item.user, item.node, item.project
         kind, label, level = *_result(item.state), item.level
-        place, what = _place(node, "", titles) if node else "", str(record.get("what") or "")
+        place, what = _place(node, told.outside, titles) if node else "", told.what
     else:
         machine, job = item
         job_id, name, user, node, project = job.job, job.name, backend.viewer(), job.node, jobs_view.project_of(job.name)
@@ -2037,15 +2062,20 @@ def _finished_labels() -> dict[str, str]:
     return {c.key: FINISHED_HEADS.get(c.key, c.label) for c in QUEUE_COLUMNS}
 
 
+def _ended_line(item: Ended, backend: Backend, root: str, now: datetime, titles: Mapping[str, str]) -> JobLine:
+    """A job that is over as a row of any list."""
+    return (_finished_line(item, backend, root, _told(backend)(item), titles) if isinstance(item, jobs_view.HistoryRow)
+            else _elsewhere_line(*item, titles, backend.viewer(), now))
+
+
 def _last_finished(ended: Sequence[dict[str, object]], backend: Backend, root: str, now: datetime,
-                   query: Mapping[str, list[str]], day: str) -> str:
-    """The last few of the jobs in `ended` (newest first) that the search and the filters keep; `day`: how many ended in the last 24 hours."""
+                   query: Mapping[str, list[str]], day: str, *, silent: bool = False) -> str:
+    """The last few of the jobs in `ended` (newest first) that the search and the filters keep; `day`: how many ended in the last 24 hours;
+    `silent`: slurm did not say which."""
     every = f'<a href="{root}{Tab.HISTORY}">All history →</a>'
     head = f'<div class="card-head wide-only"><h2 id="h-recent">Last finished <span class="meta">{day}</span></h2><span class="meta">{every}</span></div>'
-    titles, told = _titles(backend.pool_site() or backend.site()), _told(backend)
-    items = [r["item"] for r in QUEUE_VIEW.kept(list(ended), query)[:RECENT_ROWS]]
-    lines = [_finished_line(item, backend, root, told(item), titles) if isinstance(item, jobs_view.HistoryRow) else _elsewhere_line(*item, titles, backend.viewer(), now)
-             for item in items]
+    titles = _titles(backend.pool_site() or backend.site())
+    lines = [_ended_line(r["item"], backend, root, now, titles) for r in QUEUE_VIEW.kept(list(ended), query)[:RECENT_ROWS]]
     labels = _finished_labels()
     if lines:
         table = _head(*((labels[c.key], c.css) for c in QUEUE_COLUMNS))
@@ -2053,7 +2083,7 @@ def _last_finished(ended: Sequence[dict[str, object]], backend: Backend, root: s
         wide = f'<div class="table-wrap wide-only"><table class="jobs done">{table}<tbody>{rows}</tbody></table></div>'
         cards = "".join(_job_card(line, now, labels, "over") for line in lines[:RECENT_ON_A_PHONE])
     else:
-        cards = _no_match("No finished job matches", query, root) if ended else '<div class="empty">No job finished in the last 24 hours.</div>'
+        cards = _no_match("No finished job matches", query, root) if ended else f'<div class="empty">{NO_RECORDS if silent else "No job finished in the last 24 hours."}</div>'
         wide = f'<div class="wide-only">{cards}</div>'
     return (f'{head}{wide}<details class="tap phone-only" data-key="recent"><summary><span>Last finished: {day or "those the filter keeps"}</span></summary>'
             f'{cards}<p>{every.replace("<a ", "<a class=\'go-to\' ")}</p></details>')
@@ -2090,43 +2120,123 @@ def _told(backend: Backend) -> Callable[[jobs_view.HistoryRow], Told]:
     return told
 
 
+#: The words of the three ends, everywhere on History.
+OUTCOMES = {Outcome.FAILED: "Failed", Outcome.WELL: "Completed", Outcome.CANCELLED: "Cancelled"}
+OUTCOME_SIGNS = {Outcome.FAILED: "✕", Outcome.WELL: "✓", Outcome.CANCELLED: "⊘"}
+HISTORY_ANCHOR = "h-history"
 HISTORY_COLUMNS = (
-    Column("Result", "state", "result", lambda r: _result(r.state)[1].casefold()),
-    Column("Job", "job", "job", lambda r: _short(r.name).casefold()),
-    Column("Project", "pj", "project", lambda r: r.project.casefold()),
-    Column("User", "user", "user", lambda r: r.user.casefold()),
-    Column("Runs on", "runs", "gpus", lambda r: _num(r.gpus)),
-    Column("Machine", "where", "where", lambda r: r.node),
-    Column("Queued at", "num sent", "queued", lambda r: _stamp(r.submit)),
-    Column("Started", "num queued", "started", lambda r: _stamp(r.start)),
-    Column("Ended", "num started", "ended", lambda r: _stamp(r.end)),
-    Column("Took", "num took", "took", lambda r: _num(r.elapsed_s) if r.start else None),
-    Column("Cores, average", "res cores", "cores", lambda r: r.cpu_s / r.elapsed_s if r.cpu_s is not None and r.elapsed_s else None),
-    Column("Memory, peak", "res memory", "memory", lambda r: _num(r.max_rss_bytes)),
+    Column("Result", "state", "result", lambda r: str(r["state_label"]).casefold()),
+    Column("Job", "job", "job", lambda r: _short(str(r["name"])).casefold()),
+    Column("Project", "pj", "project", lambda r: str(r["project"]).casefold()),
+    Column("User", "user", "user", lambda r: str(r["user"]).casefold()),
+    Column("Runs on", "runs", "gpus", lambda r: _num(r["item"].gpus if isinstance(r["item"], jobs_view.HistoryRow) else r["item"][1].gpus)),
+    Column("Machine", "where", "where", lambda r: str(r["place"]).casefold() or None),
+    Column("Queued at", "num sent", "queued", lambda r: r["queued"]),
+    Column("Started", "num queued", "started", lambda r: r["started"]),
+    Column("Ended", "num started", "ended", lambda r: r["ended"]),
+    Column("Run for", "num took", "took", lambda r: _num(r["took"]) if r["started"] else None),
+    Column("Cores, average", "res cores", "cores", lambda r: r["cores"]),
+    Column("Memory, peak", "res memory", "memory", lambda r: r["memory"]),
 )
 
 
 HISTORY_VIEW = TableView(
     HISTORY_COLUMNS,
-    (Filter("project", "Project", "Every project", lambda r: r.project),
-     Filter("user", "User", "Every user", lambda r: r.user),
-     Filter("state", "Result", "Every result", lambda r: r.state, lambda s: _result(s)[1])),
-    lambda r: (r.job_id, r.name, r.project, r.user, _result(r.state)[1], r.node),
+    (Filter("project", "Project", "Every project", lambda r: str(r["project"])),
+     Filter("user", "User", "Every user", lambda r: str(r["user"])),
+     Filter("result", "Result", "Every result", lambda r: str(r["outcome"] or ""), lambda o: OUTCOMES[Outcome(o)] if o in OUTCOMES else o),
+     Filter("cause", "Why it failed", "Any cause", lambda r: str(r["why"]))),
+    lambda r: (r["id"], r["name"], r["project"], r["user"], r["state_label"], r["place"], r["node"], r["description"], r["why"]),
+    anchor=HISTORY_ANCHOR,
 )
 
 
-def _finished_table(backend: Backend, rows: list[jobs_view.HistoryRow], root: str, now: datetime,
-                    query: Mapping[str, list[str]], base: str) -> str:
-    """Jobs slurm has a record of, drawn as every list of jobs is; the headings sort the page at `base`."""
-    titles, told = _titles(backend.pool_site() or backend.site()), _told(backend)
+def _history_row(item: Ended, backend: Backend, titles: Mapping[str, str], query: Mapping[str, list[str]]) -> dict[str, object]:
+    """`_ended_row` with what History counts and sorts by; why it failed comes later (`_with_reasons`)."""
+    row = {**_ended_row(item, backend, titles, query), "why": "", "last_line": ""}
+    if isinstance(item, jobs_view.HistoryRow):
+        return row | {"outcome": endings.outcome(item.state), "queued": _stamp(item.submit), "started": _stamp(item.start), "ended": _stamp(item.end), "took": item.elapsed_s,
+                      "cores": item.cpu_s / item.elapsed_s if item.cpu_s is not None and item.elapsed_s else None, "memory": _num(((jobs_view.peak_memory(backend.record(item.job_id, user=item.user) or {}) if HISTORY_VIEW.setting(query, "sort") == "memory" else None) or item.max_rss_bytes))}
+    _name, job = item
+    return row | {"outcome": None if job.state == sites_view.GONE else endings.outcome(job.state), "queued": job.submitted or None, "started": job.started or None,
+                  "ended": job.ended or job.submitted, "took": job.elapsed_s, "cores": None, "memory": None}
 
-    def line(r: jobs_view.HistoryRow) -> JobLine:
+
+def _failure(backend: Backend, row: Mapping[str, object]) -> tuple[str, str]:
+    """Why a job failed, in few words, and the line of its log that says so, or the last one when none does."""
+    item = row["item"]
+    if not isinstance(item, jobs_view.HistoryRow):
+        _name, job = item  # type: ignore[misc]
+        return endings.BY_STATE.get(job.state, f"{endings.NOT_KNOWN}: its log is on {row['place']}"), ""
+    key = (item.job_id, item.start, item.end)
+    if key not in backend.failures:
+        record = backend.record(item.job_id, user=item.user) or {}
+        log = _log_text(backend, item.job_id, str(record.get("log") or ""), item.user)
+        read = log not in {jobs_view.NO_LOG, jobs_view.NO_PERMISSION}
+        lost = log.startswith(OVERWRITTEN)
+        said = f"{endings.NOT_KNOWN}: its log was overwritten" if lost and item.state not in endings.BY_STATE else endings.cause(item.state, item.exit_code, _why_failed(log) if read else None)
+        # the whole of the line the reason is taken from; without one, the last the program itself wrote
+        last = (_why_failed(log) or next((line.strip() for line in reversed(log.splitlines()) if line.strip() and not line.startswith("[job]")), "")) if read else ""
+        backend.failures[key] = said, last[:LAST_LINE_CHARS]
+    return backend.failures[key]
+
+
+def _with_reasons(rows: list[dict[str, object]], backend: Backend) -> list[dict[str, object]]:
+    """The rows, those that failed with why they did."""
+    failed = [r for r in rows if r["outcome"] == Outcome.FAILED]
+    with ThreadPoolExecutor(LOG_READERS) as readers:
+        for r, (why, last) in zip(failed, readers.map(lambda r: _failure(backend, r), failed), strict=True):
+            r["why"], r["last_line"] = why, last
+    return rows
+
+
+def _history_lines(rows: Iterable[Mapping[str, object]], backend: Backend, root: str, now: datetime, titles: Mapping[str, str], *, why: bool) -> list[JobLine]:
+    """Jobs that are over as rows, with when each was queued; `why`: each says why it failed."""
+    lines = []
+    for r in rows:
+        queued, until = _at(r["queued"] or 0), _at(r["started"] or r["ended"] or 0)  # type: ignore[arg-type]
         # how long it waited to start; one that never started, until it ended
-        sent = _queued_html(r.submit, r.start or r.end, now) if r.submit else '<td class="num sent">—</td>'
-        return replace(_finished_line(r, backend, root, told(r), titles), sent_html=sent)
+        sent = _queued_html(queued, until, now) if queued else '<td class="num sent">—</td>'
+        line = _ended_line(r["item"], backend, root, now, titles)  # type: ignore[arg-type]
+        about = (*line.about, ("Priority", esc(line.level.capitalize()) if line.level in LEVEL_HELP else ""), ("Queued", f"{esc(_short_clock(queued, now))}, waited {esc(_duration(max(0, int((until - queued).total_seconds()))))}" if queued and until else ""),
+                 ("Its log says", _wraps(r["last_line"]) if r["last_line"] else ""))
+        if r["outcome"] == Outcome.CANCELLED and line.kind != Kind.CANCELLED:  # stopped by a program: one word for one thing, how on a press
+            line = replace(line, kind=Kind.CANCELLED, badge=OUTCOMES[Outcome.CANCELLED], badge_title=line.badge)
+        if not why:  # it stands under its reason: the code would say no more, a later good run does
+            later = r.get("later")
+            again = f"later completed, {_short_clock(_at(later['ended']), now)}" if later else ""
+            link = f' <a href="{root}job/{esc(later["id"])}">#{esc(later["id"])}</a>' if later and isinstance(later["item"], jobs_view.HistoryRow) else ""
+            about = (*about, ("Ended with", esc(line.exit_words)), ("Run again", f"{esc(again)}{link}" if later else ""))
+            line = replace(line, exit_words="", said=", ".join(filter(None, (line.said, esc(again)))), name_html=line.name_html + (f'<div class="why">{esc(again)}{link}</div>' if later else ""))
+        lines.append(replace(line, level="", sent_html=sent, cause=str(r["why"]) if why else "", about=about))
+    return lines
 
-    body = "".join(_job_row(line(r), now, _finished_labels()) for r in rows)
-    return f'<div class="table-wrap"><table class="jobs history">{HISTORY_VIEW.head(query, base)}<tbody>{body}</tbody></table></div>'
+
+def _day_line(rows: Iterable[Mapping[str, object]]) -> str:
+    """How the jobs of a day ended: "129 well, 18 failed, 68 cancelled"."""
+    ended = Counter(r["outcome"] for r in rows)
+    return ", ".join(f"{ended[o]} {words}" for o, words in ((Outcome.WELL, "completed"), (Outcome.FAILED, "failed"), (Outcome.CANCELLED, "cancelled")) if ended[o])
+
+
+def _history_list(shown: list[dict[str, object]], days: Mapping[date, str], backend: Backend, root: str, now: datetime, titles: Mapping[str, str],
+                  query: Mapping[str, list[str]], *, why: bool = True, key: str = "past") -> str:
+    """The jobs as every list of them is drawn: a table, and cards on a phone. `days`: what heads each day, none for a list that has no days."""
+    parts: dict[date | None, list[JobLine]] = defaultdict(list)
+    for r, line in zip(shown, _history_lines(shown, backend, root, now, titles, why=why), strict=True):
+        parts[_day_of(r) if days else None].append(line)
+    labels, wide, cards = _finished_labels(), "", ""
+    for day, lines in parts.items():
+        if day:
+            wide += f'<tr class="part"><th colspan="{len(HISTORY_COLUMNS)}" scope="rowgroup">{day:%a} {day.day} {day:%b} <span class="meta">{days[day]}</span></th></tr>'
+            cards += f'<h3 class="day">{day:%a} {day.day} {day:%b} <span class="meta">{days[day]}</span></h3>'
+        wide += "".join(_job_row(line, now, labels) for line in lines)
+        cards += "".join(_job_card(line, now, labels, key) for line in lines)
+    head = HISTORY_VIEW.head(query, f"{root}{Tab.HISTORY}") if why else HISTORY_VIEW.head()
+    return (f'<div class="table-wrap wide-only"><table class="jobs history">{head}<tbody>{wide}</tbody></table></div><div class="phone-only">{cards}</div>')
+
+
+def _day_of(r: Mapping[str, object]) -> date:
+    return datetime.fromtimestamp(float(r["ended"])).date()  # type: ignore[arg-type]  # noqa: DTZ006 - days as the user and slurm count them
 
 
 def _is_finished(row: jobs_view.HistoryRow) -> bool:
@@ -2168,8 +2278,9 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
     there = _our_jobs_elsewhere(backend)
     rows = [*here] + _elsewhere_rows(there, _titles(backend.pool_site() or backend.site()), now, backend.viewer())
     day_ago = now - timedelta(days=1)
+    records = backend.history(day_ago.strftime(usage.SLURM_TIME), None, None, None, None)
     recent = sorted(
-        (r for r in backend.history(day_ago.strftime("%Y-%m-%dT%H:%M:%S"), None, None, None, None) if _is_finished(r) and r.end and r.end >= day_ago),
+        (r for r in records or () if _is_finished(r) and r.end and r.end >= day_ago),
         key=lambda r: r.end or now,
         reverse=True,
     )
@@ -2204,7 +2315,7 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
         queue_tools=_filters(QUEUE_VIEW.set_words(query), "queue-filters", QUEUE_VIEW.form(rows + ended, query, root, "Queue search and filters"),
                              QUEUE_VIEW.clear(query, root)),
         queue=_queue_table(shown, root, now, query, len(rows), cores_free, lines, parts_of),
-        recent=_last_finished(ended, backend, root, now, query, "" if QUEUE_VIEW.set_words(query) else _day_words([r.state for r in recent] + [job.state for _name, job in over])),
+        recent=_last_finished(ended, backend, root, now, query, "" if QUEUE_VIEW.set_words(query) else _day_words([r.state for r in recent] + [job.state for _name, job in over]) if records is not None else NO_RECORDS, silent=records is None),
         later="" if near else maintenance,
         levels=_levels_note(backend),
     )
@@ -2315,14 +2426,21 @@ EVENT_WORDS = {
 }
 
 
+#: Two jobs wrote to one file, and the later one began it anew.
+OVERWRITTEN = "This log was overwritten by job"
+
+
 def _log_text(backend: Backend, job_id: str, path: str, user: str | None, *, text: str | None = None,
               errors_only: bool = False) -> str:
     """A job's log as `log_tail` cuts it, from the copy brought back where it ran on a part-time machine."""
-    log = backend.log_tail(path, text=text, errors_only=errors_only) if path else jobs_view.NO_LOG
+    log = backend.log_tail(path) if path else jobs_view.NO_LOG
     if log == jobs_view.NO_LOG and path:
         copied = gpu_jobs.remote_log(job_id, path, user)
-        log = backend.log_tail(str(copied), text=text, errors_only=errors_only) if copied else log
-    return log
+        log = backend.log_tail(str(copied)) if copied else log
+    if log in {jobs_view.NO_LOG, jobs_view.NO_PERMISSION}:
+        return log
+    own, taken_by = jobs_view.own_log(log, job_id)
+    return f"{OVERWRITTEN} {taken_by}" if taken_by else jobs_view.kept_lines(own, text, errors_only=errors_only)
 
 
 def _why_failed(log: str) -> str:
@@ -2503,7 +2621,7 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         ("Description", _wraps(str(record.get("what") or "—"))),
         ("Class", _class_pill(record.get("job_class") or (job.partition if job else row.partition if row else ""))),
         ("User", esc(user or "—")),
-        ("Priority", _level_pill(job.level if job else "")),
+        ("Priority", _level_pill(job.level if job else row.level if row else "")),
         # where the size is the job's own, the partition in slurm is that of its small driver here
         *([] if shape else [("Partition", esc((job.partition if job else row.partition if row else "") or "—"))]),
         ("GPUs", esc((shape.gpus or (_runs_on(0, shape.shards) if shape.shards else "—")) if shape
@@ -2597,8 +2715,8 @@ def _window(query: Mapping[str, list[str]], default_days: int = DEFAULT_WINDOW_D
             raise Refused("400 Bad Request", f"{key}: there is no such day in the records")
         return value
 
-    since = one("since") or _days_back(default_days)
-    return since, one("until") or None
+    since, until = one("since") or _days_back(default_days), one("until") or None
+    return (since, until) if until is None or since[:10] <= until[:10] else (until, since)  # named the wrong way round
 
 
 def _presets(path: str, since: str, until: str | None, keep: Mapping[str, str]) -> str:
@@ -2617,50 +2735,173 @@ def _options(values: Iterable[str], chosen: str, every: str, label: Callable[[st
     return "".join(out)
 
 
-def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "") -> str:
+def _later_run(failed: Mapping[str, object], well: Mapping[tuple[object, str], Mapping[str, object]]) -> Mapping[str, object] | None:
+    """The last good end of a failed job's name, when it came after the failure."""
+    found = well.get((failed["project"], str(failed["name"])))
+    return found if found and float(found["ended"]) > float(failed["ended"]) else None  # type: ignore[arg-type]
+
+
+def _ended_well_since(failed: Sequence[Mapping[str, object]], well: Mapping[tuple[object, str], Mapping[str, object]]) -> str:
+    """Of these failed jobs, how many ended well when they ran again under their name. `well`: the last good end of each name."""
+    again = sum(_later_run(r, well) is not None for r in failed)
+    if not again:
+        return ""
+    return f"{again} of {len(failed)} later completed" if again < len(failed) else "later completed" if again == 1 else f"all {again} later completed"
+
+
+def _why_failed_card(failed: list[dict[str, object]], well: Mapping[tuple[object, str], Mapping[str, object]], backend: Backend, root: str, now: datetime,
+                     titles: Mapping[str, str], keep: Mapping[str, str]) -> str:
+    """The causes of the failed jobs, the most frequent first; a press on one shows its jobs."""
+    if not failed:
+        return ""
+    by_cause: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for r in failed:
+        by_cause[str(r["why"])].append(r)
+    causes = sorted(by_cause.items(), key=lambda c: -len(c[1]))  # among equals the newest first, as the rows come
+
+    def link(words: str, **chosen: str) -> str:
+        address = esc(urlencode({**keep, "result": Outcome.FAILED, **chosen}))
+        return f'<a class="go-to" href="{root}{Tab.HISTORY}?{address}#{HISTORY_ANCHOR}">{esc(words)} →</a>'
+
+    def drawn(cause: str, its: list[dict[str, object]], first: bool) -> str:
+        projects = sorted({str(r["project"]) for r in its})
+        number = f"{len(its)} <small>of {len(failed)}</small>" if first and 2 * len(its) > len(failed) and len(causes) > 1 else str(len(its))
+        under = " · ".join(filter(None, (projects[0] if len(projects) == 1 else f"{len(projects)} projects", _ended_well_since(its, well))))
+        more = f"<p>{link(f'All {len(its)} in the list', cause=cause)}</p>" if len(its) > JOBS_OF_A_CAUSE else ""
+        return (f'<details class="cause{" unknown" if cause.startswith(endings.NOT_KNOWN) else ""}" data-key="cause-{esc(cause)}"><summary><b class="num">{number}</b><span><strong>{esc(cause).replace("/", "/<wbr>")}</strong><small>{esc(under)}</small></span></summary>'
+                f"{_history_list([{**r, "later": _later_run(r, well)} for r in its[:JOBS_OF_A_CAUSE]], {}, backend, root, now, titles, {}, why=False, key='of-cause')}{more}</details>")
+
+    rows = [drawn(cause, its, first=not i) for i, (cause, its) in enumerate(causes[:CAUSES_SHOWN])]
+    rest = ""
+    if hidden := causes[CAUSES_IN_SIGHT:]:
+        left = causes[CAUSES_SHOWN:]
+        beyond = f"<p>{link(f'{len(left)} more causes, {jobs_view.counted(sum(len(its) for _c, its in left), "job")}')}</p>" if left else ""
+        rest = (f'<details class="more-causes" data-key="more-causes"><summary>{jobs_view.counted(len(hidden), "more cause")}, '
+                f'{jobs_view.counted(sum(len(its) for _c, its in hidden), "job")}</summary>{"".join(rows[CAUSES_IN_SIGHT:])}{beyond}</details>')
+    project, most = Counter(str(r["project"]) for r in failed).most_common(1)[0]
+    where = f'<p class="most">Most in <b>{esc(project)}</b>, {most} of {len(failed)}</p>' if len(failed) > most > len(failed) / 2 else ""
+    return (f'<section class="card causes" aria-labelledby="h-why"><div class="card-head"><h2 id="h-why">Why {len(failed)} failed</h2></div>'
+            f'{"".join(rows[:CAUSES_IN_SIGHT])}{rest}{where}</section>')
+
+
+def _span(query: Mapping[str, list[str]], now: datetime) -> tuple[datetime, datetime]:
+    """From when to when History tells: the last 24 hours unless a day is named."""
     since, until = _window(query)
+    start = datetime.fromisoformat(since) if _kept(query, ()).keys() & {"since", "until"} else now - DAY
+    end = min(now, datetime.fromisoformat(_past(until) or "")) if until else now
+    return min(start, end), end
+
+
+def _comparable(backend: Backend, before: datetime, outside: Iterable[str]) -> bool:
+    """Whether the jobs of this slurm and of these machines were recorded from `before` on: a time of which half is unknown is no comparison."""
+    return all((since := backend.recorded(name)) is not None and since <= before.timestamp() for name in ("", *outside))
+
+
+def _ends(rows: Sequence[Mapping[str, object]], before: Sequence[Mapping[str, object]] | None, before_words: str, root: str, keep: Mapping[str, str]) -> str:
+    """The three numbers, each the way to its jobs, and the share that failed. `before`: the jobs of the same length of time before, None when they are not known."""
+    ended, earlier = (Counter(r["outcome"] for r in some or ()) for some in (rows, before))
+    cells = []
+    for outcome, words in OUTCOMES.items():
+        was = "" if before is None else f"{earlier[outcome]:,} before"
+        address = esc(urlencode({**keep, "result": outcome}))
+        cells.append(f'<a class="end {outcome}" href="{root}{Tab.HISTORY}?{address}#{HISTORY_ANCHOR}"><span>{OUTCOME_SIGNS[outcome]} {words}</span><b class="num">{ended[outcome]:,}</b>'
+                     f'<small title="In the same length of time before">{was}</small></a>')
+    unknown = f'<p class="meta">{ended[None]} more ended on another machine that did not say how</p>' if ended[None] else ""
+    compared = f", {_percent(earlier[Outcome.FAILED], len(before))} {before_words}" if before else ""
+    share = f'<p class="share"><b>{_percent(ended[Outcome.FAILED], len(rows))} failed</b>{compared}</p>' if rows else ""
+    return f'<div class="card ends">{"".join(cells)}{share}</div>{unknown}'
+
+
+def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "") -> str:
+    now = backend.now()
+    start, end = _span(query, now)
     try:
         page = max(1, int((query.get("page") or ["1"])[0]))
     except ValueError:
         raise Refused("400 Bad Request", "page must be a number") from None
-    every = backend.history(since, _past(until), None, None, None)
-    now = backend.now()
-    newest = sorted(every, key=lambda r: ((r.start or r.submit or now).timestamp() if r.start or r.submit else 0.0,
-                                          int(r.job_id) if r.job_id.isdigit() else 0), reverse=True)
-    rows = HISTORY_VIEW.rows(newest, query)  # newest first unless a heading was clicked
+    before = start - (end - start)
+    records = backend.history(before.strftime(usage.SLURM_TIME), end.strftime(usage.SLURM_TIME) if end < now else None, None, None, None)
+    titles, queued = _titles(backend.pool_site() or backend.site()), {job.job_id for job in backend.queue() or ()}  # one put back in the line is not over
+    here = [r for r in records or () if _is_finished(r) and r.job_id not in queued]
+    there = [(site.name, job) for site in backend.other_sites() for job in site.ended or [j for j in site.jobs if j.over] if not _helped(job.name)]
+    both = [_history_row(item, backend, titles, query) for item in _ended(here, there)]
+    every = _with_reasons([r for r in both if start.timestamp() <= float(r["ended"]) <= end.timestamp()], backend)  # type: ignore[arg-type]
+    earlier = [r for r in both if before.timestamp() <= float(r["ended"]) < start.timestamp()]  # type: ignore[arg-type]
+    outside = {r["item"][0] for r in (*every, *earlier) if isinstance(r["item"], tuple)}
+    rows = HISTORY_VIEW.rows(every, query)  # newest first unless a heading was clicked
     pages = max(1, -(-len(rows) // HISTORY_PAGE))
     page = min(page, pages)
     shown = rows[(page - 1) * HISTORY_PAGE : page * HISTORY_PAGE]
-    keep = {**_kept(query, {"page"}), "since": since, **({"until": until} if until else {})}
-    table = (
-        _finished_table(backend, shown, root, now, {k: [v] for k, v in keep.items()}, f"{root}history") if shown
-        else '<div class="empty"><strong>No jobs match</strong>Try a longer period or clear a filter.</div>'
-    )
+    keep = _kept(query, {"page"})
+    period = {k: v for k, v in keep.items() if k in {"since", "until"}}
+    path, day_words = f"{root}{Tab.HISTORY}", {}
+    if end - start > DAY and not HISTORY_VIEW.setting(query, "sort"):
+        days = defaultdict(list)
+        for r in rows:
+            days[_day_of(r)].append(r)
+        day_words = {day: _day_line(its) for day, its in days.items()}
 
     def page_link(number: int, text: str) -> str:
         if number < 1 or number > pages or number == page:
             return f"<span>{esc(text)}</span>"
-        return f'<a href="{root}history?{esc(urlencode({**keep, "page": number}))}">{esc(text)}</a>'
+        return f'<a href="{path}?{esc(urlencode({**keep, "page": number}))}#{HISTORY_ANCHOR}">{esc(text)}</a>'
 
     first = (page - 1) * HISTORY_PAGE + 1
-    pager = "" if not rows else (
+    pager = "" if pages == 1 else (
         f'<div class="pager"><span>{first}–{(page - 1) * HISTORY_PAGE + len(shown)} of {jobs_view.counted(len(rows), "job")}</span>'
         f'<span class="actions">{page_link(page - 1, "← Newer")}{page_link(page + 1, "Older →")}</span></div>'
     )
-    first_day, last_day = since[:10], (until or "")[:10]
-    preset = not until and since in {_days_back(days) for days in PRESET_DAYS}
-    form = (f'<form method="get" class="toolbar" aria-label="History filters"><label class="field">From <input type="date" name="since" value="{esc(first_day)}"></label>'
-            f'<label class="field">To <input type="date" name="until" value="{esc(last_day)}"></label>{HISTORY_VIEW.fields(every, query)}'
+    named = bool(period) and not ("until" not in period and period["since"] in {_days_back(days) for days in PRESET_DAYS})
+    first_day, last_day = f"{start:%Y-%m-%d}" if period else "", period.get("until", "")[:10]
+    form = (f'<form method="get" action="{path}#{HISTORY_ANCHOR}" class="toolbar" aria-label="History filters">{HISTORY_VIEW.fields(every, query)}'
+            f'<label class="field">From <input type="date" name="since" value="{esc(first_day)}"></label>'
+            f'<label class="field">To <input type="date" name="until" value="{esc(last_day)}"></label>'
             f'{_hidden(_kept(query, HISTORY_VIEW.chosen() | {"page", "since", "until"}))}<button type="submit" class="primary">Apply</button></form>')
+    chosen = [f.shown(value) for f in HISTORY_VIEW.filters if (value := HISTORY_VIEW.setting(query, f.name))]
+    chosen += [f"“{text}”"] if (text := HISTORY_VIEW.setting(query, "q")) else []
+    title = f"{', '.join(chosen)}: {len(rows):,} of {len(every):,}" if chosen else f"All {jobs_view.counted(len(every), 'job')}{'' if HISTORY_VIEW.setting(query, 'sort') else ', newest first'}"
+    dates = _day_short(start) if last_day and end - start <= DAY else f"{_day_short(start)} to {_day_short(end - timedelta(seconds=1)) if last_day else 'now'}" if named else ""
+    asked_from = period.get("since", "")
+    if to_come := bool(asked_from) and datetime.fromisoformat(asked_from) > now:
+        dates = f"{_day_short(date.fromisoformat(asked_from[:10]))} to {_day_short(date.fromisoformat(last_day)) if last_day else 'later'}"
+        told, jobs = '<div class="card empty"><strong>These days have not come yet</strong></div>', ""
+    elif records is None:
+        told = f'<div class="card empty"><strong>{NO_RECORDS}</strong>Load the page again in a minute.</div>'
+        jobs = ""
+    else:
+        nothing = f"No job ended {'from ' + dates if named else 'in these ' + (_period_words(period) if period else DAY_WORDS)}"
+        well: dict[tuple[object, str], Mapping[str, object]] = {}
+        for r in every if end == now else ():  # of a period long over, what came after is not looked up
+            if r["outcome"] == Outcome.WELL:
+                well.setdefault((r["project"], str(r["name"])), r)  # the newest comes first
+        failed = [r for r in every if r["outcome"] == Outcome.FAILED]
+        told = _ends(every, earlier if _comparable(backend, before, outside) else None,
+                     SAME_TIME if period else f"in the {DAY_WORDS} before", root, period) + _why_failed_card(failed, well, backend, root, now, titles, period)
+        longest = max(PRESET_DAYS)
+        wider = esc(urlencode({**keep, "since": _days_back(longest)}))
+        further = f' <a class="go-to" href="{path}?{wider}#{HISTORY_ANCHOR}">Look in {longest} days →</a>' if chosen and keep.get("since") != _days_back(longest) else ""
+        listed = (_history_list(shown, day_words, backend, root, now, titles, query) if shown
+                  else f'<div class="empty"><strong>No job of {f"these days" if named else _period_words(period) if period else "the last " + DAY_WORDS} matches</strong>{further} {HISTORY_VIEW.clear(query, path)}</div>' if every else f'<div class="empty">{nothing}.</div>')
+        jobs = (f'<section class="card jobs-card past" aria-labelledby="{HISTORY_ANCHOR}"><div class="jobs-head"><div class="card-head"><h2 id="{HISTORY_ANCHOR}">{esc(title)}</h2></div>'
+                f'{_filters(HISTORY_VIEW.set_words(query), "history-filters", form, HISTORY_VIEW.clear(query, path))}</div>{listed}{pager}</section>')
     body = _template("history.html").substitute(
-        presets=_presets(f"{root}history", since, until, _kept(query, {"page", "since", "until"})),
-        head=_card_head("h-history", "Jobs", len(rows), len(every)),
-        tools=_filters(([] if preset else [f"{first_day} to {last_day or 'now'}"]) + HISTORY_VIEW.set_words(query), "history-filters", form,
-                       HISTORY_VIEW.clear(query, f"{root}history")),
-        table=table,
-        pager=pager,
+        title=f"{jobs_view.counted(len(every), 'job')} ended" if records is not None and not to_come else "History",
+        dates=f'<span class="sub">{esc(dates)}</span>' if named else "",
+        presets=f'<a href="{path}{"?" + esc(urlencode(_kept(query, {"page", "since", "until"}))) if _kept(query, {"page", "since", "until"}) else ""}" aria-current="{"false" if period else "true"}">{DAY_WORDS}</a>'
+        + _presets(path, period.get("since", ""), period.get("until"), _kept(query, {"page", "since", "until"})),
+        told=told,
+        jobs=jobs,
     )
     return _page(backend, "History", body, root=root, tab=Tab.HISTORY)
+
+
+def _day_short(moment: date) -> str:
+    return f"{moment:%a} {moment.day} {moment:%b}"
+
+
+def _period_words(period: Mapping[str, str]) -> str:
+    """The words of the switch for a preset's first day."""
+    return next((f"{days} days" for days in PRESET_DAYS if period.get("since") == _days_back(days)), "days")
 
 
 def _periods(since: str, until: str | None, bucket: usage.Bucket) -> list[date]:
@@ -2677,10 +2918,8 @@ def _periods(since: str, until: str | None, bucket: usage.Bucket) -> list[date]:
 
 
 def _nice_max(value: float) -> float:
-    for nice in (1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000):
-        if value <= nice:
-            return float(nice)
-    return float(int(value) + 1)
+    power = 10.0 ** max(0, math.ceil(math.log10(value)) - 1) if value > 0 else 1.0
+    return next(nice * power for nice in (1, 2, 2.5, 5, 10) if value <= nice * power)
 
 
 #: Of a chart's column, in its own units: the gap between two segments, and the least height at which a colour is seen as itself.
@@ -2735,7 +2974,7 @@ def _columns(by: Mapping[tuple[date, str], float], totals: list[float], periods:
         value = top * tick / 4
         y = 8 + plot_h - plot_h * tick / 4
         parts.append(f'<line class="grid-line" x1="{left}" x2="{width}" y1="{y:.1f}" y2="{y:.1f}"/>')
-        parts.append(f'<text class="axis" x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">{value:g}</text>')
+        parts.append(f'<text class="axis" x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">{f"{value:,.2f}".rstrip("0").rstrip(".")}</text>')
     label_every = max(1, -(-len(periods) // shape.labels))
     for i, period in enumerate(periods):
         x = left + slot * i + (slot - bar_w) / 2
@@ -2761,33 +3000,6 @@ def _columns(by: Mapping[tuple[date, str], float], totals: list[float], periods:
     return "".join(parts)
 
 
-BARS_SHOWN = 10
-
-
-def _hbars(totals: Mapping[str, float], note: Callable[[str], str] = lambda _p: "", empty: str = "",
-           label: Callable[[str], str] = _project, unit: str = "GPU-h") -> str:
-    """One bar per project (or whatever `label` names), longest first, its total in `unit` (and an optional note) at the end."""
-    projects = sorted((p for p in totals if totals[p] > 0), key=lambda p: -totals[p])
-    if not projects:
-        return f'<div class="empty">{esc(empty)}</div>'
-    peak, rest = totals[projects[0]], projects[BARS_SHOWN:]
-
-    def said(hours: float) -> str:
-        return f"{_hours(hours).removesuffix('h')}{unit}"
-
-    def bars(shown: Sequence[str]) -> str:
-        return '<div class="hbars">' + "".join(
-            f"<div>{label(p)}</div>"
-            f'<svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="10"/>'
-            f'<rect class="series {_colour(p)}" width="{max(1.0, 100 * totals[p] / peak):.1f}" height="10"/></svg>'
-            f'<div class="num">{said(totals[p])}{f" <span class=\"muted small\">{esc(note(p))}</span>" if note(p) else ""}</div>'
-            for p in shown
-        ) + "</div>"
-
-    more = f'<details class="rest"><summary>{len(rest)} more, {said(sum(totals[p] for p in rest))} together</summary>{bars(rest)}</details>' if rest else ""
-    return bars(projects[:BARS_SHOWN]) + more
-
-
 def _percent(part: float, whole: float) -> str:
     """`part` of `whole` as a whole percent, "—" when there is no whole."""
     share = _share(part, whole)
@@ -2801,75 +3013,210 @@ def _full_time_nodes(backend: Backend) -> dict[str, tuple[int, int]]:
     return {n.name: (n.cpus, len(n.gpus)) for n in site.nodes if not n.part_time} if site else {}
 
 
-def _used_bars(uses: list[usage.Use], by: usage.By, label: Callable[[str], str]) -> str:
-    """GPU-hours by person or machine, each with its core-hours."""
-    totals = {total.key[0]: total for total in usage.totals(uses, [by])}
-    return _hbars({key: total.gpu_hours for key, total in totals.items()}, lambda key: f"and {_hours(totals[key].core_hours).removesuffix('h')}core-h",
-                  "No GPU time in this period.", label)
+ROWS_SHOWN = 10  # of the projects, machines or people on Use
+DAYS_DRAWN = 10  # a longer period is drawn by the week
+HOURS_HEADS = ("GPU-hours", "core-hours")
+
+
+def _amount(hours: float) -> str:
+    """Hours as Use writes them: one decimal while it says something, a mark at the thousands."""
+    return "0" if hours <= 0 else "under 0.1" if hours < SMALLEST_HOURS else f"{hours:,.1f}" if hours < 1000 else f"{hours:,.0f}"  # noqa: PLR2004 - four digits need no decimal
+
+
+#: A period that ends today is shorter than its name; what it is compared with is as long as it is.
+SAME_TIME = "in the same time before"
+
+
+@dataclass(frozen=True)
+class Span:
+    """The period Use tells of, and the same length of time before it."""
+
+    start: datetime
+    end: datetime
+    before: datetime
+    now: datetime
+    words: str  # "7 days", or "" for days of the reader's own
+
+    @property
+    def before_words(self) -> str:
+        return SAME_TIME
+
+
+def _use_span(query: Mapping[str, list[str]], now: datetime) -> tuple[Span, str, str | None]:
+    since, until = _window(query, PROJECTS_DEFAULT_DAYS)
+    start = datetime.combine(date.fromisoformat(since[:10]), datetime.min.time())
+    end = min(datetime.combine(date.fromisoformat(_past(until[:10]) or ""), datetime.min.time()), now) if until else now
+    words = "" if until else next((f"{days} days" for days in PRESET_DAYS if since == _days_back(days)), "")
+    return Span(start, end, start - (end - start), now, words), since, until
+
+
+def _own_machine(name: str, title: str, gpus: int, uses: Sequence[usage.Use], earlier: Sequence[usage.Use], span: Span, known_from: datetime, root: str) -> str:
+    """How much of the time the GPUs of a machine of our own had a job, and on which day least. Time before `known_from` was not recorded and is no idle time."""
+    start = max(span.start, known_from)
+    there = (span.end - start).total_seconds() / jobs_view.SECONDS_PER_HOUR
+    if there <= 0:
+        return ""
+    held = [use for use in uses if use.machine == name and use.gpu_hours > 0]
+    share = usage.covered_hours(held, start, span.end) / there
+    by_week = (span.end - span.start).days >= DAYS_DRAWN
+    step = timedelta(days=7 if by_week else 1)
+    first = start.date() - timedelta(days=start.weekday() if by_week else 0)
+    periods = [first + step * i for i in range(-(-(span.end - datetime.combine(first, datetime.min.time())) // step))]
+    columns = []
+    for period in periods:
+        begins = datetime.combine(period, datetime.min.time())
+        first_moment, last_moment = max(start, begins), min(span.end, begins + step)
+        inside, hours = (last_moment - first_moment).total_seconds() / jobs_view.SECONDS_PER_HOUR, usage.covered_hours(held, first_moment, last_moment)
+        columns.append((period, min(1.0, hours / inside), max(0.0, inside - hours), inside, begins >= start and begins + step <= span.end))
+    whole = [c for c in columns if c[4]]
+    idlest = min(whole, key=lambda c: c[1]) if len(whole) > 1 else None
+    if idlest and round(idlest[1] * 100) == 100:  # noqa: PLR2004 - percent
+        idlest = None
+
+    def column(c: tuple[date, float, float, float, bool]) -> str:
+        period, part, _idle, _there, full = c
+        first_day, last_day = max(period, start.date()), min(period + step - timedelta(days=1), span.end.date())
+        day = f"{first_day.day} {first_day:%b}" if by_week else f"{period:%a}<br>{period.day}"
+        address = esc(urlencode({"since": first_day.isoformat(), "until": last_day.isoformat()}))
+        far = "so far" if not full and c is columns[-1] and span.end == span.now else "idlest" if c is idlest else jobs_view.counted((last_day - first_day).days + 1, "day") if not full else ""
+        return (f'<li{" class=\"idlest\"" if c is idlest else ""}><a href="{root}{Tab.HISTORY}?{address}" title="The jobs that ended then"><svg viewBox="0 0 10 100" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="10" height="100"/>'
+                f'<rect class="fill" y="{100 - 100 * part:.1f}" width="10" height="{100 * part:.1f}"/></svg><b class="num">{part:.0%}</b><span>{day}</span>{f"<small>{far}</small>" if far else ""}</a></li>')
+
+    least = ""
+    if idlest:
+        when = f"the week of {idlest[0].day} {idlest[0]:%b}" if by_week else f"{idlest[0]:%a} {idlest[0].day} {idlest[0]:%b}"
+        least = f"<p>Most idle: <b>{when}</b>, no job for {_amount(idlest[2])} of {_amount(idlest[3]).removesuffix('.0')}&nbsp;h</p>"
+    before = ""
+    if known_from <= span.before:
+        was = usage.covered_hours((use for use in earlier if use.machine == name and use.gpu_hours > 0), span.before, span.start) / ((span.start - span.before).total_seconds() / jobs_view.SECONDS_PER_HOUR)
+        turn = "up from" if round(share - was, 2) > 0 else "down from" if round(was - share, 2) > 0 else "as before:"
+        before = f'<span class="was">{turn} {min(1.0, was):.0%} {span.before_words}</span>'
+    since = f" since {start.day} {start:%b}" if start > span.start else ""
+    return (f'<section class="card own" aria-label="{esc(title)}"><h2>{esc(title)}</h2>'
+            f'<p class="lead"><b class="num">{share:.0%}</b> of the time {"one of its GPUs" if gpus > 1 else "its GPU"} had a job{since}{before}</p><ol class="columns{" weeks" if by_week else ""}{" many" if len(columns) > DAYS_DRAWN - 3 else ""}">{"".join(map(column, columns))}</ol>{least}</section>')
+
+
+def _use_rows(uses: Sequence[usage.Use], by: usage.By, label: Callable[[str], str], note: Callable[[str], str] = lambda _key: "") -> str:
+    """GPU-hours and core-hours of each project, machine or person, the most first, each with a bar; what comes after the first few behind a press."""
+    totals = [t for t in usage.totals(uses, [by]) if t.gpu_hours > 0 or t.core_hours > 0]
+    most = max((t.gpu_hours for t in totals), default=0.0)
+
+    def row(t: usage.Total) -> str:
+        key = t.key[0]
+        bar = (f'<svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="track" width="100" height="10"/>'
+               f'<rect class="series {_colour(key) if by is usage.By.PROJECT else "c1"}" width="{100 * t.gpu_hours / most if most else 0:.1f}" height="10"/></svg>')
+        under = f"<small>{esc(said)}</small>" if (said := note(key)) else ""
+        return f'<tr><td>{label(key)}{under}{bar}</td><td class="num r">{_amount(t.gpu_hours)}</td><td class="num r">{t.core_hours:,.0f}</td></tr>'
+
+    def table(rows: Sequence[usage.Total]) -> str:
+        head = "".join(f'<th scope="col" class="r">{words}</th>' for words in HOURS_HEADS)
+        return f'<table class="uses"><thead><tr><th scope="col">{by.value.capitalize()}</th>{head}</tr></thead><tbody>{"".join(map(row, rows))}</tbody></table>'
+
+    rest = totals[ROWS_SHOWN:]
+    more = (f'<details class="tap" data-key="more-{by.value}"><summary><span>{len(rest)} more, {_amount(sum(t.gpu_hours for t in rest))} GPU-hours together</span></summary>{table(rest)}</details>'
+            if rest else "")
+    return table(totals[:ROWS_SHOWN]) + more
+
+
+def _most(uses: Sequence[usage.Use], earlier: Sequence[usage.Use], span: Span, recorded: Mapping[str, float | None], known: Callable[[str], bool], titles: Mapping[str, str]) -> str:
+    """The project and the machine with the most GPU-hours, and all machines together. A figure of the time before stands only where that time was recorded."""
+    every_known = all(known(machine) for machine, first in recorded.items() if first is not None)
+
+    def line(what: str, name: str, mine: Callable[[usage.Use], bool], compared: bool) -> str:
+        was = f"<small>{_amount(sum(use.gpu_hours for use in earlier if mine(use)))} {span.before_words}</small>" if compared else ""
+        return (f'<li><span><small>{what}</small><b>{esc(name)}</b></span><span class="r"><b class="num">{_amount(sum(use.gpu_hours for use in uses if mine(use)))}</b> GPU-hours{was}</span></li>')
+
+    found = []
+    for by, what in ((usage.By.PROJECT, "Top project"), (usage.By.MACHINE, "Top machine")):
+        top = usage.totals(uses, [by])[0]
+        if top.gpu_hours > 0:
+            key, of = top.key[0], by.value
+            found.append(line(what, titles.get(key, key) if by is usage.By.MACHINE else key, lambda use, key=key, of=of: getattr(use, of) == key,
+                              known(key) if by is usage.By.MACHINE else every_known))
+    used = {use.machine for use in uses if use.gpu_hours > 0 or use.core_hours > 0}
+    late = {machine: first for machine, first in recorded.items() if first and first > span.start.timestamp()}
+    since = f" since {min(map(_at, late.values())):%-d %b}" if late else ""  # type: ignore[type-var]
+    machines_used = jobs_view.counted(len(used), "machine") + (f", {len(late)} recorded only{since}" if late and used >= late.keys() else f"; {len(late.keys() - used)} more recorded only{since}" if late else "")
+    return f'<ul class="card most">{"".join(found)}{line(machines_used, "All together", lambda _use: True, every_known)}</ul>'
+
+
+def _core_facts(uses: Sequence[usage.Use], nodes: Mapping[str, tuple[int, int]], span: Span, known_from: datetime, titles: Mapping[str, str]) -> str:
+    """The processor cores: how much of the time those of our own machines had a job, and how much of what jobs held they really used."""
+    hours = max(0.0, (span.end - max(span.start, known_from)).total_seconds() / jobs_view.SECONDS_PER_HOUR)
+    facts, ours = [("All machines", f"{sum(use.core_hours for use in uses):,.0f} core-hours")], [use for use in uses if use.machine in nodes]
+    for name, (cores, _gpus) in nodes.items():
+        held = sum(use.core_hours for use in ours if use.machine == name)
+        facts.append((f"{titles.get(name, name)}: core-hours given to jobs", f"{_percent(held, cores * hours)}, {held:,.0f} of {cores * hours:,.0f} core-hours"))
+    ended, spent = Counter(), Counter()  # type: ignore[var-annotated]
+    for use in ours:
+        ended[use.project] += use.ended_core_hours
+        spent[use.project] += use.spent_core_hours
+    facts.append(("Of what ended jobs were given, they used", f"{_percent(sum(spent.values()), sum(ended.values()))}, {sum(spent.values()):,.0f} of {sum(ended.values()):,.0f} core-hours"))
+    rows = "".join(f'<tr><td>{_project(project)}</td><td class="num r">{hours:,.0f}</td><td class="num r">{_percent(spent[project], hours)}</td></tr>' for project, hours in ended.most_common() if round(hours))
+    table = f'<table class="uses"><thead><tr><th scope="col">Ended jobs of</th><th scope="col" class="r">core-hours</th><th scope="col" class="r">used</th></tr></thead><tbody>{rows}</tbody></table>' if rows else ""
+    return f'<dl class="told">{"".join(f"<div><dt>{esc(k)}</dt><dd>{esc(v)}</dd></div>" for k, v in facts)}</dl>{table}'
 
 
 def projects_page(backend: Backend, query: Mapping[str, list[str]], root: str = "") -> str:
-    since, until = _window(query, PROJECTS_DEFAULT_DAYS)
+    now = backend.now()
+    span, since, until = _use_span(query, now)
     try:
         bucket = usage.Bucket((query.get("bucket") or ["day"])[0])
     except ValueError:
         raise Refused("400 Bad Request", "bucket must be day or week") from None
-    start = datetime.combine(date.fromisoformat(since[:10]), datetime.min.time())
-    end = min(datetime.combine(date.fromisoformat(_past(until[:10])), datetime.min.time()), backend.now()) if until else backend.now()
     site = backend.pool_site() or backend.site()
-    uses = backend.used(site, backend.viewer(), start, end, backend.now().timestamp()) if site else []
-    before = backend.used(site, backend.viewer(), start - (end - start), start, backend.now().timestamp()) if site else []
-    rows = usage.by_period(uses, bucket)
-    gpu, core, ended, spent = ({} for _ in range(4))
-    for r in rows:
-        for totals, amount in ((gpu, r.gpu_hours), (core, r.core_hours), (ended, r.ended_core_hours), (spent, r.spent_core_hours)):
-            totals[r.project] = totals.get(r.project, 0.0) + amount
-    gpu_projects = sorted((p for p in gpu if gpu[p] > 0), key=lambda p: -gpu[p])
-    core_projects = sorted((p for p in core if core[p] > 0), key=lambda p: -core[p])
-    periods = _periods(since, until, bucket)
-    titles, nodes = _titles(site), _full_time_nodes(backend)
-    hours = max(0.0, (end - start).total_seconds() / 3600)
-    ours = [use for use in uses if use.machine in nodes]
-    gpu_held, gpu_there = sum(use.gpu_hours for use in ours), sum(gpus for _, gpus in nodes.values()) * hours
-    cores_held, cores_there = sum(use.core_hours for use in ours), sum(cores for cores, _ in nodes.values()) * hours
-    names = " and ".join(titles.get(name, name) for name in nodes) or "the machines"
+    both = backend.used(site, backend.viewer(), span.before, span.end, now.timestamp()) if site else []
+    uses, earlier = usage.cut(both, span.start, span.end), usage.cut(both, span.before, span.start)
+    titles, nodes, of_this_slurm = _titles(site), _full_time_nodes(backend), {node.name for node in site.nodes} if site else set()
+    recorded = {machine: backend.recorded("" if machine in of_this_slurm else machine) for machine in {*nodes, *(use.machine for use in both), *((*site.remotes, *site.outside) if site else ())}}
+    silent = {other.name: other.read_at for other in backend.other_sites() if other.silent}
 
-    tiles = _tiles([
-        ("GPU-hours", f"{sum(gpu.values()):.1f}", f"on all machines; {sum(use.gpu_hours for use in before):.1f} in the same time before"),
-        ("Core-hours", f"{sum(core.values()):.0f}", f"on all machines; {sum(use.core_hours for use in before):.0f} in the same time before"),
-        ("GPU held", _percent(gpu_held, gpu_there), f"{gpu_held:.0f} of the {gpu_there:.0f} GPU-hours there were on {names}"),
-        ("Cores held", _percent(cores_held, cores_there), f"{cores_held:.0f} of the {cores_there:.0f} core-hours there were on {names}"),
-        ("Held cores really used", _percent(sum(spent.values()), sum(ended.values())), f"{sum(spent.values()):.0f} of {sum(ended.values()):.0f} core-hours, ended jobs of this cluster"),
-    ])
+    def known(machine: str) -> bool:
+        return (first := recorded[machine]) is not None and first <= span.before.timestamp()
+
+    def note(machine: str) -> str:
+        first = recorded[machine]
+        said = f"since {_at(first):%-d %b}" if first and first > span.start.timestamp() else ""  # type: ignore[arg-type]
+        return ", ".join(filter(None, (said, f"no answer now, counted to {_short_clock(_at(silent[machine] or 0), now)}" if machine in silent else "")))
+
+    rows = usage.by_period(uses, bucket)
+    gpu, core = Counter(), Counter()  # type: ignore[var-annotated]
+    for r in rows:
+        gpu[r.project] += r.gpu_hours
+        core[r.project] += r.core_hours
+    periods = _periods(since, until, bucket)
     buckets = "".join(
-        f'<a href="{root}projects?{esc(urlencode({"since": since, **({"until": until} if until else {}), "bucket": b.value}))}" '
+        f'<a href="{root}projects?{esc(urlencode({"since": since, **({"until": until} if until else {}), "bucket": b.value}))}#h-chart" '
         f'aria-current="{"true" if b == bucket else "false"}">Per {b.value}</a>'
         for b in usage.Bucket
     )
+    by_period: dict[date, list[usage.Period]] = defaultdict(list)
+    for r in sorted(rows, key=lambda r: (-r.first.toordinal(), -r.gpu_hours, -r.core_hours)):
+        by_period[r.first].append(r)
     table_rows = "".join(
-        f'<tr><td class="num">{r.first:%a %-d %b %Y}</td><td>{_project(r.project)}</td><td class="num r">{r.gpu_hours:.2f}</td>'
-        f'<td class="num r">{r.core_hours:.1f}</td><td class="num r">{_percent(r.spent_core_hours, r.ended_core_hours)}</td></tr>'
-        for r in sorted(rows, key=lambda r: (-r.first.toordinal(), -r.gpu_hours, -r.core_hours))
-    )
-    table = (
-        '<div class="table-wrap"><table><thead><tr><th scope="col">Period</th><th scope="col">Project</th><th scope="col" class="r">GPU-hours</th>'
-        '<th scope="col" class="r">Core-hours held</th><th scope="col" class="r">Of those used (ended jobs)</th></tr></thead>'
-        f"<tbody>{table_rows}</tbody></table></div>"
-    )
+        f'<tr class="part"><th colspan="4" scope="rowgroup">{first:%a %-d %b %Y}</th></tr>' + "".join(
+            f'<tr><td>{_project(r.project)}</td><td class="num r">{r.gpu_hours:,.2f}</td><td class="num r">{r.core_hours:,.1f}</td><td class="num r">{_percent(r.spent_core_hours, r.ended_core_hours)}</td></tr>'
+            for r in its) for first, its in by_period.items())
+    own = "".join(
+        _own_machine(name, titles.get(name, name), gpus, uses, earlier, span, _at(first), root) if (first := recorded[name])  # type: ignore[arg-type]
+        else f'<div class="card empty"><strong>{esc(titles.get(name, name))}: {NO_RECORDS.lower()}</strong></div>' for name, (_cores, gpus) in nodes.items() if gpus)
+    known_from = min((moment for name in nodes if (moment := _at(recorded[name] or 0))), default=span.start)
+    named = "" if span.words else _day_short(span.start) if until and since[:10] == until[:10] else f"{_day_short(span.start)} to {_day_short(date.fromisoformat(until[:10])) if until else 'now'}"
+    form = (f'<form method="get" action="{root}projects" class="toolbar" aria-label="Dates"><label class="field">From <input type="date" name="since" value="{esc(since[:10])}"></label>'
+            f'<label class="field">To <input type="date" name="until" value="{esc((until or "")[:10])}"></label><button type="submit" class="primary">Show</button></form>')
+    used = "" if not uses else _template("used.html").substitute(
+        projects=_use_rows(uses, usage.By.PROJECT, lambda project: f'<a href="{root}{Tab.HISTORY}?{esc(urlencode({"since": since, **({"until": until} if until else {}), "project": project}))}#{HISTORY_ANCHOR}">{_project(project)}</a>'),
+        machines=_use_rows(uses, usage.By.MACHINE, lambda name: f'<a href="{root}{Tab.MACHINES}#{esc(name)}">{esc(titles.get(name, name))}</a>', note),
+        people=_use_rows(uses, usage.By.PERSON, esc), buckets=buckets,
+        chart=_chart(rows, periods, [p for p, _hours in gpu.most_common()], bucket),
+        core_chart=_chart(rows, periods, [p for p, _hours in core.most_common()], bucket, lambda r: r.core_hours, "core-hours"),
+        cores=_core_facts(uses, nodes, span, known_from, titles), table=table_rows)
     body = _template("projects.html").substitute(
-        presets=_presets(f"{root}projects", since, until, {"bucket": bucket.value}),
-        buckets=buckets,
-        tiles=tiles,
-        window=esc(f"{start:%-d %b} – {date.fromisoformat(until[:10]) if until else _today():%-d %b}"),
-        totals=_hbars(gpu, empty="No GPU time in this period."),
-        core_totals=_hbars(core, lambda p: f"{_percent(spent.get(p, 0.0), ended.get(p, 0.0))} used" if ended.get(p) else "",
-                           empty="No core time in this period.", unit="core-h"),
-        people=_used_bars(uses, usage.By.PERSON, esc),
-        machines=_used_bars(uses, usage.By.MACHINE, lambda name: esc(titles.get(name, name))),
-        bucket=esc(bucket.value),
-        chart=_chart(rows, periods, gpu_projects, bucket),
-        core_chart=_chart(rows, periods, core_projects, bucket, lambda r: r.core_hours, "core-hours"),
-        table=table,
+        presets=_presets(f"{root}projects", since, until, {"bucket": bucket.value if bucket is not usage.Bucket.DAY else ""}),
+        dates=_filters([named] if named else [], "use-dates", form, "", "Other dates"),
+        own=own,
+        most=_most(uses, earlier, span, recorded, known, titles) if uses else '<div class="card empty">Load the page again in a minute.</div>' if nodes and not any(recorded[name] for name in nodes) else f'<div class="card empty"><strong>No job had a machine {"in these " + span.words if span.words else "from " + named}</strong>{f"Records begin {known_from:%-d %b %Y}" if span.end <= known_from else ""}</div>',
+        used=used,
     )
     return _page(backend, "Use", body, root=root, tab=Tab.PROJECTS)
 
@@ -2969,7 +3316,7 @@ class Standing(StrEnum):
     """Under which heading a machine stands: whether a job could start there now."""
 
     FREE = "Available now"
-    BUSY = "In use"
+    BUSY = "Full"
     AWAY = "Not available"
     ASKS = "Opens when a job asks"
 
@@ -2991,21 +3338,22 @@ def _fastest(pool: pool_view.Pool) -> float:
 def _soon(terms: pool_view.Terms, today: date) -> str:
     """In a few words, that a machine is about to go; its opened row has the day."""
     left = (terms.ends - today).days if terms.ends else None
-    return "being removed" if terms.leaving or left is None else f"until {terms.ends:%-d %b}" if left >= 0 else "was to go already"
+    return "being removed" if terms.leaving or left is None else f"ours until {terms.ends:%-d %b}" if left >= 0 else "was to go already"
 
 
 def _speed_shown(speed: specs.OnGpu | None, unit: specs.OnGpu | None, fastest: float, without: str, *, paid: bool = False) -> str:
     return _measured(fastest / speed.large_ms, f"{unit.large_ms / speed.large_ms:.1f}×", paid=paid) if speed and unit else _measured(None, without)
 
 
-def _machine_row(m: pool_view.Machine, unit: specs.OnGpu | None, fastest: float, viewer: str, warn_days: float, root: str, now: datetime) -> str:
+def _machine_row(m: pool_view.Machine, queued: int, unit: specs.OnGpu | None, fastest: float, viewer: str, warn_days: float, root: str, now: datetime) -> str:
     known = bool(m.cores)
     others = "" if not m.others else "held by others" if m.gpus == 1 else f"{jobs_view.counted(m.others, 'GPU')} held by others"
     silent = m.state in {pool_view.State.SILENT, pool_view.State.OLD}
     todo = (f"<code>gpujobs-pool test {esc(m.name)}</code> says what is wrong. Jobs already there go on, but none can be sent until it answers." if m.state is pool_view.State.SILENT and m.host
             else "Look again in a minute." if m.state in BEING_ASKED else "")
     asked = _asked(m.read_at, now, silent) if known else ""
-    waiting = f"{jobs_view.counted(m.waiting, 'job')} queued" if m.waiting else ""
+    in_line = queued + (max(0, m.waiting - m.ours_waiting) if m.host else 0)  # ours as the Queue page counts them, and those of others there
+    waiting = f"{jobs_view.counted(in_line, 'job')} queued" if in_line else ""
     count = f"{m.gpus} × " if m.gpus > 1 else ""
     memory = f"{count}{m.gpu_gb or m.memory_gb:.0f} GB" if m.gpus and (m.gpu_gb or m.unified) else ""
     none = "" if not known else "none for jobs: only processor cores are lent" if m.lent else "none"
@@ -3015,10 +3363,11 @@ def _machine_row(m: pool_view.Machine, unit: specs.OnGpu | None, fastest: float,
     going = _going(m.terms, warn_days, now.date())
     soon = m.terms.leaving or (m.terms.ends is not None and (m.terms.ends - now.date()).days <= warn_days)
     cores, free = f"{m.cores_free} of {m.cores}" if known else "", f"{m.memory_free_gb:.0f} of {m.memory_gb:.0f} GB" if known else ""
-    gpus_free = f"{m.gpus_free} of {m.gpus}" if known and m.gpus else ""
+    blocked = m.state is pool_view.State.BUSY and m.gpus_free  # a GPU nobody can start on is not free
+    gpus_free = esc(m.label) if blocked else f"{m.gpus_free} of {m.gpus}" if known and m.gpus else ""
     title, note = _name_and_note(m.terms.title)
     more = _dl(("Note", esc(note), False), ("Now", _badge(STATE_BADGES[m.state], m.label) + _under(_ticks(m.note), todo, asked if silent else "", _held_by(m.ours, root), others, waiting, "" if silent else asked), False),
-               ("GPU", gpu, True), ("GPU memory", memory, True), ("Cores free", cores, True), ("Memory free", free, True), ("Training step", _step(m.spec.gpu, m.spec.own), False),
+               ("GPU", gpu, True), ("GPUs free", f"{m.gpus_free} of {m.gpus}" if blocked else "", False), ("GPU memory", memory, True), ("Cores free", cores, True), ("Memory free", free, True), ("Training step", _step(m.spec.gpu, m.spec.own), False),
                ("Who may use it", _who(m.terms, viewer), False), ("Where", place + going, False),
                ("What it is made of", f'<a href="{_spec_link(root, m.name)}">Specifications</a>', False)) + _to_type(send)
     without = "not timed" if m.gpus else "" if not known else "no GPU"
@@ -3027,8 +3376,8 @@ def _machine_row(m: pool_view.Machine, unit: specs.OnGpu | None, fastest: float,
         ("Speed", "speed", _speed_shown(m.spec.gpu if m.gpus else None, unit, fastest, without)),
         ("GPUs free", "gpus r", gpus_free), ("Cores free", "wide r", cores), ("Memory free", "wide r", free)),
         more, css="stale" if GROUP_OF.get(m.state, Standing.AWAY) is Standing.AWAY else "",
-        flags=("" if m.state in GROUP_OF and not (m.state is pool_view.State.BUSY and m.gpus_free) else esc(m.label),  # why it is in use with a GPU free
-               _soon(m.terms, now.date()) if soon else ""))
+        flags=("" if m.state in GROUP_OF else esc(m.label),
+               f"{in_line} queued" if in_line else "", _soon(m.terms, now.date()) if soon else ""))
 
 
 def _step_heading(first: SpecRow | None) -> str:
@@ -3045,15 +3394,16 @@ def _columns_head(*labels: tuple[str, str]) -> str:
     return '<div class="cols head" aria-hidden="true">' + "".join(f'<span class="{css}">{esc(label)}</span>' for label, css in labels) + "<span></span></div>"
 
 
-def _fleet(pool: pool_view.Pool, first: SpecRow | None, viewer: str, root: str, now: datetime) -> str:
+def _fleet(pool: pool_view.Pool, queued: Mapping[str, int], first: SpecRow | None, viewer: str, root: str, now: datetime) -> str:
     """Every machine under the heading that says whether a job could start there now."""
     if not pool.machines and not pool.accounts:
         return '<div class="empty"><strong>No machine is open to you</strong>Ask an admin, or add one of your own.</div>'
     unit, fastest = first.spec.gpu if first else None, _fastest(pool)
     rows: dict[Standing, list[str]] = {group: [] for group in Standing}
     for m in sorted(pool.machines, key=lambda m: (not m.gpus, m.spec.gpu.large_ms if m.gpus and m.spec.gpu else math.inf)):
-        rows[GROUP_OF.get(m.state, Standing.AWAY)].append(_machine_row(m, unit, fastest, viewer, pool.ends_warn_days, root, now))
-    rows[Standing.ASKS] = [_account(a, unit, fastest, viewer, pool.ends_warn_days, root, now) for a in pool.accounts]
+        rows[GROUP_OF.get(m.state, Standing.AWAY)].append(_machine_row(m, queued.get(m.name, 0), unit, fastest, viewer, pool.ends_warn_days, root, now))
+    for a in pool.accounts:  # one with as many machines open as it gives has no room either
+        rows[Standing.BUSY if a.now[0] is pool_view.State.BUSY else Standing.ASKS].append(_account(a, unit, fastest, viewer, pool.ends_warn_days, root, now))
     head = _columns_head(("Machine", "name"), ("GPU", "wide"), ("GPU memory", "wide r"), (_step_heading(first), "speed wide"), ("Speed", "speed narrow"),
                          ("GPUs free", "gpus r"), ("Cores free", "wide r"), ("Memory free", "wide r"))
     soon = SOON if any(m.state in BEING_ASKED for m in pool.machines) or any(a.old or not (a.read_at or a.failure) for a in pool.accounts) else ""
@@ -3091,7 +3441,7 @@ def _account(a: pool_view.Account, unit: specs.OnGpu | None, fastest: float, vie
         *([("Now", credit.note, "")] if credit and credit.note and not stale else []),
         ("Credit left", "no limit" if a.endless else f"{credit.left:.1f} {unit_name}" if credit else "not known", "" if a.endless else promised),
         *([] if a.endless or a.queues else [("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else ""))]),
-        ("Jobs there now" if a.queues else "Machines open now", str(a.open_here + a.open_lent), f"at most {a.places} at once" + (f"; {a.open_lent} of them for people you lend the account to" if a.open_lent else "")),
+        ("Jobs there now" if a.queues else "Machines open now", str(a.open_here - a.asked_here + a.open_lent), f"at most {a.places} at once" + (f"; {a.asked_here} asked for" if a.asked_here else "") + (f"; {a.open_lent} of them for people you lend the account to" if a.open_lent else "")),
         (f"Used in the last {a.days:g} days", f"{sum(a.used.values()):.1f} {unit_name}", used),
     ]
     title, note = _name_and_note(a.terms.title)
@@ -3115,13 +3465,14 @@ def _account(a: pool_view.Account, unit: specs.OnGpu | None, fastest: float, vie
         return _row(anchor, name, (
             ("GPU", "wide", esc(pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name) if on_gpu else ""), ("GPU memory", "wide r", size),
             ("Speed", "speed", _speed_shown(o.spec.gpu, unit, fastest, "not timed" if on_gpu else "no GPU", paid=paid)),
-            ("GPUs free", "gpus r", ""), ("Cores free", "wide r", ""), ("Memory free", "wide r", "")), more, css="stale" if stale else "", flags=(opened, flag), paid=paid)
+            ("GPUs free", "gpus r", ""), ("Cores free", "wide r", ""), ("Memory free", "wide r", "")), more, css="stale" if stale else "", flags=(f"{len(o.ours) + len(o.lent)} open" if opened else "", flag), paid=paid)
 
     if len(a.offers) == 1:  # the service is that machine: one row tells of both
-        return offer(a.offers[0], a.name, title, told, _spending(a, unit_name, root, now.date()) + how + failure, "" if state is pool_view.State.FREE else esc(state_words))
+        return offer(a.offers[0], a.name, title, told, _spending(a, unit_name, root, now.date()) + how + failure,
+                     f"{credit.left:.1f} {esc(unit_name)} left" if credit and not a.endless and normal else "" if normal else esc(state_words))
     left = "no limit" if a.endless else f"{credit.left:.1f} {unit_name} left" if credit else "not known"
     kinds = f'{"no cost" if a.free else "<i class=\"dot paid\"></i>paid"}, {esc(left)}'
-    said = kinds if state is pool_view.State.FREE else f"{kinds}, {state_words[:1].lower()}{state_words[1:]}" if normal else state_words
+    said = kinds if normal else state_words
     ranked = sorted(a.offers, key=lambda o: o.spec.gpu.large_ms if o.spec.gpu else math.inf)
     return (
         f'<details class="service{" stale" if stale else ""}" id="{esc(a.name)}" data-key="service-{esc(a.name)}" data-wide><summary><b>{esc(title)}</b><span class="{"" if normal else "warns"}">{said if normal else esc(said)}</span><i class="go"></i></summary>{failure}'
@@ -3152,7 +3503,7 @@ def machines_page(backend: Backend, root: str = "") -> str:
     body = _template("machines.html").substitute(
         updated=now.strftime("%H:%M:%S"),
         problems=_alert_card("A machine of yours is not used: correct its file, or delete it", list(pool.problems)) + _alert_card(OPEN_ELSEWHERE, _elsewhere_open(backend)),
-        machines=_fleet(pool, first, viewer, root, now),
+        machines=_fleet(pool, Counter(str(r["line"]) for r in _all_rows(backend, now) if r["kind"] == Kind.WAITING), first, viewer, root, now),
         storages="".join(f'<p class="muted small">{esc(line)}</p>' for line in pool.storages),
         private=_private_card(backend),
     )
@@ -3721,7 +4072,7 @@ def _api(backend: Backend, environ: Mapping[str, object], path: str, query: Mapp
 
         log = _log_text(backend, job_id, path_text, job.user if job else None, text=text,
                         errors_only=query.get("errors") == ["1"])
-        return _json({"log": log})
+        return _json({"log": "It left no log." if log == jobs_view.NO_LOG and job is None else log})  # "not yet" is said of one that may still write
     raise Refused("404 Not Found", "no such route")
 
 

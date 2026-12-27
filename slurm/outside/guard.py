@@ -127,6 +127,11 @@ def left_open(name: str, machine_file: str) -> list[str]:
     return [spell.name for folder, work in files.works(name) if work.machine_file == machine_file for spell in files.spells(folder)[1] if not spell.ended]
 
 
+def not_given(name: str, machine_file: str) -> list[str]:
+    """Of `left_open`, those the service has not given yet: nothing was started there."""
+    return [spell.name for folder, work in files.works(name) if work.machine_file == machine_file for spell in files.spells(folder)[1] if not spell.ended and not spell.begun]
+
+
 def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,
          out: Callable[[str], None] = print, cancelled: Callable[[str], bool] = was_cancelled) -> int:
     """One pass over this user's submissions to the site called `name`; how many machines it gave back."""

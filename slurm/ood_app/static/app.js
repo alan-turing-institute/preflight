@@ -231,6 +231,15 @@ function maintenanceControls() {
 
 // A wide window has room for the kinds of machine at each service; a link to one machine opens its row.
 function openRows() {
+  // on a phone what was pressed at the bottom edge opens below the screen
+  document.addEventListener("click", (event) => {
+    const line = event.target.closest?.("summary");
+    if (!line || window.matchMedia("(min-width: 1150px)").matches) return;
+    setTimeout(() => {
+      const top = line.getBoundingClientRect().top;
+      if (line.parentElement.open && top > window.innerHeight * 0.6) line.scrollIntoView({ block: "center" });
+    }, 0);
+  });
   if (window.matchMedia("(min-width: 641px)").matches) for (const d of document.querySelectorAll("details[data-wide]")) d.open = true;
   const show = () => {
     const wanted = document.getElementById(decodeURIComponent(location.hash.slice(1)));
@@ -294,6 +303,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (document.querySelector("[data-tip]")) tooltips();
   const log = document.getElementById("log-viewer");
   if (log) {
+    log.addEventListener("change", () => loadLog(log));
     log.addEventListener("submit", (event) => { event.preventDefault(); loadLog(log); });
     loadLog(log);
   }

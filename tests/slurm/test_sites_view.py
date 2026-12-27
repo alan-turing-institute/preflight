@@ -124,6 +124,12 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     sites_view._keep_used("far", first)
     sites_view._keep_used("far", first)  # read again: written once
     assert [(job.name, job.started, job.cpus, job.elapsed_s) for job in sites_view.used("far")] == [("p:resume:a", 1400.0, 4, 160.0)]
+    path = sites_view.fetch_record.user_state_home() / sites_view.USED / "far.jsonl"
+    line = json.loads(path.read_text())
+    path.write_text(json.dumps({key: line[key] for key in line if key not in {"state", "what", "submitted"}}) + "\n")  # as kept before 27 December 2026
+    assert [job.state for job in sites_view.ended("far", None)] == [sites_view.GONE]
+    sites_view._keep_used("far", first)  # read once more: now it says how, and is still one job
+    assert [(job.job, job.state) for job in sites_view.ended("far", None)] == [("7", "CANCELLED")] and len(sites_view.used("far")) == 1
     assert sites_view._ended("7|CANCELLED by 5|None|1500|0|0|p:resume:a", {"7": Sent("7", "box", "p:resume:a", "", 1, 1000.0)})["7"].started == 0  # never started
     second = read(there, before=first)
     assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -D -n -P -j 8,9 ") and second.jobs == first.jobs

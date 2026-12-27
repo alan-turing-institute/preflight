@@ -16,6 +16,7 @@ import csv
 import sys
 import time
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -113,7 +114,11 @@ def here(site: site_config.Site, since: datetime, until: datetime, now: float, r
     """This slurm: every leg of every job (`-D`: a requeued job has one for each time it ran), cut to the window."""
     nodes = {node.name: node for node in site.nodes}
     found = []
-    for job in jobs_view.sacct(runner, "-D", "-S", since.strftime(SLURM_TIME), "-E", until.strftime(SLURM_TIME)):
+    window = ("-D", "-S", since.strftime(SLURM_TIME), "-E", until.strftime(SLURM_TIME))
+    with ThreadPoolExecutor(1) as beside:  # the steps are nine tenths of the answer, and only the processor time needs them
+        cpu = beside.submit(jobs_view.cpu_times, runner, *window)
+        jobs = jobs_view.sacct(runner, "-X", *window)
+    for job in jobs:
         times = job.get("time")
         times = times if isinstance(times, dict) else {}
         start, end, elapsed = times.get("start"), times.get("end") or now, times.get("elapsed")
@@ -126,7 +131,7 @@ def here(site: site_config.Site, since: datetime, until: datetime, now: float, r
         hours = elapsed * share / jobs_view.SECONDS_PER_HOUR  # elapsed leaves out the time it was suspended
         if not hours:
             continue
-        had, names, spent = jobs_view.held(job), gpu_jobs.hostnames(where) or [where], jobs_view.spent_s(job)
+        had, names, spent = jobs_view.held(job), gpu_jobs.hostnames(where) or [where], jobs_view.spent_s(job, cpu.result())
         for name in names:
             kind, per_card = _card(nodes.get(name))
             gpus = had.get(("gres", "gpu"), 0) / len(names) + (had.get(("gres", "shard"), 0) / len(names) / per_card if per_card else 0.0)
@@ -199,6 +204,15 @@ def of(site: site_config.Site, user: str, since: datetime, until: datetime, now:
     return [*here(site, since, until, now, runner), *accounts(site, user, since, until), *elsewhere(site, user, since, until, now)]
 
 
+def recorded_since(outside: str) -> float | None:
+    """From when on it is known what was used on a machine outside this slurm, by its first entry kept; "": in this slurm, by its first job.
+    None: nothing is known. What lies before is not "nothing used"."""
+    if not outside:
+        return jobs_view.first_job()
+    entries = [entry.opened_at for entry in book.read(book.path_of(outside)).values()]
+    return min(entries + [entry.started or entry.ended for entry in sites_view.used(outside)], default=None)
+
+
 def totals(uses: Iterable[Use], by: Sequence[By]) -> list[Total]:
     """Summed over those columns, the most GPU hours first."""
     found: dict[tuple[str, ...], tuple[list[float], dict[str, float]]] = {}
@@ -210,6 +224,26 @@ def totals(uses: Iterable[Use], by: Sequence[By]) -> list[Total]:
             credit[use.unit] = credit.get(use.unit, 0.0) + use.credit
     out = [Total(key, hours[0], hours[1], credit) for key, (hours, credit) in found.items()]
     return sorted(out, key=lambda total: (-total.gpu_hours, -total.core_hours, total.key))
+
+
+def cut(uses: Iterable[Use], since: datetime, until: datetime) -> list[Use]:
+    """The part of each use that lies in the window."""
+    found = []
+    for use in uses:
+        share, first, last = _inside(use.start, use.end, since, until)
+        if share:
+            found.append(replace(use, start=first, end=last, credit=use.credit * share, **{name: share * getattr(use, name) for name in FIGURES}))
+    return found
+
+
+def covered_hours(uses: Iterable[Use], since: datetime, until: datetime) -> float:
+    """How long at least one of them went on: two jobs that share a GPU for an hour cover one hour."""
+    total, reached = 0.0, since.timestamp()
+    for use in sorted(uses, key=lambda use: use.start):
+        end = min(use.end, until.timestamp())
+        total += max(0.0, end - max(use.start, reached))
+        reached = max(reached, end)
+    return total / jobs_view.SECONDS_PER_HOUR
 
 
 def by_period(uses: Iterable[Use], bucket: Bucket) -> list[Period]:

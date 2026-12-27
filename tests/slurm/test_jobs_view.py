@@ -239,6 +239,12 @@ def test_log_tail_filters(tmp_path: Path) -> None:
         "WARNING: low disk",
         "Traceback (most recent call last)",
     ]
+    times = "5|2026-12-25T18:35:03|1-01:11:10\n5.batch|2026-12-25T18:35:03|01:11:10\n6|2026-12-27T08:51:28|00:40.461\n"
+    assert jobs_view.cpu_times(lambda _argv: times) == {("5", "2026-12-25T18:35:03"): 90670.0, ("6", "2026-12-27T08:51:28"): 40.461}
+    assert jobs_view.kept_lines("TypeError: x\nroom 5\nfine", None, errors_only=True) == "TypeError: x"
+    shared = "[job] 5 leg 0: a\nof 5\n[job] 6 leg 0: b\nof 6"
+    assert [jobs_view.own_log(shared, job) for job in ("5", "6", "7")] == [("[job] 5 leg 0: a\nof 5", ""), ("[job] 6 leg 0: b\nof 6", ""), ("", "6")]
+    assert jobs_view.own_log("the end of 7\n" + shared, "7") == ("the end of 7", "") and jobs_view.own_log("no mark", "7") == ("no mark", "")
     assert jobs_view.log_tail(str(log), text="step").splitlines() == ["step 1 ok", "step 2 ok"]
     assert jobs_view.log_tail(str(log), text="warning", errors_only=True) == "WARNING: low disk"
     assert jobs_view.log_tail(str(log), max_bytes=20) == "terrors are fine"  # the cut-off first line is dropped

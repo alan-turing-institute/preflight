@@ -295,8 +295,8 @@ def test_a_fifo_script_and_a_bad_content_length_never_hang_or_run(tmp_path: Path
         status, _ = call(fake, "/api/job/7/pause", "POST", {}, {"CONTENT_LENGTH": length})
         assert status.startswith(refused)
     assert fake.ran == []
-    assert call(Fake(), "/api/job/7/log?errors=0")[1].endswith("None False\"}")  # only errors=1 turns the filter on
-    assert call(Fake(), "/api/job/7/log?errors=1")[1].endswith("None True\"}")
+    assert call(Fake(), "/api/job/7/log?errors=0")[1].endswith("None False\"}")  # only errors=1 turns the filter on: nothing in this log looks like an error
+    assert call(Fake(), "/api/job/7/log?errors=1")[1] == '{"log": ""}'
 
 
 def test_values_are_html_escaped() -> None:
@@ -367,7 +367,7 @@ def test_both_tables_sort_search_and_filter_from_the_address() -> None:
     took = history("/history?since=2026-10-01&sort=took&order=desc")
     assert took.index('jobid">#6') < took.index('jobid">#5') < took.index('jobid">#4')  # never started: last either way
     assert 'jobid">#4' in history("/history?since=2026-10-01&q=never") and 'jobid">#5' not in history("/history?since=2026-10-01&q=never")
-    assert "No jobs match" in history("/history?since=2026-10-01&q=nobody") and 'class="pager"' not in history("/history?since=2026-10-01&q=nobody")
+    assert "No job of these days matches" in history("/history?since=2026-10-01&q=nobody") and "Look in 90 days" in history("/history?q=nobody") and 'jobid">#4' in history("/history?since=2026-10-01&q=%234") and 'class="pager"' not in history("/history?since=2026-10-01&q=nobody")
     assert "q=never" in history("/history?since=2026-10-01&q=never&sort=job").split('class="pager"')[0]  # headings keep the search
     assert "#h-queue" not in history("/history?since=2026-10-01&q=never&sort=job").split('<a class="skip"')[1].split("</a>", 1)[1]
 
@@ -553,17 +553,20 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
                      ours=(view.Holder("9", "p: there", False),), note="No answer since 09:20: run `x <y>`", read_at=at))
     offers = (view.Offer("A100", "cuda", 43, 12, 89, 10.0, False, view.Spec(gpu=specs.OnGpu("NVIDIA A100-SXM4-40GB", 1.0, 20.0, 1500.0))), view.Offer("T4", "cuda", 16, 2, 13, 2.0, True))
     account = view.Account("lent", "colab", view.Terms("Lent <it>", "everyone"), offers, 2, 0, True, {"p<b>": 1.25}, 30.0, app.pool_view.Credit(110.0, "units", 0), date(2026, 10, 30), at - 86400, 10.0, "", at)
+    waits = app.replace(queued("40", "alice", partition="cpu"), state="PENDING", reason="Resources", node="", gpus=0)
+    fake.backend.queue = lambda: [waits, app.replace(waits, job_id="41", reason="JobHeldUser"), app.replace(waits, job_id="42", outside="far")]  # one waits here, one is paused, one works elsewhere
+    fake.backend.site = lambda: site_config.parse({"name": "t", "nodes": [{"name": "box", "cpus": 20, "real_memory_mb": 90000}]})
     pool = view.Pool(machines, (account,), ("/x/old.toml is not used: <why>",), ends_warn_days=30, storages=("NAS <b>: 5 GB free",))
     show = lambda **more: app.machines_page(app.replace(fake.backend, pool=lambda: app.replace(pool, **more)), "/r/")  # noqa: E731
     page = show()
     group = lambda page, title: page.split(f"<h2>{title}</h2>")[1].split("</section>")[0]  # noqa: E731
     box, silent, lent = opened(page, "box"), opened(page, "far"), opened(page, "lent")
-    assert 'id="box"' in group(page, "In use") and 'id="far"' in group(page, "Not available") and 'id="lent"' in group(page, "Opens when a job asks") and "<h2>Available now" not in page
+    assert 'id="box"' in group(page, "Full") and 'id="far"' in group(page, "Not available") and 'id="lent"' in group(page, "Opens when a job asks") and "<h2>Available now" not in page
     assert "Speed of a training step, box = 1<" in page and 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
     assert "GPUs free: </span>0 of 1<" in box and '<div class="dup"><dt>GPU memory</dt>' in box and "Cores free: </span>12<" not in lent and "<dt>Cores</dt><dd>12</dd>" in lent  # a kind's cores are not free ones
     full = opened(show(machines=(app.replace(machines[0], label="No core free", gpus_free=1, cores_free=0),)), "box")
-    assert "GPUs free: </span>1 of 1<" in full and "No core free" in full.split("</summary>")[0] and "GPU in use" not in box.split("</summary>")[0]  # said on the line, where the free GPU stands
-    assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs queued" in box and "<code>gpujobs-submit</code>" in box and "50 ms for large networks, 2.0 ms for small" in box
+    assert "GPUs free: </span>No core free<" in full and "1 of 1" not in full.split("</summary>")[0] and "<dt>GPUs free</dt><dd>1 of 1</dd>" in full and "GPU in use" not in box.split("</summary>")[0]  # said on the line, where the free GPU stands
+    assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "1 job queued" in box and ">1 queued<" in box.split("</summary>")[0] and "<code>gpujobs-submit</code>" in box and "50 ms for large networks, 2.0 ms for small" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
     assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
     line = silent.split("</summary>")[0]  # what is wrong, and that it goes away soon, is seen without opening the row
@@ -576,7 +579,10 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert '<p class="muted small">NAS &lt;b&gt;: 5 GB free</p>' in page and "/x/old.toml is not used: &lt;why&gt;" in page
     assert "At the rate of" not in page and "Jobs that use it" not in page and "at most 2 at once" in page and "you lend the account to" not in page
     shared = show(accounts=(app.replace(account, open_here=1, open_lent=1, offers=(offers[0], app.replace(offers[1], lent=("<sam>",)))),))
-    assert "1 open</span> for &lt;sam&gt;" in opened(shared, "lent-T4").split("</summary>")[0] and "units left, in use</span>" in shared  # both places are taken
+    line, more = opened(shared, "lent-T4").split("</summary>")[:2]
+    assert "<small>1 open</small>" in line and "sam" not in line and "1 open</span> for &lt;sam&gt;" in more and 'id="lent"' in group(shared, "Full")  # both places are taken
+    asked = opened(show(accounts=(app.replace(account, open_here=1, asked_here=1),)), "lent")
+    assert "at most 2 at once; 1 asked for" in asked and '<b class="num">0</b>' in asked  # the service has not given it
     assert '<b class="num">2</b><span class="meta">at most 2 at once; 1 of them for people you lend the account to' in shared
     spent = app.replace(account, lasts_days=9.4, rate_days=7.0, spenders=(view.Spender(view.Holder("7", "p: <b>", True), 2.25, "it is <faster>", "the paper"),))
     spending = show(accounts=(spent,))
@@ -685,14 +691,14 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     finished = [app.index_page(app.replace(done, queue=queue), "/r/").split('id="h-recent"')[1] for queue in (list, lambda: jobs)]
     assert ">#8<" in finished[0] and ">#8<" not in finished[1]  # ended since the queue was read: told of once
     asked: list[object] = []
-    app.history_page(app.replace(done, history=lambda *a: asked.append(a[:2]) or []), {"since": ["2026-10-18"], "until": ["2026-10-19"]})
-    assert asked == [("2026-10-18", "2026-10-20")]  # the last day named counts whole
+    app.history_page(app.replace(done, history=lambda *a: asked.append(a[:2]) or []), {"since": ["2026-10-17"], "until": ["2026-10-18"]})
+    assert asked == [("2026-10-15T00:00:00", "2026-10-19T00:00:00")]  # the last day named counts whole, and as long a time before is compared
     assert cells(row_of(app.history_page(done, {}), "8"))["where"] == "Mac <b>" and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
     other = app.replace(backend, viewer=lambda: "alice", site=lambda: gpu_jobs.load_site())  # her own machine has the same name; his is private to him
     page = app.index_page(other, "/r/")
     assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<span class="place">a machine only bob may use</span>' in page
     told = app.history_page(app.replace(done, viewer=other.viewer, site=other.site), {}) + app.job_page(app.replace(done, viewer=other.viewer, site=other.site), "8")
-    assert "Mac &lt;" not in told and told.count("a machine only bob may use") == 2 and "mac" not in {r["outside"] for r in app.job_rows(other)}
+    assert "Mac &lt;" not in told and told.count("a machine only bob may use") == 4 and "mac" not in {r["outside"] for r in app.job_rows(other)}
     page = app.index_page(app.replace(other, site=lambda: site), "/r/")  # the site file names it, and each user has an account of their own there
     assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<span class="place">Mac &lt;b&gt;</span>' in page
     monkeypatch.setattr(gpu_jobs, "hostnames", lambda nodes: ["gpu-node-1", "gpu-node-2"] if nodes == "gpu-node-[1-2]" else [nodes])
@@ -926,7 +932,7 @@ def test_filters_wait_behind_one_button_that_says_what_is_set() -> None:
     plain = queue_page(*jobs)
     assert f"{button}Filters and search</summary>" in plain and ">Clear</a>" not in plain
     assert '<option value="Paused">Paused</option>' in plain and f'action="{MOUNT}/#h-queue"' in plain
-    assert '<a class="skip" href="#h-queue">' in plain and f'<a class="skip" href="{MOUNT}/./#h-queue">' in call(Fake(), "/history")[1]
+    assert '<a class="skip" href="#h-queue">' in plain and '<a class="skip" href="#h-history">' in call(Fake(), "/history")[1] and f'<a class="skip" href="{MOUNT}/./#h-queue">' in call(Fake(), "/machines")[1]
     over = jobs_view.HistoryRow("30", "other:normal:old", "other", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 60, 0, None)  # noqa: DTZ001
     page = queue_page(*jobs, query="?user=alice&q=train&sort=cores", history=lambda *_: [over])
     clear = f'<a class="meta clear" href="{MOUNT}/?sort=cores#h-queue">Clear</a>'
@@ -1096,14 +1102,94 @@ def test_how_a_job_ended_in_words(code: str, words: str) -> None:
     assert app._exit_words(code) == words  # 125 is slurm's mark for out of memory, which the state says already
 
 
+def test_history_says_how_many_ended_how_and_why_and_every_sum_agrees() -> None:
+    at = lambda day, h: datetime(2026, 10, day, h)  # noqa: DTZ001, E731 - local, like the times sacct prints; the page's now is the 19th, 12:00
+
+    def job(number: int, name: str, state: str, end: datetime | None, code: str = "0:0") -> jobs_view.HistoryRow:
+        return jobs_view.HistoryRow(str(number), name, name.split(":")[0], "ann", "normal", state, code, at(17, 0), at(17, 1), end, 60, 1, None)
+
+    logs = {"a": "Traceback (most recent call last):\n  x\nFileNotFoundError: [Errno 2] No such file or directory: 'data/today.csv'", "b": "loading\nstep 5 <i>"}
+    here = [job(1, "p:resume:a", "FAILED", at(19, 8), "1:0"), job(2, "q:resume:a", "FAILED", at(19, 9), "1:0"), job(3, "p:resume:b", "FAILED", at(19, 9), "3:0"),
+            job(4, "p:resume:a", "COMPLETED", at(19, 10)), job(5, "p:resume:c", "CANCELLED", at(19, 10)), job(6, "p:resume:d", "RUNNING", None),
+            job(7, "p:resume:e", "FAILED", at(19, 11)), job(8, "p:resume:old", "TIMEOUT", at(18, 11)), job(9, "p:resume:old", "COMPLETED", at(18, 10)),
+            job(10, "q:resume:a", "COMPLETED", at(18, 13))]  # before it failed
+    there = app.sites_view.Job("70", "p:resume:far", "FAILED", started=at(19, 7).timestamp(), ended=at(19, 8).timestamp())
+    lost = dataclasses.replace(there, job="71", state=app.sites_view.GONE, submitted=at(19, 7).timestamp(), started=0.0, ended=0.0)
+    since = {"": at(1, 0), "far": at(1, 0)}
+    fake = Fake()
+    backend = app.replace(fake.backend, queue=lambda: [queued("7", "ann")], history=lambda *_a: here, other_sites=lambda: [app.OtherSite("far", (), (there, lost))],
+                          record=lambda job_id, **_k: {"log": "a" if job_id in {"1", "2"} else "b"}, log_tail=lambda path, **_k: logs[path],
+                          recorded=lambda name: since[name].timestamp())
+    page = app.history_page(backend, {})
+    assert "<h1>8 jobs ended</h1>" in page  # not what runs, nor what is back in the line
+    assert re.findall(r'class="end (\w+)".*?<b class="num">(\d+)</b><small[^>]*>(.*?)</small>', page) == [("failed", "4", "1 before"), ("well", "2", "1 before"), ("cancelled", "1", "0 before")]
+    assert "1 more ended on another machine that did not say how" in page and "All 8 jobs, newest first" in page
+    causes = [re.sub(r"<[^>]+>", "", text) for text in re.findall(r'<details class="cause[^"]*" .*?<summary>(.*?)</summary>', page)]
+    assert causes == ["2File not found: data/today.csv2 projects · 1 of 2 later completed", "1Reason not known: no error in its logp", "1Reason not known: its log is on farp"]
+    assert "<b>50% failed</b>, 50% in the 24 hours before" in page
+    assert '<p class="most">Most in <b>p</b>, 3 of 4</p>' in page and "step 5 &lt;i&gt;" in page and 'later completed, 10:00 <a href="job/4">#4</a>' in page  # the last line of a log without an error
+    one_file = app.replace(backend, failures={}, log_tail=lambda *_a, **_k: "[job] 2 leg 0: x\nValueError: of job 2")
+    assert "Reason not known: its log was overwritten" in app.history_page(one_file, {}) and app._log_text(one_file, "3", "b", "ann") == f"{app.OVERWRITTEN} 2"
+    since["far"] = at(18, 11)  # recorded only for half of the time before: no comparison
+    assert "before" not in re.sub(r"<[^>]+>", "", app.history_page(backend, {}))
+    week = app.history_page(backend, {"since": ["2026-10-13"]})
+    assert week.count("1 completed, 4 failed, 1 cancelled") == week.count("2 completed, 1 failed") == 2 and "10 jobs ended" in week  # each day says its own, on both sizes
+    failed = app.history_page(backend, {"result": ["failed"], "cause": ["File not found: data/today.csv"]})
+    assert "Failed, File not found: data/today.csv: 2 of 8" in failed and failed.split('id="h-history"')[1].count('<tr class="job ') == 2
+    later = app.history_page(backend, {"since": ["2027-02-01"], "until": ["2027-02-03"]})
+    assert "have not come yet" in later and "0 jobs" not in later
+    nothing, silent = (app.history_page(app.replace(fake.backend, history=lambda *_a, answer=answer: answer), {}) for answer in ([], None))
+    assert "0 jobs ended" in nothing and "No job ended in these 24 hours" in nothing and 'id="h-why"' not in nothing
+    assert app.NO_RECORDS in silent and "0 jobs" not in silent and app.NO_RECORDS in queue_page(history=lambda *_a: None)
+
+
+def test_use_compares_only_what_was_recorded_and_its_parts_make_the_whole() -> None:
+    now = datetime(2026, 10, 19, 12, 0)  # noqa: DTZ001 - local; seven days: from Tuesday the 13th
+    site = site_config.parse({"name": "t", "nodes": [{"name": "own", "cpus": 8, "real_memory_mb": 60000, "gpus": [{"type": "g", "device": "/dev/nvidia0", "index": 0, "uuid": "u"}]}], "remote": {"far": {"host": "f", "submit_command": "s", "root": "/r"}}})
+    at = lambda day, h: datetime(2026, 10, day, h).timestamp()  # noqa: DTZ001, E731
+
+    def use(machine: str, project: str, day: int, hours: float) -> object:
+        return app.usage.Use("ann", project, machine, "g", hours, 4 * hours, ended_core_hours=4 * hours if machine == "own" else 0.0,
+                             spent_core_hours=hours if machine == "own" else 0.0, start=at(day, 0), end=at(day, 0) + 3600 * hours)
+
+    this_week = [use("own", "p", 13, 24), use("own", "p", 14, 24), use("own", "q", 15, 6), use("own", "q", 16, 24), use("own", "p", 17, 24), use("own", "p", 18, 24), use("own", "p", 19, 2),
+                 use("far", "q", 18, 20), *(use("own", f"small{n}", 15, 0.5) for n in range(12))]
+    before = [use("own", "p", 9, 12)]
+    since = {"": at(1, 0), "far": at(16, 0)}
+    fake = Fake()
+    backend = app.replace(fake.backend, site=lambda: site, pool_site=lambda: site, now=lambda: now, recorded=lambda name: since[name],
+                          used=lambda *_a: before + this_week)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(app, "_today", now.date)
+        page = app.projects_page(backend, {})
+        month = app.projects_page(backend, {"since": ["2026-09-20"]})
+        silent = app.projects_page(app.replace(backend, used=lambda *_a: [], recorded=lambda _name: None), {})
+    plain = html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"<svg.*?</svg>", "", page, flags=re.DOTALL)))
+    said = " ".join(plain.split())
+    assert "own 82% of the time its GPU had a job up from 8% in the same time before" in said and "Most idle: Thu 15 Oct , no job for 18.0 of 24 h" in said  # 128 of 156 hours: jobs that share the GPU cover their hours once; today is emptier, and not over
+    assert "Top project p 98.0 GPU-hours Top machine" in said  # no figure of a week in which one machine was not recorded
+    assert "own 134.0 GPU-hours 12.0 in the same time before 2 machines, 1 recorded only since 16 Oct All together 154.0 GPU-hours Projects" in said and "far since 16 Oct 20.0 80" in said
+    assert "4 more, 2.0 GPU-hours together" in said and "134 of 536" in said
+    lists = [re.findall(r'<td class="num r">([\d.,]+)</td><td class="num r">([\d,]+)</td>', part) for part in re.split(r'id="h-(?:projects|machines|people|chart)"', page)[1:4]]
+    assert [round(sum(float(gpu) for gpu, _ in rows), 1) for rows in lists] == [154.0] * 3 and [sum(int(core) for _, core in rows) for rows in lists] == [616] * 3
+    since["far"] = at(1, 0)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(app, "_today", now.date)
+        assert "154.0</b> GPU-hours<small>12.0 in the same time before" in app.projects_page(backend, {})
+    assert "since=2026-10-15&amp;until=2026-10-15" in page and app._window({"since": ["2026-10-18"], "until": ["2026-10-02"]}) == ("2026-10-02", "2026-10-18")
+    assert "had a job since 1 Oct" in month and "0% in" not in month  # what was not recorded is not idle time
+    assert f"own: {app.NO_RECORDS.lower()}" in silent and "0%" not in silent and "No job had" not in silent and "Load the page again" in silent
+
+
 #: What each page tells, by the words that head it. A new design may move these; one that drops any needs the owner's yes, and then
 #: the line goes from here in the same commit (25 December 2026: a redesign lost the user of every job, and nobody noticed or said so).
 HEADINGS = {
     "/": ["State", "Job", "Priority", "Project", "User", "Runs on", "Running", "Queued", "Queued at", "Started", "Run for", "Cores used", "Memory used",
           "Ended", "Cores, average", "Memory, peak", "Machine", "GPU", "Cores", "Memory", "What runs there"],
-    "/history": ["Job", "Project", "Result", "Queued at", "Started", "Ended", "Took", "Runs on", "Machine", "Memory, peak", "Cores, average", "User"],
-    "/projects": ["By person", "By machine"],
-    "/machines": ["In use", "Opens when a job asks", "Now", "GPU", "Cores free", "Memory free", "Who may use it", "Where", "Cost", "Credit lasts",
+    "/history": ["Job", "Project", "Result", "Queued at", "Started", "Ended", "Run for", "Runs on", "Machine", "Memory, peak", "Cores, average", "User"],
+    "/projects": ["Projects", "Machines", "People", "Project", "Machine", "Person", "GPU-hours", "core-hours", "GPU-hours by project", "Core-hours by project", "Sun 18 Oct 2026", "used",
+                  "All machines", "gpu-node-1: core-hours given to jobs", "Of what ended jobs were given, they used"],
+    "/machines": ["Full", "Opens when a job asks", "Now", "GPU", "Cores free", "Memory free", "Who may use it", "Where", "Cost", "Credit lasts",
                   "Credit left", "Credit renews", "Machines open now", "Used in the last 0 days"],
     "/specifications": ["GPU", "Processor", "Memory", "Timed"],
 }
@@ -1125,6 +1211,10 @@ def test_no_page_loses_anything_it_told(monkeypatch: pytest.MonkeyPatch) -> None
                                                         queue=lambda: [app.replace(queued("7", "alice"), cpus=4), queued("8", "bob")],
                                                         record=lambda *_a, **_k: {"what": "a study", "job_class": "restart"}))
     pages = {path: call(fake, path)[1] for path in (*HEADINGS, "/job/7")}
+    site = site_config.parse({"name": "t", "nodes": [{"name": "gpu-node-1", "cpus": 20, "real_memory_mb": 60000, "gpus": [{"type": "g", "device": "/dev/nvidia0", "index": 0, "uuid": "u"}]}]})
+    start = datetime(2026, 10, 18).timestamp()  # noqa: DTZ001
+    pages["/projects"] = app.projects_page(app.replace(fake.backend, site=lambda: site, recorded=lambda _name: 1.0, used=lambda *_a: [
+        app.usage.Use("bob", "p", "gpu-node-1", "g", 1.0, 4.0, ended_core_hours=4.0, spent_core_hours=1.0, start=start, end=start + 3600)]), {"since": ["2026-10-13"]})
     for path, headings in HEADINGS.items():
         there = {re.sub(r"<[^>]+>", "", text).strip() for text in re.findall(r"<(?:th|h2|h3|dt)\b[^>]*>(.*?)</(?:th|h2|h3|dt)>", pages[path], flags=re.DOTALL)}
         assert not (gone := [h for h in headings if h not in there]), f"{path} no longer tells: {gone}; it has {sorted(there)}"

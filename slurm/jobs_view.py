@@ -36,7 +36,11 @@ MAX_CHAIN_DEPTH = 100  # the walk and the page's recursion over it stay far from
 CLASS_AND_NAME = 2  # fields after the project in `P:class:name`
 NO_PERMISSION = "no permission to read this log"
 NO_LOG = "no log yet"
-ERROR_LINE = re.compile(r"(?i)\b(error|exception|traceback|warning|killed|out of memory|oom)\b")
+#: slurm's [DD-[HH:]]MM:SS[.mmm] (sacct(1), TotalCPU).
+_CPU_TIME = re.compile(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+(?:\.\d+)?)")
+#: What the wrapper writes first of each run of a job; several jobs may be told to write to one file.
+_RUN_BEGINS = re.compile(r"^\[job\] (\d+) leg \d+:")
+ERROR_LINE = re.compile(r"(?i)(?:error|exception|traceback|warning|\bkilled|\bout of memory|\boom)\b")  # "TypeError" too
 
 _NEVER = 2**32 - 2  # sacct's start time for a job that never started
 
@@ -98,7 +102,7 @@ def holder(job: QueuedJob, amount: str, now: float = 0.0, tiers: Mapping[str, gp
 
 def counted(number: int, noun: str) -> str:
     """'1 job', '3 jobs'."""
-    return f"{number} {noun}{'' if number == 1 else 's'}"
+    return f"{number:,} {noun}{'' if number == 1 else 's'}"
 
 
 def pauses_for(job: QueuedJob, site: site_config.Site) -> str:
@@ -592,15 +596,20 @@ def _time(epoch: object) -> datetime | None:
 
 
 def sacct(runner: Runner, *selection: str) -> list[dict[str, object]]:
-    """The job records of `sacct --json -a <selection>`, steps nested in each; [] when slurm does not answer.
+    """The job records of `sacct --json -a <selection>`, steps nested in each; [] when slurm does not answer."""
+    return _accounted(runner, *selection) or []
+
+
+def _accounted(runner: Runner, *selection: str) -> list[dict[str, object]] | None:
+    """`sacct`'s records; None when slurm does not answer.
 
     JSON, not `-P` text: a job name may hold `|` and newlines, which in text shift columns or forge rows.
     """
     try:
         jobs = json.loads(runner(["sacct", "--json", "-a", *selection]))["jobs"]
     except (ValueError, KeyError, TypeError):
-        return []
-    return [job for job in jobs if isinstance(job, dict)] if isinstance(jobs, list) else []
+        return None
+    return [job for job in jobs if isinstance(job, dict)] if isinstance(jobs, list) else None
 
 
 def _peak_rss(job: Mapping[str, object]) -> int | None:
@@ -659,9 +668,25 @@ def suspended(job: Mapping[str, object]) -> bool:
     return isinstance(states, list) and State.SUSPENDED in states
 
 
-def spent_s(job: Mapping[str, object]) -> float | None:
-    """The processor time a run used, None while it goes on or is suspended: slurm fills it in at the end."""
-    return _cpu_seconds(job) if _time(_field(job, "time", "end")) else None
+def spent_s(job: Mapping[str, object], known: Mapping[tuple[str, str], float] | None = None) -> float | None:
+    """The processor time a run used, None while it goes on or is suspended: slurm fills it in at the end. `known`: `cpu_times`, for a record without steps."""
+    start = _time(_field(job, "time", "start"))
+    if not _time(_field(job, "time", "end")):
+        return None
+    return (known or {}).get((str(job.get("job_id")), start.isoformat() if start else ""), _cpu_seconds(job))
+
+
+def cpu_times(runner: Runner, *selection: str) -> dict[tuple[str, str], float]:
+    """The processor seconds of each run, by job and start. Text: no field in it is anybody's to write, and it is a hundredth of the JSON."""
+    found = {}
+    for line in runner(["sacct", "-a", "-n", "-P", "-o", "JobIDRaw,Start,TotalCPU", *selection]).splitlines():
+        job, _, rest = line.partition("|")
+        start, _, spent = rest.partition("|")
+        clock = _CPU_TIME.fullmatch(spent)
+        if job.isdigit() and clock:
+            days, hours, minutes, seconds = (float(part or 0) for part in clock.groups())
+            found[job, start] = ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+    return found
 
 
 def _cpu_seconds(job: Mapping[str, object]) -> float | None:
@@ -669,8 +694,11 @@ def _cpu_seconds(job: Mapping[str, object]) -> float | None:
     return seconds + (micros if isinstance(micros, int) else 0) / 1e6 if isinstance(seconds, int) else None
 
 
-def _rows(runner: Runner, since: str, until: str | None) -> list[HistoryRow]:
-    return [_row(job) for job in sacct(runner, "-S", since, *(["-E", until] if until else []))]
+def first_job(runner: Runner = run_command) -> float | None:
+    """When the oldest job slurm has a record of was sent, None without any: before that nothing was recorded."""
+    # an ISO time, so the least is the first; slurm itself is of 2002
+    sent = [line for line in runner(["sacct", "-X", "-n", "-P", "-a", "-S", "2002-01-01", "-o", "Submit"]).split() if line[:1].isdigit()]
+    return datetime.fromisoformat(min(sent)).timestamp() if sent else None
 
 
 def finished_job(job_id: str, runner: Runner = run_command) -> HistoryRow | None:
@@ -685,11 +713,12 @@ def history(
     project: str | None = None,
     state: str | None = None,
     runner: Runner = run_command,
-) -> list[HistoryRow]:
-    """Finished and running jobs in the window (`YYYY-MM-DD[THH:MM:SS]`), filtered, with their peak CPU memory."""
-    return [
+) -> list[HistoryRow] | None:
+    """Finished and running jobs in the window (`YYYY-MM-DD[THH:MM:SS]`), filtered, with their peak CPU memory; None when slurm does not answer."""
+    jobs = _accounted(runner, "-S", since, *(["-E", until] if until else []))
+    return None if jobs is None else [
         row
-        for row in _rows(runner, since, until)
+        for row in map(_row, jobs)
         if (user is None or row.user == user)
         and (project is None or row.project == project)
         and (state is None or row.state == state.upper())
@@ -724,7 +753,7 @@ def efficiency(
     return Efficiency(
         job_id,
         _mib(_tres_count(_field(job, "tres", "requested"), "mem")),
-        _peak_rss(job),
+        peak_memory(stored) or _peak_rss(job),
         max(gpu) if gpu else None,
         used / available if used is not None and available else None,
     )
@@ -748,12 +777,33 @@ def log_tail(path: str, max_bytes: int = 262144, text: str | None = None, errors
     lines = data.decode("utf-8", errors="replace").splitlines()
     if cut:
         lines = lines[1:]  # the first line began before the window
-    if text:
-        needle = text.lower()
-        lines = [line for line in lines if needle in line.lower()]
-    if errors_only:
-        lines = [line for line in lines if ERROR_LINE.search(line)]
-    return "\n".join(lines)
+    return kept_lines("\n".join(lines), text, errors_only=errors_only)
+
+
+def kept_lines(log: str, text: str | None, *, errors_only: bool) -> str:
+    """The lines that hold `text`, and only those that look like errors."""
+    needle = (text or "").lower()
+    return "\n".join(line for line in log.splitlines() if needle in line.lower() and (not errors_only or ERROR_LINE.search(line)))
+
+
+def own_log(log: str, job_id: str) -> tuple[str, str]:
+    """What this job wrote of a file that several were told to write to, and, when nothing of it is left, whose log it is now."""
+    lines = log.splitlines()
+    begins = [(i, found[1]) for i, line in enumerate(lines) if (found := _RUN_BEGINS.match(line))]
+    if all(who == job_id for _i, who in begins):
+        return log, ""
+    ends = [i for i, _who in begins[1:]] + [len(lines)]
+    own = [line for (i, who), end in zip(begins, ends, strict=True) if who == job_id for line in lines[i:end]] or lines[: begins[0][0]]  # a cut file may have lost where it began
+    return "\n".join(own), "" if own else begins[-1][1]
+
+
+def peak_memory(record: Mapping[str, object]) -> int | None:
+    """The peak its own last run measured, which its log tells too: with the GPU's part where the two share a memory, and between slurm's samples."""
+    legs = record.get("legs")
+    last = legs[-1] if isinstance(legs, list) and legs else record.get("last_leg")
+    used = last.get("usage") if isinstance(last, dict) else None
+    peak = used.get("mem_peak_bytes") if isinstance(used, dict) else None
+    return peak if isinstance(peak, int) and peak > 0 else None
 
 
 def ran_outside(record: Mapping[str, object]) -> str:
