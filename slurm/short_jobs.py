@@ -5,7 +5,7 @@ whether it starts now. A job of at most `under_minutes` that would wait is refus
 work would be stopped by a job that cannot be paused, the front of the line (`--level high`) is what is left, and it is asked for instead.
 `--can-wait 'why'` queues it as it is, and the reason is kept in the job's record.
 
-Not asked: a job after another one, one with `--service`, `--anywhere` or `--site`, one that starts on another machine, a user who may not
+Not asked: a job after another one, one with `--service`, `--anywhere` or `--site`, one that runs on another machine or waits for one, a user who may not
 submit urgent work, and what `leave_out` names. Every decision goes to `short_jobs.log` in the user's cache. Stdlib only.
 """
 
@@ -25,8 +25,6 @@ from site_config import ShortJobs
 
 URGENT_COMMAND = "gpujobs-urgent"  # as installed (README quick start)
 LOG = "short_jobs.log"
-#: The urgent job's time limit against `under_minutes`: a run slower than the last one must not be cut off.
-LIMIT_OVER_BAR = 2
 
 
 class Verdict(StrEnum):
@@ -58,23 +56,23 @@ def cannot_be_paused(queue: Mapping[str, gpu_jobs.QueuedJob], need: jobs_view.Ne
     """The jobs that would stop `urgent.py`, by its own rule of what is in the way."""
     short = any({jobs_view.Lack.MEMORY, jobs_view.Lack.CORES, jobs_view.Lack.FAST_CORES} & set(room.lacks) for room in rooms)
     return tuple(job.job_id for job in queue.values()
-                 if jobs_view.in_the_way(job, gpu=bool(need.gpus or need.shards), short=short) and (job.restarts or job.partition == gpu_jobs.Partition.URGENT))
+                 if jobs_view.in_the_way(job, gpu=bool(need.gpus or need.shards), short=short, whole_box=need.mem_mb == 0) and (job.restarts or job.partition == gpu_jobs.Partition.URGENT))
 
 
 def decide(arguments: argparse.Namespace, settings: ShortJobs, *, may_be_urgent: bool, elsewhere: bool, need: jobs_view.Need,
            rooms: list[jobs_view.NodeRoom] | None, queue: Mapping[str, gpu_jobs.QueuedJob], expected_s: Callable[[], float]) -> Decision:
-    """The rule. `elsewhere`: it starts on another machine. `expected_s` reads every job record, so it is asked last."""
+    """The rule. `elsewhere`: it runs on another machine or waits for one. `expected_s` reads every job record, so it is asked last."""
     who = f"{arguments.project}:{arguments.name}"
-    if not may_be_urgent or arguments.after or arguments.service or arguments.anywhere or any(fnmatch.fnmatchcase(who, p) for p in settings.leave_out):
+    if elsewhere or not may_be_urgent or arguments.after or arguments.service or arguments.anywhere or any(fnmatch.fnmatchcase(who, p) for p in settings.leave_out):
         return Decision(Verdict.NOT_ASKED)
-    if elsewhere or any(not room.lacks for room in rooms or ()):
+    if any(not room.lacks for room in rooms or ()):
         return Decision(Verdict.STARTS_NOW)
     minutes = expected_s() / 60
     if not rooms or not minutes:
         return Decision(Verdict.NOT_KNOWN, minutes)
     if minutes > settings.under_minutes:
         return Decision(Verdict.LONG, minutes)
-    if arguments.can_wait:
+    if (arguments.can_wait or "").strip():
         return Decision(Verdict.CAN_WAIT, minutes)
     blockers = cannot_be_paused(queue, need, rooms)
     if not blockers:
@@ -82,10 +80,11 @@ def decide(arguments: argparse.Namespace, settings: ShortJobs, *, may_be_urgent:
     return Decision(Verdict.IN_FRONT if arguments.level == Level.HIGH else Verdict.GO_IN_FRONT, minutes, blockers)
 
 
-def urgent_command(arguments: argparse.Namespace, *, mem: str | None, cpus: int | None, name: str | None, limit_minutes: float) -> str:
+def urgent_command(arguments: argparse.Namespace, *, mem: str | None, name: str | None, limit_minutes: float) -> str:
     """The same job as urgent work. `mem` None: the whole machine, as `urgent.py` reads a job without it."""
-    single = {"--project": arguments.project, "--what": arguments.what, "--time": f"{limit_minutes:.0f}", "--name": name, "--mem": mem, "--cpus": cpus,
-              "--gpus": arguments.gpus or None, "--entry": arguments.entry, "--repo": arguments.repo, "--log": arguments.log, "--workdir": arguments.workdir,
+    single = {"--project": arguments.project, "--what": arguments.what, "--time": f"{limit_minutes:.0f}", "--name": name, "--mem": mem, "--cpus": arguments.cpus,
+              "--gpus": arguments.gpus or None, "--entry": arguments.entry, "--repo": arguments.repo and arguments.repo.resolve(), "--log": arguments.log and arguments.log.resolve(),
+              "--workdir": arguments.workdir.resolve(), "--wait-limit": arguments.wait_limit,
               "--check": arguments.check, "--no-check": arguments.no_check, "--expect": arguments.expect, "--local-reason": arguments.local_reason}
     several = {"--search": arguments.search, "--fetch-back": arguments.fetch_back, "--spend": arguments.spend}
     words = [word for flag, value in single.items() if value is not None for word in (flag, str(value))]
@@ -100,4 +99,4 @@ def refusal(decision: Decision, command: str) -> str:
     else:
         way = f"Run it now as urgent work, which pauses only jobs that go on from a checkpoint:\n  {command}"
     return (f"this job takes about {decision.minutes:.0f} minutes and would wait in the line. {way}\n"
-            "If nothing waits for its result, say so with --can-wait 'why', and it is queued with that reason. If it takes longer than that, say how long with --expect.")
+            "If nothing waits for its result, or urgent work is stopped by what cannot be paused, say so with --can-wait 'why', and it is queued with that reason. If it takes longer than that, say how long with --expect.")

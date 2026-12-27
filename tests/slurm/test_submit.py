@@ -1126,6 +1126,20 @@ def test_turing_first_never_sends_a_job_to_a_site_that_refuses_it(monkeypatch: p
     assert "turing-first: not applicable (turing takes only jobs of other" in capsys.readouterr().out and not box.reads
 
 
+@pytest.mark.parametrize("held", [True, False])
+def test_a_short_job_that_would_wait_is_refused_by_the_launcher(held: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first_site(monkeypatch, "")
+    site_config.load().short_jobs = site_config.ShortJobs(site_config.Policy.ENFORCE, 15.0, 30.0, frozenset())
+    monkeypatch.setattr(site_config, "is_admin", lambda *_: True)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    local_card(monkeypatch, held=held)
+    if held:
+        with pytest.raises(submit.Refused, match="would wait in the line"):
+            dry(*JOB_3331, "--expect", "5m", *PYTEST)
+    else:
+        assert DIRECTIVE in dry(*JOB_3331, "--expect", "5m", *PYTEST)
+
+
 def test_the_refusal_names_the_users_own_command_with_site_and_what_to_add(monkeypatch: pytest.MonkeyPatch) -> None:
     first_site(monkeypatch)
     local_card(monkeypatch, held=True)
@@ -1153,7 +1167,8 @@ def test_a_declared_local_reason_is_kept_in_the_job_record_and_must_be_given_in_
         dry(*JOB_3331, "--local-reason", "  ", *PYTEST)
     with pytest.raises(submit.Refused, match="not --site"):
         dry(*JOB_3331, "--local-reason", "x", "--site", "turing", *PYTEST)
-    record = submit_for_real(monkeypatch, tmp_path, job=[*JOB_3331, "--local-reason", "data only on this box", *PYTEST])
+    record = submit_for_real(monkeypatch, tmp_path, job=[*JOB_3331, "--local-reason", "data only on this box", "--can-wait", "for tomorrow", *PYTEST])
+    assert record["can_wait"] == "for tomorrow"
     assert record["turing_first"] == {"verdict": "declared", "alternative": "turing", "local_reason": "data only on this box"}
     assert "[submit] turing-first: allowed: declared reason: data only on this box" in capsys.readouterr().out
 

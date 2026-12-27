@@ -428,7 +428,13 @@ def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: si
     return decision
 
 
-def settle_short(arguments: argparse.Namespace, site: site_config.Site, *, named: str | None, mem: str | None, cpus: int | None, need: jobs_view.Need,
+def runs_elsewhere(arguments: argparse.Namespace, site: site_config.Site, outside: submission.Prepared | None, handed: hand_in.Handed | None) -> bool:
+    """It starts on another machine or waits for one: urgent work here would be another job."""
+    named_there = arguments.node and arguments.node not in {node.name for node in site.full_nodes}
+    return bool(outside or named_there or (handed and not (handed.choice.to and handed.choice.to.place.here)))
+
+
+def settle_short(arguments: argparse.Namespace, site: site_config.Site, *, named: str | None, mem: str | None, need: jobs_view.Need,
                  rooms: list[jobs_view.NodeRoom] | None, queue: list[gpu_jobs.QueuedJob] | None, elsewhere: bool) -> None:
     """A short job that would wait runs now as urgent work, or says why it can wait (`short_jobs.py`); `Refused` when it does neither."""
     settings = site.short_jobs
@@ -443,7 +449,7 @@ def settle_short(arguments: argparse.Namespace, site: site_config.Site, *, named
         return
     asked = None if mem == WHOLE_BOX else mem or (None if arguments.gpus else str(site.default_mem_mb))
     told = short_jobs.refusal(decision, short_jobs.urgent_command(
-        arguments, mem=asked, cpus=cpus, name=named, limit_minutes=short_jobs.LIMIT_OVER_BAR * settings.under_minutes))
+        arguments, mem=asked, name=named, limit_minutes=settings.limit_minutes))
     if settings.policy is site_config.Policy.ENFORCE:
         raise Refused(told)
     warn(told)
@@ -1255,7 +1261,7 @@ def submit(argv: list[str]) -> str:
                 print(gpu_jobs.printable(f"[submit] {line}"))
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
-    settle_short(arguments, site, named=named, mem=mem, cpus=named_cpus, need=need, rooms=rooms, queue=queue, elsewhere=bool(outside or (handed and handed.choice.to)))
+    settle_short(arguments, site, named=named, mem=mem, need=need, rooms=rooms, queue=queue, elsewhere=runs_elsewhere(arguments, site, outside, handed))
     if arguments.dry_run:
         settle_check(arguments, site, dry_run=not arguments.run_check)  # --run-check: the check runs, its pass is kept
         if gated and arguments.run_check:  # all that a real submission tries before it queues

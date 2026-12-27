@@ -626,6 +626,7 @@ class ShortJobs:
 
     policy: Policy
     under_minutes: float
+    limit_minutes: float  # the time limit in the urgent command it is given: a run slower than the last one must not be cut off
     leave_out: frozenset[str]  # `project:name` (shell patterns) of what a program hands in with nobody there to answer
 
 
@@ -1622,9 +1623,9 @@ def _refuse_wrong_fields(table: str, given: dict[str, Any], *, words: tuple[str,
 def _parse_short_jobs(raw: object) -> ShortJobs | None:
     if raw is None:
         return None
-    given = _table(raw, "short_jobs", {"policy"}, {"under_minutes": 15, "leave_out": []})
-    _refuse_wrong_fields("short_jobs", given, words=("leave_out",), numbers=("under_minutes",))
-    return ShortJobs(_enum(Policy, given["policy"], "short_jobs.policy"), float(given["under_minutes"]), frozenset(given["leave_out"]))
+    given = _table(raw, "short_jobs", {"policy"}, {"under_minutes": 15, "limit_minutes": 30, "leave_out": []})
+    _refuse_wrong_fields("short_jobs", given, words=("leave_out",), numbers=("under_minutes", "limit_minutes"))
+    return ShortJobs(_enum(Policy, given["policy"], "short_jobs.policy"), float(given["under_minutes"]), float(given["limit_minutes"]), frozenset(given["leave_out"]))
 
 
 def _parse_reading(raw: object) -> Reading | None:

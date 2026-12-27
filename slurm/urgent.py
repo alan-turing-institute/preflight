@@ -201,7 +201,7 @@ def elsewhere(arguments: argparse.Namespace, blocked: list[str], named: str | No
     print(f"[urgent] {blocked} cannot be paused here: it is handed in for the best machine that is free")
     argv = ["--project", arguments.project, "--what", arguments.what, "--class", gpu_jobs.JobClass.RESTART.value, "--gpu", "--level", gpu_jobs.Level.HIGH.value,
             "--repo", str(arguments.repo), "--entry", arguments.entry, "--workdir", str(arguments.workdir), "--wait-limit", arguments.wait_limit,
-            "--paid", Paid.NOW.value, "--paid-why", f"urgent: {arguments.what}"]
+            "--can-wait", "urgent work that cannot start here", "--paid", Paid.NOW.value, "--paid-why", f"urgent: {arguments.what}"]
     expect = arguments.expect or (f"{limit:.0f}" if (limit := reading.slurm_time_s(arguments.time)) else None)  # slurm's form there, seconds here
     several = {"--search": arguments.search, "--fetch-back": arguments.fetch_back, "--spend": arguments.spend}
     argv += [word for flag, values in several.items() for value in values for word in (flag, value)]

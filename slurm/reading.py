@@ -22,6 +22,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -138,11 +139,14 @@ def ask(settings: Reading, question: dict[str, object], run: Callable[..., subpr
 
 
 def log(name: str, line: str, now: float) -> None:
-    """One line in the log `name` of the user's cache."""
+    """One line in the log `name` of the user's cache. A log that cannot be written stops no job."""
     folder = cache_dir()
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder / name).open("a", encoding="utf-8") as handle:
-        handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} {gpu_jobs.printable(line)}\n")
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (folder / name).open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} {gpu_jobs.printable(line)}\n")
+    except OSError as error:
+        print(f"warning: {name} was not written: {error}", file=sys.stderr)
 
 
 def settle(arguments: argparse.Namespace, settings: Reading | None, seconds: Callable[[str], float], *, now: float | None = None,

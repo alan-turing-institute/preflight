@@ -271,6 +271,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # [short_jobs]
 # policy = "enforce"           # "off", "recommend" (a warning) or "enforce" (refused)
 # under_minutes = 15
+# limit_minutes = 30           # the time limit in the urgent command it prints
 # leave_out = ["shop:nightly-*"]  # project:name of what a program hands in by itself
 
 # Optional. A `service` partition for background services' CPU stand-ins (submit.py --service): started at once by
