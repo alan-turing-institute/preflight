@@ -441,6 +441,7 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 .notice.ok { background: var(--good-bg); color: var(--good); }
 .notice.err { background: var(--bad-bg); color: var(--bad); }
 .live-note { color: var(--muted); font-size: 12.5px; }
+@media (max-width: 640px) { .live-note { font-size: 14px; margin: 0; } }
 /* "Skip to the jobs" shows only while the keyboard is on it; the list stops below the bar that stays on top. */
 .skip { position: absolute; left: 8px; top: -100px; z-index: 30; padding: 8px 14px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border-strong); }
 .skip:focus { top: 8px; }

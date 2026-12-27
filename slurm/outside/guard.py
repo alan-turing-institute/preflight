@@ -128,8 +128,8 @@ def left_open(name: str, machine_file: str) -> list[str]:
 
 
 def not_given(name: str, machine_file: str) -> list[str]:
-    """Of `left_open`, those the service has not given yet: nothing was started there."""
-    return [spell.name for folder, work in files.works(name) if work.machine_file == machine_file for spell in files.spells(folder)[1] if not spell.ended and not spell.begun]
+    """Of `left_open`, those the service has not given yet: nothing was started there, or it waits in the service's own line."""
+    return [spell.name for folder, work in files.works(name) if work.machine_file == machine_file for spell in files.spells(folder)[1] if not spell.ended and (spell.queued or not spell.begun)]
 
 
 def step(name: str, site: Outside, provider: Provider, queue: Sequence[gpu_jobs.QueuedJob] | None, *, clock: Callable[[], float] = time.time,

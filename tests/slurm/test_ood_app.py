@@ -562,11 +562,11 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     group = lambda page, title: page.split(f"<h2>{title}</h2>")[1].split("</section>")[0]  # noqa: E731
     box, silent, lent = opened(page, "box"), opened(page, "far"), opened(page, "lent")
     assert 'id="box"' in group(page, "Full") and 'id="far"' in group(page, "Not available") and 'id="lent"' in group(page, "Opens when a job asks") and "<h2>Available now" not in page
-    assert "Speed of a training step, box = 1<" in page and 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
+    assert "Speed for large networks, box = 1<" in page and 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
     assert "GPUs free: </span>0 of 1<" in box and '<div class="dup"><dt>GPU memory</dt>' in box and "Cores free: </span>12<" not in lent and "<dt>Cores</dt><dd>12</dd>" in lent  # a kind's cores are not free ones
     full = opened(show(machines=(app.replace(machines[0], label="No core free", gpus_free=1, cores_free=0),)), "box")
     assert "GPUs free: </span>No core free<" in full and "1 of 1" not in full.split("</summary>")[0] and "<dt>GPUs free</dt><dd>1 of 1</dd>" in full and "GPU in use" not in box.split("</summary>")[0]  # said on the line, where the free GPU stands
-    assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "1 job queued" in box and ">1 queued<" in box.split("</summary>")[0] and "<code>gpujobs-submit</code>" in box and "50 ms for large networks, 2.0 ms for small" in box
+    assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and 'state=Queued&amp;machine=box#h-queue">1 job queued</a>' in box and ">1 queued<" in box.split("</summary>")[0] and "<code>gpujobs-submit</code>" in box and "50 ms for large networks, 2.0 ms for small" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
     assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
     line = silent.split("</summary>")[0]  # what is wrong, and that it goes away soon, is seen without opening the row
@@ -1121,11 +1121,11 @@ def test_history_says_how_many_ended_how_and_why_and_every_sum_agrees() -> None:
                           record=lambda job_id, **_k: {"log": "a" if job_id in {"1", "2"} else "b"}, log_tail=lambda path, **_k: logs[path],
                           recorded=lambda name: since[name].timestamp())
     page = app.history_page(backend, {})
-    assert "<h1>8 jobs ended</h1>" in page  # not what runs, nor what is back in the line
+    assert "<h1>8 jobs ended in 24 hours</h1>" in page  # not what runs, nor what is back in the line
     assert re.findall(r'class="end (\w+)".*?<b class="num">(\d+)</b><small[^>]*>(.*?)</small>', page) == [("failed", "4", "1 before"), ("well", "2", "1 before"), ("cancelled", "1", "0 before")]
     assert "1 more ended on another machine that did not say how" in page and "All 8 jobs, newest first" in page
     causes = [re.sub(r"<[^>]+>", "", text) for text in re.findall(r'<details class="cause[^"]*" .*?<summary>(.*?)</summary>', page)]
-    assert causes == ["2File not found: data/today.csv2 projects · 1 of 2 later completed", "1Reason not known: no error in its logp", "1Reason not known: its log is on farp"]
+    assert causes == ["2File not found: data/today.csv2 projects · 1 of 2 later completed", "1Reason not known: no error in its logp · none completed since", "1Reason not known: its log is on farp · none completed since"]
     assert "<b>50% failed</b>, 50% in the 24 hours before" in page
     assert '<p class="most">Most in <b>p</b>, 3 of 4</p>' in page and "step 5 &lt;i&gt;" in page and 'later completed, 10:00 <a href="job/4">#4</a>' in page  # the last line of a log without an error
     one_file = app.replace(backend, failures={}, log_tail=lambda *_a, **_k: "[job] 2 leg 0: x\nValueError: of job 2")
@@ -1168,7 +1168,7 @@ def test_use_compares_only_what_was_recorded_and_its_parts_make_the_whole() -> N
     said = " ".join(plain.split())
     assert "own 82% of the time its GPU had a job up from 8% in the same time before" in said and "Most idle: Thu 15 Oct , no job for 18.0 of 24 h" in said  # 128 of 156 hours: jobs that share the GPU cover their hours once; today is emptier, and not over
     assert "Top project p 98.0 GPU-hours Top machine" in said  # no figure of a week in which one machine was not recorded
-    assert "own 134.0 GPU-hours 12.0 in the same time before 2 machines, 1 recorded only since 16 Oct All together 154.0 GPU-hours Projects" in said and "far since 16 Oct 20.0 80" in said
+    assert "own 134.0 GPU-hours 12.0 in the same time before All together 2 machines 1 of them recorded only since 16 Oct 154.0 GPU-hours Projects" in said and "far since 16 Oct 20.0 80" in said
     assert "4 more, 2.0 GPU-hours together" in said and "134 of 536" in said
     lists = [re.findall(r'<td class="num r">([\d.,]+)</td><td class="num r">([\d,]+)</td>', part) for part in re.split(r'id="h-(?:projects|machines|people|chart)"', page)[1:4]]
     assert [round(sum(float(gpu) for gpu, _ in rows), 1) for rows in lists] == [154.0] * 3 and [sum(int(core) for _, core in rows) for rows in lists] == [616] * 3

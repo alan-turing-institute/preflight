@@ -2745,7 +2745,7 @@ def _ended_well_since(failed: Sequence[Mapping[str, object]], well: Mapping[tupl
     """Of these failed jobs, how many ended well when they ran again under their name. `well`: the last good end of each name."""
     again = sum(_later_run(r, well) is not None for r in failed)
     if not again:
-        return ""
+        return "none completed since" if well else ""  # `well` is empty for a period long over: what came after is not looked up
     return f"{again} of {len(failed)} later completed" if again < len(failed) else "later completed" if again == 1 else f"all {again} later completed"
 
 
@@ -2885,7 +2885,7 @@ def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "
         jobs = (f'<section class="card jobs-card past" aria-labelledby="{HISTORY_ANCHOR}"><div class="jobs-head"><div class="card-head"><h2 id="{HISTORY_ANCHOR}">{esc(title)}</h2></div>'
                 f'{_filters(HISTORY_VIEW.set_words(query), "history-filters", form, HISTORY_VIEW.clear(query, path))}</div>{listed}{pager}</section>')
     body = _template("history.html").substitute(
-        title=f"{jobs_view.counted(len(every), 'job')} ended" if records is not None and not to_come else "History",
+        title=f"{jobs_view.counted(len(every), 'job')} ended{'' if named else ' in ' + (_period_words(period) if period else DAY_WORDS)}" if records is not None and not to_come else "History",
         dates=f'<span class="sub">{esc(dates)}</span>' if named else "",
         presets=f'<a href="{path}{"?" + esc(urlencode(_kept(query, {"page", "since", "until"}))) if _kept(query, {"page", "since", "until"}) else ""}" aria-current="{"false" if period else "true"}">{DAY_WORDS}</a>'
         + _presets(path, period.get("since", ""), period.get("until"), _kept(query, {"page", "since", "until"})),
@@ -3122,9 +3122,9 @@ def _most(uses: Sequence[usage.Use], earlier: Sequence[usage.Use], span: Span, r
     """The project and the machine with the most GPU-hours, and all machines together. A figure of the time before stands only where that time was recorded."""
     every_known = all(known(machine) for machine, first in recorded.items() if first is not None)
 
-    def line(what: str, name: str, mine: Callable[[usage.Use], bool], compared: bool) -> str:
+    def line(what: str, name: str, mine: Callable[[usage.Use], bool], compared: bool, note: str = "") -> str:
         was = f"<small>{_amount(sum(use.gpu_hours for use in earlier if mine(use)))} {span.before_words}</small>" if compared else ""
-        return (f'<li><span><small>{what}</small><b>{esc(name)}</b></span><span class="r"><b class="num">{_amount(sum(use.gpu_hours for use in uses if mine(use)))}</b> GPU-hours{was}</span></li>')
+        return (f'<li><span><small>{what}</small><b>{esc(name)}</b>{f"<small>{esc(note)}</small>" if note else ""}</span><span class="r"><b class="num">{_amount(sum(use.gpu_hours for use in uses if mine(use)))}</b> GPU-hours{was}</span></li>')
 
     found = []
     for by, what in ((usage.By.PROJECT, "Top project"), (usage.By.MACHINE, "Top machine")):
@@ -3136,8 +3136,8 @@ def _most(uses: Sequence[usage.Use], earlier: Sequence[usage.Use], span: Span, r
     used = {use.machine for use in uses if use.gpu_hours > 0 or use.core_hours > 0}
     late = {machine: first for machine, first in recorded.items() if first and first > span.start.timestamp()}
     since = f" since {min(map(_at, late.values())):%-d %b}" if late else ""  # type: ignore[type-var]
-    machines_used = jobs_view.counted(len(used), "machine") + (f", {len(late)} recorded only{since}" if late and used >= late.keys() else f"; {len(late.keys() - used)} more recorded only{since}" if late else "")
-    return f'<ul class="card most">{"".join(found)}{line(machines_used, "All together", lambda _use: True, every_known)}</ul>'
+    partly = "" if not late else f"{len(late)} of them recorded only{since}" if used >= late.keys() else f"{len(late.keys() - used)} more recorded only{since}"
+    return f'<ul class="card most">{"".join(found)}{line("All together", jobs_view.counted(len(used), "machine"), lambda _use: True, every_known, partly)}</ul>'
 
 
 def _core_facts(uses: Sequence[usage.Use], nodes: Mapping[str, tuple[int, int]], span: Span, known_from: datetime, titles: Mapping[str, str]) -> str:
@@ -3246,7 +3246,7 @@ def _under(*lines: str) -> str:
 
 def _held_by(holders: tuple[pool_view.Holder, ...], root: str) -> str:
     """Our jobs that hold it, each linked when it is in this slurm."""
-    shown = [_job_link(root, h.job, h.label, "") if h.here else f'{esc(h.label)} <span class="jobid">#{esc(h.job)}</span>' for h in holders[:HOLDERS_SHOWN]]
+    shown = [_job_link(root, helped, h.label.partition(":")[0], "") if (helped := _helped(h.label)) else _job_link(root, h.job, h.label, "") if h.here else f'{esc(h.label)} <span class="jobid">#{esc(h.job)}</span>' for h in holders[:HOLDERS_SHOWN]]
     more = len(holders) - len(shown)
     return (f"held by job{'s' if len(holders) > 1 else ''} " + ", ".join(shown) + (f" and {more} more" if more else "")) if shown else ""
 
@@ -3354,6 +3354,8 @@ def _machine_row(m: pool_view.Machine, queued: int, unit: specs.OnGpu | None, fa
     asked = _asked(m.read_at, now, silent) if known else ""
     in_line = queued + (max(0, m.waiting - m.ours_waiting) if m.host else 0)  # ours as the Queue page counts them, and those of others there
     waiting = f"{jobs_view.counted(in_line, 'job')} queued" if in_line else ""
+    if queued:
+        waiting = f'<a href="{esc(_jobs_at(root, state=QUEUED, machine=m.terms.title))}">{waiting}</a>'
     count = f"{m.gpus} × " if m.gpus > 1 else ""
     memory = f"{count}{m.gpu_gb or m.memory_gb:.0f} GB" if m.gpus and (m.gpu_gb or m.unified) else ""
     none = "" if not known else "none for jobs: only processor cores are lent" if m.lent else "none"
@@ -3382,7 +3384,7 @@ def _machine_row(m: pool_view.Machine, queued: int, unit: specs.OnGpu | None, fa
 
 def _step_heading(first: SpecRow | None) -> str:
     """`first`: the machine whose GPU counts as 1."""
-    return f"Speed of a training step, {first.title} = 1" if first and first.spec.gpu else "Speed of a training step"
+    return f"Speed for large networks, {first.title} = 1" if first and first.spec.gpu else "Speed for large networks"
 
 
 def _scrolling(label: str, table: str) -> str:
@@ -3469,10 +3471,10 @@ def _account(a: pool_view.Account, unit: specs.OnGpu | None, fastest: float, vie
 
     if len(a.offers) == 1:  # the service is that machine: one row tells of both
         return offer(a.offers[0], a.name, title, told, _spending(a, unit_name, root, now.date()) + how + failure,
-                     f"{credit.left:.1f} {esc(unit_name)} left" if credit and not a.endless and normal else "" if normal else esc(state_words))
+                     (f"{credit.left:.1f} {esc(unit_name)} left" + (", at the limit" if state is pool_view.State.BUSY else "")) if credit and not a.endless and normal else "" if normal else esc(state_words))
     left = "no limit" if a.endless else f"{credit.left:.1f} {unit_name} left" if credit else "not known"
     kinds = f'{"no cost" if a.free else "<i class=\"dot paid\"></i>paid"}, {esc(left)}'
-    said = kinds if normal else state_words
+    said = f"{kinds}, {a.open_here + a.open_lent} open, the limit" if state is pool_view.State.BUSY else kinds if normal else state_words
     ranked = sorted(a.offers, key=lambda o: o.spec.gpu.large_ms if o.spec.gpu else math.inf)
     return (
         f'<details class="service{" stale" if stale else ""}" id="{esc(a.name)}" data-key="service-{esc(a.name)}" data-wide><summary><b>{esc(title)}</b><span class="{"" if normal else "warns"}">{said if normal else esc(said)}</span><i class="go"></i></summary>{failure}'
