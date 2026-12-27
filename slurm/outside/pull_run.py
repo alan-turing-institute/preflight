@@ -53,8 +53,8 @@ else:
 
 PLAN, OUTCOME, OUT, LOG, ALIVE, STOP, FREEZE, COMMAND = "plan.json", "outcome.json", "out", "log", "alive", "stop", "freeze", "command.json"
 LOOK_S = 0.5
-#: How often the GPU is looked at, at most: a look reads the machine's own lists, and the limit is minutes long.
-GPU_LOOK_S = 30.0
+#: How often the GPU is looked at, at most: a look costs a fraction of a second, and a job of half a minute shall have a figure too.
+GPU_LOOK_S = 5.0
 #: A file unchanged for this long is packed as it is; of a newer one a copy that `aside.py` proved whole.
 SETTLED_S = 60
 #: What the command left behind may still be saving: it gets this long.
