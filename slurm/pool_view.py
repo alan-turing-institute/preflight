@@ -324,6 +324,8 @@ def _gpus_label(free: int, gpus: int) -> str:
 
 def _busy(gpus: int, gpus_free: int, cores_free: int) -> tuple[State, str]:
     if gpus:
+        if gpus_free and not cores_free:  # a job needs a core as well as the GPU
+            return State.BUSY, "No core free"
         return State.FREE if gpus_free else State.BUSY, _gpus_label(gpus_free, gpus)
     return (State.FREE, "Free") if cores_free else (State.BUSY, "In use")
 

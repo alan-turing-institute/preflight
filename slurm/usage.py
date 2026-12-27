@@ -29,12 +29,13 @@ import jobs_view
 import machines
 import site_config
 import sites_view
-from outside import book
+from outside import book, lenders
+from placement import record as placed
 
 DEFAULT_DAYS = 30
 SLURM_TIME = "%Y-%m-%dT%H:%M:%S"
-#: A kind of machine with this name has no GPU, when the site file no longer says so.
-CPU_KIND = "CPU"
+#: A kind of machine with one of these names has no GPU, when the site file no longer says so.
+CPU_KINDS = frozenset({"CPU", lenders.CORES})
 NOT_IN_IT = "Other people's own accounts at a service are private to them and not in this."
 
 
@@ -157,7 +158,10 @@ def accounts(site: site_config.Site, user: str, since: datetime, until: datetime
             if kind:
                 gpus, cores = 0 if kind.runs is site_config.Runs.CPU else kind.count, kind.cores
             else:
-                gpus, cores = int(entry.accelerator != CPU_KIND), 0
+                gpus, cores = int(entry.accelerator not in CPU_KINDS), 0
+                if name in site.remotes:  # another slurm of ours: the job asked for its cores itself
+                    asked = placed.asked_by(gpu_jobs.read_sidecar(entry.job, entry.user or user) or {})
+                    cores = asked.cpus if asked else 0
             credit = 0.0 if balance and balance.free else hours * entry.rate
             found.append(Use(entry.user or user, entry.project, name, entry.accelerator if gpus else "", gpus * hours, cores * hours,
                              credit, (balance.unit if balance else sites_view.UNIT) if credit else "", start=first, end=last))

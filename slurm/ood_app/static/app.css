@@ -544,8 +544,8 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 
 /* Machines and Specifications: a machine is one line, and everything else about it opens under it */
 .fleet { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
-.cols { display: grid; grid-template-columns: minmax(180px, 1.5fr) minmax(80px, 0.8fr) 100px minmax(220px, 2.4fr) 90px 120px 12px; gap: 16px; align-items: center; padding: 0 16px; min-height: 40px; }
-.specs .cols { grid-template-columns: minmax(180px, 1.5fr) minmax(260px, 3.4fr) minmax(80px, 0.8fr) 100px 60px 80px 12px; }
+.cols { display: grid; grid-template-columns: minmax(120px, 1.5fr) minmax(56px, 0.8fr) 84px minmax(130px, 2.4fr) 66px 84px 106px 12px; gap: 10px; align-items: center; padding: 0 16px; min-height: 40px; }
+.specs .cols { grid-template-columns: minmax(130px, 1.5fr) minmax(200px, 3.4fr) minmax(70px, 0.8fr) 90px 50px 74px 12px; }
 .cols.head { color: var(--muted); font-size: 12.5px; line-height: 1.25; }
 .cols .r { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
 .group h2 { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 650; padding: 10px 16px; background: var(--surface-2); border-top: 1px solid var(--border); }
@@ -554,13 +554,15 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 .group.busy h2::before { background: var(--c4); }
 .group.away h2::before { background: var(--bad); }
 .group.asks h2::before { background: none; border: 2px solid var(--muted); }
-.row > summary, .service > summary { cursor: pointer; list-style: none; border-top: 1px solid var(--border); }
-.row > summary::-webkit-details-marker, .service > summary::-webkit-details-marker { display: none; }
+.row > summary, .service > summary, .unfigured > summary { cursor: pointer; list-style: none; border-top: 1px solid var(--border); }
+.row > summary::-webkit-details-marker, .service > summary::-webkit-details-marker, .unfigured > summary::-webkit-details-marker { display: none; }
 .row > summary:hover, .service > summary:hover, .row[open] > summary, .row .more { background: var(--surface-2); }
 .row b, .service > summary b { font-weight: 600; }
 .fleet summary:focus-visible { outline-offset: -3px; }  /* inside the card, which cuts what stands out of it */
 .told .pill { white-space: normal; }
-.service > summary, .account > summary { display: flex; align-items: center; gap: 12px; padding: 0 16px; min-height: 40px; }
+.service > summary, .account > summary, .unfigured > summary { display: flex; align-items: center; gap: 12px; padding: 0 16px; min-height: 40px; }
+.unfigured > summary { color: var(--ink-2); }
+.unfigured > summary > .go { margin-left: auto; }
 .service > summary span, .account > summary span { margin-left: auto; color: var(--ink-2); }
 .service > summary .warns { color: var(--bad); }
 .service > .notice { margin: 8px 16px; }
@@ -573,7 +575,7 @@ details[open] > summary > .go { transform: rotate(135deg); }
 .cols .speed { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .gauge { flex: 1; max-width: 320px; }  /* its figure stands right after it */
 .fleet .narrow, .scale.narrow { display: none; }
-.gauge svg { display: block; width: 100%; height: 8px; border-radius: 0 4px 4px 0; }
+.gauge svg { display: block; width: 100%; height: 8px; }
 .gauge .track { fill: none; }
 .gauge.pale .series { opacity: 0.45; }
 .speed > b.num { min-width: 34px; text-align: right; }
@@ -599,7 +601,9 @@ p.how { max-width: 90ch; color: var(--ink-2); font-size: 13px; }
 details.rest > p { max-width: 90ch; }
 @media (min-width: 641px) { .told .dup { display: none; } }
 @media (max-width: 640px) {
-  .cols { grid-template-columns: 118px 80px minmax(0, 1fr) 10px; gap: 8px; padding: 0 12px; min-height: 42px; }
+  .cols { grid-template-columns: 118px 80px minmax(0, 1fr) 10px; gap: 8px; padding: 0 12px; min-height: 44px; }
+  .cols .name { order: -2; padding-block: 6px; }
+  .cols .gpus { order: -1; }  /* "GPUs free" stands after the name, as the memory did */
   .specs .cols { grid-template-columns: 162px minmax(0, 1fr) 10px; }
   .cols .wide, .specs .cols.head { display: none; }
   .fleet .narrow, .scale.narrow { display: flex; }
@@ -608,13 +612,16 @@ details.rest > p { max-width: 90ch; }
   .rows { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
   .rows > :first-child > summary { border-top: 0; }
   .group h2 { background: none; border: 0; padding: 14px 6px 6px; }
-  .cols.head { min-height: 0; padding: 4px 12px 0; font-size: 12px; }
+  .cols.head { min-height: 0; padding: 4px 12px 0; }
   .cols.head + .group h2 { padding-top: 8px; }
-  .service > summary, .account > summary { padding: 0 12px; min-height: 42px; }
+  .service > summary, .account > summary, .unfigured > summary { padding: 6px 12px; min-height: 44px; }
   .more { padding: 4px 12px 14px; }
   .told { grid-template-columns: 1fr 1fr; gap: 10px 14px; }
   .segmented.measures { display: flex; }
-  .segmented.measures a { flex: 1; padding: 6px 4px; font-size: 12.5px; line-height: 1.2; text-align: center; display: grid; place-items: center; }
+  .segmented.measures a { flex: 1; min-height: 44px; padding: 6px 4px; font-size: 14px; line-height: 1.2; text-align: center; display: grid; place-items: center; }
+  .fleet .cols.head, .fleet .name small, .fleet .told dt, .fleet .told .meta, .fleet .more ul.waits, .fleet .badge, .fleet .pill, .fleet .small, .fleet .meta,
+  .fleet .jobid, .fleet code, .fleet button, .scale, .rest.tap .small, .rest.tap code, .rest.tap p.how { font-size: 14px; }
+  .rest.tap > summary { padding-block: 12px; }
 }
 td .pill { margin-top: 2px; }
 @media (min-width: 1280px) { td code { white-space: nowrap; } }

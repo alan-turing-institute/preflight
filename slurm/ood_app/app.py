@@ -1266,7 +1266,7 @@ def _known_lines(backend: Backend, per_node: Sequence[Mapping[str, int | str]], 
         free = int(have["gpus"]) - int(have["gpus_used"])
         if have["gpus"] and not there and _card_state(use, rows) == gpu_jobs.CardState.HELD:
             free = 0
-        state = pool_view.State.FREE if free or (not have["gpus"] and have["cpus"] > have["cpus_used"]) else pool_view.State.BUSY
+        state = pool_view.State.FREE if (free or not have["gpus"]) and have["cpus"] > have["cpus_used"] else pool_view.State.BUSY
         return [replace(_local_line("", "This machine", state, "Free" if state == pool_view.State.FREE else "Busy", "", have, free, use, there,
                                     root, paused=paused, lent=False, unified=False, gpu=""), line=THIS_MACHINE)]
     controls = _lent_controls(backend)
@@ -1634,15 +1634,6 @@ def _driven_on(record: Mapping[str, object], site: site_config.Site | None) -> s
     return "GPU" if record.get("gpu") or set(jobs_view.accelerators(record)) - processors - {lenders.CORES} else CPU
 
 
-def _asked_there(record: Mapping[str, object]) -> placed.Shape | None:
-    """What a job that may run on several machines asked for itself; None for one sent to a machine by name, and for another user's, whose
-    folder is private."""
-    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
-        if folder := placed.of_job(record):
-            return placed.load_asked(folder).here
-    return None
-
-
 def _driving(job: QueuedJob, record: Mapping[str, object]) -> bool:
     """Whether the job in this queue only drives a machine elsewhere, so that slurm's figures are the driver's."""
     return bool(job.outside) or (gpu_jobs.OUTSIDE in record and gpu_jobs.PLACED not in record)
@@ -1707,7 +1698,7 @@ def _queue_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[dict[str
 def _placed_facts(job: QueuedJob, record: Mapping[str, object], stand: Stand, site: site_config.Site | None, mem_mb: object) -> dict[str, object]:
     """Where a job stands and what it needs there; of one that drives a machine elsewhere, its own size and not its driver's."""
     driving = _driving(job, record)
-    asked = _asked_there(record) if driving else None  # slurm tells of the driver only
+    asked = placed.asked_by(record) if driving else None  # slurm tells of the driver only
     return {"elsewhere": False, "driving": driving, "machine": stand.title, "line": stand.line, "able": stand.able, "no_place": stand.no_place,
             "after_others": _after_others(job),
             "runs_on": _runs_on(asked.gpus, asked.shards) if asked else _driven_on(record, site) if driving else _runs_on(job.gpus, job.shards),
@@ -1873,7 +1864,7 @@ def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: T
     """A job of this slurm that is over, as its row of "Last finished"."""
     kind, label = _result(r.state)
     record = backend.record(r.job_id, user=r.user) or {}
-    there, asked = bool(jobs_view.ran_outside(record)), _asked_there(record)
+    there, asked = bool(jobs_view.ran_outside(record)), placed.asked_by(record)
     shards = int(str(record.get("shards") or 0))
     cores = memory = Figure()
     if asked and (there or not r.start):  # slurm's figures are those of the job here that drove the machine, or waited for one
@@ -2497,7 +2488,7 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
     user = job.user if job else (row.user if row else "")
     asked_mb = jobs_view.requested_mem_mb(job, record)
     # elsewhere, the job's own size: slurm's figures are those of the job here that drove the machine, or waited for one
-    asked = _asked_there(record)
+    asked = placed.asked_by(record)
     driven = _driving(job, record) if job is not None else bool(jobs_view.ran_outside(record))
     shape = asked if asked and (driven or (job is None and row is not None and not row.start)) else None
     if shape:
@@ -3000,7 +2991,7 @@ def _fastest(pool: pool_view.Pool) -> float:
 def _soon(terms: pool_view.Terms, today: date) -> str:
     """In a few words, that a machine is about to go; its opened row has the day."""
     left = (terms.ends - today).days if terms.ends else None
-    return "being removed" if terms.leaving or left is None else f"goes in {jobs_view.counted(left, 'day')}" if left >= 0 else "was to go already"
+    return "being removed" if terms.leaving or left is None else f"until {terms.ends:%-d %b}" if left >= 0 else "was to go already"
 
 
 def _speed_shown(speed: specs.OnGpu | None, unit: specs.OnGpu | None, fastest: float, without: str, *, paid: bool = False) -> str:
@@ -3024,23 +3015,25 @@ def _machine_row(m: pool_view.Machine, unit: specs.OnGpu | None, fastest: float,
     going = _going(m.terms, warn_days, now.date())
     soon = m.terms.leaving or (m.terms.ends is not None and (m.terms.ends - now.date()).days <= warn_days)
     cores, free = f"{m.cores_free} of {m.cores}" if known else "", f"{m.memory_free_gb:.0f} of {m.memory_gb:.0f} GB" if known else ""
+    gpus_free = f"{m.gpus_free} of {m.gpus}" if known and m.gpus else ""
     title, note = _name_and_note(m.terms.title)
     more = _dl(("Note", esc(note), False), ("Now", _badge(STATE_BADGES[m.state], m.label) + _under(_ticks(m.note), todo, asked if silent else "", _held_by(m.ours, root), others, waiting, "" if silent else asked), False),
-               ("GPU", gpu, True), ("Cores free", cores, True), ("Memory free", free, True), ("Training step", _step(m.spec.gpu, m.spec.own), False),
+               ("GPU", gpu, True), ("GPU memory", memory, True), ("Cores free", cores, True), ("Memory free", free, True), ("Training step", _step(m.spec.gpu, m.spec.own), False),
                ("Who may use it", _who(m.terms, viewer), False), ("Where", place + going, False),
                ("What it is made of", f'<a href="{_spec_link(root, m.name)}">Specifications</a>', False)) + _to_type(send)
     without = "not timed" if m.gpus else "" if not known else "no GPU"
     return _row(m.name, title, (
-        ("GPU", "wide", esc(m.gpu or "GPU") if m.gpus else ""), ("GPU memory", "r", memory),
+        ("GPU", "wide", esc(m.gpu or "GPU") if m.gpus else ""), ("GPU memory", "wide r", memory),
         ("Speed", "speed", _speed_shown(m.spec.gpu if m.gpus else None, unit, fastest, without)),
-        ("Cores free", "wide r", cores), ("Memory free", "wide r", free)),
+        ("GPUs free", "gpus r", gpus_free), ("Cores free", "wide r", cores), ("Memory free", "wide r", free)),
         more, css="stale" if GROUP_OF.get(m.state, Standing.AWAY) is Standing.AWAY else "",
-        flags=("" if m.state in GROUP_OF else esc(m.label), _soon(m.terms, now.date()) if soon else ""))
+        flags=("" if m.state in GROUP_OF and not (m.state is pool_view.State.BUSY and m.gpus_free) else esc(m.label),  # why it is in use with a GPU free
+               _soon(m.terms, now.date()) if soon else ""))
 
 
 def _step_heading(first: SpecRow | None) -> str:
     """`first`: the machine whose GPU counts as 1."""
-    return f"Speed of a training step, {first.title} = 1 ({first.spec.gpu.large_ms:.0f} ms)" if first and first.spec.gpu else "Speed of a training step"
+    return f"Speed of a training step, {first.title} = 1" if first and first.spec.gpu else "Speed of a training step"
 
 
 def _scrolling(label: str, table: str) -> str:
@@ -3061,7 +3054,8 @@ def _fleet(pool: pool_view.Pool, first: SpecRow | None, viewer: str, root: str, 
     for m in sorted(pool.machines, key=lambda m: (not m.gpus, m.spec.gpu.large_ms if m.gpus and m.spec.gpu else math.inf)):
         rows[GROUP_OF.get(m.state, Standing.AWAY)].append(_machine_row(m, unit, fastest, viewer, pool.ends_warn_days, root, now))
     rows[Standing.ASKS] = [_account(a, unit, fastest, viewer, pool.ends_warn_days, root, now) for a in pool.accounts]
-    head = _columns_head(("Machine", "name"), ("GPU", "wide"), ("GPU memory", "r"), (_step_heading(first), "speed wide"), ("Speed", "speed narrow"), ("Cores free", "wide r"), ("Memory free", "wide r"))
+    head = _columns_head(("Machine", "name"), ("GPU", "wide"), ("GPU memory", "wide r"), (_step_heading(first), "speed wide"), ("Speed", "speed narrow"),
+                         ("GPUs free", "gpus r"), ("Cores free", "wide r"), ("Memory free", "wide r"))
     soon = SOON if any(m.state in BEING_ASKED for m in pool.machines) or any(a.old or not (a.read_at or a.failure) for a in pool.accounts) else ""
     return f'<p class="scale narrow"><span>{esc(_step_heading(first))}</span></p><div class="fleet"{soon}>{head}' + "".join(
         f'<section class="group {group.name.lower()}"><h2>{group}</h2><div class="rows">{"".join(found)}</div></section>' for group, found in rows.items() if found) + "</div>"
@@ -3116,12 +3110,12 @@ def _account(a: pool_view.Account, unit: specs.OnGpu | None, fastest: float, vie
         opened = f'{_badge(Kind.RUNNING, f"{len(o.ours) + len(o.lent)} open")} {"; ".join(filter(None, (_held_by(o.ours, root), f"for {esc(", ".join(o.lent))}" if o.lent else "")))}' if o.ours or o.lent else ""
         cores, memory, spec = str(o.cores), f"{o.ram_gb:g} GB", _spec_link(root, f"{a.name}-{o.name}")
         on_gpu = o.runs != site_config.Runs.CPU
-        more = _dl(*first, ("Open now", opened, False), ("Cost", cost, False), ("Credit lasts", lasts, False), ("Cores", cores, True), ("Memory", memory, True), ("Training step", _step(o.spec.gpu, o.spec.own), False),
+        more = _dl(*first, ("Open now", opened, False), ("Cost", cost, False), ("Credit lasts", lasts, False), ("GPU memory", size, True), ("Cores", cores, False), ("Memory", memory, False), ("Training step", _step(o.spec.gpu, o.spec.own), False),
                    ("What it is made of", f'<a href="{spec}">Specifications</a>', False)) + _to_type(f"gpujobs-submit --site {a.name} --accel {o.name}{' --spend N' if a.capped else ''}") + rest
         return _row(anchor, name, (
-            ("GPU", "wide", esc(pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name) if on_gpu else ""), ("GPU memory", "r", size),
+            ("GPU", "wide", esc(pool_view.gpu_name(o.spec.gpu.name) if o.spec.gpu else o.name) if on_gpu else ""), ("GPU memory", "wide r", size),
             ("Speed", "speed", _speed_shown(o.spec.gpu, unit, fastest, "not timed" if on_gpu else "no GPU", paid=paid)),
-            ("Cores", "wide r", cores), ("Memory", "wide r", memory)), more, css="stale" if stale else "", flags=(opened, flag), paid=paid)
+            ("GPUs free", "gpus r", ""), ("Cores free", "wide r", ""), ("Memory free", "wide r", "")), more, css="stale" if stale else "", flags=(opened, flag), paid=paid)
 
     if len(a.offers) == 1:  # the service is that machine: one row tells of both
         return offer(a.offers[0], a.name, title, told, _spending(a, unit_name, root, now.date()) + how + failure, "" if state is pool_view.State.FREE else esc(state_words))
@@ -3131,7 +3125,7 @@ def _account(a: pool_view.Account, unit: specs.OnGpu | None, fastest: float, vie
     ranked = sorted(a.offers, key=lambda o: o.spec.gpu.large_ms if o.spec.gpu else math.inf)
     return (
         f'<details class="service{" stale" if stale else ""}" id="{esc(a.name)}" data-key="service-{esc(a.name)}" data-wide><summary><b>{esc(title)}</b><span class="{"" if normal else "warns"}">{said if normal else esc(said)}</span><i class="go"></i></summary>{failure}'
-        f'<details class="row account" data-key="credit-{esc(a.name)}"><summary><b>Credit and use</b><span>{esc(left)}</span><i class="go"></i></summary><div class="more">{_dl(*told)}{_spending(a, unit_name, root, now.date())}{how}</div></details>'
+        f'<details class="row account" data-key="credit-{esc(a.name)}"><summary><b>Credit and use</b><i class="go"></i></summary><div class="more">{_dl(*told)}{_spending(a, unit_name, root, now.date())}{how}</div></details>'
         + "".join(offer(o, f"{a.name}-{o.name}", o.name) for o in ranked) + "</details>")
 
 
@@ -3177,7 +3171,9 @@ class By(StrEnum):
 
 
 #: what the switch calls each
-BY_WORDS: Mapping[By, str] = {By.LARGE: "Large networks", By.SMALL: "Small networks", By.CORES: "Without a GPU", By.MEMORY: "GPU memory"}
+BY_WORDS: Mapping[By, str] = {By.LARGE: "Large networks", By.SMALL: "Small networks", By.CORES: "On processors", By.MEMORY: "Most GPU memory"}
+#: The same in a machine's opened lines, where "on processors on 2 threads" would not read.
+LINE_WORDS: Mapping[By, str] = {**BY_WORDS, By.CORES: "Without a GPU"}
 
 
 @dataclass(frozen=True)
@@ -3272,7 +3268,7 @@ def _spec_more(row: SpecRow, firsts: Mapping[By, SpecRow | None]) -> str:
         first, one = firsts[by], _figure_by(row, by)
         other = _figure_by(first, by) if first else None
         few = f" on {jobs_view.counted(timed.cores, row.counted_in)}" if by is By.CORES and timed and timed.cores < measure.CORES else ""
-        return f"{BY_WORDS[by]}{few}: {one / other:.1f}× {esc(first.title)}, {1 / one:,.{0 if by is By.CORES else 1}f} ms" if first and one and other else ""
+        return f"{LINE_WORDS[by]}{few}: {one / other:.1f}× {esc(first.title)}, {1 / one:,.{0 if by is By.CORES else 1}f} ms" if first and one and other else ""
 
     size = f", {row.gpu_gb:.0f} GB{' each' if row.gpus > 1 else ''}" if row.gpu_gb else ", shared memory" if row.unified else ""
     gpu = f"{f'{row.gpus} × ' if row.gpus > 1 else ''}{esc(row.gpu or 'GPU')}{size}" if row.gpus else "none for jobs" if row.known else ""
@@ -3310,13 +3306,16 @@ def _ranking(rows: list[SpecRow], by: By) -> str:
             ("GPU", "wide", esc(row.gpu or "GPU") if row.gpus else ""), ("GPU memory", "wide r", "" if by is By.MEMORY else size),
             ("Cores", "wide r", str(row.cores or "")), ("Memory", "wide r", f"{row.memory_gb:.0f} GB" if row.memory_gb else "")), _spec_more(row, firsts), paid=bool(row.cost))
 
-    step = f" ({1 / one:,.{1 if by is By.SMALL else 0}f} ms)" if first else ""
-    said = "Memory one GPU has for a job" if by is By.MEMORY else f"Speed of a training step, {first.title} = 1{step}" if first else "Speed of a training step: none timed yet"
+    said = "Memory one GPU has for a job" if by is By.MEMORY else f"Speed of a training step, {first.title} = 1" if first else "Speed of a training step: none timed yet"
     pale = "; pale: from a machine with the same parts" if any((r.spec.cores_on if by is By.CORES else r.spec.gpu_on) and figures[r.anchor] for r in rows) and by is not By.MEMORY else ""
     head = _columns_head(("Machine", "name"), ("", "speed"), ("GPU", "wide"), ("" if by is By.MEMORY else "GPU memory", "wide r"), ("Cores", "wide r"), ("Memory", "wide r"))
     key = '<span><i class="dot paid"></i>paid</span>' if any(row.cost for row in rows) else ""
     ranked = sorted(rows, key=lambda row: (-(figures[row.anchor] or 0.0), not row.gpus))
-    return f'<p class="scale"><span>{esc(said + pale)}</span>{key}</p><div class="fleet specs">{head}<div class="rows">{"".join(map(line, ranked))}</div></div>'
+    unfigured = [row for row in ranked if figures[row.anchor] is None]
+    below = "" if not unfigured else (f'<details class="unfigured" data-key="unfigured"><summary><span>No figure: {esc(" · ".join(row.title for row in unfigured))}</span>'
+                                      f'<i class="go"></i></summary>{"".join(map(line, unfigured))}</details>')
+    listed = "".join(line(row) for row in ranked if figures[row.anchor] is not None)
+    return f'<p class="scale"><span>{esc(said + pale)}</span>{key}</p><div class="fleet specs">{head}<div class="rows">{listed}{below}</div></div>'
 
 
 def _first_by(rows: list[SpecRow], by: By) -> SpecRow | None:

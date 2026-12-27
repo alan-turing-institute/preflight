@@ -58,6 +58,7 @@ def test_a_machine_of_this_slurm_is_free_only_when_nothing_holds_its_gpu(seen) -
         ({"gpus": 4, "shards": 0, "gpus_used": 4}, (ours,), State.BUSY, "All 4 GPUs in use", ""),
         ({"gpus": 0, "shards": 0}, (), State.FREE, "Free", ""),
         ({"gpus": 0, "shards": 0, "cpus_used": 20}, (), State.BUSY, "In use", ""),
+        ({"cpus_used": 20}, (), State.BUSY, "No core free", ""),  # a free GPU alone starts no job
         ({"state": "IDLE+DRAIN", "reason": "gpujobs-check: on battery"}, (), State.CLOSED, "Closed", "on battery"),
         ({"state": "DOWN"}, (), State.CLOSED, "Closed", "no reason"),
     ):

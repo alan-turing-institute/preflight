@@ -559,12 +559,15 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     group = lambda page, title: page.split(f"<h2>{title}</h2>")[1].split("</section>")[0]  # noqa: E731
     box, silent, lent = opened(page, "box"), opened(page, "far"), opened(page, "lent")
     assert 'id="box"' in group(page, "In use") and 'id="far"' in group(page, "Not available") and 'id="lent"' in group(page, "Opens when a job asks") and "<h2>Available now" not in page
-    assert "Speed of a training step, box = 1 (50 ms)" in page and 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
+    assert "Speed of a training step, box = 1<" in page and 'href="/r/specifications#far"' in page and 'href="/r/specifications#lent-A100"' in page
+    assert "GPUs free: </span>0 of 1<" in box and '<div class="dup"><dt>GPU memory</dt>' in box and "Cores free: </span>12<" not in lent and "<dt>Cores</dt><dd>12</dd>" in lent  # a kind's cores are not free ones
+    full = opened(show(machines=(app.replace(machines[0], label="No core free", gpus_free=1, cores_free=0),)), "box")
+    assert "GPUs free: </span>1 of 1<" in full and "No core free" in full.split("</summary>")[0] and "GPU in use" not in box.split("</summary>")[0]  # said on the line, where the free GPU stands
     assert "13 of 20" in box and "57 of 87 GB" in box and "1.0×" in box and "Everyone" in box and "16 jobs queued" in box and "<code>gpujobs-submit</code>" in box and "50 ms for large networks, 2.0 ms for small" in box
     assert 'href="/r/job/0"' in box and "&lt;job 2&gt;" in box and "job 3" not in box and "and 1 more" in box
     assert "<code>x &lt;y&gt;</code>" in silent and "last known figures, 2 h 54 min old" in silent and "none can be sent" in silent and "3 GPUs held by others" in silent and "not timed" in silent
     line = silent.split("</summary>")[0]  # what is wrong, and that it goes away soon, is seen without opening the row
-    assert "<b>The &lt;far&gt; one</b>" in line and "No answer" in line and "goes in 13 days" in line and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
+    assert "<b>The &lt;far&gt; one</b>" in line and "No answer" in line and "until 1 Nov" in line and 'class="pill soon">goes away 1 Nov 2026, 13 days left' in silent
     assert "far, another cluster (lab)" in silent and "72 of 96" in silent and "gpujobs-submit --site far" in silent and "/job/9" not in silent and "4 × A100" in silent and "4 × 86 GB" in silent
     assert "Only you" in silent and "only projects ~/dev/&lt;x&gt;" in silent
     assert "110.0 units" in lent and "As of today 09:06" in lent and "p&lt;b&gt; 1.2" in lent and lent.index("--accel A100 --spend N") < lent.index("--accel T4")  # the fastest first
@@ -758,9 +761,11 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     line = lambda page, one: opened(page, one).split("</summary>")[0]  # noqa: E731
     page = show()
     assert order(page) == ["lent-A100", "box", "twin", "far", "lent-T4", "pc"]  # the fastest first; not timed, then without a GPU
+    below = page[page.index('class="unfigured"'):]  # no figure for the measure: behind one closed line, each still a row
+    assert "<span>No figure: " in below and order(below) == ["far", "lent-T4", "pc"] and '<details class="unfigured" data-key="unfigured">' in page
     assert order(show("cores")) == ["box", "twin", "pc", "lent-A100", "far", "lent-T4"] and order(show("memory"))[:4] == ["twin", "box", "far", "lent-A100"] and show("<x>") == page
-    assert "Speed of a training step, Our &lt;box&gt; = 1 (50 ms); pale: from a machine with the same parts" in page and "Memory one GPU has for a job" in show("memory") and "117 GB</b>" in line(show("memory"), "twin") and "4 × 86 GB</b>" in line(show("memory"), "far")
-    assert '?by=small" aria-current="true"' in show("small") and "= 1 (2.0 ms)" in show("small")
+    assert "Speed of a training step, Our &lt;box&gt; = 1; pale: from a machine with the same parts" in page and "Memory one GPU has for a job" in show("memory") and "117 GB</b>" in line(show("memory"), "twin") and "4 × 86 GB</b>" in line(show("memory"), "far")
+    assert '?by=small" aria-current="true"' in show("small") and "Small networks</a>" in show("small")
     box, twin, far, laptop, paid = (opened(page, one) for one in ("box", "twin", "far", "pc", "lent-A100"))
     assert '<b class="num">1.0×</b>' in line(page, "box") and "GB10, shared memory" in box and "memory speed 200 of 273 GB/s" in box and "20 threads, up to 3.0 GHz" in box and "87 GB" in box and "speed 90 GB/s" in box
     assert "gauge pale" in line(page, "twin") and "gauge pale" not in line(page, "box") and "117 GB" in twin and "no: figures of Our &lt;box&gt;" in twin and "2001" not in twin
@@ -776,11 +781,11 @@ def test_the_specifications_page_says_what_each_machine_is_and_how_fast_and_neve
     assert "12 at once, 820,000 weights each" in page and "240 at once, 5,300 weights each" in page
     new = opened(show(machines=(view.Machine("new", view.Terms("new", "alice"), view.State.UNREAD, "Not read yet", host="n"),)), "new")
     assert "not read yet" in new and "none for jobs" not in new and "not timed" not in new  # what it has is not known
-    assert "step, Colab A100 = 1 (" in show(machines=())  # somebody who has an account and no machine
+    assert "step, Colab A100 = 1<" in show(machines=())  # somebody who has an account and no machine
     plain = app.replace(base.facts, cores=(specs.CoreKind(4, 4, "Fast", 3.0),))  # one of several machines there; its cores have one thread each
     assert "20 cores" in show(machines=(app.replace(machines[0], spec=app.replace(machines[0].spec, facts=plain)),))
     apart = (app.replace(machines[0], spec=app.replace(machines[0].spec, cores=None)), machines[3])
-    assert "Our &lt;box&gt; = 1 (" in show(machines=apart) and "Laptop = 1 (" in show("cores", machines=apart)
+    assert "Our &lt;box&gt; = 1<" in show(machines=apart) and "Laptop = 1<" in show("cores", machines=apart)
     assert "No machine is open to you" in show(machines=(), accounts=())
 
 
@@ -834,6 +839,8 @@ def test_every_job_is_counted_once_and_its_row_gives_the_reason_it_is_counted_un
     empty = queue_page(card=lambda: None, machine=dict, capacity=idle)
     assert numbers(empty) == {"All machines": [0, 0], "This machine": [0, 0]} and "Nothing queued" in empty and "No jobs: This machine" in empty
     assert "What the" not in empty and "why-list" not in empty and "Last finished: none in 24 hours" in empty  # no empty box
+    no_core = queue_page(card=lambda: None, machine=dict, capacity=lambda: idle() | {"cpus_used": idle()["cpus"]})
+    assert "Busy" in no_core and "Busy" not in empty  # a free GPU alone starts no job
     assert "This machine" in empty and "Other slurm clusters" not in empty and "Part-time machines" not in empty
     assert "held by others" in queue_page(capacity=idle)  # nothing of ours, yet the card is held
 

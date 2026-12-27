@@ -113,6 +113,15 @@ def of_job(record: Mapping[str, object] | None) -> Path | None:
     return Path(folder) if isinstance(folder, str) else None
 
 
+def asked_by(record: Mapping[str, object]) -> Shape | None:
+    """What a job that may run on several machines asked for itself; None for one sent to a machine by name, and for another user's, whose
+    folder is private."""
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+        if folder := of_job(record):
+            return load_asked(folder).here
+    return None
+
+
 def save_asked(folder: Path, asked: Asked) -> None:
     gpu_jobs.write_json(folder / JOB, dataclasses.asdict(asked))
 

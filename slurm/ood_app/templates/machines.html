@@ -1,11 +1,11 @@
 <div class="page-head">
 <h1>Machines</h1>
-<p class="live-note">Press a row for more<span class="hide-sm"> · <span id="live-note" role="status" aria-live="polite">Updated $updated, every 10 s</span></span></p>
+<p class="live-note hide-sm"><span id="live-note" role="status" aria-live="polite">Updated $updated, every 10 s</span></p>
 </div>
 <div data-live="problems">$problems</div>
 <div data-live="machines">$machines</div>
 $private
-<details class="rest" data-key="add"><summary>Add a machine of your own, or lend one</summary>
+<details class="rest tap" data-key="add"><summary>Add a machine of your own, or lend one</summary>
 <p>Another slurm you reach over ssh, or your own account at a service: <code>gpujobs-pool add NAME</code> tries it, shows you the entry and asks before it saves. It serves only your jobs, and needs no admin. <code>gpujobs-pool remove NAME</code> takes it out again. The site's admins see its name and kind.</p><p>To let somebody else use a Colab account or a part-time machine of yours, within limits: <code>gpujobs-pool lend NAME --to USER</code>; <code>gpujobs-pool who</code> shows what is lent, and <code>gpujobs-pool take-back NAME --from USER</code> ends it.</p>
 <div data-live="storages">$storages</div>
 </details>

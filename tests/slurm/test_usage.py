@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import getpass
 import json
 import os
 from datetime import datetime
@@ -16,7 +17,9 @@ import sites_view
 import usage
 from conftest import a_reading
 from outside import book
+from outside.lenders import CORES
 from outside.provider import Credit
+from placement import record as placed
 from sites_view import Balance, Job, View
 
 SINCE, UNTIL = datetime(2026, 3, 1), datetime(2026, 3, 8)  # noqa: DTZ001 - local, like the times sacct prints
@@ -96,7 +99,7 @@ def test_an_account_book_counts_the_borrower_and_outlives_its_site() -> None:
     note("acct", "a", "T4", user="bea")
     note("acct", "b", "HighMem")
     note("gone", "c", "A9")
-    note("gone", "d", usage.CPU_KIND)
+    note("gone", "d", "CPU")
     found = {(use.machine, use.kind): use for use in usage.accounts(site, "me", SINCE, UNTIL)}
     assert {key: (use.person, use.gpu_hours, use.core_hours, use.credit, use.unit) for key, use in found.items()} == {
         ("acct", "T4"): ("bea", 4.0, 4.0, 6.0, "units"), ("acct", ""): ("me", 0.0, 16.0, 6.0, "units"),
@@ -105,6 +108,20 @@ def test_an_account_book_counts_the_borrower_and_outlives_its_site() -> None:
     free = [use for use in usage.accounts(site, "me", SINCE, UNTIL) if use.machine == "acct"]
     assert [use.credit for use in free] == [0.0, 0.0]  # nobody pays for it
     assert {r.gpu_hours for r in usage.by_period(free, usage.Bucket.DAY)} == {4.0}
+
+
+def test_a_run_at_another_slurm_of_ours_holds_the_cores_its_job_asked_for(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", state / "jobs-state")
+    me = getpass.getuser()
+    for job, cpus in (("1", 4), ("2", 6)):  # job 3 left no record
+        folder = state / "placed" / job
+        placed.save_asked(folder, placed.Asked(job, "p", "n", True, placed.Shape("cpu", cpus, 0), False, (), {}, {}, (), None, None, "", (), (), ""))
+        gpu_jobs.write_json(gpu_jobs.sidecar_path(job), {gpu_jobs.PLACED: {"folder": str(folder)}})
+    for job, kind in (("1", CORES), ("2", "GPU"), ("3", CORES)):
+        book.write(book.path_of("far"), book.Entry(f"run{job}", "w", job, job, kind, T0, T0 + 2 * HOUR))
+    site = dataclasses.replace(gpu_jobs.load_site(), remotes={"far": site_config.Remote("box", "sync")}, outside={})
+    found = {use.project: (use.gpu_hours, use.core_hours) for use in usage.accounts(site, me, SINCE, UNTIL)}
+    assert found == {"1": (0.0, 8.0), "2": (2.0, 12.0), "3": (0.0, 0.0)}
 
 
 def test_another_slurm_counts_what_was_kept_and_what_still_runs(state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
