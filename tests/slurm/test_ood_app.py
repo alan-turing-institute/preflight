@@ -1164,11 +1164,18 @@ def test_history_says_how_many_ended_how_and_why_and_every_sum_agrees() -> None:
     assert re.findall(r'jobid">#(\d+)', recent) == ["3"]  # the Queue page too finds it at the machine that ran it
     assert page.count('id="e-Our-DGX"') == 1 and 'data-k="machine"' not in page
     causes = [re.sub(r"<[^>]+>", "", text) for text in re.findall(r'<details class="cause[^"]*" .*?<summary>(.*?)</summary>', page)]
-    assert causes == ["File not found: data/today.csv2 projects · 1 of 2 later completed2", "Reason not known: no error in its logp · none completed since1", "Reason not known: its log is on Farp · none completed since1"]
+    kept_failing = page[page.index('data-key="not-since"'):page.index('data-key="cause-')]
+    assert causes[0] == "Not completed sincemay still need you3" and re.findall(r'jobid">#(\d+)', kept_failing.split("</table>")[0]) == ["2", "3", "70"]
+    assert causes[1:] == ["File not found: data/today.csv2 projects · 1 of 2 later completed2", "Reason not known: no error in its logp · none completed since1", "Reason not known: its log is on Farp · none completed since1"]
     assert '<span class="meta">1 of 4 later completed</span>' in page and parts[0].count("later completed, 10:00") == 1  # and in its own row
     assert '<p class="most">Most in <b>p</b>, 3 of 4</p>' in page and "step 5 &lt;i&gt;" in page and 'later completed, 10:00 <a href="job/4">#4</a>' in page  # the last line of a log without an error
     one_file = app.replace(backend, failures={}, log_tail=lambda *_a, **_k: "[job] 2 leg 0: x\nValueError: of job 2")
     assert "Reason not known: its log was overwritten" in app.history_page(one_file, {}) and app._log_text(one_file, "3", "b", "ann") == f"{app.OVERWRITTEN} 2"
+    assert app._why_failed("[job] x\nTraceback (most recent call last):") == "" and app.history_page(backend, {"after": ["junk"]})  # a cut log; an address of somebody's own
+    assert app._why_failed("Traceback (most recent call last):\n  x\nImportError: Error loading 'a.B':\nModuleNotFoundError(\"No module named 'a'\")\nAre you sure?") == "ImportError: Error loading 'a.B': ModuleNotFoundError(\"No module named 'a'\")"
+    for log, why in (("ValueError: old\n[job] 70 leg 0: x\nValueError: bad width\n[job] 71 leg 0: y\nKeyError: 1", "Bad width"), (jobs_view.NO_LOG, "Reason not known: no log found on Far")):
+        brought = app.history_page(app.replace(backend, failures={}, log_there=lambda name, job, log=log: log if (name, job.job) == ("far", "70") else None), {})
+        assert lines(brought)["Far1 more did not say how"][-1] == f"{why} 1 of 1" and ("bad width" in brought) == (why == "Bad width")
     since["far"] = at(18, 11)  # recorded only for half of the time before: no comparison
     assert "hours before" not in app.history_page(backend, {})
     week = app.history_page(backend, {"since": ["2026-10-13"]})

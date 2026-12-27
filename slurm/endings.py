@@ -66,7 +66,7 @@ def _signal(exit_code: str) -> str:
     """The signal that ended it, in the system's words; "" when none did."""
     code, _, by = exit_code.partition(":")
     number = int(by or 0) or (int(code) - BY_SIGNAL if code.isdigit() else 0)
-    return (signal.strsignal(number) or "") if number > 0 else ""
+    return (signal.strsignal(number) or "") if 0 < number < signal.NSIG else ""
 
 
 def cause(state: str, exit_code: str, line: str | None) -> str:

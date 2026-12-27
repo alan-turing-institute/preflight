@@ -36,6 +36,8 @@ MAX_CHAIN_DEPTH = 100  # the walk and the page's recursion over it stay far from
 CLASS_AND_NAME = 2  # fields after the project in `P:class:name`
 NO_PERMISSION = "no permission to read this log"
 NO_LOG = "no log yet"
+#: How much of a log is read, from its end.
+LOG_END_BYTES = 2**18
 #: slurm's [DD-[HH:]]MM:SS[.mmm] (sacct(1), TotalCPU).
 _CPU_TIME = re.compile(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+(?:\.\d+)?)")
 #: What the wrapper writes first of each run of a job; several jobs may be told to write to one file.
@@ -759,7 +761,7 @@ def efficiency(
     )
 
 
-def log_tail(path: str, max_bytes: int = 262144, text: str | None = None, errors_only: bool = False) -> str:
+def log_tail(path: str, max_bytes: int = LOG_END_BYTES, text: str | None = None, errors_only: bool = False) -> str:
     """The last `max_bytes` of a log, optionally only lines containing `text` and/or looking like errors."""
     try:
         # O_NONBLOCK: opening a FIFO for reading would otherwise wait for a writer, hanging the caller

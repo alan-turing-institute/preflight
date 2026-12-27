@@ -37,7 +37,13 @@ class There:
         self.tool("scontrol", f"cat <<'X'\n{NODES}X")
         self.tool("id", "echo login")
         self.tool("nvidia-smi", "for i in 1 2 3 4 5 6 7 8; do echo 'NVIDIA X, 81920'; done")
-        self.tool("sacct", 'echo "$@" >>' + f"{folder}/sacct\ncat {folder}/ended")
+        # how each run ended, the state of a job alone, and where its output went (`path-JOB`; none there: an old slurm, which refuses the question)
+        self.tool("sacct", f"""case "$*" in
+*StdOut*) for job; do [ -f {folder}/path-"$job" ] && cat {folder}/path-"$job" && exit; done; echo 'Invalid field requested: "StdOut"' >&2; exit 1;;
+*End,JobName*) awk -F '|' -v job="$5" '$1 == job {{ print $4 "|" $8 }}' {folder}/ended;;
+*-D*) echo "$@" >>{folder}/sacct; cat {folder}/ended;;
+*) awk -F '|' -v asked=",$5," 'index(asked, "," $1 ",") {{ print $1 "|" $2 }}' {folder}/ended;;
+esac""")
         self.home = folder
 
     def tool(self, name: str, body: str) -> None:
@@ -90,8 +96,57 @@ def test_a_job_that_runs_in_our_folder_there_is_ours_to_its_end_however_it_was_s
     first = read(there, mine)
     assert [(job.job, job.what) for job in first.jobs] == [("1", "why p:resume:a"), ("2", "why p:resume:b")] and first.gpus_ours == 2
     assert len(read(there, mine).jobs) == len(sites_view.sent("far", "box")) == len(first.jobs)  # noted once, not at each reading
-    there.jobs, there.ended = there.jobs[1:], "1|COMPLETED|1100|1200|4|100|p:resume:a\n"
+    there.jobs, there.ended = there.jobs[1:], "1|COMPLETED|1100|1200|4|100|0:0|p:resume:a\n"
     assert {job.job: job.state for job in read(there, mine, before=first).jobs} == {"1": "COMPLETED", "2": "RUNNING"}
+
+
+def test_the_end_of_a_failed_jobs_log_comes_once_from_any_slurm_that_says_where_it_is(there: There, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def log(job: str, text: str) -> str:
+        (tmp_path / f"it's {job}.log").write_text(text)
+        return f"{tmp_path}/it's {job}.log\n"
+
+    ends = {"1": "COMPLETED", "2": "FAILED", "3": "OUT_OF_MEMORY", "4": "FAILED", "5": "CANCELLED by 5", "6": "FAILED", "7": "FAILED"}
+    for job in ends:
+        sent(job, f"p:resume:{job}")
+        (tmp_path / f"path-{job}").write_text(log(job, f"of {job}\n\nValueError: it's {job}\n"))
+    log("2", "x" * sites_view.jobs_view.LOG_END_BYTES + "\nValueError: long\n")
+    (tmp_path / "path-4").unlink()  # an old slurm: only its controller knows
+    there.tool("scontrol", f"[ \"$2\" = nodes ] && cat <<'X' && exit\n{NODES}X\n[ \"$3\" = 4 ] && printf '   StdErr=\\n   StdOut=%s\\n' \"{tmp_path}/it's 4.log\"")
+    (tmp_path / "path-6").write_text(f"{tmp_path}/deleted.log\n")
+    there.ended = "".join(f"{job}|{state}|1100|1200|4|100|1:0|p:resume:{job}\n" for job, state in ends.items()).replace("p:resume:7", "somebody:else:s")
+    seen = read(there, SHARED)
+    jobs = {job.job: job for job in seen.jobs}
+    told = {job: sites_view.failed_log("far", jobs[job]) for job in ends}
+    assert told["2"].endswith("x\nValueError: long") and len(told["2"]) < sites_view.jobs_view.LOG_END_BYTES and jobs["2"].exit_code == "1:0"
+    assert told | {"2": ""} == {"1": None, "2": "", "3": "of 3\n\nValueError: it's 3", "4": "of 4\n\nValueError: it's 4", "5": None, "6": sites_view.jobs_view.NO_LOG, "7": None}
+    kept = list((sites_view.fetch_record.user_state_home() / sites_view.LOGS / "far").iterdir())
+    assert len(kept) == 4 and all(path.stat().st_mode & 0o077 == 0 for path in kept)  # nobody else's, and private
+    read(there, SHARED, before=seen)
+    assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -D -n -P -j 7 ")  # not asked for again, also where there was none
+    # the number is somebody else's by now, and no log of ours had come
+    path = sites_view._log_path("far", jobs["2"])
+    path.unlink()
+    there.ended = there.ended.replace("2|FAILED|1100|1200|4|100|1:0|p:resume:2", "2|FAILED|1300|1400|4|100|1:0|hers:resume:2")
+    assert "2" in {job.job for job in read(there, SHARED, before=seen).jobs} and sites_view.failed_log("far", jobs["2"]) == sites_view.jobs_view.NO_LOG
+    # a file on a disk that hangs: asked for again, and no other waits for it
+    there.ended = there.ended.replace("1300|1400|4|100|1:0|hers:resume:2", "1100|1200|4|100|1:0|p:resume:2")
+    for kept_one in kept:
+        kept_one.unlink(missing_ok=True)
+    there.tool("tail", "case \"$*\" in *\"it's 4.log\") sleep 9;; esac; exec /usr/bin/tail \"$@\"")
+    monkeypatch.setattr(sites_view, "LOG_WAIT_S", 0.3)
+    read(there, SHARED, before=seen)
+    assert [sites_view.failed_log("far", jobs[job]) for job in ("4", "3")] == [None, told["3"]]
+    (tmp_path / "bin" / "tail").unlink()
+    # one cut off by the time limit is not kept; the others wait for no other reading
+    for path in kept:
+        path.unlink(missing_ok=True)
+    there.tool("timeout", "shift; case \"$*\" in *'end_of()'*) \"$@\" | head -c 230;; *) \"$@\";; esac")
+    cut = read(there, SHARED, before=seen)
+    assert {job.job: job.state for job in cut.jobs} == {job.job: job.state for job in seen.jobs}
+    assert [sites_view.failed_log("far", jobs[job]) for job in ("6", "4")] == [sites_view.jobs_view.NO_LOG, None]
+    (tmp_path / "bin" / "timeout").unlink()
+    read(there, SHARED, before=cut)  # the next one brings it
+    assert sites_view.failed_log("far", jobs["4"]) == told["4"]
 
 
 def test_only_a_job_that_lacks_nothing_but_cores_or_memory_stands_before_ours(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,7 +171,7 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     for number, name in (("7", "p:resume:a"), ("8", "p:resume:b"), ("9", "p:resume:c")):
         sent(number, name)
     # a requeued job: a line for each time it ran
-    there.ended = "7|REQUEUED|1100|1200|4|100|p:resume:a\n7|CANCELLED by 5|1400|1500|4|60|p:resume:a\n8|COMPLETED|1500|1600|1|100|somebody:else:s\n"
+    there.ended = "7|REQUEUED|1100|1200|4|100|0:0|p:resume:a\n7|CANCELLED by 5|1400|1500|4|60|0:15|p:resume:a\n8|COMPLETED|1500|1600|1|100|0:0|somebody:else:s\n"
     first = read(there)
     assert {job.job: job.state for job in first.jobs} == {"7": "CANCELLED", "8": sites_view.GONE, "9": sites_view.GONE}
     assert [(job.started, job.ended) for job in first.jobs if job.job == "7"] == [(1400.0, 1500.0)]
@@ -130,7 +185,7 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     assert [job.state for job in sites_view.ended("far", None)] == [sites_view.GONE]
     sites_view._keep_used("far", first)  # read once more: now it says how, and is still one job
     assert [(job.job, job.state) for job in sites_view.ended("far", None)] == [("7", "CANCELLED")] and len(sites_view.used("far")) == 1
-    assert sites_view._ended("7|CANCELLED by 5|None|1500|0|0|p:resume:a", {"7": Sent("7", "box", "p:resume:a", "", 1, 1000.0)})["7"].started == 0  # never started
+    assert sites_view._ended("7|CANCELLED by 5|None|1500|0|0|0:0|p:resume:a", {"7": Sent("7", "box", "p:resume:a", "", 1, 1000.0)})["7"].started == 0  # never started
     second = read(there, before=first)
     assert (tmp_path / "sacct").read_text().splitlines()[-1].startswith("-X -D -n -P -j 8,9 ") and second.jobs == first.jobs
     there.jobs = [queued(8, "p:resume:b")]

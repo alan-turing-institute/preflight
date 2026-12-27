@@ -550,6 +550,7 @@ class Tuning:
     sites_metered_every_s: float = 600.0  # ... over a link with `link_max_mb`: a page left open would read all month
     facts_every_s: float = 86400.0  # what another slurm's machine is made of, its GPU driver and its PyTorch are read again after this long
     sent_days: int = 14  # a job sent to another site stays on the page this many days
+    logs_a_reading: int = 20  # the logs of at most this many failed jobs come with one reading of another slurm, the rest with the next
     credit_every_s: float = 300.0  # what is left on an account is asked at most this often, and only while someone looks (D68)
     balance_record_s: float = 3600.0  # what is left on an account in use is written down this often, by the guard's timer
     stale_after: float = 3.0  # a reading older than this many times its pace above is shown as old, and as no news of what is free

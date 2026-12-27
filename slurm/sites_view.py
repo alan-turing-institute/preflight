@@ -13,7 +13,8 @@ Which jobs are ours: all of the login's own account; on an account that several 
 again, those of the site's `my_projects`, and those that run in one of its `my_folders`. Other jobs are counted, never named.
 
 Each of ours that has ended is also written once to `<user state>/gpujobs/used/NAME.jsonl`, which outlives the reading and the
-site's entry: `usage.py` counts hours from it.
+site's entry: `usage.py` counts hours from it. Of one that failed, the end of its log is brought with the same call, once, and kept in
+`<user state>/gpujobs/logs/NAME/` (`failed_log`): slurm there says itself where it is.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import endings
 import fetch_record
 import gpu_jobs
 import jobs_view
@@ -50,7 +52,7 @@ import transfer
 from outside import borrowed, lenders
 from outside.provider import UNIT, Credit, Refused, Unreadable
 
-SENT, SITES, USED = Path("gpujobs") / "sent", Path("gpujobs") / "sites", Path("gpujobs") / "used"
+SENT, SITES, USED, LOGS = Path("gpujobs") / "sent", Path("gpujobs") / "sites", Path("gpujobs") / "used", Path("gpujobs") / "logs"
 DAY_S = 86400
 SYSTEMD_RUN_S = 10  # seconds to wait for the user's systemd to take a reading that nobody waits for
 #: How far the clock of another machine may be off when a job is known by its name and time only.
@@ -64,6 +66,24 @@ GONE = "GONE"
 #: One part of a reading: its output, whole and with its exit code, after a line that no output can hold (`mark` is new each time).
 #: A pipe would hide that the command failed, and an error would read as an empty queue.
 PART = 'part() { name=$1; shift; out=$("$@"); printf \'\\n%s %s %s\\n%s\' {mark} "$name" "$?" "$out"; }'
+#: The name of a part that is the log of a job, before its number; and of the one after the last of them, without which that one may be cut off.
+LOG, LOGS_WHOLE = "log:", "logs"
+#: How long the logs of a reading may take there: slow ones cost themselves, never the queue.
+LOGS_WAIT_S = 10
+#: ... and one of them, so that a file on a disk that hangs keeps no other waiting; and how timeout(1) says that it was too long.
+LOG_WAIT_S, TOO_LONG = 2, 124
+#: Run there: of the jobs `{jobs}`, the ends of the logs of those that failed, the newest first. Where a job's output went slurm's accounting tells
+#: (since 24.05), else its controller, as long as that remembers the job. Before a log stand the end and the name of its job: a number comes round again.
+FAILED_LOGS = """{part}
+end_of() {{
+  SLURM_TIME_FORMAT=%s sacct -X -n -P -j "$1" -o End,JobName | tail -n 1
+  at=$(sacct -X -n -P --expand-patterns -j "$1" -o StdOut 2>/dev/null | tail -n 1)
+  [ -n "$at" ] || at=$(scontrol show job "$1" 2>/dev/null | sed -n 's/^ *StdOut=//p')
+  timeout {each} sh -c '[ -f "$1" ] && tail -c {size} "$1"' sh "$at" 2>/dev/null
+}}
+sacct -X -n -P -j {jobs} -o JobID,State | grep -E '[|]({failed})$' | cut -d '|' -f 1 | sort -rn | head -n {most} |
+while read -r job; do part {log}"$job" end_of "$job" </dev/null; done
+part {whole} true"""
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
@@ -101,10 +121,15 @@ class Job:
     ended: float = 0.0
     shards: int = 0
     elapsed_s: float = 0.0  # what it ran, over all its legs, without the time it was suspended; known once it has ended
+    exit_code: str = ""  # as `sacct` writes it, "1:0"; "" where it was not asked for
 
     @property
     def over(self) -> bool:
         return self.state == GONE or transfer.end_state(self.state) is not None
+
+    @property
+    def failed(self) -> bool:
+        return self.state != GONE and self.over and endings.outcome(self.state) is endings.Outcome.FAILED
 
 
 @dataclass(frozen=True)
@@ -122,6 +147,7 @@ class Used:
     state: str = ""  # how it ended; "" in what was kept before 27 December 2026, until it is read once more
     what: str = ""
     submitted: float = 0.0
+    exit_code: str = ""
 
 
 @dataclass(frozen=True)
@@ -223,7 +249,7 @@ def used(name: str) -> list[Used]:
 def ended(name: str, reading: Reading | None) -> tuple[Job, ...]:
     """Ours that have ended there, of any age: a reading forgets them after `sent_days`."""
     found = {(entry.job, entry.name): Job(entry.job, entry.name, entry.state or GONE, gpus=entry.gpus, cpus=entry.cpus, what=entry.what, submitted=entry.submitted,
-                                          started=entry.started, ended=entry.ended, elapsed_s=entry.elapsed_s if entry.started else 0.0) for entry in used(name)}
+                                          started=entry.started, ended=entry.ended, elapsed_s=entry.elapsed_s if entry.started else 0.0, exit_code=entry.exit_code) for entry in used(name)}
     return tuple((found | {(job.job, job.name): job for job in (reading.jobs if reading else ()) if job.over}).values())
 
 
@@ -233,13 +259,39 @@ def used_names() -> list[str]:
 
 
 def _keep_used(name: str, reading: Reading) -> None:
-    """Write each job of the reading that has ended, once. One the accounting never told of (`GONE`) has no times to count."""
-    kept = {(entry.host, entry.job, entry.name) for entry in used(name) if entry.state}
+    """Write each job of the reading that has ended, once, and again when more is known of it. One the accounting never told of (`GONE`) has no times to count."""
+    kept = set(used(name))
     for job in reading.jobs:
-        if job.over and job.state != GONE and (reading.host, job.job, job.name) not in kept:
-            _append(fetch_record.user_state_home() / USED / f"{name}.jsonl",
-                    Used(reading.host, job.job, job.name, job.gpus, job.cpus, job.started, job.ended, job.elapsed_s or (max(job.ended - job.started, 0.0) if job.started else 0.0),
-                         job.state, job.what, job.submitted))
+        if not job.over or job.state == GONE:
+            continue
+        entry = Used(reading.host, job.job, job.name, job.gpus, job.cpus, job.started, job.ended, job.elapsed_s or (max(job.ended - job.started, 0.0) if job.started else 0.0),
+                     job.state, job.what, job.submitted, job.exit_code)
+        if entry not in kept:
+            _append(fetch_record.user_state_home() / USED / f"{name}.jsonl", entry)
+
+
+def _log_path(name: str, job: Job) -> Path:
+    """By its end too: a number comes round again, and a job that is run again fails again."""
+    return fetch_record.user_state_home() / LOGS / name / f"{job.job}-{job.ended:.0f}.gz"
+
+
+def _keep_log(name: str, job: Job, log: str | None) -> None:
+    """`log`: None when there was none, which is kept as well, as an empty file: it is not asked for again."""
+    path = _log_path(name, job)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=fetch_record.PRIVATE_DIR)
+    fresh = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    fresh.touch(mode=fetch_record.PRIVATE_FILE)
+    fresh.write_bytes(b"" if log is None else gzip.compress(log.encode()))
+    fresh.replace(path)
+
+
+def failed_log(name: str, job: Job) -> str | None:
+    """The end of a failed job's log there, `jobs_view.NO_LOG` when it left none; None while it has not come."""
+    try:
+        kept = _log_path(name, job).read_bytes()
+        return gzip.decompress(kept).decode(errors="replace") if kept else jobs_view.NO_LOG
+    except (OSError, EOFError):
+        return None
 
 
 # -- one reading --------------------------------------------------------------------------------------------------------
@@ -251,11 +303,16 @@ def python_line(path: str, code: str) -> str:
     return f"{program} -c {shlex.quote(code)}"
 
 
-def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, facts: bool = False) -> str:
-    """The shell line of one reading, compressed there: a queue is hundreds of kilobytes of JSON, and the link may be metered."""
+def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, facts: bool = False, logs: int = 0) -> str:
+    """The shell line of one reading, compressed there: a queue is hundreds of kilobytes of JSON, and the link may be metered.
+    `logs`: of how many of the jobs `asked` about that failed the log may come."""
+    told = PART.replace("{mark}", mark)
     parts = ["part who id -un", "part queue squeue --json", "part nodes scontrol show nodes -o"]
     if asked:  # never with an empty list: `sacct -j ''` is not "nothing"
-        parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -D -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,Start,End,AllocCPUS,ElapsedRaw,JobName")
+        parts.append(f"part ended env SLURM_TIME_FORMAT=%s sacct -X -D -n -P -j {shlex.quote(','.join(asked))} -o JobID,State,Start,End,AllocCPUS,ElapsedRaw,ExitCode,JobName")
+        failed = "|".join(state for state in transfer.EndState if endings.outcome(state) is endings.Outcome.FAILED)
+        ends = FAILED_LOGS.format(part=told, each=LOG_WAIT_S, size=jobs_view.LOG_END_BYTES, jobs=shlex.quote(",".join(asked)), failed=failed, most=logs, log=LOG, whole=LOGS_WHOLE)
+        parts.append(f"timeout {LOGS_WAIT_S} sh -c {shlex.quote(ends)}")
     if there.submit_command and not there.shared_account:  # tools there that are too old say nothing, which is no fault
         parts.append(f"part accounts timeout {gpu_jobs.CARDS_WAIT_S} gpujobs-pool list --accounts 2>/dev/null")
     if facts:
@@ -263,7 +320,7 @@ def script(there: site_config.Remote, asked: Sequence[str], mark: str, *, facts:
                 "torch": python_line(there.access.torch_python or "python3", measure.TORCH_PACKAGE)}
         # a machine without a GPU or a PyTorch is no fault: what these say of it must not hide what the queue's command says
         parts += ["part host uname -n", *(f"part {name} timeout {gpu_jobs.CARDS_WAIT_S} {words} 2>/dev/null" for name, words in asks.items())]
-    line = "; ".join([PART.replace("{mark}", mark), *parts, "part whole true"])
+    line = "; ".join([told, *parts, "part whole true"])
     return remote.there_line(there.setup, f"{{ {line}; }} | gzip -c")
 
 
@@ -302,19 +359,19 @@ def _epoch(text: str) -> float:
 def _ended(text: str, noted: Mapping[str, Sent]) -> dict[str, Job]:
     """The jobs that have ended, by `sacct`; one whose name is not the one we sent under is somebody else's. A requeued job has a
     line for each leg: it ended as the leg that started last did, and ran what they ran together."""
-    legs: dict[str, list[tuple[str, float, float, int, float]]] = {}
+    legs: dict[str, list[tuple[str, float, float, int, float, str]]] = {}
     for line in text.splitlines():
-        number, state, start, end, cpus, elapsed, name = (line.split("|", 6) + [""] * 6)[:7]  # the name is last and may itself hold a '|'
+        number, state, start, end, cpus, elapsed, code, name = (line.split("|", 7) + [""] * 7)[:8]  # the name is last and may itself hold a '|'
         entry = noted.get(number)
         if entry and entry.name == name:
-            legs.setdefault(number, []).append((state, _epoch(start), _epoch(end), int(_epoch(cpus)), _epoch(elapsed)))
+            legs.setdefault(number, []).append((state, _epoch(start), _epoch(end), int(_epoch(cpus)), _epoch(elapsed), code))
     found = {}
     for number, its in legs.items():
-        state, started, ended, cpus, _ = max(reversed(its), key=lambda leg: leg[1])
+        state, started, ended, cpus, _, code = max(reversed(its), key=lambda leg: leg[1])
         entry, over = noted[number], transfer.end_state(state)
         if over:
             found[number] = Job(number, entry.name, over, gpus=entry.gpus, cpus=cpus, what=entry.what, submitted=entry.at,
-                                started=started, ended=ended, elapsed_s=sum(leg[4] for leg in its))
+                                started=started, ended=ended, elapsed_s=sum(leg[4] for leg in its), exit_code=code)
     return found
 
 
@@ -345,12 +402,12 @@ def read(name: str, there: site_config.Remote, before: Reading | None, tuning: s
     by_number = {entry.job: entry for entry in noted if entry.job}
     recent = {number for number, entry in by_number.items() if entry.at > now - tuning.sent_days * DAY_S}
     over = {job.job: job for job in (before.jobs if before else ()) if job.over and job.state != GONE and job.job in recent}
-    # one that was read before its run time was kept is asked about once more
-    complete = {number for number, job in over.items() if job.elapsed_s or job.ended <= job.started}
+    # one that was read before its run time was kept is asked about once more, and one that failed until its log has come
+    complete = {number for number, job in over.items() if (job.elapsed_s or job.ended <= job.started) and not (job.failed and not _log_path(name, job).exists())}
     mark = uuid.uuid4().hex
     asks = not before or now - before.facts_at >= tuning.facts_every_s
     try:
-        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - complete), mark, facts=asks)], capture_output=True, check=False,
+        done = run([*remote.shared_ssh(), there.host, script(there, sorted(recent - complete), mark, facts=asks, logs=tuning.logs_a_reading)], capture_output=True, check=False,
                    stdin=subprocess.DEVNULL, timeout=there.status_timeout_s)
     except subprocess.TimeoutExpired:
         raise NoAnswer(f"no answer within {there.status_timeout_s:g} s") from None
@@ -385,6 +442,12 @@ def read(name: str, there: site_config.Remote, before: Reading | None, tuning: s
             others.append(job)
     if "ended" in parts and not parts["ended"][0]:  # a site may keep no accounting: then a job is just gone
         over |= _ended(parts["ended"][1], by_number)
+    logs = [part for part in parts if part.startswith(LOG)]
+    for part in logs if LOGS_WHOLE in parts else logs[:-1]:
+        job = over.get(part.removeprefix(LOG))
+        code, (whose, _, log) = parts[part][0], parts[part][1].partition("\n")
+        if job and job.failed and code != TOO_LONG:
+            _keep_log(name, job, None if code or whose != f"{job.ended:.0f}|{job.name}" else log)
     queued = {(job.job, job.name) for job in ours}
     gone = {n: Job(n, e.name, GONE, gpus=e.gpus, what=e.what, submitted=e.at) for n, e in by_number.items() if n in recent and n not in over}
     ended = sorted((job for job in {**over, **gone}.values() if (job.job, job.name) not in queued), key=lambda job: -job.submitted)

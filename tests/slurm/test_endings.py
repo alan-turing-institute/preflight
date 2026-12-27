@@ -13,6 +13,7 @@ from endings import Outcome
     ("FAILED", "127:0", "", "Command not found"),
     ("FAILED", "139:0", "", "Segmentation fault"),
     ("FAILED", "0:9", None, "Killed"),
+    ("FAILED", "255:0", "", endings.NO_ERROR),  # an ssh that broke: 127 is no signal
     ("FAILED", "1:0", "", endings.NO_ERROR),
     ("FAILED", "1:0", None, endings.NO_LOG),
     ("FAILED", "5:0", "[job] KILLED: memory stop-gap sent SIGKILL to pid 3894005 to free memory", "Stopped to free memory"),
