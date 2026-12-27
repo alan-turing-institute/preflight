@@ -180,6 +180,7 @@ class Account:
     rate_days: float = 0.0
     open_lent: int = 0  # machines open for people the account is lent to; each takes a place too
     asked_here: int = 0  # of `open_here`, those the service has not given yet
+    lapses: date | None = None  # the day what is left now is lost, as the account's owner knows it; None: nobody has said
 
     @property
     def queues(self) -> bool:
@@ -525,7 +526,8 @@ def account(mine: machines.Mine, name: str, there: site_config.Outside, view: si
         balances.last_rise(balances.read(name, there.access.file)), promised, why,
         good.at if good else None, _silence(failure),
         bool(good) and _old(mine.site, there, good.at, now),
-        _spenders(name, measured.queue, entries), _lasts_days(good.credit if good else None, entries, rate_days, now), rate_days, len(others), len(asked))
+        _spenders(name, measured.queue, entries), _lasts_days(good.credit if good else None, entries, rate_days, now), rate_days, len(others), len(asked),
+        lapses=there.lapse(date.fromtimestamp(now)))
 
 
 # -- all of it ----------------------------------------------------------------------------------------------------------

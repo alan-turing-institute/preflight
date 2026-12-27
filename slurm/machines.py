@@ -172,13 +172,13 @@ def gone(name: str, file: str) -> bool:
 
 
 def _with_own_days(site: site_config.Site) -> site_config.Site:
-    """The site file's accounts as this user has them: each signs in with their own, and the day its credit renews is that of the `owner` of the
+    """The site file's accounts as this user has them: each signs in with their own, and the days its credit renews and lapses are those of the `owner` of the
     table, so nobody else's credit counts as about to be lost on it."""
     me = gpu_jobs.current_user()
-    same = {name: there for name, there in site.outside.items() if not there.access.owner or there.access.owner == me or not there.renews_day}
+    same = {name: there for name, there in site.outside.items() if not there.access.owner or there.access.owner == me or not (there.renews_day or there.lapses_on)}
     if len(same) == len(site.outside):
         return site
-    return dataclasses.replace(site, outside={name: same.get(name) or dataclasses.replace(there, renews_day=0, use_up_days=0) for name, there in site.outside.items()})
+    return dataclasses.replace(site, outside={name: same.get(name) or dataclasses.replace(there, renews_day=0, lapses_on=None, use_up_days=0) for name, there in site.outside.items()})
 
 
 def own(site: site_config.Site) -> Mine:

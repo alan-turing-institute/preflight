@@ -589,6 +589,10 @@ def test_the_machines_page_says_what_is_free_what_is_old_and_what_is_left() -> N
     assert "At the rate of the last 7 days it lasts 9 days." in spending and 'href="/r/job/7"' in spending and "p:<wbr> &lt;b&gt;" in spending
     assert "2.2 units used" in spending and "it is &lt;faster&gt;" in spending and "waits for its result: the paper" in spending
     assert "At the rate of" not in show(accounts=(app.replace(spent, lasts_days=11.5),))  # it renews before that
+    dated = show(accounts=(app.replace(spent, lasts_days=11.5, renews=None, lapses=date(2026, 10, 29)),))  # nor when it expires before that
+    assert "At the rate of" not in dated and "Credit expires" in dated and "in 10 days" in dated and "Credit expires" not in lent
+    line = app._account_line(app.replace(account, lapses=date(2026, 10, 29)), [], 0, "")  # the Queue page's
+    assert "expires 29 Oct" in str(line) and "renews" not in str(line)
     assert "it lasts under 1 day." in show(accounts=(app.replace(spent, lasts_days=0.3, spenders=()),))
     broken = app.replace(account, failure="No answer since 09:20: sign in", promised=None, promised_why="slurm is silent")
     page = show(accounts=(broken, app.replace(broken, name="new", credit=None, read_at=None, failure="")))

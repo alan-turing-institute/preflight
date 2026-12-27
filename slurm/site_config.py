@@ -467,7 +467,8 @@ class Outside:
     kind: OutsideKind
     accelerators: tuple[Accelerator, ...]
     renews_day: int = 0  # the day of the month the account's credit renews (31: the last day); 0 = not told. Shown; it decides something only with `use_up_days`
-    use_up_days: int = 0  # so many days before that day the credit left counts as costing nothing, since it is lost then; 0 = never
+    lapses_on: date | None = None  # the day the credit there now is lost, renewal or not, as its owner knows it; shown, and counted by `use_up_days`; None = not told
+    use_up_days: int = 0  # so many days before either day the credit left counts as costing nothing, since it is lost then; 0 = never
     max_open: int = 1  # machines the account may have open at once; each user counts their own (`outside/driver.py`)
     session_max_h: float = 12.0  # the service ends a machine after this long
     spend_required: bool = True  # a job must say the most it may use (`--spend`)
@@ -504,12 +505,17 @@ class Outside:
         days = (month.replace(day=min(self.renews_day, calendar.monthrange(month.year, month.month)[1])) for month in (today, following))
         return next(day for day in days if day >= today)
 
+    def lapse(self, today: date) -> date | None:
+        """`lapses_on`, today included; None when it is not told, or past: what is there by then is other credit."""
+        return self.lapses_on if self.lapses_on and self.lapses_on >= today else None
+
     def use_up_until(self, now: float) -> float | None:
-        """In the `use_up_days` before the credit renews: when that day begins, for by then what is left is to be used. None at any other time."""
+        """In the `use_up_days` before the credit renews or lapses: when that day begins, for by then what is left is to be used. None at any other time."""
         today = date.fromtimestamp(now)
-        day = self.renewal(today)
-        if day is None or not 0 < (day - today).days <= self.use_up_days:
+        ahead = [day for day in (self.renewal(today), self.lapse(today)) if day and 0 < (day - today).days <= self.use_up_days]
+        if not ahead:
             return None
+        day = min(ahead)
         return datetime(day.year, day.month, day.day).timestamp()  # this machine's own day, as `renews_day` is meant
 
 
@@ -772,11 +778,16 @@ def _names(value: Any, where: str, what: str) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _day(value: Any, where: str) -> date | None:
+    """A TOML date, or None where the key is absent."""
+    if value is not None and (not isinstance(value, date) or isinstance(value, datetime)):  # a datetime is a date to Python
+        raise SiteError(f"site file: {where} = {value!r}; expected a date without quotes, such as 2027-01-31")
+    return value
+
+
 def _access(table: dict[str, Any], where: str) -> Access:
     """`access.KEYS` of one machine's table."""
-    ends = table["ends"]
-    if ends is not None and (not isinstance(ends, date) or isinstance(ends, datetime)):  # a datetime is a date to Python
-        raise SiteError(f"site file: {where}.ends = {ends!r}; expected a date without quotes, such as 2027-01-31")
+    ends = _day(table["ends"], f"{where}.ends")
     owner = _text(table["owner"], f"{where}.owner")
     if owner and not _UNIX_USER.fullmatch(owner):
         raise SiteError(f"site file: {where}.owner = {owner!r}; expected a Unix user's name")
@@ -1034,14 +1045,13 @@ def _parse_cluster(raw: Any, where: str) -> Cluster:
     login = _parse_remotes({where: {key: t[key] for key in ("host", "root", *_LOGIN_KEYS)}})[where]
     if not login.root.startswith("/"):  # a run's folder is known then without asking, also while the login is expired
         raise SiteError(f"site file: {where}.root = {login.root!r}; expected an absolute folder there, such as /scratch/me/gpujobs")
-    if t["since"] is not None and (not isinstance(t["since"], date) or isinstance(t["since"], datetime)):
-        raise SiteError(f"site file: {where}.since = {t['since']!r}; expected a date without quotes, such as 2027-01-31")
-    if t["budget"] and not t["since"] and not t["left_command"]:
+    since = _day(t["since"], f"{where}.since")
+    if t["budget"] and not since and not t["left_command"]:
         raise SiteError(f"site file: {where}.budget needs since: the day the allocation began, from which its use is counted")
     if not t["unit"]:
         raise SiteError(f"site file: {where}.unit is empty: say what the budget is counted in, such as \"node hours\"")
     return Cluster(login, _text(t["account"], f"{where}.account"), _names(t["options"], f"{where}.options", _FOR_SBATCH),
-                   float(_number(t["budget"], f"{where}.budget", zero=True)), t["since"], _text(t["unit"], f"{where}.unit"), _text(t["left_command"], f"{where}.left_command"))
+                   float(_number(t["budget"], f"{where}.budget", zero=True)), since, _text(t["unit"], f"{where}.unit"), _text(t["left_command"], f"{where}.left_command"))
 
 
 def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
@@ -1094,11 +1104,12 @@ def _parse_outside(raw: Any, remotes: dict[str, Remote]) -> dict[str, Outside]:
         if whole["renews_day"] > LONGEST_MONTH:
             raise SiteError(f"site file: {where}.renews_day = {t['renews_day']!r}; expected the day of the month, 1 to {LONGEST_MONTH}")
         whole["use_up_days"] = int(_number(t["use_up_days"], f"{where}.use_up_days", whole=True, zero=True))
-        if whole["use_up_days"] and not whole["renews_day"]:
-            raise SiteError(f"site file: {where}.use_up_days needs renews_day: the day of the month by which the credit is to be used")
+        lapses_on = _day(t["lapses_on"], f"{where}.lapses_on")
+        if whole["use_up_days"] and not (whole["renews_day"] or lapses_on):
+            raise SiteError(f"site file: {where}.use_up_days needs renews_day or lapses_on: the day by which the credit is to be used")
         whole["idle_stop_s"] = int(_number(t["idle_stop_s"], f"{where}.idle_stop_s", whole=True, zero=True))
         found[name] = Outside(
-            kind=kind, accelerators=accelerators, access=_access(t, where), cluster=cluster, **refused,
+            kind=kind, accelerators=accelerators, access=_access(t, where), cluster=cluster, lapses_on=lapses_on, **refused,
             session_max_h=float(_number(t["session_max_h"], f"{where}.session_max_h")), spend_required=t["spend_required"],
             tool=_text(t["tool"], f"{where}.tool"), env_file=_text(t["env_file"], f"{where}.env_file"), **whole,
         )

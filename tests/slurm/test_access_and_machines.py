@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import subprocess
+from datetime import date
 from pathlib import Path
 
 import machines
@@ -133,13 +134,15 @@ def test_the_day_credit_renews_holds_for_the_owner_of_the_table_alone(folder: Pa
     """25 December 2026: a site's one Colab table told every user that their own credit was lost on the day its owner's plan renews, so their jobs would have used it unasked."""
     kinds = (site_config.Accelerator("T4", site_config.Runs.CUDA, 2, 13.0, 16.0, rate=1.0),)
 
+    lapse = date(2027, 2, 28)
+
     def table(owner: str) -> site_config.Outside:
-        return site_config.Outside(site_config.OutsideKind.COLAB, kinds, renews_day=30, use_up_days=7, access=Access(owner=owner))
+        return site_config.Outside(site_config.OutsideKind.COLAB, kinds, renews_day=30, lapses_on=lapse, use_up_days=7, access=Access(owner=owner))
 
     site = dataclasses.replace(site, outside={"ann": table("ann"), "all": table("")})
-    for who, days in (("ann", {"ann": (30, 7), "all": (30, 7)}), ("bob", {"ann": (0, 0), "all": (30, 7)})):
+    for who, days in (("ann", {"ann": (30, lapse, 7), "all": (30, lapse, 7)}), ("bob", {"ann": (0, None, 0), "all": (30, lapse, 7)})):
         monkeypatch.setattr(machines.gpu_jobs, "current_user", lambda who=who: who)
         seen = machines.mine(site).site.outside
-        assert {name: (there.renews_day, there.use_up_days) for name, there in seen.items()} == days
+        assert {name: (there.renews_day, there.lapses_on, there.use_up_days) for name, there in seen.items()} == days
         assert {name: machines.table_for(site, site_config.Outside, name, "") for name in seen} == seen  # a job at work is judged by the same days
         assert not seen["ann"].access.refusal("ann", who, "p", folder)  # it is open to both

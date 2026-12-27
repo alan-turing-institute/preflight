@@ -1235,7 +1235,7 @@ def _pool_line(m: pool_view.Machine, rows: Sequence[Mapping[str, object]], root:
 def _account_line(a: pool_view.Account, there: list[dict[str, object]], queued: int, root: str) -> Line:
     state, label = a.now
     kinds = dict.fromkeys(_offered(o) for o in sorted(a.offers, key=lambda o: o.rate) if o.runs != site_config.Runs.CPU)
-    left = f"credit left: {a.left:.1f} {a.credit.unit}{f', renews {a.renews:%-d %b}' if a.renews else ''}" if a.left is not None and not a.endless and a.credit else ""
+    left = f"credit left: {a.left:.1f} {a.credit.unit}{f', expires {a.lapses:%-d %b}' if a.lapses else f', renews {a.renews:%-d %b}' if a.renews else ''}" if a.left is not None and not a.endless and a.credit else ""
     given = a.open_here - a.asked_here + a.open_lent
     opened = ", ".join(filter(None, (f"{jobs_view.counted(given, 'machine')} open" if given else "", f"{a.asked_here} asked for" if a.asked_here else "")))
     if queued and not there and a.open_here and not a.open_lent and state in {pool_view.State.BUSY, pool_view.State.FREE}:
@@ -3414,11 +3414,11 @@ def _fleet(pool: pool_view.Pool, queued: Mapping[str, int], first: SpecRow | Non
 
 
 def _spending(a: pool_view.Account, unit_name: str, root: str, today: date) -> str:
-    """The jobs that use the account's credit, and how long it lasts at the present rate, when it would not last until it renews."""
+    """The jobs that use the account's credit, and how long it lasts at the present rate, when it would not last until it renews or expires."""
     if a.free:
         return ""
-    days, renews = a.lasts_days, (a.renews - today).days if a.renews else None
-    lasts = "" if days is None or (renews is not None and days > renews) else (f'<p class="muted small">At the rate of the last {a.rate_days:g} days it lasts '
+    days, until = a.lasts_days, min(((day - today).days for day in (a.renews, a.lapses) if day), default=None)
+    lasts = "" if days is None or (until is not None and days > until) else (f'<p class="muted small">At the rate of the last {a.rate_days:g} days it lasts '
                                      f'{jobs_view.counted(round(days), "day") if days >= 1 else "under 1 day"}.</p>')
     jobs = "".join(
         f'<li>{_job_link(root, s.holder.job, s.holder.label, "")}: {s.used:.1f} {esc(unit_name)} used'
@@ -3443,6 +3443,7 @@ def _account(a: pool_view.Account, unit: specs.OnGpu | None, fastest: float, vie
         *([("Now", credit.note, "")] if credit and credit.note and not stale else []),
         ("Credit left", "no limit" if a.endless else f"{credit.left:.1f} {unit_name}" if credit else "not known", "" if a.endless else promised),
         *([] if a.endless or a.queues else [("Credit renews", renews, f"in {jobs_view.counted(left, 'day')}" if left else "today" if a.renews else "the service does not say, and nobody has told us" + (f"; the balance last went up {_clock(datetime.fromtimestamp(a.rose), now).lower()}" if a.rose else ""))]),
+        *([("Credit expires", f"{a.lapses:%-d %b %Y}", f"in {jobs_view.counted(gone, 'day')}" if (gone := (a.lapses - now.date()).days) else "today")] if a.lapses else []),
         ("Jobs there now" if a.queues else "Machines open now", str(a.open_here - a.asked_here + a.open_lent), f"at most {a.places} at once" + (f"; {a.asked_here} asked for" if a.asked_here else "") + (f"; {a.open_lent} of them for people you lend the account to" if a.open_lent else "")),
         (f"Used in the last {a.days:g} days", f"{sum(a.used.values()):.1f} {unit_name}", used),
     ]

@@ -1281,10 +1281,11 @@ price. The job's owner is asked first when the project's queued jobs could use o
 
     gpujobs-pool paid JOB|PROJECT now|no|default      # now needs --why TEXT
 
-**Credit that is lost when it renews** (`use_up_days = N` beside `renews_day`). In the last N days before that day all kinds of the service count as
+**Credit that is lost when it renews, or on a day of its own** (`use_up_days = N` beside `renews_day`, or beside `lapses_on = 2027-01-31`, the day
+the credit there now is lost, which Machines and `gpujobs-credit` show; `gpujobs-pool add` takes it as `--set lapses_on=2027-01-31`). In the last N days before either day all kinds of the service count as
 costing nothing: the fastest free one is taken at once, before a slower machine here, without `--accel`, `--spend` or a wait, up to all the account's
-places, and nobody is asked; `--paid no` does not hold a job back then. A job without `--spend` is stopped there as the renewal day begins, with its results home, and goes back to the
-line: it never uses the new credit. A `restart` job still needs a `--spend` that ends before the service's own limit. On the renewal day the rules above hold again.
+places, and nobody is asked; `--paid no` does not hold a job back then. A job without `--spend` is stopped there as that day begins, with its results home, and goes back to the
+line: it never uses the new credit. A `restart` job still needs a `--spend` that ends before the service's own limit. On that day the rules above hold again.
 
 **Urgent work.** `gpujobs-urgent --gpu --fetch-back RESULTS` (with `--repo`, `--entry` and, for a machine that costs credit, `--spend`)
 that cannot start here is handed in as such a job with `--paid now`, instead of being refused. It is a `restart` job there.
@@ -1588,7 +1589,7 @@ opens into them, open from the start in a wide window. What the owner adds to a 
 opened. For each machine the page tells whether it is free, who holds its GPUs (our jobs by name, others only counted), its GPU, cores and
 memory, its speed, who may use it, the day it goes away (`ends`) and the command that sends a job there; for an account also what
 is left, which queued and running jobs use its credit, with what each has used and why it is there, how long what is left lasts at the rate of the last `credit_rate_days`, what each kind of machine costs an hour and how long the credit that is not promised to queued jobs would last, and the day it renews: as the service says, else from
-`renews_day` in its table, which `gpujobs-pool add` asks for; "not known" when neither says, with the day the balance last went up. That comes from
+`renews_day` in its table, which `gpujobs-pool add` asks for; "not known" when neither says, with the day the balance last went up; and the day what is left is lost (`lapses_on`), where that is told. The last rise comes from
 `~/.local/state/gpujobs/outside/NAME/balances.jsonl`, where the guard's timer writes the balance of an account that has been
 used once an hour: a rise is a renewal or a purchase, a fall with no machine open is credit that lapsed. A
 machine that is not open to somebody is not shown to them: the `users` of its table count, and `part_time_group` for a part-time

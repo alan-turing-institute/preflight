@@ -210,6 +210,16 @@ def test_credit_is_to_be_used_up_only_in_the_days_before_it_renews(today: tuple,
     assert there.use_up_until(at(today, 23)) == (until and at(until))
 
 
+@pytest.mark.parametrize(("today", "renews", "until"), [
+    ((2027, 2, 20), 0, None), ((2027, 2, 21), 0, (2027, 2, 28)), ((2027, 2, 27), 0, (2027, 2, 28)), ((2027, 2, 28), 0, None), ((2027, 3, 1), 0, None),
+    ((2027, 2, 22), 25, (2027, 2, 25)), ((2027, 2, 26), 25, (2027, 2, 28)), ((2026, 12, 27), 30, (2026, 12, 30)),
+])
+def test_credit_is_also_to_be_used_up_in_the_days_before_it_lapses(today: tuple, renews: int, until: tuple | None) -> None:
+    there = site_config.Outside(site_config.OutsideKind.COLAB, (), renews_day=renews, lapses_on=date(2027, 2, 28), use_up_days=7)
+    assert there.use_up_until(datetime(*today, 23).timestamp()) == (until and datetime(*until).timestamp())
+    assert there.lapse(date(*today)) == (there.lapses_on if today < (2027, 3, 1) else None)  # past: what is there then is other credit
+
+
 def test_the_day_credit_renews_is_the_services_word_else_the_owners_and_never_a_guess() -> None:
     def said(day: int, today: date, credit: Credit | None = None) -> date | None:
         there = site_config.Outside(site_config.OutsideKind.COLAB, (), renews_day=day)
