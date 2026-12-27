@@ -41,7 +41,7 @@ async function refreshLive() {
       const next = fresh.querySelector('[data-live="' + part.dataset.live + '"]');
       if (next) swap(part, next);
     }
-    if (note) note.textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " · refreshes every 10 s";
+    if (note) note.textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) + ", every 10 s";
   } catch (_) {
     if (note) note.textContent = "Could not refresh; retrying in 10 s";
   }
@@ -205,9 +205,9 @@ function partTimeControls() {
     const button = event.target.closest("button[data-part-time=give_back]");
     if (button === null) return;
     const jobs = Number(button.dataset.jobs);
-    const detail = "This closes " + button.dataset.node + " and sends back " + jobs + " running job" + (jobs === 1 ? "" : "s")
+    const detail = "This closes " + button.dataset.title + " and sends back " + jobs + " running job" + (jobs === 1 ? "" : "s")
       + " to the queue; each starts again from its checkpoint elsewhere.";
-    if (await confirmInPage("Give " + button.dataset.node + " back?", detail, false)) partTime(button.dataset.node, "give_back", {});
+    if (await confirmInPage("Give " + button.dataset.title + " back?", detail, false)) partTime(button.dataset.node, "give_back", {});
   });
 }
 
@@ -240,16 +240,17 @@ function openRows() {
   show();
   window.addEventListener("hashchange", show);
   // the browser's back button finds the page as it was left
-  const rows = document.querySelectorAll(".fleet details[data-key]").length ? "open:" + location.pathname : null;
+  const kept = ".page details[data-key]";
+  const rows = document.querySelectorAll(kept).length ? "open:" + location.pathname + location.search : null;
   if (rows === null) return;
   const [way] = performance.getEntriesByType("navigation");
   const left = JSON.parse(sessionStorage.getItem(rows) || "null");
   if (left && way?.type === "back_forward") {
-    for (const d of document.querySelectorAll(".fleet details[data-key]")) d.open = left.open.includes(d.dataset.key);
+    for (const d of document.querySelectorAll(kept)) d.open = left.open.includes(d.dataset.key);
     window.scrollTo(0, left.top);
   }
   window.addEventListener("pagehide", () => sessionStorage.setItem(rows, JSON.stringify({
-    open: [...document.querySelectorAll(".fleet details[data-key][open]")].map((d) => d.dataset.key), top: window.scrollY })));
+    open: [...document.querySelectorAll(kept)].filter((d) => d.open).map((d) => d.dataset.key), top: window.scrollY })));
 }
 
 // A job opened from History leads back there, its filters kept.
@@ -273,7 +274,16 @@ function copying() {
   });
 }
 
+// "Show fewer" takes the rows above it away: the line it leaves comes back into sight.
+function showFewer() {
+  document.addEventListener("click", (event) => {
+    const line = event.target.closest(".more-jobs > summary");
+    if (line?.parentElement.open) requestAnimationFrame(() => requestAnimationFrame(() => line.scrollIntoView({ block: "center" })));
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  showFewer();
   openRows();
   wayBack();
   copying();

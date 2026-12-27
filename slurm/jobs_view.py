@@ -412,6 +412,7 @@ class HistoryRow:
     avg_rss_bytes: int | None = None  # average memory over its steps' samples (sacct's AveRSS)
     cpus: int | None = None  # cores it was given
     cpu_s: float | None = None  # CPU seconds it used (sacct's TotalCPU)
+    level: str = ""  # slurm's QOS: its place in the line
 
 
 def run_command(argv: list[str]) -> str:
@@ -510,7 +511,7 @@ def waiting_reason(
     if reason == Reason.PRIORITY:
         return f"queued behind {counted(_queued_ahead(job, queue), 'job')}"
     if reason == Reason.BEGIN_TIME:
-        return "requeued; waiting for its eligible time"
+        return "back in the queue; slurm offers it again in a moment"
     if reason in {Reason.PARTITION_CONFIG, Reason.ACCOUNT_NOT_ALLOWED}:
         return f"not allowed in partition {job.partition}"
     return f"slurm reason: {reason}"
@@ -649,6 +650,7 @@ def _row(job: Mapping[str, object]) -> HistoryRow:
         avg_rss_bytes=_avg_rss(job),
         cpus=had.get(("cpu", "")),
         cpu_s=_cpu_seconds(job),
+        level=str(job.get("qos") or ""),
     )
 
 

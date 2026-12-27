@@ -1,19 +1,19 @@
 <div class="page-head">
   <h1>Queue</h1>
-  <p class="live-note" id="live-note" role="status" aria-live="polite">Updated $updated · refreshes every 10 s</p>
+  <p class="live-note"><span id="live-note" role="status" aria-live="polite">Updated $updated, every 10 s</span><span class="phone-only" aria-hidden="true">› opens the line</span></p>
 </div>
 $offer
 $maintenance
 <div data-live="now">$now</div>
 <div data-live="machines">$machines</div>
 $part_time
-<section class="card" aria-labelledby="h-queue">
+<section class="card jobs-card" aria-labelledby="h-queue">
   <div class="jobs-head">
     <div data-live="queue-head">$queue_head</div>
     $queue_tools
   </div>
   <div data-live="queue">$queue</div>
 </section>
-<section class="card" aria-labelledby="h-recent" data-live="recent">$recent</section>
+<section class="card recent-card" aria-labelledby="h-recent" data-live="recent">$recent</section>
 $later
 $levels

@@ -147,7 +147,7 @@ def test_waiting_reason_sentences() -> None:
         "updated": "waiting for 1 GPU / 64.4 GB memory to free",
         "whole": "waiting for all of the box's memory to free",
         "priority": "queued behind 2 jobs",  # job 1 (higher) and job 2 (equal priority, submitted earlier)
-        "begin": "requeued; waiting for its eligible time",
+        "begin": "back in the queue; slurm offers it again in a moment",
         "partition": "not allowed in partition steady",
         "none": "",
         "other": "slurm reason: QOSMaxCpuPerUserLimit",
