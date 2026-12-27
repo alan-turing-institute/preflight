@@ -77,6 +77,9 @@ SAY WHERE (site field `say_where`): a job that could run on another machine of i
 it stays (`--local-reason`), or names its machine (`--site`, `--node`). One that does none of these is told so (`recommend`), refused when it has a GPU
 and would wait here (`waiting`), or always refused (`enforce`). Not asked: more than one GPU, `--service`, `--anywhere`, a user with no other machine.
 
+SHORT JOBS (site table `[short_jobs]`, `short_jobs.py`): a job of a few minutes that would wait here is refused with the `urgent.py` command that runs it
+now, or, where what is in its way cannot be paused, sent to the front of the line; `--can-wait 'why'` queues it as it is.
+
 THE BEST MACHINE (`placement/`): a job with one GPU or none that names its results folder (`--fetch-back`) and no `--site` runs on the best
 machine that can take it, here or elsewhere. One with a GPU may move while it runs; one without goes to another slurm only when it would wait here. It stays one job of this slurm: what it asks for changes. The
 places are printed as a table (folders outside `--repo` go too, `outside/carried.py`), with what each costs and why one is left out (README, section 7).
@@ -124,6 +127,7 @@ import machines
 import portability
 import reading
 import remote
+import short_jobs
 import site_config
 import sites_view
 import turing_first
@@ -422,6 +426,27 @@ def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: si
     if decision.verdict is turing_first.Verdict.UNSAID:
         raise Refused(unsaid)
     return decision
+
+
+def settle_short(arguments: argparse.Namespace, site: site_config.Site, *, named: str | None, mem: str | None, cpus: int | None, need: jobs_view.Need,
+                 rooms: list[jobs_view.NodeRoom] | None, queue: list[gpu_jobs.QueuedJob] | None, elsewhere: bool) -> None:
+    """A short job that would wait runs now as urgent work, or says why it can wait (`short_jobs.py`); `Refused` when it does neither."""
+    settings = site.short_jobs
+    if settings is None or settings.policy is site_config.Policy.OFF:
+        return
+    decision = short_jobs.decide(
+        arguments, settings, may_be_urgent=site_config.is_admin(site, gpu_jobs.current_user()), elsewhere=elsewhere, need=need, rooms=rooms,
+        queue={job.job_id: job for job in queue or ()}, expected_s=lambda: reading.expected_s(arguments, named, seconds))
+    reading.log(short_jobs.LOG, f"{decision.verdict} | {arguments.project}:{arguments.name} | {decision.minutes:.0f} min | {', '.join(decision.blockers) or '-'}"
+                f" | {arguments.can_wait or '-'}{' | dry run' if arguments.dry_run else ''}", time.time())
+    if decision.verdict not in short_jobs.REFUSALS:
+        return
+    asked = None if mem == WHOLE_BOX else mem or (None if arguments.gpus else str(site.default_mem_mb))
+    told = short_jobs.refusal(decision, short_jobs.urgent_command(
+        arguments, mem=asked, cpus=cpus, name=named, limit_minutes=short_jobs.LIMIT_OVER_BAR * settings.under_minutes))
+    if settings.policy is site_config.Policy.ENFORCE:
+        raise Refused(told)
+    warn(told)
 
 
 def warn_device(arguments: argparse.Namespace, queue: list[gpu_jobs.QueuedJob] | None) -> None:
@@ -996,6 +1021,7 @@ def parser() -> argparse.ArgumentParser:
                    help="why this GPU job must run here and on no other machine; printed, kept in the job's record and shown on its page")
     checks.add_arguments(p)
     reading.add_arguments(p)
+    short_jobs.add_arguments(p)
     p.add_argument("--dry-run", action="store_true", help="print the sbatch script and submit nothing")
     p.add_argument("command", nargs=argparse.REMAINDER)
     return p
@@ -1229,6 +1255,7 @@ def submit(argv: list[str]) -> str:
                 print(gpu_jobs.printable(f"[submit] {line}"))
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
+    settle_short(arguments, site, named=named, mem=mem, cpus=named_cpus, need=need, rooms=rooms, queue=queue, elsewhere=bool(outside or (handed and handed.choice.to)))
     if arguments.dry_run:
         settle_check(arguments, site, dry_run=not arguments.run_check)  # --run-check: the check runs, its pass is kept
         if gated and arguments.run_check:  # all that a real submission tries before it queues
@@ -1293,6 +1320,7 @@ def submit(argv: list[str]) -> str:
            if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
         **({"local_reason": arguments.local_reason} if arguments.local_reason else {}),
         **({"asked_node": arguments.node} if arguments.node else {}),
+        **({"can_wait": arguments.can_wait} if arguments.can_wait else {}),
         **({"size": {"count": size[0], "unit": size[1]}, "size_memory": sized} if size else {}),
     )
     pauses = {

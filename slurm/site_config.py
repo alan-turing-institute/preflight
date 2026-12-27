@@ -620,6 +620,15 @@ class Reading:
     stop_share: float  # parts not kept refuse the job when they take this share of its time together
 
 
+@dataclass(frozen=True)
+class ShortJobs:
+    """`[short_jobs]`: a short job that would wait goes in as urgent work or says why it can wait (`short_jobs.py`)."""
+
+    policy: Policy
+    under_minutes: float
+    leave_out: frozenset[str]  # `project:name` (shell patterns) of what a program hands in with nobody there to answer
+
+
 #: `[tuning]` keys that multiply a measured figure or bound one by a multiple of it: below 1 they would shrink or invert
 #: the rule they belong to, so they are refused there.
 TUNING_AT_LEAST_ONE = frozenset({"oom_bump_ratio", "cores_margin", "size_extrapolation_limit", "cores_over_ask"})
@@ -688,6 +697,7 @@ class Site:
     refuse_jobs: tuple[RefusedJobs, ...] = ()  # kinds of job a site does not queue, by project and the job's own words
     gpu_check_hint: CheckHint | None = None  # a line for a GPU job whose --check leaves out the site's own test; None = no line
     reading: Reading | None = None  # None: no job is read before it is queued
+    short_jobs: ShortJobs | None = None  # None: a short job waits like any other
     mode: InstallMode = InstallMode.SYSTEM  # who installs: root (`system`) or an account without admin rights (`user`)
     user: UserMode = field(default_factory=UserMode)  # `[user]`: the user-mode settings (used only with mode = "user")
 
@@ -1387,6 +1397,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "refuse_jobs": [],
             "gpu_check_hint": None,
             "reading": None,
+            "short_jobs": None,
             "hostguard": False,
             "dgx_gate": False,
             "mode": InstallMode.SYSTEM.value,
@@ -1513,6 +1524,7 @@ def parse(raw: dict[str, Any]) -> Site:
         refuse_jobs=_parse_refuse_jobs(top["refuse_jobs"]),
         gpu_check_hint=_parse_check_hint(top["gpu_check_hint"]),
         reading=_parse_reading(top["reading"]),
+        short_jobs=_parse_short_jobs(top["short_jobs"]),
         mode=mode,
         user=_parse_user(top["user"]),
     )
@@ -1598,16 +1610,28 @@ def _parse_check_hint(raw: object) -> CheckHint | None:
     return CheckHint(_job_pattern(hint["pattern"], "gpu_check_hint.pattern"), _shown_text(hint["message"], "gpu_check_hint.message"))
 
 
+def _refuse_wrong_fields(table: str, given: dict[str, Any], *, words: tuple[str, ...], numbers: tuple[str, ...]) -> None:
+    for key in words:
+        if not isinstance(given[key], list) or not all(isinstance(word, str) and word.strip() for word in given[key]):
+            raise SiteError(f"site file: {table}.{key} = {given[key]!r}; expected a list of words")
+    for key in numbers:
+        if isinstance(given[key], bool) or not isinstance(given[key], int | float) or given[key] <= 0:
+            raise SiteError(f"site file: {table}.{key} = {given[key]!r}; expected a number above 0")
+
+
+def _parse_short_jobs(raw: object) -> ShortJobs | None:
+    if raw is None:
+        return None
+    given = _table(raw, "short_jobs", {"policy"}, {"under_minutes": 15, "leave_out": []})
+    _refuse_wrong_fields("short_jobs", given, words=("leave_out",), numbers=("under_minutes",))
+    return ShortJobs(_enum(Policy, given["policy"], "short_jobs.policy"), float(given["under_minutes"]), frozenset(given["leave_out"]))
+
+
 def _parse_reading(raw: object) -> Reading | None:
     if raw is None:
         return None
     given = _table(raw, "reading", {"policy"}, {"command": [], "over_minutes": 60, "wait_minutes": 20, "keep_days": 7, "projects": [], "users": [], "leave_out": [], "stop_share": 0.25})
-    for key in ("command", "projects", "users", "leave_out"):
-        if not isinstance(given[key], list) or not all(isinstance(word, str) and word.strip() for word in given[key]):
-            raise SiteError(f"site file: reading.{key} = {given[key]!r}; expected a list of words")
-    for key in ("over_minutes", "wait_minutes", "keep_days", "stop_share"):
-        if isinstance(given[key], bool) or not isinstance(given[key], int | float) or given[key] <= 0:
-            raise SiteError(f"site file: reading.{key} = {given[key]!r}; expected a number above 0")
+    _refuse_wrong_fields("reading", given, words=("command", "projects", "users", "leave_out"), numbers=("over_minutes", "wait_minutes", "keep_days", "stop_share"))
     return Reading(_enum(Policy, given["policy"], "reading.policy"), tuple(given["command"]), float(given["over_minutes"]), float(given["wait_minutes"]),
                    float(given["keep_days"]), frozenset(given["projects"]), frozenset(given["users"]), frozenset(given["leave_out"]), float(given["stop_share"]))
 

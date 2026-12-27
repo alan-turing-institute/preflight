@@ -267,6 +267,12 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # users = []                   # empty: every user
 # leave_out = ["shop:*backup*"]  # project:name of servers, backups and scheduled upkeep
 
+# Optional. A short job that would wait goes in as urgent work or says why it can wait (README, 'A short job does not wait').
+# [short_jobs]
+# policy = "enforce"           # "off", "recommend" (a warning) or "enforce" (refused)
+# under_minutes = 15
+# leave_out = ["shop:nightly-*"]  # project:name of what a program hands in by itself
+
 # Optional. A `service` partition for background services' CPU stand-ins (submit.py --service): started at once by
 # suspending CPU-only jobs, never touching GPU jobs. Leave the table out when no service has one.
 # [service]

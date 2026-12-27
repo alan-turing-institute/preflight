@@ -99,13 +99,8 @@ def plan(
     """
     lines, victims, steady, wait_only = [], [], [], []
     for job in queue:
-        in_way = whole_box or memory_short or cores_short or (gpu and job.uses_card)
-        if not in_way or not (job.active or job.partition == gpu_jobs.Partition.URGENT):
+        if not jobs_view.in_the_way(job, gpu=gpu, short=memory_short or cores_short, whole_box=whole_box):
             continue
-        if job.outside and not whole_box:
-            continue  # it drives a machine elsewhere, which would be given back unwatched; here it holds next to nothing
-        if job.partition == gpu_jobs.Partition.PART_TIME:
-            continue  # on another machine: it holds none of the cores, memory or card this urgent job needs
         what = _describe(job)
         if job.partition in {gpu_jobs.Partition.NORMAL, gpu_jobs.Partition.CPU_FILL}:
             victims.append(job.job_id)

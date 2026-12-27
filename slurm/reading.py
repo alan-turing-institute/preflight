@@ -36,6 +36,7 @@ SHEET = re.compile(r"\bsheet: (\S+)")
 #: A script or settings file larger than this is data: only its size counts as part of the job.
 MAX_FILE_BYTES = 2_000_000
 DAY_S = 86400
+LOG = "readings.log"
 
 
 class ReadingRefused(Exception):
@@ -73,6 +74,13 @@ def longest_run_s(project: str, name: str | None) -> float:
         if last and last.get("exit") == 0:
             longest = max(longest, sum(float(leg.get("ended_at") or 0) - float(leg.get("started_at") or 0) for leg in legs if leg.get("ended_at") and leg.get("started_at")))
     return longest
+
+
+def expected_s(arguments: argparse.Namespace, name: str | None, seconds: Callable[[str], float]) -> float:
+    """How long the job takes, in seconds: its longest run on record or what it says, whichever is longer; 0 when neither is known."""
+    limit = getattr(arguments, "time", None)  # an urgent job's own, in slurm's form
+    stated = seconds(arguments.expect) if arguments.expect else slurm_time_s(limit or "")
+    return max(longest_run_s(arguments.project, name), stated)
 
 
 def job_files(what: str, command: list[str], workdir: Path) -> list[Path]:
@@ -129,10 +137,11 @@ def ask(settings: Reading, question: dict[str, object], run: Callable[..., subpr
     return answer
 
 
-def _log(line: str, now: float) -> None:
+def log(name: str, line: str, now: float) -> None:
+    """One line in the log `name` of the user's cache."""
     folder = cache_dir()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (folder / "readings.log").open("a", encoding="utf-8") as handle:
+    with (folder / name).open("a", encoding="utf-8") as handle:
         handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} {gpu_jobs.printable(line)}\n")
 
 
@@ -147,22 +156,20 @@ def settle(arguments: argparse.Namespace, settings: Reading | None, seconds: Cal
             or (settings.users and gpu_jobs.current_user() not in settings.users):
         return ()
     if getattr(arguments, "service", False) or any(fnmatch.fnmatchcase(who, pattern) for pattern in settings.leave_out):
-        _log(f"LEFT OUT {who}: a server or backup", now)
+        log(LOG, f"LEFT OUT {who}: a server or backup", now)
         return ("left out: a server or backup answers no question",)
-    limit = getattr(arguments, "time", None)  # an urgent job's own, in slurm's form
-    ran, stated = longest_run_s(arguments.project, arguments.name), seconds(arguments.expect) if arguments.expect else slurm_time_s(limit or "")
-    expected, bar = max(ran, stated), settings.over_minutes * 60
+    expected, bar = expected_s(arguments, arguments.name, seconds), settings.over_minutes * 60
     if 0 < expected <= bar:
-        _log(f"SHORT {who}: {expected / 60:.0f} min", now)
+        log(LOG, f"SHORT {who}: {expected / 60:.0f} min", now)
         return (f"not read: about {expected / 60:.0f} minutes",)
     try:
         lines = _read(arguments, settings, sent_along, who, expected, now, before, run)
     except ReadingRefused as refusal:
-        _log(f"REFUSED {who}: {refusal}", now)
+        log(LOG, f"REFUSED {who}: {refusal}", now)
         if settings.policy is Policy.RECOMMEND:
             return (f"warning: {refusal}",)
         raise
-    _log(f"READ {who}: {lines[0]}", now)
+    log(LOG, f"READ {who}: {lines[0]}", now)
     return lines
 
 

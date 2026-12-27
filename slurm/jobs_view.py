@@ -240,6 +240,16 @@ def room(need: Need, queue: Mapping[str, QueuedJob], rows: list[dict[str, int | 
     return out
 
 
+def in_the_way(job: QueuedJob, *, gpu: bool, short: bool = False, whole_box: bool = False) -> bool:
+    """`job` stands in the way of an urgent job that wants a GPU (`gpu`), more memory or cores than are free (`short`), or everything (`whole_box`)."""
+    wanted = whole_box or short or (gpu and job.uses_card)
+    if not wanted or not (job.active or job.partition == gpu_jobs.Partition.URGENT):
+        return False
+    if job.outside and not whole_box:
+        return False  # it drives a machine elsewhere, which would be given back unwatched; here it holds next to nothing
+    return job.partition != gpu_jobs.Partition.PART_TIME  # on another machine: it holds none of the cores, memory or card wanted here
+
+
 Rooms = Callable[[Need], list[NodeRoom]]
 
 
