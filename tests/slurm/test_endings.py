@@ -23,8 +23,10 @@ from endings import Outcome
     ("FAILED", "1:0", "KeyError: 'today'", "KeyError: 'today'"),
     ("FAILED", "1:0", "AssertionError", "AssertionError"),
     ("FAILED", "1:0", "campaign.readout.CheckpointUnresolvable: /a/seed0/x.json picks /b/y", "Checkpoint unresolvable"),
-    ("FAILED", "1:0", "ValueError: a rather long message that goes on and on, well past what any list could ever show in one line of it, and further", endings.OWN_CHECK),
-    ("FAILED", "1:0", "ValueError: our_folds: the largest fits need the GPU; run it with --gpu", "the largest fits need the GPU"),
+    ("FAILED", "1:0", "ValueError: a rather long message that goes on and on, well past what any list could ever show in one line of it, and then further, to no end", endings.OWN_CHECK),
+    ("FAILED", "1:0", "ValueError: ours_folds: the largest fits of these variants are faster on the GPU, this machine has one, and this job was not given it. Submit the job with a GPU",
+     "The largest fits of these variants are faster on the GPU, this machine has one, and this job was not given it"),
+    ("FAILED", "1:0", "ValueError: our_folds: the largest fits need the GPU; run it with --gpu", "The largest fits need the GPU"),
     ("FAILED", "1:0", "SystemExit: abalone: abalone/data.csv is missing: run `python -m fetch abalone`", "abalone/data.csv is missing"),
 ])
 def test_a_cause_is_short_and_plain(state: str, exit_code: str, line: str | None, said: str) -> None:
@@ -35,7 +37,7 @@ def test_a_cause_is_short_and_plain(state: str, exit_code: str, line: str | None
 def test_what_differs_only_by_the_run_is_one_cause() -> None:
     lines = [f"FileNotFoundError: [Errno 2] No such file or directory: '/home/me/sync/.placed/gj-52{n}-0/conf/columns.yaml'" for n in (33, 38)]
     lines += [f"DataSetError: day 2026-12-2{n} of job 54{n}21 has no rows" for n in (1, 2)]
-    assert [endings.cause("FAILED", "1:0", line) for line in lines] == ["File not found: conf/columns.yaml"] * 2 + ["day N of job N has no rows"] * 2
+    assert [endings.cause("FAILED", "1:0", line) for line in lines] == ["File not found: conf/columns.yaml"] * 2 + ["Day N of job N has no rows"] * 2
 
 
 def test_every_end_is_one_of_three() -> None:

@@ -267,7 +267,14 @@ function wayBack() {
   const link = document.querySelector("a.back");
   if (!link || !document.referrer) return;
   const from = new URL(document.referrer);
-  if (from.origin === location.origin && from.pathname.endsWith("/history")) Object.assign(link, { href: from.href, textContent: "← History" });
+  if (from.origin === location.origin && from.pathname.endsWith("/history")) {
+    Object.assign(link, { href: from.href, textContent: "← History" });
+    link.addEventListener("click", (event) => {  // as the browser's own Back: what was open is open again, at the same height
+      if (history.length <= 1 || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      history.back();
+    });
+  }
 }
 
 function copying() {

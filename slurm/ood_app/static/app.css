@@ -736,32 +736,43 @@ td .pill { margin-top: 2px; }
 /* History: how many ended and how, why some failed, then the jobs. One layout for both sizes; the list itself is a table or cards. */
 .page:has(.periods) .page-head { align-items: center; }
 .page-head .sub { font-size: 14px; }
-.ends { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow: hidden; }
-.end { display: grid; align-content: start; justify-items: center; gap: 2px; padding: 12px 6px; color: var(--ink); text-align: center; border-left: 1px solid var(--border); }
-.end:first-child { border-left: 0; }
-.end:hover { background: var(--surface-2); }
-.end span { font-size: 14px; font-weight: 600; }
-.end b { font-size: 34px; line-height: 1.1; font-weight: 700; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 6px; }
-.end small { font-size: 14px; color: var(--ink-2); margin-top: 4px; }
-.end.failed b, .cause > summary > b { color: var(--bad); }
-.end.well b { color: var(--good); }
-.end.cancelled b { color: var(--idle); }
+/* The Queue page's table of machines, with how the jobs ended there. */
+table.ended th.name { width: 22%; }
+table.ended th.count { width: 9%; }
+table.ended th.share { width: 17%; }
+table.ended td.failed a { color: var(--bad); }
+table.ended tr.sum td.count a { color: #fff; }
+table.ended tr.sum td.why-most a, table.ended tr.sum td.why-most .why { color: #fff; }
+table.ended td.why-most { font-size: 13px; }
+table.ended td.why-most a { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+table.ended td.why-most a.muted { font-weight: 400; }
+table.ended .aside td { color: var(--muted); font-size: 13px; }
+.res .fill.bad { fill: var(--bad); }
+table.by-day td, table.by-day th { padding: 8px 18px; }
+table.by-day { max-width: 640px; }
+table.by-day td { font-variant-numeric: tabular-nums; }
+table.by-day td.failed { color: var(--bad); font-weight: 600; }
+table.by-day td.none { color: var(--muted); }
+/* The jobs, a section a machine. */
+table.history tbody + tbody tr.part th { border-top: 8px solid var(--surface); }
+table.by-machine th.sent { width: 11%; }
+table.by-machine th.runs { width: 7%; }
+table.history tr.rest td { padding: 4px 14px; }
 .cause > summary, .more-causes > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 7px 18px; border-top: 1px solid var(--border); }
 .cause > summary::-webkit-details-marker, .more-causes > summary::-webkit-details-marker { display: none; }
 .card-head + .cause > summary { border-top: 0; }
 .cause > summary:hover, .cause[open] > summary, .more-causes > summary:hover { background: var(--surface-2); }
 .cause > summary::after, .more-causes > summary::after { content: "›"; margin-left: auto; font-size: 22px; line-height: 1; color: var(--ink-2); }
 .cause[open] > summary::after, .more-causes[open] > summary::after { transform: rotate(90deg); }
-.cause > summary > b { flex: none; min-width: 44px; font-size: 22px; line-height: 1.1; font-weight: 700; text-align: center; }
+.cause > summary > b { flex: none; min-width: 44px; font-size: 22px; line-height: 1.1; font-weight: 700; text-align: right; color: var(--bad); }
 .cause > summary > b small { display: block; font-size: 14px; font-weight: 600; }
-.cause > summary > span { min-width: 0; overflow-wrap: anywhere; }
+.cause > summary > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cause > summary strong { font-size: 15px; font-weight: 600; }
 .cause > summary span small { display: block; font-size: 14px; color: var(--ink-2); }
-.cause > p, .more-causes > p { margin: 0; padding: 0 18px; }
+.cause > p, .more-causes > p { margin: 0; padding: 6px 18px; }
 .more-causes > summary { color: var(--accent-ink); font-weight: 600; }
 .causes > .most { margin: 0; padding: 12px 18px; border-top: 1px solid var(--border); }
 .cause.unknown > summary > b, .cause.unknown > summary strong { color: var(--ink-2); }
-.ends .share { grid-column: 1 / -1; margin: 0; padding: 10px 12px; border-top: 1px solid var(--border); text-align: center; font-size: 15px; }
 .use-head .filters[open] { flex-basis: 100%; }
 #h-history { scroll-margin-top: 80px; }
 .jobs-card.past .toolbar .field:first-child input { width: 200px; }
@@ -777,15 +788,40 @@ td .pill { margin-top: 2px; }
   .page:has(.periods) .card-head { padding-block: 10px; border-bottom: 0; }
   .page:has(.periods) .card-head h2 { font-size: 16px; }
   .causes .card-head + .cause > summary { border-top: 1px solid var(--border); }
+  .causes .card-head .meta { font-size: 14px; }
   .past .jobs-head:not(:has(> .filters.set)) > div { position: static; width: auto; height: auto; clip: auto; }
   .past .jobs-head > div { flex-basis: 100%; }
   .jobs-card.past .toolbar .field:first-child input { width: 100%; }
   .past .day { font-size: 15px; padding: 16px 12px 6px; }
   .past .day .meta { display: block; font-size: 14px; font-weight: 400; color: var(--ink-2); }
-  .past > .phone-only { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); margin-top: 8px; overflow: hidden; }
+  .past > .phone-only:has(> .msec) { background: none; border: 0; border-radius: 0; margin: 0; overflow: visible; }
+  .past > .phone-only:not(:has(> .msec)) { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); margin-top: 8px; overflow: hidden; }
   .past .pager { font-size: 14px; }
   .past .pager .actions > * { min-height: 44px; display: inline-flex; align-items: center; }
   .jcard.completed small i { font-weight: 400; }
+  .ended .brow { grid-template-columns: minmax(0, 1fr) 44px 84px 75px; padding: 0 23px 0 12px; }
+  .ended .brow:not(.sum) .who-row { font-size: 15px; }
+  .ended .brow:has(a.who-row)::after { content: "›"; font-size: 22px; line-height: 1; color: var(--ink-2); position: absolute; right: 9px; top: 50%; transform: translateY(-54%); }
+  .ended .n { justify-self: end; }
+  .ended .brow:not(.sum) .n:nth-child(2):not(.none) { color: var(--bad); }
+  .ended a.who-row { color: inherit; min-height: 46px; display: flex; flex-direction: column; justify-content: center; }
+  .ended a.who-row::before { content: ""; position: absolute; inset: 0; }  /* the line leads to the machine, a number on it to its jobs */
+  .ended a.n { position: relative; min-width: 44px; min-height: 46px; display: flex; align-items: center; justify-content: flex-end; color: inherit; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 5px; }
+  .msec > p:last-child:not(.meta) { margin: 0; padding: 0 14px; border-top: 1px solid var(--border); }
+  .ended .brow.sum .n { font-size: 26px; color: #fff; }
+  .ended.long .brow .n { font-size: 19px; }
+  .ended.long .brow.sum .n { font-size: 20px; }
+  .ended .share, .ended .aside { margin: 0; padding: 9px 12px; border-top: 1px solid var(--border); font-size: 14px; }
+  table.by-day td, table.by-day th { padding: 0 12px; font-size: 14px; height: 44px; vertical-align: middle; white-space: nowrap; text-transform: none; letter-spacing: 0; }
+  table.by-day td:first-child a { display: flex; align-items: center; min-height: 44px; }
+  .ended .aside { color: var(--ink-2); }
+  .ended .aside + .aside { border-top: 0; padding-top: 0; }
+  .ended .share .why { color: var(--ink-2); font-size: 14px; }
+  .ended .share a { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+  @media (max-width: 379px) {
+    .ended .brow { grid-template-columns: minmax(0, 1fr) 42px 80px 72px; }
+    .ended .brow:not(.sum) .who-row { font-size: 14px; }
+  }
 }
 
 /* Use: how much of the time our own machine had a job, who used the most, then the lists. */

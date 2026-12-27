@@ -6,8 +6,8 @@ import re
 import signal
 from enum import StrEnum
 
-#: The most letters of a cause; it is cut at a word.
-LONGEST = 90
+#: The most letters of a cause, told whole or not at all: a sentence that gives its reason at the end fits.
+LONGEST = 120
 #: A failure in the code's own words that do not fit: the opened job tells them.
 OWN_CHECK = "A long error message: open a job to read it"
 #: The name of a function or a set before the reason ("ours_folds: ..."), or the same word twice ("abalone: abalone/x.csv is missing").
@@ -57,7 +57,9 @@ def _tail(path: str) -> str:
 def _cut(text: str) -> str:
     """The reason alone; one that is still too long is told in the opened job, never in half."""
     words = _REASON_ENDS.split(_CODE_NAME.sub("", " ".join(text.split())), maxsplit=1)[0].rstrip(".")
-    return words if 0 < len(words) <= LONGEST else OWN_CHECK
+    if not 0 < len(words) <= LONGEST:
+        return OWN_CHECK
+    return words[0].upper() + words[1:] if words.split()[0].isalpha() else words  # a name of the code keeps its letters
 
 
 def _signal(exit_code: str) -> str:

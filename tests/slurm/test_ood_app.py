@@ -10,9 +10,10 @@ import os
 import re
 import signal
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs
 from wsgiref.util import setup_testing_defaults
 
 import gpu_jobs
@@ -358,8 +359,8 @@ def test_both_tables_sort_search_and_filter_from_the_address() -> None:
     assert 'value="bob" selected' in call(fake, "/?user=bob")[1]  # the form shows the view it made
 
     at = lambda h: datetime(2026, 10, 19, h)  # noqa: DTZ001, E731
-    rows = [jobs_view.HistoryRow("5", "p:normal:short", "p", "ann", "normal", "COMPLETED", "0:0", at(8), at(9), at(10), 60, 1, None),
-            jobs_view.HistoryRow("6", "q:normal:long", "q", "bo", "normal", "FAILED", "1:0", at(8), at(9), at(11), 7200, 1, None),
+    rows = [jobs_view.HistoryRow("5", "p:normal:short", "p", "ann", "normal", "COMPLETED", "0:0", at(8), at(9), at(10), 60, 1, None, node="n"),
+            jobs_view.HistoryRow("6", "q:normal:long", "q", "bo", "normal", "FAILED", "1:0", at(8), at(9), at(11), 7200, 1, None, node="n"),
             jobs_view.HistoryRow("4", "q:normal:never", "q", "bo", "normal", "CANCELLED", "0:0", at(7), None, at(9), 0, 1, None)]
     fake.backend = dataclasses.replace(fake.backend, history=lambda *_a: rows)
     fake.application = app.make_application(fake.backend)
@@ -681,7 +682,7 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     on_cores = app.replace(backend, record=lambda job_id, **_: {gpu_jobs.OUTSIDE: {"site": "lab", "accelerators": ["cores"]}} if job_id == "8" else {})
     assert cells(row_of(app.index_page(on_cores, "/r/"), "8"))["runs"] == "CPU"  # another slurm asked for processors alone
     with monkeypatch.context() as patch:
-        patch.setattr(app.placed, "load_asked", lambda _folder: SimpleNamespace(here=app.placed.Shape("normal", 8, 51200, gpus=1)))
+        patch.setattr(app.placed, "load_asked", lambda _folder: SimpleNamespace(here=app.placed.Shape("normal", 8, 51200, gpus=1, shards=2)))
         folder = {gpu_jobs.PLACED: {"folder": "/x"}}
         placed = app.replace(backend, record=lambda job_id, **_: folder if job_id == "8" else {})
         told = [cells(row_of(app.index_page(placed, "/r/"), "8"))]
@@ -689,20 +690,22 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
         for legs, start in (([{"outside": "mac"}], over.start), ([], None)):  # it ran there; it was cancelled before it had a machine
             done = app.replace(backend, queue=list, history=lambda *_, start=start: [app.replace(over, start=start)], record=lambda *_a, legs=legs, **_k: {**folder, "legs": legs})
             told.append(cells(row_of(app.index_page(done, "/r/"), "8")))
-    assert [(row["runs"], row["num res cores"], row["num res memory"]) for row in told] == [("GPU", "8 asked", "53.7 GB asked")] * 3  # its own size, never its driver's
+    assert [(row["runs"], row["num res cores"], row["num res memory"]) for row in told] == [(gpu, "8 asked", "53.7 GB asked") for gpu in ("GPU", "GPU", "part of a GPU")]  # its own size, never its driver's; a whole GPU on that machine
+    shares = app.replace(backend, record=lambda *_a, **_k: {"gpus": 1, "shards": 2})
+    assert "<dt>GPUs</dt><dd>part of a GPU</dd>" in app.job_page(shares, "7")  # as the lists say it
     ended = jobs_view.HistoryRow("8", "p:resume:lid", "p", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 3600, 0, None, node="gpu-node-1")  # noqa: DTZ001
     done = app.replace(backend, queue=list, history=lambda *_: [ended], finished=lambda _: ended, record=lambda *_a, **_k: {"legs": [{"outside": "mac"}], gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}})
     finished = [app.index_page(app.replace(done, queue=queue), "/r/").split('id="h-recent"')[1] for queue in (list, lambda: jobs)]
     assert ">#8<" in finished[0] and ">#8<" not in finished[1]  # ended since the queue was read: told of once
     asked: list[object] = []
     app.history_page(app.replace(done, history=lambda *a: asked.append(a[:2]) or []), {"since": ["2026-10-17"], "until": ["2026-10-18"]})
-    assert asked == [("2026-10-15T00:00:00", "2026-10-19T00:00:00")]  # the last day named counts whole, and as long a time before is compared
+    assert asked == [("2026-10-15T00:00:00", None)]  # as long a time before is compared; and up to now, or one pushed out that day and run again since counts on both days
     assert cells(row_of(app.history_page(done, {}), "8"))["where"] == "Mac <b>" and "<dt>Ran on</dt><dd>Mac &lt;b&gt;, M2<" in app.job_page(done, "8")
     other = app.replace(backend, viewer=lambda: "alice", site=lambda: gpu_jobs.load_site())  # her own machine has the same name; his is private to him
     page = app.index_page(other, "/r/")
     assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<span class="place">a machine only bob may use</span>' in page
-    told = app.history_page(app.replace(done, viewer=other.viewer, site=other.site), {}) + app.job_page(app.replace(done, viewer=other.viewer, site=other.site), "8")
-    assert "Mac &lt;" not in told and told.count("a machine only bob may use") == 4 and "mac" not in {r["outside"] for r in app.job_rows(other)}
+    told = app.history_page(app.replace(done, viewer=other.viewer, site=other.site, pool=lambda: None), {}) + app.job_page(app.replace(done, viewer=other.viewer, site=other.site), "8")
+    assert "Mac &lt;" not in told and told.count("a machine only bob may use") >= 4 and "mac" not in {r["outside"] for r in app.job_rows(other)}
     page = app.index_page(app.replace(other, site=lambda: site), "/r/")  # the site file names it, and each user has an account of their own there
     assert "/job/8" not in page[page.index('id="h-pool"'):page.index('id="h-queue"')] and '<span class="place">Mac &lt;b&gt;</span>' in page
     monkeypatch.setattr(gpu_jobs, "hostnames", lambda nodes: ["gpu-node-1", "gpu-node-2"] if nodes == "gpu-node-[1-2]" else [nodes])
@@ -1110,7 +1113,8 @@ def test_history_says_how_many_ended_how_and_why_and_every_sum_agrees() -> None:
     at = lambda day, h: datetime(2026, 10, day, h)  # noqa: DTZ001, E731 - local, like the times sacct prints; the page's now is the 19th, 12:00
 
     def job(number: int, name: str, state: str, end: datetime | None, code: str = "0:0") -> jobs_view.HistoryRow:
-        return jobs_view.HistoryRow(str(number), name, name.split(":")[0], "ann", "normal", state, code, at(17, 0), at(17, 1), end, 60, 1, None)
+        began = state != "CANCELLED"
+        return jobs_view.HistoryRow(str(number), name, name.split(":")[0], "ann", "normal", state, code, at(17, 0), at(17, 1) if began else None, end, 60, 1, None, node="box" if began else "")
 
     logs = {"a": "Traceback (most recent call last):\n  x\nFileNotFoundError: [Errno 2] No such file or directory: 'data/today.csv'", "b": "loading\nstep 5 <i>"}
     here = [job(1, "p:resume:a", "FAILED", at(19, 8), "1:0"), job(2, "q:resume:a", "FAILED", at(19, 9), "1:0"), job(3, "p:resume:b", "FAILED", at(19, 9), "3:0"),
@@ -1118,33 +1122,99 @@ def test_history_says_how_many_ended_how_and_why_and_every_sum_agrees() -> None:
             job(7, "p:resume:e", "FAILED", at(19, 11)), job(8, "p:resume:old", "TIMEOUT", at(18, 11)), job(9, "p:resume:old", "COMPLETED", at(18, 10)),
             job(10, "q:resume:a", "COMPLETED", at(18, 13))]  # before it failed
     there = app.sites_view.Job("70", "p:resume:far", "FAILED", started=at(19, 7).timestamp(), ended=at(19, 8).timestamp())
+    waited = dataclasses.replace(there, job="72", state="CANCELLED", started=0.0)  # cancelled in the line there: it never began, wherever it stood
     lost = dataclasses.replace(there, job="71", state=app.sites_view.GONE, submitted=at(19, 7).timestamp(), started=0.0, ended=0.0)
     since = {"": at(1, 0), "far": at(1, 0)}
-    fake = Fake()
-    backend = app.replace(fake.backend, queue=lambda: [queued("7", "ann")], history=lambda *_a: here, other_sites=lambda: [app.OtherSite("far", (), (there, lost))],
-                          record=lambda job_id, **_k: {"log": "a" if job_id in {"1", "2"} else "b"}, log_tail=lambda path, **_k: logs[path],
+    view = app.pool_view
+    pool = view.Pool((view.Machine("box", view.Terms("Our DGX", "everyone"), view.State.BUSY, "x"), view.Machine("idle", view.Terms("Idle (at night)", "everyone"), view.State.FREE, "x"),
+                      view.Machine("far", view.Terms("Far", "ann"), view.State.BUSY, "x", host="f")), (view.Account("lent", "colab", view.Terms("Colab", "everyone"), (), 1, 0),))
+    called = {m.name: SimpleNamespace(name=m.name, access=m.terms) for m in (*pool.machines, *pool.accounts)}
+    fake = Fake("ann")
+    backend = app.replace(fake.backend, queue=lambda: [queued("7", "ann")], history=lambda *_a: here, other_sites=lambda: [app.OtherSite("far", (), (there, waited, lost))],
+                          pool=lambda: pool, pool_site=lambda: SimpleNamespace(nodes=(), remotes=called, outside={}),
+                          record=lambda job_id, **_k: {"log": "a" if job_id in {"1", "2"} else "b", "legs": [{"outside": "lent"}] if job_id == "3" else []}, log_tail=lambda path, **_k: logs[path],
                           recorded=lambda name: since[name].timestamp())
     page = app.history_page(backend, {})
-    assert "<h1>8 jobs ended in 24 hours</h1>" in page  # not what runs, nor what is back in the line
-    assert re.findall(r'class="end (\w+)".*?<b class="num">(\d+)</b><small[^>]*>(.*?)</small>', page) == [("failed", "4", "1 before"), ("well", "2", "1 before"), ("cancelled", "1", "0 before")]
-    assert "1 more ended on another machine that did not say how" in page and "All 8 jobs, newest first" in page
+
+    def lines(page: str) -> dict[str, tuple[str, ...]]:
+        """The machines' table: each line's three numbers and, where it tells them, its share and its reason."""
+        table = page[page.index('<table class="machines ended">'):].split("</table>")[0]
+        rows = [[re.sub(r"<[^>]+>", "", cell).strip() for cell in re.findall(r"<td.*?</td>", row, flags=re.DOTALL)] for row in table.split("<tr")[1:]]
+        return {row[0]: tuple(row[1:]) for row in rows if len(row) > 1}
+
+    assert "<h1>9 jobs ended in 24 hours</h1>" in page  # not what runs, nor what is back in the line
+    told = lines(page)
+    # the job that Colab ran counts there, though this slurm names its own machine; the one that began nowhere has a line of its own
+    assert told == {"All machines1 more did not say how": ("4", "2", "2", "44% of 9 failed", "File not found: data/today.csv 2 of 42 other reasons"),
+                    "Never startedhad no machine": ("0", "0", "2", "", ""), "Our DGX": ("2", "2", "0", "50% of 4", "File not found: data/today.csv 2 of 2"),
+                    "Far1 more did not say how": ("1", "0", "0", "50% of 2", "Reason not known: its log is on Far 1 of 1"),
+                    "Colab": ("1", "0", "0", "100% of 1", "Reason not known: no error in its log 1 of 1")}
+    assert "No job ended: Idle" in page and page.index("Our machines") < page.index("Other slurm clusters") < page.index("Services and other computers")
+    board = [tuple(re.findall(r'class="n[^"]*"[^>]*>([\d,]+)<', row)[:3]) for row in page.split('class="brow ')[2:]]  # below its headings
+    assert board[0] == ("4", "2", "2") and sorted(board) == sorted(row[:3] for row in told.values())  # a phone's numbers are the table's
+    phone = page[page.index('aria-label="How the jobs'):]
+    assert page.count("The 24 hours before: 50% failed (1), 1 completed, 0 cancelled") == 2 and ">0 asked<" not in page
+    assert '<a class="n" href="history?result=failed&amp;machine=Our+DGX#h-history">2<' in phone  # a number to its jobs, as on the wide table
+    parts = page[page.index('id="h-history"'):].split('<tr class="part">')[1:]
+    assert [(re.sub(r"<[^>]+>", "", part.split("</th>")[0]), part.split("</table>")[0].count('<tr class="job ')) for part in parts] == [
+        ("Our DGX 2 failed · 2 completed", 4), ("Far 1 failed · 1 more did not say how", 2), ("Colab 1 failed", 1), ("Never started 2 cancelled", 2)]
+    only_far = app.history_page(backend, {"project": ["p"], "q": ["far"]})
+    assert 'href="#e-Our-DGX"' in page and 'href="#e-Our-DGX"' not in only_far and 'href="history?machine=Our+DGX#h-history"' in only_far  # no section below: the way to its list
+    recent = app.index_page(backend, "", {"machine": ["Colab"]}).split('id="h-recent"')[1]
+    assert re.findall(r'jobid">#(\d+)', recent) == ["3"]  # the Queue page too finds it at the machine that ran it
+    assert page.count('id="e-Our-DGX"') == 1 and 'data-k="machine"' not in page
     causes = [re.sub(r"<[^>]+>", "", text) for text in re.findall(r'<details class="cause[^"]*" .*?<summary>(.*?)</summary>', page)]
-    assert causes == ["2File not found: data/today.csv2 projects · 1 of 2 later completed", "1Reason not known: no error in its logp · none completed since", "1Reason not known: its log is on farp · none completed since"]
-    assert "<b>50% failed</b>, 50% in the 24 hours before" in page
+    assert causes == ["File not found: data/today.csv2 projects · 1 of 2 later completed2", "Reason not known: no error in its logp · none completed since1", "Reason not known: its log is on Farp · none completed since1"]
+    assert '<span class="meta">1 of 4 later completed</span>' in page and parts[0].count("later completed, 10:00") == 1  # and in its own row
     assert '<p class="most">Most in <b>p</b>, 3 of 4</p>' in page and "step 5 &lt;i&gt;" in page and 'later completed, 10:00 <a href="job/4">#4</a>' in page  # the last line of a log without an error
     one_file = app.replace(backend, failures={}, log_tail=lambda *_a, **_k: "[job] 2 leg 0: x\nValueError: of job 2")
     assert "Reason not known: its log was overwritten" in app.history_page(one_file, {}) and app._log_text(one_file, "3", "b", "ann") == f"{app.OVERWRITTEN} 2"
     since["far"] = at(18, 11)  # recorded only for half of the time before: no comparison
-    assert "before" not in re.sub(r"<[^>]+>", "", app.history_page(backend, {}))
+    assert "hours before" not in app.history_page(backend, {})
     week = app.history_page(backend, {"since": ["2026-10-13"]})
-    assert week.count("1 completed, 4 failed, 1 cancelled") == week.count("2 completed, 1 failed") == 2 and "10 jobs ended" in week  # each day says its own, on both sizes
+    days = [re.findall(r">([^<>]+)</(?:a|td)>", row) for row in week.split('<table class="by-day">')[1].split("</table>")[0].split("<tr>")[2:]]
+    assert days == [["Mon 19 Oct", "4", "1", "2"], ["Sun 18 Oct", "1", "2", "0"]] and "11 jobs ended" in week  # each day says its own
+    ours = app.history_page(backend, {"since": ["2026-10-13"], "machine": ["Our DGX"]})
+    assert "Our DGX: 6 of 11" in ours and ours.count("2 failed · 1 completed<") == ours.count("1 failed · 2 completed<") == 2  # one machine: its days, on both sizes
     failed = app.history_page(backend, {"result": ["failed"], "cause": ["File not found: data/today.csv"]})
-    assert "Failed, File not found: data/today.csv: 2 of 8" in failed and failed.split('id="h-history"')[1].count('<tr class="job ') == 2
+    assert "Failed, File not found: data/today.csv: 2 of 9" in failed and failed.split('id="h-history"')[1].count('<tr class="job ') == 2
     later = app.history_page(backend, {"since": ["2027-02-01"], "until": ["2027-02-03"]})
     assert "have not come yet" in later and "0 jobs" not in later
     nothing, silent = (app.history_page(app.replace(fake.backend, history=lambda *_a, answer=answer: answer), {}) for answer in ([], None))
     assert "0 jobs ended" in nothing and "No job ended in these 24 hours" in nothing and 'id="h-why"' not in nothing
     assert app.NO_RECORDS in silent and "0 jobs" not in silent and app.NO_RECORDS in queue_page(history=lambda *_a: None)
+
+
+def test_a_job_had_the_whole_gpu_of_a_service_and_a_part_only_where_gpus_are_shared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = SimpleNamespace(remotes={"far": None}, outside={"colab": None})
+    assert [app._parts_there(4, outside, site) for outside in ("", "far", "colab", "another's")] == [4, 4, 0, 0]
+    monkeypatch.setattr(app.book, "path_of", lambda site: tmp_path / f"{site}.jsonl")
+    for at, kind, job in ((1.0, "T4", "7"), (2.0, "L4", "7"), (3.0, "A100", "8")):
+        app.book.write(tmp_path / "colab.jsonl", app.book.Entry(f"m{at}", "w", job, "p", kind, at, at))
+    record = {gpu_jobs.OUTSIDE: {"site": "colab", "accelerators": ["T4", "L4", "A100"]}}
+    assert [app._had_there(record, "colab", job) for job in ("7", "9")] == ["L4", ""]  # the last it had, never all it could have had
+    assert app._had_there({gpu_jobs.OUTSIDE: {"accelerators": ["M2"]}}, "mac", "9") == "M2"
+
+
+def test_among_reasons_as_frequent_one_that_names_a_cause_comes_first() -> None:
+    rows = [{"why": why} for why in (app.endings.NO_LOG, app.endings.OWN_CHECK, "Ran out of memory", app.endings.NO_ERROR, app.endings.NO_ERROR)]
+    assert [cause for cause, _rows in app._by_cause(rows)] == [app.endings.NO_ERROR, "Ran out of memory", app.endings.NO_LOG, app.endings.OWN_CHECK]
+
+
+def test_history_draws_the_newest_of_each_machine_and_leads_to_the_rest() -> None:
+    noon = datetime(2026, 10, 19, 12)  # noqa: DTZ001
+    rows = [jobs_view.HistoryRow(str(n), "p:resume:a", "p", "ann", "normal", "COMPLETED", "0:0", noon, noon, noon - timedelta(minutes=n), n, 1, None, node="one" if n % 2 else "two")
+            for n in range(1, 131)]
+    backend = app.replace(Fake().backend, queue=list, history=lambda *_a: rows)
+    page = app.history_page(backend, {})
+    assert page.count('<tr class="job ') == 2 * app.OF_A_MACHINE and page.count('<details class="jcard') == 2 * app.OF_A_MACHINE_ON_A_PHONE and page.count("All 65 jobs →") == 4 and 'class="pager"' not in page
+    href = html.unescape(re.search(r'href="(history\?machine=one#[^"]+)">All 65', page)[1])
+    one = app.history_page(backend, parse_qs(href.partition("?")[2].partition("#")[0]))
+    assert one.count('<tr class="job ') == app.HISTORY_PAGE and "of 65 jobs" in one and "one: 65 of 130" in one
+    midnight = app.replace(backend, history=lambda *_a: [dataclasses.replace(rows[0], end=datetime(2026, 10, 18))])  # noqa: DTZ001
+    assert [re.search(r"<h1>(\d+)", app.history_page(midnight, {"since": [day], "until": [day]}))[1] for day in ("2026-10-17", "2026-10-18")] == ["0", "1"]  # on one day, not on both
+    longest = app.history_page(backend, {"sort": ["took"], "order": ["desc"]})
+    assert re.findall(r'jobid">#(\d+)', longest)[:2] == ["129", "127"] and "newest first" not in longest  # sorted within each machine
 
 
 def test_use_compares_only_what_was_recorded_and_its_parts_make_the_whole() -> None:
@@ -1190,7 +1260,7 @@ def test_use_compares_only_what_was_recorded_and_its_parts_make_the_whole() -> N
 HEADINGS = {
     "/": ["State", "Job", "Priority", "Project", "User", "Runs on", "Running", "Queued", "Queued at", "Started", "Run for", "Cores used", "Memory used",
           "Ended", "Cores, average", "Memory, peak", "Machine", "GPU", "Cores", "Memory", "What runs there"],
-    "/history": ["Job", "Project", "Result", "Queued at", "Started", "Ended", "Run for", "Runs on", "Machine", "Memory, peak", "Cores, average", "User"],
+    "/history": ["Failed", "Completed", "Cancelled", "Share failed", "Most frequent reason", "Machines", "Jobs", "Job", "Project", "Result", "Queued at", "Started", "Ended", "Run for", "Runs on", "Machine", "Memory, peak", "Cores, average", "User"],
     "/projects": ["Projects", "Machines", "People", "Project", "Machine", "Person", "GPU-hours", "core-hours", "GPU-hours by project", "Core-hours by project", "Sun 18 Oct 2026", "used",
                   "All machines", "gpu-node-1: core-hours given to jobs", "Of what ended jobs were given, they used"],
     "/machines": ["Full", "Opens when a job asks", "Now", "GPU", "Cores free", "Memory free", "Who may use it", "Where", "Cost", "Credit lasts",

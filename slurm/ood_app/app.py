@@ -22,9 +22,9 @@ import sys
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextvars import ContextVar
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -52,7 +52,7 @@ import specs
 import usage
 from endings import Outcome
 from gpu_jobs import QueuedJob
-from outside import borrowed, guard, lenders, other_slurm
+from outside import book, borrowed, guard, lenders, other_slurm
 from placement import record as placed
 
 APP_DIR = Path(__file__).resolve().parent
@@ -75,6 +75,8 @@ LAST_LINE_CHARS = 400
 NO_RECORDS = "Slurm's records do not answer"
 LOG_READERS = 8  # reading a log is waiting for a disk or the network
 HISTORY_PAGE = 50
+OF_A_MACHINE, OF_A_MACHINE_ON_A_PHONE = 10, 5  # History's newest jobs under each machine; a link leads to the rest
+LONG_NUMBER = 1000  # from four digits on, a phone's columns need smaller figures
 RECENT_ROWS, RECENT_ON_A_PHONE = 10, 5  # the queue page's last finished jobs; History has them all
 #: The queue page's list of jobs: where a heading, Apply, Clear and the skip link lead.
 QUEUE_ANCHOR = "h-queue"
@@ -323,6 +325,7 @@ class Backend:
     history: Callable[..., list[jobs_view.HistoryRow] | None] = jobs_view.history  # None: slurm does not answer
     recorded: Callable[[str], float | None] = usage.recorded_since  # (a machine outside this slurm, or ""): since when its jobs are kept
     failures: dict[tuple[object, ...], tuple[str, str]] = field(default_factory=dict)  # why each job failed, once read: its log no longer changes
+    ran: dict[tuple[object, ...], tuple[str, str]] = field(default_factory=dict)  # of an ended job, its description and the machine it drove: neither changes any more
     log_tail: Callable[..., str] = jobs_view.log_tail
     viewer: Callable[[], str] = _viewer
     is_admin: Callable[[str], bool] = _is_admin
@@ -1213,6 +1216,10 @@ def _ours_wait(queued: int) -> str:
     return f"{queued} of ours {'waits' if queued == 1 else 'wait'}" if queued else ""
 
 
+def _group_of(m: pool_view.Machine) -> Group:
+    return Group.SLURMS if m.host else Group.SERVICES if m.accel else Group.OURS
+
+
 def _pool_line(m: pool_view.Machine, rows: Sequence[Mapping[str, object]], root: str) -> Line:
     """A machine of another slurm, or one that calls here: what it last said. `rows`: all of ours that stand in its line, from here or there."""
     listed, there = {str(r["id"]) for r in rows}, [r for r in rows if r["kind"] == Kind.RUNNING]
@@ -1224,7 +1231,7 @@ def _pool_line(m: pool_view.Machine, rows: Sequence[Mapping[str, object]], root:
                                    f"goes away {m.terms.ends:%-d&nbsp;%b&nbsp;%Y}" if m.terms.ends else "")))
     known = bool(m.cores) and m.state not in {pool_view.State.SILENT, pool_view.State.UNREAD}
     return Line(
-        Group.SLURMS if m.host else Group.SERVICES, m.name, m.terms.title, m.state, m.label, m.note,
+        _group_of(m), m.name, m.terms.title, m.state, m.label, m.note,
         gpus=_cards_of(m.gpus, m.gpus_free, jobs), gpu=m.gpu,
         cores=Gauge(m.cores, m.cores - m.cores_free, _core_words(m.cores - m.cores_free, m.cores)) if known else None,
         memory=Gauge(m.memory_gb, m.memory_gb - m.memory_free_gb,
@@ -1294,7 +1301,7 @@ def _known_lines(backend: Backend, per_node: Sequence[Mapping[str, int | str]], 
         row = nodes.get(m.name)
         if row is None or m.host or m.accel:
             line = _pool_line(m, sorted((r for r in every if r["line"] == m.name), key=lambda r: r["runs_on"] == CPU), root)
-            lines.append(line if m.host or m.accel else replace(line, group=Group.OURS, under_html=controls.get(m.name, "")))
+            lines.append(line if m.host or m.accel else replace(line, under_html=controls.get(m.name, "")))
         else:
             lines.append(_local_line(m.name, m.terms.title, m.state, m.label, m.note, row, m.gpus_free, in_use.get(m.name, {}),
                                      running.get(m.name, []), root, paused=paused, lent=m.lent, unified=m.unified, gpu=m.gpu,
@@ -1359,11 +1366,16 @@ def _jobs_at(root: str, **chosen: str) -> str:
     return f"{root}?{urlencode({k: v for k, v in chosen.items() if v})}#{QUEUE_ANCHOR}"
 
 
-def _number(number: int, root: str, state: str, machine: str = "", *, unknown: bool = False) -> str:
-    """How many jobs, leading to them in the jobs table. `unknown`: the machine does not answer, so none is no figure."""
+def _count_cell(number: int, href: str, *, css: str = "", unknown: bool = False) -> str:
+    """How many jobs, leading to them. `unknown`: the machine does not answer, so none is no figure."""
     if number:
-        return f'<td class="count"><a href="{esc(_jobs_at(root, state=state, machine=machine))}">{number}</a></td>'
+        return f'<td class="count{css}"><a href="{esc(href)}">{number:,}</a></td>'
     return f'<td class="count none">{"—" if unknown else 0}</td>'
+
+
+def _number(number: int, root: str, state: str, machine: str = "", *, unknown: bool = False) -> str:
+    """How many jobs are in this state, leading to them in the jobs table."""
+    return _count_cell(number, _jobs_at(root, state=state, machine=machine), unknown=unknown)
 
 
 def _numbers(line: Line, root: str, *, paused: bool) -> str:
@@ -1450,10 +1462,18 @@ def _machines(lines: list[Line], totals: Totals, root: str) -> str:
 # A phone's own layout of the same: the numbers of each machine, what the queued wait for, then a section a machine.
 
 
-def _board_row(tag: str, title: str, numbers: Sequence[tuple[str, int]], *, note: str = "", href: str = "", css: str = "", unknown: bool = False) -> str:
-    """One line of the phone's table: a machine and its numbers, each with its word for who hears the page."""
-    cells = "".join(f'<span class="n{"" if number else " none"}">{number or ("—" if unknown else 0)}<span class="sr-only"> {word}</span></span>' for word, number in numbers)
+def _board_row(tag: str, title: str, numbers: Sequence[tuple[str, int]], *, note: str = "", href: str = "", css: str = "", unknown: bool = False, to: Sequence[str] = ()) -> str:
+    """One line of the phone's table: a machine and its numbers, each with its word for who hears the page; `to`: where each number
+    leads by itself, the rest of the line to `href`."""
+    def cell(word: str, number: int, address: str) -> str:
+        said = f'{f"{number:,}" if number else "—" if unknown else 0}<span class="sr-only"> {word}</span>'
+        return f'<a class="n" href="{esc(address)}">{said}</a>' if number and address else f'<span class="n{"" if number else " none"}">{said}</span>'
+
+    cells = "".join(cell(word, number, address) for (word, number), address in zip(numbers, to or [""] * len(numbers), strict=True))
     small = f"<small>{esc(note)}</small>" if note else ""
+    if to:
+        name = f'<a class="who-row" href="{esc(href)}">{esc(title)}{small}</a>' if href else f'<span class="who-row">{esc(title)}{small}</span>'
+        return f'<div class="brow {css}">{name}{cells}</div>'
     link = f' href="{esc(href)}"' if href else ""
     return f'<{tag} class="brow {css}"{link}><span class="who-row">{esc(title)}{small}</span>{cells}</{tag}>'
 
@@ -1570,6 +1590,8 @@ class JobLine:
     where_title: str = ""
     exit_words: str = ""
     cause: str = ""  # why it failed, in a list that says it
+    again: str = ""  # that it ran again and completed since; `again_html`: with the way to that run
+    again_html: str = ""
     waited: int | None = None  # seconds it has waited, when it has not started: told in place of the start and the run time
     sent_html: str = ""  # the cell that says when it was queued and for how long, in a list that has that column
 
@@ -1632,6 +1654,12 @@ def _runs_on(gpus: int, shards: int) -> str:
     if shards:
         return "part of a GPU"
     return CPU if not gpus else "GPU" if gpus == 1 else f"{gpus} GPUs"
+
+
+def _parts_there(shards: int, outside: str, site: site_config.Site | None) -> int:
+    """Of the parts of a GPU a job asked for, those that hold on the machine it drives: only a slurm shares a GPU among jobs, any other
+    machine gives each job a whole one."""
+    return shards if not outside or (site is not None and outside in site.remotes) else 0
 
 
 def _driven_on(record: Mapping[str, object], site: site_config.Site | None) -> str:
@@ -1710,10 +1738,11 @@ def _placed_facts(job: QueuedJob, record: Mapping[str, object], stand: Stand, si
     """Where a job stands and what it needs there; of one that drives a machine elsewhere, its own size and not its driver's."""
     driving = _driving(job, record)
     asked = placed.asked_by(record) if driving else None  # slurm tells of the driver only
+    parts = _parts_there(asked.shards, job.outside, site) if asked else 0 if driving else job.shards
     return {"elsewhere": False, "driving": driving, "machine": stand.title, "line": stand.line, "able": stand.able, "no_place": stand.no_place,
             "after_others": _after_others(job),
-            "runs_on": _runs_on(asked.gpus, asked.shards) if asked else _driven_on(record, site) if driving else _runs_on(job.gpus, job.shards),
-            "parts": asked.shards if asked else 0 if driving else job.shards,
+            "runs_on": _runs_on(asked.gpus, parts) if asked else _driven_on(record, site) if driving else _runs_on(job.gpus, parts),
+            "parts": parts,
             "cores": job.cpus if not driving else asked.cpus if asked else None,
             "memory_mb": mem_mb if not driving else asked.mem_mb if asked else None}
 
@@ -1881,7 +1910,8 @@ def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: T
     """A job of this slurm that is over, as its row of "Last finished"."""
     kind, label = _result(r.state)
     record = backend.record(r.job_id, user=r.user) or {}
-    there, asked = bool(jobs_view.ran_outside(record)), placed.asked_by(record)
+    outside, asked = jobs_view.ran_outside(record), placed.asked_by(record)
+    there = bool(outside)
     shards = int(str(record.get("shards") or 0))
     cores = memory = Figure()
     if asked and (there or not r.start):  # slurm's figures are those of the job here that drove the machine, or waited for one
@@ -1897,7 +1927,7 @@ def _finished_line(r: jobs_view.HistoryRow, backend: Backend, root: str, told: T
                       else Figure(f"{_size(r.req_mem_bytes)} asked"))
     about = _about(told.what, str(record.get("job_class") or _class_of(r.name)))
     return JobLine(r.job_id, _job_link(root, r.job_id, _short(r.name), about), kind, label, r.project, r.user,
-                   _runs_on(asked.gpus, asked.shards) if asked else _driven_on(record, backend.site()) if there else _runs_on(r.gpus, shards),
+                   _runs_on(asked.gpus, _parts_there(asked.shards, outside, backend.site()) if there else asked.shards) if asked else _driven_on(record, backend.site()) if there else _runs_on(r.gpus, shards),
                    _whole(_place(r.node, told.outside, titles)) if r.node else "—", r.start, r.end, r.elapsed_s if r.start else None,
                    cores, memory, _short(r.name), _whole(_place(r.node, told.outside, titles)) if r.node else "", f"{root}job/{r.job_id}", _ended_words(r.end, backend.now()),
                    _pressed(told.what, str(record.get("job_class") or _class_of(r.name))), r.level, exit_words=_exit_words(r.exit_code) if kind != Kind.CANCELLED else "")
@@ -1913,9 +1943,10 @@ def _elsewhere_line(name: str, job: sites_view.Job, titles: Mapping[str, str], u
     kind, label = (Kind.OTHER, "Ended") if gone else _result(job.state)
     started, ended = _at(job.started), _at(job.ended)
     took = job.elapsed_s or (job.ended - job.started if job.ended and job.started else 0)
+    cores = Figure(f"{job.cpus} asked") if job.cpus else Figure()  # of one cancelled in the line there it is not told
     return JobLine(job.job, _job_named(job.job, _short(job.name), _about(job.what, _class_of(job.name))), kind, label,
                    jobs_view.project_of(job.name), user, _runs_on(job.gpus, job.shards), _whole(titles.get(name, name)), started, ended,
-                   int(took) if took else None, Figure(f"{job.cpus} asked"), Figure(), _short(job.name), _whole(titles.get(name, name)), said=_ended_words(ended, now),
+                   int(took) if took else None, cores, Figure(), _short(job.name), _whole(titles.get(name, name)), said=_ended_words(ended, now),
                    about=_pressed(job.what, _class_of(job.name)), badge_title="how is not known" if gone else "")
 
 
@@ -1925,24 +1956,26 @@ def _figure_cell(css: str, label: str, figure: Figure) -> str:
     return f'<td class="num res {css}" data-k="{label}"{title}>{bar}<span class="num">{esc(figure.words)}</span></td>'
 
 
-def _job_row(line: JobLine, now: datetime, labels: Mapping[str, str]) -> str:
-    """A row of either table, its cells in the order of QUEUE_COLUMNS; `labels`: its headings, by their key."""
-    def moment(css: str, key: str, at: datetime | None, after: datetime | None = None) -> str:
+def _job_row(line: JobLine, now: datetime, labels: Mapping[str, str], *, place: bool = True) -> str:
+    """A row of either table, its cells in the order of QUEUE_COLUMNS; `labels`: its headings, by their key; `place`: with its machine."""
+    def moment(css: str, key: str, at: datetime | None) -> str:
         full = f' title="{esc(_clock(at, now))}"' if at else ""
-        return f'<td class="num {css}" data-k="{labels[key].lower()}"{full}>{esc(_short_clock(at, at if at and after and at.date() == after.date() else now))}</td>'
+        return f'<td class="num {css}" data-k="{labels[key].lower()}"{full}>{esc(_short_clock(at, now))}</td>'
 
     def hover(text: str) -> str:
         return f' title="{esc(text)}"' if text else ""
 
     code = f'<div class="exit-bad small">{esc(line.exit_words)}</div>' if line.exit_words else ""
     why = f'<div class="{_bad(line.cause)} small">{_wraps(line.cause)}</div>' if line.cause else ""
+    why += f'<div class="why">{line.again_html}</div>' if line.again_html else ""
     level = f'<td class="level">{_priority(line.level)}</td>' if not line.sent_html else ""  # History has no such column
-    times = (moment("started", "started", line.second, line.first) + f'<td class="num took">{esc(_duration(line.run_for))}</td>' if line.waited is None
+    where = f'<td class="where"{hover(line.where_title)}>{line.where_html}</td>' if place else ""
+    times = (moment("started", "started", line.second) + f'<td class="num took">{esc(_duration(line.run_for))}</td>' if line.waited is None
              else f'<td class="num waited" colspan="2">queued {esc(_duration(line.waited))}</td>')
     return (f'<tr class="job {line.kind}"><td class="state"{hover(line.badge_title)}>{_badge(line.kind, line.badge)}{code}</td>'
             f'<td class="lead">{line.name_html}{why}</td>{level}<td class="pj">{_project(line.project)}</td>'
             f'<td class="user">{esc(line.user)}</td>'
-            f'<td class="runs"{hover(line.runs_title)}>{esc(line.runs_on)}</td><td class="where"{hover(line.where_title)}>{line.where_html}</td>{line.sent_html}'
+            f'<td class="runs"{hover(line.runs_title)}>{esc(line.runs_on)}</td>{where}{line.sent_html}'
             f"{moment('queued', 'queued', line.first)}{times}"
             f"{_figure_cell('cores', 'cores', line.cores)}{_figure_cell('memory', 'memory', line.memory)}</tr>")
 
@@ -1957,14 +1990,19 @@ def _priority(level: str) -> str:
     return f'<span class="priority {esc(level)}" title="{esc(LEVEL_HELP[level])}">{esc(level.capitalize())}</span>' if level in LEVEL_HELP else "—"
 
 
+#: The key of the cards of a job that is over and stands under its machine, as an unfinished one ("job") does.
+UNDER_ITS_MACHINE = "there"
+
+
 def _job_card(line: JobLine, now: datetime, labels: Mapping[str, str], key: str = "job") -> str:
     """A job on a phone: its name, its state and its project, and on a press everything a row of the wide table tells."""
     def when(moment: datetime | None) -> str:
         return esc(_short_clock(moment, now)) if moment else ""
 
     comma = "" if line.kind != Kind.PAUSED or line.said.startswith("by ") else ","
-    place = f" · {line.place_html}" if key != "job" and line.place_html else ""  # an unfinished one stands under its machine
+    place = f" · {line.place_html}" if key not in {"job", UNDER_ITS_MACHINE} and line.place_html else ""
     exit_words = f', <span class="{_bad(line.cause)}">{_wraps(line.cause or line.exit_words)}</span>' if line.cause or line.exit_words else ""
+    exit_words += f", {esc(line.again)}" if line.again else ""
     facts = (("Number", f"#{esc(line.job)}"), ("User", esc(line.user)), ("Runs on", esc(line.runs_title or line.runs_on)), ("Machine", line.place_html),
              (labels["queued"], when(line.first)), (labels["started"], when(line.second)), (labels["running"], esc(_duration(line.run_for)) if line.run_for is not None else ""),
              *((name, esc(figure.words) + (f" ({esc(figure.title)})" if figure.title else "")) for name, figure in (("Cores", line.cores), ("Memory", line.memory))),
@@ -2040,20 +2078,20 @@ def _ended(finished: Sequence[jobs_view.HistoryRow], there: Sequence[tuple[str, 
     return [item for _at_, item in sorted(ended, key=lambda pair: pair[0], reverse=True)]
 
 
-def _ended_row(item: Ended, backend: Backend, titles: Mapping[str, str], query: Mapping[str, list[str]]) -> dict[str, object]:
-    """A job that is over as the search and the filters read a row. Its record is read only for a search, which looks in
-    its description and its machine, and to sort."""
+def _ended_row(item: Ended, backend: Backend, titles: Mapping[str, str], recorded: Callable[[jobs_view.HistoryRow], Told] | None) -> dict[str, object]:
+    """A job that is over as the search and the filters read a row. `recorded` (`_told`, made once for a page, since it reads the site
+    file) adds what only the job's own record says, its description and the machine outside this slurm that it ran on."""
     if isinstance(item, jobs_view.HistoryRow):
-        told = _told(backend)(item) if any(QUEUE_VIEW.setting(query, key) for key in ("q", "sort")) else Told()
+        told = recorded(item) if recorded else Told()
         job_id, name, user, node, project = item.job_id, item.name, item.user, item.node, item.project
         kind, label, level = *_result(item.state), item.level
-        place, what = _place(node, told.outside, titles) if node else "", told.what
+        place, what, group = _place(node, told.outside, titles) if node else "", told.what, Group.SERVICES if told.outside else Group.OURS
     else:
         machine, job = item
         job_id, name, user, node, project = job.job, job.name, backend.viewer(), job.node, jobs_view.project_of(job.name)
         kind, label, level = *((Kind.OTHER, "Ended") if job.state == sites_view.GONE else _result(job.state)), ""
-        place, what = titles.get(machine, machine), job.what
-    return {"id": job_id, "name": name, "user": user, "node": node, "project": project, "kind": kind, "state_label": label,
+        place, what, group = titles.get(machine, machine), job.what, Group.SLURMS
+    return {"id": job_id, "group": group, "name": name, "user": user, "node": node, "project": project, "kind": kind, "state_label": label,
             "place": place, "machine": place, "line_title": place, "cause": "", "description": what, "level": level, "class": _class_of(name), "item": item}
 
 
@@ -2062,9 +2100,9 @@ def _finished_labels() -> dict[str, str]:
     return {c.key: FINISHED_HEADS.get(c.key, c.label) for c in QUEUE_COLUMNS}
 
 
-def _ended_line(item: Ended, backend: Backend, root: str, now: datetime, titles: Mapping[str, str]) -> JobLine:
+def _ended_line(item: Ended, backend: Backend, root: str, now: datetime, titles: Mapping[str, str], recorded: Callable[[jobs_view.HistoryRow], Told]) -> JobLine:
     """A job that is over as a row of any list."""
-    return (_finished_line(item, backend, root, _told(backend)(item), titles) if isinstance(item, jobs_view.HistoryRow)
+    return (_finished_line(item, backend, root, recorded(item), titles) if isinstance(item, jobs_view.HistoryRow)
             else _elsewhere_line(*item, titles, backend.viewer(), now))
 
 
@@ -2075,7 +2113,8 @@ def _last_finished(ended: Sequence[dict[str, object]], backend: Backend, root: s
     every = f'<a href="{root}{Tab.HISTORY}">All history →</a>'
     head = f'<div class="card-head wide-only"><h2 id="h-recent">Last finished <span class="meta">{day}</span></h2><span class="meta">{every}</span></div>'
     titles = _titles(backend.pool_site() or backend.site())
-    lines = [_ended_line(r["item"], backend, root, now, titles) for r in QUEUE_VIEW.kept(list(ended), query)[:RECENT_ROWS]]
+    recorded = _told(backend)
+    lines = [_ended_line(r["item"], backend, root, now, titles, recorded) for r in QUEUE_VIEW.kept(list(ended), query)[:RECENT_ROWS]]
     labels = _finished_labels()
     if lines:
         table = _head(*((labels[c.key], c.css) for c in QUEUE_COLUMNS))
@@ -2114,8 +2153,12 @@ def _told(backend: Backend) -> Callable[[jobs_view.HistoryRow], Told]:
     seen_as = _seen_as(backend)
 
     def told(row: jobs_view.HistoryRow) -> Told:
-        record = backend.record(row.job_id, user=row.user) or {}
-        return Told(str(record.get("what") or ""), seen_as(row.user, jobs_view.ran_outside(record)))
+        key = (row.job_id, row.start, row.end)
+        if key not in backend.ran:
+            record = backend.record(row.job_id, user=row.user) or {}
+            backend.ran[key] = str(record.get("what") or ""), jobs_view.ran_outside(record)
+        what, outside = backend.ran[key]
+        return Told(what, seen_as(row.user, outside))
 
     return told
 
@@ -2140,20 +2183,33 @@ HISTORY_COLUMNS = (
 )
 
 
+#: Where a job is counted that ended at no machine: it never had one, or slurm's record of a run names none.
+NEVER_STARTED, NO_MACHINE_TOLD = "Never started", "Machine not recorded"
+
+
+def _ended_at(r: Mapping[str, object]) -> str:
+    """The line of History's machines under which a job that is over stands: one that waited at a machine and never began is not of it.
+    Of one that left another machine unseen, it is not known whether it began."""
+    if not r["started"] and r["outcome"] is not None:
+        return NEVER_STARTED
+    return str(r["place"]) or NO_MACHINE_TOLD
+
+
 HISTORY_VIEW = TableView(
     HISTORY_COLUMNS,
-    (Filter("project", "Project", "Every project", lambda r: str(r["project"])),
+    (Filter("machine", "Machine", "Every machine", _ended_at),
+     Filter("project", "Project", "Every project", lambda r: str(r["project"])),
      Filter("user", "User", "Every user", lambda r: str(r["user"])),
      Filter("result", "Result", "Every result", lambda r: str(r["outcome"] or ""), lambda o: OUTCOMES[Outcome(o)] if o in OUTCOMES else o),
-     Filter("cause", "Why it failed", "Any cause", lambda r: str(r["why"]))),
+     Filter("cause", "Why it failed", "Any reason", lambda r: str(r["why"]))),
     lambda r: (r["id"], r["name"], r["project"], r["user"], r["state_label"], r["place"], r["node"], r["description"], r["why"]),
     anchor=HISTORY_ANCHOR,
 )
 
 
-def _history_row(item: Ended, backend: Backend, titles: Mapping[str, str], query: Mapping[str, list[str]]) -> dict[str, object]:
+def _history_row(item: Ended, backend: Backend, titles: Mapping[str, str], query: Mapping[str, list[str]], recorded: Callable[[jobs_view.HistoryRow], Told] | None) -> dict[str, object]:
     """`_ended_row` with what History counts and sorts by; why it failed comes later (`_with_reasons`)."""
-    row = {**_ended_row(item, backend, titles, query), "why": "", "last_line": ""}
+    row = {**_ended_row(item, backend, titles, recorded), "why": "", "last_line": ""}
     if isinstance(item, jobs_view.HistoryRow):
         return row | {"outcome": endings.outcome(item.state), "queued": _stamp(item.submit), "started": _stamp(item.start), "ended": _stamp(item.end), "took": item.elapsed_s,
                       "cores": item.cpu_s / item.elapsed_s if item.cpu_s is not None and item.elapsed_s else None, "memory": _num(((jobs_view.peak_memory(backend.record(item.job_id, user=item.user) or {}) if HISTORY_VIEW.setting(query, "sort") == "memory" else None) or item.max_rss_bytes))}
@@ -2192,47 +2248,75 @@ def _with_reasons(rows: list[dict[str, object]], backend: Backend) -> list[dict[
 
 def _history_lines(rows: Iterable[Mapping[str, object]], backend: Backend, root: str, now: datetime, titles: Mapping[str, str], *, why: bool) -> list[JobLine]:
     """Jobs that are over as rows, with when each was queued; `why`: each says why it failed."""
-    lines = []
+    lines, recorded = [], _told(backend)
     for r in rows:
         queued, until = _at(r["queued"] or 0), _at(r["started"] or r["ended"] or 0)  # type: ignore[arg-type]
         # how long it waited to start; one that never started, until it ended
         sent = _queued_html(queued, until, now) if queued else '<td class="num sent">—</td>'
-        line = _ended_line(r["item"], backend, root, now, titles)  # type: ignore[arg-type]
+        line = _ended_line(r["item"], backend, root, now, titles, recorded)  # type: ignore[arg-type]
         about = (*line.about, ("Priority", esc(line.level.capitalize()) if line.level in LEVEL_HELP else ""), ("Queued", f"{esc(_short_clock(queued, now))}, waited {esc(_duration(max(0, int((until - queued).total_seconds()))))}" if queued and until else ""),
                  ("Its log says", _wraps(r["last_line"]) if r["last_line"] else ""))
         if r["outcome"] == Outcome.CANCELLED and line.kind != Kind.CANCELLED:  # stopped by a program: one word for one thing, how on a press
             line = replace(line, kind=Kind.CANCELLED, badge=OUTCOMES[Outcome.CANCELLED], badge_title=line.badge)
-        if not why:  # it stands under its reason: the code would say no more, a later good run does
-            later = r.get("later")
-            again = f"later completed, {_short_clock(_at(later['ended']), now)}" if later else ""
-            link = f' <a href="{root}job/{esc(later["id"])}">#{esc(later["id"])}</a>' if later and isinstance(later["item"], jobs_view.HistoryRow) else ""
-            about = (*about, ("Ended with", esc(line.exit_words)), ("Run again", f"{esc(again)}{link}" if later else ""))
-            line = replace(line, exit_words="", said=", ".join(filter(None, (line.said, esc(again)))), name_html=line.name_html + (f'<div class="why">{esc(again)}{link}</div>' if later else ""))
+        if later := r.get("later"):
+            again = f"later completed, {_short_clock(_at(later['ended']), now)}"
+            link = f' <a href="{root}job/{esc(later["id"])}">#{esc(later["id"])}</a>' if isinstance(later["item"], jobs_view.HistoryRow) else ""
+            about, line = (*about, ("Run again", f"{esc(again)}{link}")), replace(line, again=again, again_html=f"{esc(again)}{link}")
+        if not why:  # it stands under its reason: the code would say no more
+            about, line = (*about, ("Ended with", esc(line.exit_words))), replace(line, exit_words="")
         lines.append(replace(line, level="", sent_html=sent, cause=str(r["why"]) if why else "", about=about))
     return lines
 
 
-def _day_line(rows: Iterable[Mapping[str, object]]) -> str:
-    """How the jobs of a day ended: "129 well, 18 failed, 68 cancelled"."""
+def _ends_in_words(rows: Iterable[Mapping[str, object]]) -> str:
+    """How the jobs of a machine or of a day ended: "18 failed · 129 completed · 68 cancelled"."""
+    rows = list(rows)
     ended = Counter(r["outcome"] for r in rows)
-    return ", ".join(f"{ended[o]} {words}" for o, words in ((Outcome.WELL, "completed"), (Outcome.FAILED, "failed"), (Outcome.CANCELLED, "cancelled")) if ended[o])
+    return " · ".join(filter(None, (*(f"{ended[o]:,} {words.lower()}" for o, words in OUTCOMES.items() if ended[o]), _untold(rows))))
 
 
-def _history_list(shown: list[dict[str, object]], days: Mapping[date, str], backend: Backend, root: str, now: datetime, titles: Mapping[str, str],
+def _days(rows: Iterable[dict[str, object]]) -> dict[date, list[dict[str, object]]]:
+    """These jobs by the day they ended, in the order they come."""
+    days: dict[date, list[dict[str, object]]] = defaultdict(list)
+    for r in rows:
+        days[_day_of(r)].append(r)
+    return days
+
+
+@dataclass(frozen=True)
+class Part:
+    """Jobs of a list that stand together, the newest first: those of a machine, those of a day, or, without a title, all."""
+
+    rows: Sequence[dict[str, object]]
+    title: str = ""
+    told: str = ""  # how they ended, beside the title
+    anchor: str = ""  # of a machine's section on a phone
+    all_at: str = ""  # a machine's: the address of its whole list, of which only the newest are drawn here
+
+
+def _history_list(parts: Sequence[Part], backend: Backend, root: str, now: datetime, titles: Mapping[str, str],
                   query: Mapping[str, list[str]], *, why: bool = True, key: str = "past") -> str:
-    """The jobs as every list of them is drawn: a table, and cards on a phone. `days`: what heads each day, none for a list that has no days."""
-    parts: dict[date | None, list[JobLine]] = defaultdict(list)
-    for r, line in zip(shown, _history_lines(shown, backend, root, now, titles, why=why), strict=True):
-        parts[_day_of(r) if days else None].append(line)
+    """The jobs as every list of them is drawn: a table, and cards on a phone."""
     labels, wide, cards = _finished_labels(), "", ""
-    for day, lines in parts.items():
-        if day:
-            wide += f'<tr class="part"><th colspan="{len(HISTORY_COLUMNS)}" scope="rowgroup">{day:%a} {day.day} {day:%b} <span class="meta">{days[day]}</span></th></tr>'
-            cards += f'<h3 class="day">{day:%a} {day.day} {day:%b} <span class="meta">{days[day]}</span></h3>'
-        wide += "".join(_job_row(line, now, labels) for line in lines)
-        cards += "".join(_job_card(line, now, labels, key) for line in lines)
-    head = HISTORY_VIEW.head(query, f"{root}{Tab.HISTORY}") if why else HISTORY_VIEW.head()
-    return (f'<div class="table-wrap wide-only"><table class="jobs history">{head}<tbody>{wide}</tbody></table></div><div class="phone-only">{cards}</div>')
+    by_machine = any(part.all_at for part in parts)
+    view = replace(HISTORY_VIEW, columns=tuple(c for c in HISTORY_COLUMNS if c.key != "where")) if by_machine else HISTORY_VIEW
+    for part in parts:
+        def rest(shown: int, part: Part = part) -> str:
+            return f'<a class="go-to" href="{esc(part.all_at)}">All {len(part.rows):,} jobs →</a>' if len(part.rows) > shown else ""
+
+        lines = _history_lines(part.rows[:OF_A_MACHINE] if by_machine else part.rows, backend, root, now, titles, why=why)
+        rows = "".join(_job_row(line, now, labels, place=not by_machine) for line in lines)
+        head = f'<tr class="part"><th colspan="{len(view.columns)}" scope="rowgroup">{esc(part.title)} <span class="meta">{part.told}</span></th></tr>' if part.title else ""
+        more = f'<tr class="rest"><td colspan="{len(view.columns)}">{link}</td></tr>' if by_machine and (link := rest(OF_A_MACHINE)) else ""
+        wide += f"<tbody>{head}{rows}{more}</tbody>"
+        if by_machine:
+            drawn = "".join(_job_card(line, now, labels, UNDER_ITS_MACHINE) for line in lines[:OF_A_MACHINE_ON_A_PHONE])
+            more = f"<p>{link}</p>" if (link := rest(OF_A_MACHINE_ON_A_PHONE)) else ""
+            cards += f'<section class="card msec" id="{part.anchor}"><h3>{esc(part.title)}</h3><p class="meta">{part.told}</p>{drawn}{more}</section>'
+        else:
+            cards += (f'<h3 class="day">{esc(part.title)} <span class="meta">{part.told}</span></h3>' if part.title else "") + "".join(_job_card(line, now, labels, key) for line in lines)
+    table_head = view.head(query, f"{root}{Tab.HISTORY}") if why else view.head()
+    return (f'<div class="table-wrap wide-only"><table class="jobs history{" by-machine" if by_machine else ""}">{table_head}{wide}</table></div><div class="phone-only">{cards}</div>')
 
 
 def _day_of(r: Mapping[str, object]) -> date:
@@ -2288,7 +2372,8 @@ def index_page(backend: Backend, root: str = "", query: Mapping[str, list[str]] 
     over = [(name, job) for name, job in there if job.over and (job.ended or job.submitted) >= day_ago.timestamp()]
     titles = _titles(backend.pool_site() or backend.site())
     queued = {str(r["id"]) for r in here}  # one that ended since the queue was read is told of once; the next refresh has it as finished
-    ended = [_ended_row(item, backend, titles, query) for item in _ended([r for r in recent if r.job_id not in queued], over)]
+    recorded = _told(backend) if any(QUEUE_VIEW.setting(query, key) for key in ("q", "machine")) else None  # those look in it
+    ended = [_ended_row(item, backend, titles, recorded) for item in _ended([r for r in recent if r.job_id not in queued], over)]
     per_node = backend.node_capacity() or []
     if backend.pool() is None:  # one machine, whatever slurm calls it
         rows = [r if r["outside"] or r["line"] == NO_MACHINE_YET else {**r, "line": THIS_MACHINE} for r in rows]
@@ -2615,6 +2700,9 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         why_failed = f'<span class="oneline small" title="{esc(said)}">{_wraps(said)}</span>'
     else:
         why_failed = ""
+    drove = job.outside if job is not None else jobs_view.ran_outside(record)
+    parts = _parts_there(shape.shards if shape else int(str(record.get("shards") or 0)), drove, backend.site())
+    gpus = shape.gpus if shape else record.get("gpus") or (job.gpus if job else row.gpus if row else 0)
     facts = [
         ("State", _badge(kind, label) + (f' <span class="muted small">{esc(_why(why))}</span>' if why else "") + why_failed),
         ("Project", _project(project)),
@@ -2624,18 +2712,17 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         ("Priority", _level_pill(job.level if job else row.level if row else "")),
         # where the size is the job's own, the partition in slurm is that of its small driver here
         *([] if shape else [("Partition", esc((job.partition if job else row.partition if row else "") or "—"))]),
-        ("GPUs", esc((shape.gpus or (_runs_on(0, shape.shards) if shape.shards else "—")) if shape
-                     else record.get("gpus") or (job.gpus if job else row.gpus if row else "") or "—")),
+        ("GPUs", esc(_runs_on(0, parts) if parts else gpus or "—")),
         # a job slurm still holds: its live request; a finished one: what accounting says it was given (an
         # `scontrol update` after submission never reaches the record, D48)
         ("Memory asked", esc(_asked_memory(shape.mem_mb) if shape else _size(row.req_mem_bytes) if job is None and row and row.req_mem_bytes
                              else _asked_memory(asked_mb) if asked_mb is not None else _size(row.req_mem_bytes) if row else "—")),
     ]
-    outside = _seen_as(backend)(user, job.outside if job is not None else jobs_view.ran_outside(record))
+    outside = _seen_as(backend)(user, drove)
     if job is not None and (line := _placement_line(backend, job, record)):
         facts.insert(1, ("Runs on", line))
     elif node := (job.node if job is not None else row.node if row else ""):
-        kinds = f", {', '.join(jobs_view.accelerators(record))}" if outside else ""
+        kinds = f", {had}" if outside and (had := _had_there(record, drove, job_id)) else ""
         facts.insert(1, ("Runs on" if job is not None else "Ran on", esc(_place(node, outside, _titles(backend.pool_site() or backend.site())) + kinds)))
     if reason := record.get("local_reason"):
         facts.insert(2, ("Stays here", _wraps(str(reason))))
@@ -2676,6 +2763,15 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
         command=esc(_command_text(record)),
     )
     return _page(backend, _short(name) or f"Job {job_id}", body, root=root, tab=None)
+
+
+def _had_there(record: Mapping[str, object], outside: str, job_id: str) -> str:
+    """The kind of machine a job had last where it could have several, from the account's book; the one it asked for when it was one."""
+    kinds = jobs_view.accelerators(record)
+    if len(kinds) <= 1:
+        return "".join(kinds)
+    ours = [entry for entry in book.read(book.path_of(outside)).values() if entry.job == job_id]
+    return max(ours, key=lambda entry: entry.at).accelerator if ours else ""
 
 
 def _no_job_page(backend: Backend, job_id: str, root: str) -> str:
@@ -2741,23 +2837,28 @@ def _later_run(failed: Mapping[str, object], well: Mapping[tuple[object, str], M
     return found if found and float(found["ended"]) > float(failed["ended"]) else None  # type: ignore[arg-type]
 
 
-def _ended_well_since(failed: Sequence[Mapping[str, object]], well: Mapping[tuple[object, str], Mapping[str, object]]) -> str:
-    """Of these failed jobs, how many ended well when they ran again under their name. `well`: the last good end of each name."""
-    again = sum(_later_run(r, well) is not None for r in failed)
+def _ended_well_since(failed: Sequence[Mapping[str, object]]) -> str:
+    """Of these failed jobs, how many ended well when they ran again under their name."""
+    again = sum(r["later"] is not None for r in failed)
     if not again:
-        return "none completed since" if well else ""  # `well` is empty for a period long over: what came after is not looked up
+        return "none completed since"
     return f"{again} of {len(failed)} later completed" if again < len(failed) else "later completed" if again == 1 else f"all {again} later completed"
 
 
-def _why_failed_card(failed: list[dict[str, object]], well: Mapping[tuple[object, str], Mapping[str, object]], backend: Backend, root: str, now: datetime,
+def _by_cause(failed: Iterable[dict[str, object]]) -> list[tuple[str, list[dict[str, object]]]]:
+    """The reasons of these failed jobs, the most frequent first; among equals one that names a cause, then the newest, as the rows come."""
+    causes: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for r in failed:
+        causes[str(r["why"])].append(r)
+    return sorted(causes.items(), key=lambda c: (-len(c[1]), c[0].startswith(endings.NOT_KNOWN) or c[0] == endings.OWN_CHECK))
+
+
+def _why_failed_card(failed: list[dict[str, object]], backend: Backend, root: str, now: datetime,
                      titles: Mapping[str, str], keep: Mapping[str, str]) -> str:
     """The causes of the failed jobs, the most frequent first; a press on one shows its jobs."""
     if not failed:
         return ""
-    by_cause: dict[str, list[dict[str, object]]] = defaultdict(list)
-    for r in failed:
-        by_cause[str(r["why"])].append(r)
-    causes = sorted(by_cause.items(), key=lambda c: -len(c[1]))  # among equals the newest first, as the rows come
+    causes = _by_cause(failed)
 
     def link(words: str, **chosen: str) -> str:
         address = esc(urlencode({**keep, "result": Outcome.FAILED, **chosen}))
@@ -2766,21 +2867,21 @@ def _why_failed_card(failed: list[dict[str, object]], well: Mapping[tuple[object
     def drawn(cause: str, its: list[dict[str, object]], first: bool) -> str:
         projects = sorted({str(r["project"]) for r in its})
         number = f"{len(its)} <small>of {len(failed)}</small>" if first and 2 * len(its) > len(failed) and len(causes) > 1 else str(len(its))
-        under = " · ".join(filter(None, (projects[0] if len(projects) == 1 else f"{len(projects)} projects", _ended_well_since(its, well))))
+        under = " · ".join(filter(None, (projects[0] if len(projects) == 1 else f"{len(projects)} projects", _ended_well_since(its))))
         more = f"<p>{link(f'All {len(its)} in the list', cause=cause)}</p>" if len(its) > JOBS_OF_A_CAUSE else ""
-        return (f'<details class="cause{" unknown" if cause.startswith(endings.NOT_KNOWN) else ""}" data-key="cause-{esc(cause)}"><summary><b class="num">{number}</b><span><strong>{esc(cause).replace("/", "/<wbr>")}</strong><small>{esc(under)}</small></span></summary>'
-                f"{_history_list([{**r, "later": _later_run(r, well)} for r in its[:JOBS_OF_A_CAUSE]], {}, backend, root, now, titles, {}, why=False, key='of-cause')}{more}</details>")
+        return (f'<details class="cause{" unknown" if cause.startswith(endings.NOT_KNOWN) else ""}" data-key="cause-{esc(cause)}"><summary><span><strong>{esc(cause).replace("/", "/<wbr>")}</strong><small>{esc(under)}</small></span><b class="num">{number}</b></summary>'
+                f"{_history_list([Part(its[:JOBS_OF_A_CAUSE])], backend, root, now, titles, {}, why=False, key='of-cause')}{more}</details>")
 
     rows = [drawn(cause, its, first=not i) for i, (cause, its) in enumerate(causes[:CAUSES_SHOWN])]
     rest = ""
     if hidden := causes[CAUSES_IN_SIGHT:]:
         left = causes[CAUSES_SHOWN:]
-        beyond = f"<p>{link(f'{len(left)} more causes, {jobs_view.counted(sum(len(its) for _c, its in left), "job")}')}</p>" if left else ""
-        rest = (f'<details class="more-causes" data-key="more-causes"><summary>{jobs_view.counted(len(hidden), "more cause")}, '
+        beyond = f"<p>{link(f'{len(left)} more reasons, {jobs_view.counted(sum(len(its) for _c, its in left), "job")}')}</p>" if left else ""
+        rest = (f'<details class="more-causes" data-key="more-causes"><summary>{jobs_view.counted(len(hidden), "more reason")}, '
                 f'{jobs_view.counted(sum(len(its) for _c, its in hidden), "job")}</summary>{"".join(rows[CAUSES_IN_SIGHT:])}{beyond}</details>')
     project, most = Counter(str(r["project"]) for r in failed).most_common(1)[0]
     where = f'<p class="most">Most in <b>{esc(project)}</b>, {most} of {len(failed)}</p>' if len(failed) > most > len(failed) / 2 else ""
-    return (f'<section class="card causes" aria-labelledby="h-why"><div class="card-head"><h2 id="h-why">Why {len(failed)} failed</h2></div>'
+    return (f'<section class="card causes" aria-labelledby="h-why"><div class="card-head"><h2 id="h-why">{f"Why {len(failed):,} jobs failed" if len(failed) > 1 else "Why one job failed"}</h2><span class="meta">{_ended_well_since(failed)}</span></div>'
             f'{"".join(rows[:CAUSES_IN_SIGHT])}{rest}{where}</section>')
 
 
@@ -2797,19 +2898,110 @@ def _comparable(backend: Backend, before: datetime, outside: Iterable[str]) -> b
     return all((since := backend.recorded(name)) is not None and since <= before.timestamp() for name in ("", *outside))
 
 
-def _ends(rows: Sequence[Mapping[str, object]], before: Sequence[Mapping[str, object]] | None, before_words: str, root: str, keep: Mapping[str, str]) -> str:
-    """The three numbers, each the way to its jobs, and the share that failed. `before`: the jobs of the same length of time before, None when they are not known."""
-    ended, earlier = (Counter(r["outcome"] for r in some or ()) for some in (rows, before))
-    cells = []
-    for outcome, words in OUTCOMES.items():
-        was = "" if before is None else f"{earlier[outcome]:,} before"
-        address = esc(urlencode({**keep, "result": outcome}))
-        cells.append(f'<a class="end {outcome}" href="{root}{Tab.HISTORY}?{address}#{HISTORY_ANCHOR}"><span>{OUTCOME_SIGNS[outcome]} {words}</span><b class="num">{ended[outcome]:,}</b>'
-                     f'<small title="In the same length of time before">{was}</small></a>')
-    unknown = f'<p class="meta">{ended[None]} more ended on another machine that did not say how</p>' if ended[None] else ""
-    compared = f", {_percent(earlier[Outcome.FAILED], len(before))} {before_words}" if before else ""
-    share = f'<p class="share"><b>{_percent(ended[Outcome.FAILED], len(rows))} failed</b>{compared}</p>' if rows else ""
-    return f'<div class="card ends">{"".join(cells)}{share}</div>{unknown}'
+@dataclass(frozen=True)
+class Place:
+    """A line of History's machines: the jobs that ended there."""
+
+    group: Group | None  # None: no machine
+    title: str
+    rows: Sequence[dict[str, object]]
+    name: str = ""  # what commands call it: its row on Machines
+
+    @property
+    def anchor(self) -> str:
+        return "e-" + re.sub(r"[^\w-]", "-", self.title)
+
+    @property
+    def note(self) -> str:
+        return ", ".join(filter(None, ("had no machine" if self.title == NEVER_STARTED else "", _untold(self.rows))))
+
+    @property
+    def failed(self) -> list[dict[str, object]]:
+        return [r for r in self.rows if r["outcome"] == Outcome.FAILED]
+
+
+def _places(rows: Iterable[dict[str, object]], pool: pool_view.Pool | None) -> list[Place]:
+    """Every machine of the pool and every other where one of these jobs ended, in the order of the Queue page; last, the jobs without one."""
+    at: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for r in rows:
+        at[_ended_at(r)].append(r)
+    known = [*((_group_of(m), m.terms.title, m.name) for m in pool.machines), *((Group.SERVICES, a.terms.title, a.name) for a in pool.accounts)] if pool else []
+    found = [Place(group, title, at.pop(title, []), name) for group, title, name in known]
+    nowhere = [Place(None, title, at.pop(title)) for title in (NEVER_STARTED, NO_MACHINE_TOLD) if title in at]
+    found += [Place(its[0]["group"], title, its) for title, its in sorted(at.items())]  # type: ignore[arg-type]
+    return sorted(found, key=lambda place: list(Group).index(place.group)) + nowhere  # type: ignore[arg-type]
+
+
+def _untold(rows: Iterable[Mapping[str, object]]) -> str:
+    """How many of these ended without their machine saying how: they are in no column."""
+    number = sum(r["outcome"] is None for r in rows)
+    return f"{number} more did not say how" if number else ""
+
+
+def _past_machines(places: Sequence[Place], before: Sequence[Mapping[str, object]] | None, before_words: str, root: str, keep: Mapping[str, str], drawn: Collection[str]) -> str:
+    """How many ended at each machine and how, in the shape of the Queue page's machines: a table, and a phone's own. `before`: the jobs of the
+    same length of time before, None when they are not known; `drawn`: the machines that have a section below."""
+    every = [r for place in places for r in place.rows]
+    ended, earlier = (Counter(r["outcome"] for r in some or ()) for some in (every, before))
+
+    def at(**chosen: str) -> str:
+        return f"{root}{Tab.HISTORY}?{urlencode({**keep, **chosen})}#{HISTORY_ANCHOR}"
+
+    def numbers(rows: Iterable[Mapping[str, object]], **chosen: str) -> str:
+        ends = Counter(r["outcome"] for r in rows)
+        return "".join(_count_cell(ends[outcome], at(result=outcome, **chosen), css=f" {outcome}") for outcome in OUTCOMES)
+
+    def most_frequent(failed: list[dict[str, object]], **chosen: str) -> str:
+        if not failed:
+            return ""
+        (cause, its), *others = _by_cause(failed)
+        more = _under(jobs_view.counted(len(others), "other reason") if others else "")
+        return f'<a class="{_bad(cause)}" href="{esc(at(result=Outcome.FAILED, cause=cause, **chosen))}">{_wraps(cause)}</a> <span class="num">{len(its):,} of {len(failed):,}</span>{more}'
+
+    def line(place: Place) -> str:
+        name = f'<a class="title" href="{root}{Tab.MACHINES}#{esc(place.name)}">{esc(place.title)}</a>' if place.name else f'<span class="title">{esc(place.title)}</span>'
+        said = f"{_percent(len(place.failed), len(place.rows))} of {len(place.rows):,}"
+        share = f'{_bar(len(place.failed) / len(place.rows), "fill bad", warns=False)}<span class="num">{said}</span>' if place.group else ""
+        most = most_frequent(place.failed, machine=place.title)
+        return f'<tr><td class="lead">{name}{_under(place.note)}</td>{numbers(place.rows, machine=place.title)}<td class="res share">{share}</td><td class="why-most">{most}</td></tr>'
+
+    share = f"<b>{_percent(ended[Outcome.FAILED], len(every))} of {len(every):,} failed</b>"
+    were = "" if not before else f"{before_words}: {_percent(earlier[Outcome.FAILED], len(before))} failed ({earlier[Outcome.FAILED]:,}), {earlier[Outcome.WELL]:,} completed, {earlier[Outcome.CANCELLED]:,} cancelled"
+    reason = most_frequent([r for r in every if r["outcome"] == Outcome.FAILED])
+    columns = (("Machine", "name"), *((words, "count") for words in OUTCOMES.values()), ("Share failed", "share"), ("Most frequent reason", "why-most"))
+    here, nowhere = ([p for p in places if p.rows and bool(p.group) is there] for there in (True, False))
+    first = f'<tr class="sum"><td class="lead">All machines{_under(_untold(every))}</td>{numbers(every)}<td class="share">{share}</td><td class="why-most">{reason}</td></tr>' + "".join(map(line, nowhere))
+    groups = "".join(f'<tbody><tr class="part"><th colspan="{len(columns)}" scope="rowgroup">{group}</th></tr>{"".join(line(p) for p in here if p.group == group)}</tbody>'
+                     for group in Group if any(p.group == group for p in here))
+    idle = [_name_and_note(p.title)[0] for p in places if not p.rows]
+    none = f"No job ended: {' · '.join(idle)}" if idle else ""
+    last = "".join(f'<tr class="aside"><td colspan="{len(columns)}">{esc(said)}</td></tr>' for said in (none, were) if said)
+    table = (f'<section class="card pool wide-only" aria-labelledby="h-ended"><div class="card-head"><h2 id="h-ended">Machines</h2></div>'
+             f'<div class="table-wrap"><table class="machines ended">{_head(*columns)}<tbody>{first}</tbody>{groups}<tbody>{last}</tbody></table></div></section>')
+
+    def row(title: str, rows: Sequence[Mapping[str, object]], note: str, href: str = "", css: str = "", **chosen: str) -> str:
+        ends = Counter(r["outcome"] for r in rows)
+        return _board_row("div", title, [(words.lower(), ends[outcome]) for outcome, words in OUTCOMES.items()], note=note, href=href, css=css,
+                          to=[at(result=outcome, **chosen) for outcome in OUTCOMES])
+
+    body = row("All machines", every, _untold(every), css="sum") + f'<div class="share">{share}{f"<div>{reason}</div>" if reason else ""}</div>'
+    body += "".join(row(p.title, p.rows, p.note, f"#{p.anchor}" if p.title in drawn else at(machine=p.title), machine=p.title) for p in (*here, *nowhere))
+    heads = "".join(f"<span>{words}</span>" for words in ("Machine", *OUTCOMES.values()))
+    board = (f'<div class="phone-only"><section class="card board ended{" long" if len(every) >= LONG_NUMBER else ""}" aria-label="How the jobs of each machine ended"><div class="brow bhead" aria-hidden="true">{heads}</div>{body}'
+             f'{"".join(f"<p class=aside>{esc(said)}</p>" for said in (none, were) if said)}</section></div>')
+    return table + board
+
+
+def _by_day(rows: Iterable[dict[str, object]], root: str, keep: Mapping[str, str]) -> str:
+    """A line a day, behind a press: how many ended how; a day leads to itself alone."""
+    lines = ""
+    for day, its in _days(rows).items():
+        ends = Counter(r["outcome"] for r in its)
+        href = f"{root}{Tab.HISTORY}?{urlencode({**keep, 'since': day.isoformat(), 'until': day.isoformat()})}"
+        lines += (f'<tr><td><a href="{esc(href)}">{_day_short(day)}</a></td>' + "".join(f'<td class="r num{f" {outcome}" if ends[outcome] else " none"}">{ends[outcome]:,}</td>' for outcome in OUTCOMES) + "</tr>")
+    heads = "".join(f'<th scope="col" class="r">{words}</th>' for words in OUTCOMES.values())
+    return (f'<section class="card more-use" aria-label="By day"><details class="tap" data-key="ended-days"><summary><span>By day</span></summary><table class="by-day"><thead><tr><th scope="col">Day</th>{heads}</tr></thead>'
+            f"<tbody>{lines}</tbody></table></details></section>")
 
 
 def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "") -> str:
@@ -2820,26 +3012,42 @@ def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "
     except ValueError:
         raise Refused("400 Bad Request", "page must be a number") from None
     before = start - (end - start)
-    records = backend.history(before.strftime(usage.SLURM_TIME), end.strftime(usage.SLURM_TIME) if end < now else None, None, None, None)
+    # up to now whatever the period: asked up to a day, slurm tells of one pushed out then and run again later as if it had ended that day
+    records = backend.history(before.strftime(usage.SLURM_TIME), None, None, None, None)
     titles, queued = _titles(backend.pool_site() or backend.site()), {job.job_id for job in backend.queue() or ()}  # one put back in the line is not over
     here = [r for r in records or () if _is_finished(r) and r.job_id not in queued]
     there = [(site.name, job) for site in backend.other_sites() for job in site.ended or [j for j in site.jobs if j.over] if not _helped(job.name)]
-    both = [_history_row(item, backend, titles, query) for item in _ended(here, there)]
-    every = _with_reasons([r for r in both if start.timestamp() <= float(r["ended"]) <= end.timestamp()], backend)  # type: ignore[arg-type]
+    recorded = _told(backend)
+    # of the time before, only how each ended is told
+    both = [_history_row(item, backend, titles, query, recorded if isinstance(item, tuple) or item.end >= start else None) for item in _ended(here, there)]  # type: ignore[operator]
+    every = _with_reasons([r for r in both if start.timestamp() <= float(r["ended"]) < end.timestamp()], backend)  # type: ignore[arg-type]
     earlier = [r for r in both if before.timestamp() <= float(r["ended"]) < start.timestamp()]  # type: ignore[arg-type]
     outside = {r["item"][0] for r in (*every, *earlier) if isinstance(r["item"], tuple)}
+    well: dict[tuple[object, str], Mapping[str, object]] = {}
+    for r in both:
+        if r["outcome"] == Outcome.WELL:
+            well.setdefault((r["project"], str(r["name"])), r)  # the newest comes first
+    failed = [r for r in every if r["outcome"] == Outcome.FAILED]
+    for r in failed:
+        r["later"] = _later_run(r, well)
     rows = HISTORY_VIEW.rows(every, query)  # newest first unless a heading was clicked
-    pages = max(1, -(-len(rows) // HISTORY_PAGE))
+    pool = backend.pool()
+    # one machine, chosen or the only one there is: its whole list, page by page; else the newest of each
+    whole = bool(HISTORY_VIEW.setting(query, "machine")) or len({_ended_at(r) for r in every}) <= 1
+    pages = max(1, -(-len(rows) // HISTORY_PAGE)) if whole else 1
     page = min(page, pages)
-    shown = rows[(page - 1) * HISTORY_PAGE : page * HISTORY_PAGE]
+    shown = rows[(page - 1) * HISTORY_PAGE : page * HISTORY_PAGE] if whole else rows
     keep = _kept(query, {"page"})
     period = {k: v for k, v in keep.items() if k in {"since", "until"}}
-    path, day_words = f"{root}{Tab.HISTORY}", {}
-    if end - start > DAY and not HISTORY_VIEW.setting(query, "sort"):
-        days = defaultdict(list)
-        for r in rows:
-            days[_day_of(r)].append(r)
-        day_words = {day: _day_line(its) for day, its in days.items()}
+    path = f"{root}{Tab.HISTORY}"
+    several_days = end - start > DAY
+    if not whole:
+        parts = [Part(p.rows, p.title, _ends_in_words(p.rows), p.anchor, f"{path}?{urlencode({**keep, 'machine': p.title})}#{HISTORY_ANCHOR}") for p in _places(rows, pool) if p.rows]
+    elif several_days and not HISTORY_VIEW.setting(query, "sort"):
+        told_of = {day: _ends_in_words(its) for day, its in _days(rows).items()}  # of the whole day, also where a page shows a part of it
+        parts = [Part(its, f"{day:%a} {day.day} {day:%b}", told_of[day]) for day, its in _days(shown).items()]
+    else:
+        parts = [Part(shown)]
 
     def page_link(number: int, text: str) -> str:
         if number < 1 or number > pages or number == page:
@@ -2859,7 +3067,7 @@ def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "
             f'{_hidden(_kept(query, HISTORY_VIEW.chosen() | {"page", "since", "until"}))}<button type="submit" class="primary">Apply</button></form>')
     chosen = [f.shown(value) for f in HISTORY_VIEW.filters if (value := HISTORY_VIEW.setting(query, f.name))]
     chosen += [f"“{text}”"] if (text := HISTORY_VIEW.setting(query, "q")) else []
-    title = f"{', '.join(chosen)}: {len(rows):,} of {len(every):,}" if chosen else f"All {jobs_view.counted(len(every), 'job')}{'' if HISTORY_VIEW.setting(query, 'sort') else ', newest first'}"
+    title = f"{', '.join(chosen)}: {len(rows):,} of {len(every):,}" if chosen else "Jobs"
     dates = _day_short(start) if last_day and end - start <= DAY else f"{_day_short(start)} to {_day_short(end - timedelta(seconds=1)) if last_day else 'now'}" if named else ""
     asked_from = period.get("since", "")
     if to_come := bool(asked_from) and datetime.fromisoformat(asked_from) > now:
@@ -2870,19 +3078,16 @@ def history_page(backend: Backend, query: Mapping[str, list[str]], root: str = "
         jobs = ""
     else:
         nothing = f"No job ended {'from ' + dates if named else 'in these ' + (_period_words(period) if period else DAY_WORDS)}"
-        well: dict[tuple[object, str], Mapping[str, object]] = {}
-        for r in every if end == now else ():  # of a period long over, what came after is not looked up
-            if r["outcome"] == Outcome.WELL:
-                well.setdefault((r["project"], str(r["name"])), r)  # the newest comes first
-        failed = [r for r in every if r["outcome"] == Outcome.FAILED]
-        told = _ends(every, earlier if _comparable(backend, before, outside) else None,
-                     SAME_TIME if period else f"in the {DAY_WORDS} before", root, period) + _why_failed_card(failed, well, backend, root, now, titles, period)
+        told = "" if not every else (
+            _past_machines(_places(every, pool), earlier if _comparable(backend, before, outside) else None, "The same time before" if period else f"The {DAY_WORDS} before",
+                           root, period, () if whole else {part.title for part in parts})
+            + _why_failed_card(failed, backend, root, now, titles, period) + (_by_day(every, root, period) if several_days else ""))
         longest = max(PRESET_DAYS)
         wider = esc(urlencode({**keep, "since": _days_back(longest)}))
         further = f' <a class="go-to" href="{path}?{wider}#{HISTORY_ANCHOR}">Look in {longest} days →</a>' if chosen and keep.get("since") != _days_back(longest) else ""
-        listed = (_history_list(shown, day_words, backend, root, now, titles, query) if shown
-                  else f'<div class="empty"><strong>No job of {f"these days" if named else _period_words(period) if period else "the last " + DAY_WORDS} matches</strong>{further} {HISTORY_VIEW.clear(query, path)}</div>' if every else f'<div class="empty">{nothing}.</div>')
-        jobs = (f'<section class="card jobs-card past" aria-labelledby="{HISTORY_ANCHOR}"><div class="jobs-head"><div class="card-head"><h2 id="{HISTORY_ANCHOR}">{esc(title)}</h2></div>'
+        listed = (_history_list(parts, backend, root, now, titles, query) if shown
+                  else f'<div class="empty"><strong>No job of {"these days" if named else _period_words(period) if period else "the last " + DAY_WORDS} matches</strong>{further} {HISTORY_VIEW.clear(query, path)}</div>' if every else f'<div class="empty">{nothing}.</div>')
+        jobs = (f'<section class="card jobs-card past" aria-labelledby="{HISTORY_ANCHOR}"><div class="jobs-head"><div class="card-head"><h2 id="{HISTORY_ANCHOR}">{esc(title)}</h2>{f'<span class="meta">{jobs_view.counted(len(every), "job")}{"" if HISTORY_VIEW.setting(query, "sort") else ", newest first"}</span>' if every and not chosen else ""}</div>'
                 f'{_filters(HISTORY_VIEW.set_words(query), "history-filters", form, HISTORY_VIEW.clear(query, path))}</div>{listed}{pager}</section>')
     body = _template("history.html").substitute(
         title=f"{jobs_view.counted(len(every), 'job')} ended{'' if named else ' in ' + (_period_words(period) if period else DAY_WORDS)}" if records is not None and not to_come else "History",
