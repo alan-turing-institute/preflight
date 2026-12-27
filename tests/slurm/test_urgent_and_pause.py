@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -319,6 +320,32 @@ def test_site_admin_check_multi_gpu_plan_and_request_file(
     calls.clear()
     assert urgent.run([*argv[:-4], "--mem", "2G", "--gpu", "--cpus", "4", "--", "true"]) == 0
     assert ["scontrol", "requeue", "3"] in calls
+
+
+def test_urgent_work_says_where_it_may_run_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    site_file(tmp_path, monkeypatch)
+    path = tmp_path / "site.toml"
+    path.write_text(f'say_where = "enforce"\n{path.read_text()}')
+    monkeypatch.setattr(urgent.site_config, "is_admin", lambda _site, _user: True)
+    monkeypatch.setattr(urgent.submit.hand_in, "others", lambda *_a, gpu, **_k: ["gpus"] if gpu else ["cores"])
+    monkeypatch.setattr(urgent.submit, "keeper_running", lambda: True)
+    monkeypatch.setattr(gpu_jobs, "read_queue", list)
+    monkeypatch.setattr(urgent, "other_leases", list)
+    monkeypatch.setattr(urgent.audit, "unregistered", list)
+    monkeypatch.setattr(urgent, "free_on_nodes", lambda: None)
+    monkeypatch.setattr(urgent.subprocess, "run", lambda *_a, **_k: type("Done", (), {"returncode": 0, "stdout": "9", "stderr": ""})())
+    argv = ["--project", "p", "--what", "w", "--time", "0:10:00", "--name", "u", "--workdir", str(tmp_path)]
+    for more, said in ((("--mem", "1G", "--gpu"), "run on gpus.*best machine that is free when what runs here cannot be paused"), ((), "run on gpus"),
+                       (("--mem", "1G"), "run on cores.*gpujobs-submit --level high")):  # no --mem: the whole machine, its GPU too
+        assert urgent.run([*argv, *more, "--", "true"]) == 1
+        assert re.search(f"REFUSED: .*{said}", capsys.readouterr().err, re.DOTALL)
+    assert urgent.run([*argv, "--local-reason", " ", "--", "true"]) == 1
+    assert urgent.run([*argv, "--mem", "1G", "--local-reason", "it times this machine", "--", "true"]) == 0
+    assert gpu_jobs.read_sidecar("9")["local_reason"] == "it times this machine"
+    path.write_text(path.read_text().replace("enforce", "waiting"))
+    capsys.readouterr()
+    assert urgent.run([*argv, "--mem", "1G", "--", "true"]) == 0  # it runs at once: told, never refused
+    assert "warning: this job says neither" in capsys.readouterr().err
 
 
 def test_entry_runs_the_gate_before_anything_is_held_and_mem_auto_sizes_the_job(

@@ -275,7 +275,7 @@ class Measured:
         titles = {}
         for name, machine in visible(mine, user):
             title = machine.access.title or name
-            kinds = machine.accelerators if isinstance(machine, site_config.Outside) else ()
+            kinds = machine.timed if isinstance(machine, site_config.Outside) else ()
             titles |= {specs.key(name, machine, kind.name): title if _calls_here(machine) else f"{title} {kind.name}" for kind in kinds} or {name: title}
         return cls(specs.load(), measuring.under_way(), queue, titles, lambda target: measuring.may_time(mine.site, target.machine, user))
 

@@ -640,7 +640,7 @@ def cmd_user_check(site, args, modules) -> int:
             ("status.py runs as the user", [sys.executable, str(tools / "status.py")], f"check that {tools} is readable by the user"),
             ("submit.py --dry-run accepts a job from the user",
              [sys.executable, str(tools / "submit.py"), "--project", "usercheck", "--what", "user check", "--class", "restart",
-              "--cpus", "1", "--mem", "1G", "--no-check", "readiness check", "--dry-run", "--", "true"],
+              "--cpus", "1", "--mem", "1G", "--no-check", "readiness check", "--local-reason", "readiness check", "--dry-run", "--", "true"],
              f"check that {tools} is readable and the user is in account {site.account}"),
         ]
         if site.lease:

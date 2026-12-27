@@ -377,6 +377,7 @@ def test_a_running_job_moves_up_only_when_it_pays_and_nobody_waits(world: World)
     del world.jobs[waiting]
     world.step()
     assert gpu_jobs.read_json(folder / WISH) == {"to": ""}
+    assert world.state(job).begun_on == "cuda"  # a T4 and the card here are one kind: the move went on
     world.leaves(job)
     world.step()
     assert world.where(job) == "here" and not world.jobs[job].held
@@ -384,6 +385,27 @@ def test_a_running_job_moves_up_only_when_it_pays_and_nobody_waits(world: World)
     world.gpu_free = False
     world.step()
     assert world.where(job) == "free" and not (folder / WISH).exists()  # else it would leave again at once
+
+
+def test_a_run_that_has_begun_stays_on_its_kind_of_hardware(world: World) -> None:
+    xpu = dataclasses.replace(FREE, accelerators=(dataclasses.replace(FREE.accelerators[0], runs=site_config.Runs.XPU),))
+    world.site = dataclasses.replace(world.site, outside={"free": xpu})
+    world.gpu_free = False
+    job = world.hand_in("--runs", "cuda,xpu")
+    assert world.where(job) == "free"
+    world.at_work(job, "T4", for_s=1000)
+    world.leaves(job)  # before the placer ever saw it at work
+    world.gpu_free = True
+    world.step()
+    assert world.where(job) == "free" and world.state(job).begun_on == "xpu"
+    kept = record.of_job(gpu_jobs.read_sidecar(job)) / record.STATE
+    gpu_jobs.write_json(kept, {**gpu_jobs.read_json(kept), "of_a_later_version": 1})  # after a way back to older tools
+    assert world.state(job).begun_on == "xpu"
+    world.start(job)
+    files.note_refusal("free", "T4", world.now)
+    world.leaves(job, End.NOT_OPENED)
+    world.step()
+    assert world.where(job) == ""  # this machine's free card is of another kind
 
 
 def test_a_job_without_a_checkpoint_stays(world: World) -> None:
@@ -531,6 +553,39 @@ def cores(world: World, job: str) -> str:
     shown = world.jobs[job]
     assert not (shown.outside and shown.nowhere) and shown.cpus == (1 if shown.outside or shown.nowhere else 4)
     return shown.outside or ("" if shown.nowhere else "here")
+
+
+def test_a_job_without_a_gpu_goes_to_a_machine_that_fetches_its_work(world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """27 December 2026: the MacBook and the laptop stood ready, and of 254 such jobs none was ever offered to either."""
+    mine = site_config.Outside(site_config.OutsideKind.PULL, (site_config.Accelerator("M2", site_config.Runs.MPS, 10, 34.0, rate=1), site_config.Accelerator(CORES, site_config.Runs.CPU, 4, 14.0, rate=1)),
+                               spend_required=False, access=site_config.Access(title="My Mac"))
+    world.site = dataclasses.replace(world.site, outside={**world.site.outside, "mac": mine, "dear": dataclasses.replace(mine, spend_required=True)}, say_where=site_config.SayWhere.WAITING)
+    monkeypatch.setattr(sites_view, "saved", lambda *_a: sites_view.View(sites_view.Balance(world.now, Credit(30.0, "units", 0, free=True))))
+    asleep: list[str] = []
+    monkeypatch.setattr(places.lenders, "away", lambda *_a: "its lid is closed" if asleep else "")
+    here = world.hand_in(gpu=False)
+    assert cores(world, here) == "here"  # there is room here
+    del world.jobs[here]
+    world.cores_free = False
+    away = world.hand_in(gpu=False)
+    assert cores(world, away) == "mac" and files.load_work(world.folder(away) / "work.json").accelerators == (CORES,)
+    assert set(record.load_asked(record.of_job(gpu_jobs.read_sidecar(away))).works) == {"mac"}  # nothing that costs credit
+    del world.jobs[away]
+    asleep.append("closed")
+    assert cores(world, world.hand_in(gpu=False)) != "mac"
+    asleep.clear()
+    capsys.readouterr()
+    assert cores(world, world.hand_in(gpu=False, mem="20G")) != "mac" and "it needs 21 GB of memory, and that machine has 14" in capsys.readouterr().out
+    assert cores(world, few := world.hand_in("--cpus", "3", gpu=False)) == "mac"
+    del world.jobs[few]
+    world.site = dataclasses.replace(world.site, outside={"mac": dataclasses.replace(mine, accelerators=(dataclasses.replace(mine.accelerators[1], cores=3),))})
+    assert cores(world, world.hand_in(gpu=False)) != "mac" and "it needs 4 cores, and that machine lends 3" in capsys.readouterr().out
+    now = time.time()
+    for number, day, more in (("901", 1, {}), ("902", 1, {"local_reason": "x"}), ("903", 9, {}), ("904", 1, {"project": "q"}), ("905", 1, {"gpus": 4}), ("906", 1, {"asked_node": "n1"})):
+        gpu_jobs.update_sidecar(number, **{"project": "p", "submitted_at": now - day * 86400, "legs": [{"started_at": 1, "ended_at": 1 + 4.25 * 3600}], **more})
+    submit.submit(["--project", "p", "--what", "w", "--class", "restart", "--mem", "1G", "--workdir", str(world.repo), "--no-check", "x", "--name", "n", "--", "true"])
+    said = capsys.readouterr().err
+    assert "could also run on mac" in said and "week 4.2 hours of this project's jobs stayed" in said
 
 
 def test_a_job_without_a_gpu_goes_elsewhere_only_for_room_and_stays_there(world: World, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1077,32 +1132,49 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     assert "note: train: in the command, and also a folder here that does not go" in said and "of pkg only what git tracks goes (big.npy does not)" in said
 
 
-@pytest.mark.parametrize(("policy", "extra", "busy_here", "said"), [
-    ("enforce", (), True, None),
-    ("recommend", (), True, "allowed, but it would wait here"),
-    ("off", (), True, "not applicable"),
-    ("enforce", (), False, "fits now on n1"),
-    ("enforce", ("--local-reason", "it times this machine"), True, "allowed: declared reason: it times this machine"),
-    ("enforce", ("--max-jobs", "2"), True, "not applicable"),
-    ("enforce", ("--after", "77"), False, "it could also run on paid, free: with --fetch-back RESULTS"),
+REFUSED, TOLD, NOTHING = "refused", "told", "nothing"
+
+
+@pytest.mark.parametrize(("policy", "extra", "busy_here", "becomes"), [
+    ("enforce", ("--gpu",), False, REFUSED),  # also one that would start at once
+    ("enforce", (), False, REFUSED),  # also one without a GPU
+    ("enforce", ("--gpu", "--max-jobs", "2"), False, REFUSED),
+    ("enforce", ("--gpu", "--after", "77"), True, REFUSED),
+    ("enforce", ("--gpu", "--local-reason", "it times this machine"), True, NOTHING),
+    ("enforce", ("--gpu", "--node", "n1"), True, NOTHING),
+    ("waiting", ("--gpu",), True, REFUSED),
+    ("waiting", ("--gpu",), False, TOLD),
+    ("waiting", ("--gpu", "--after", "77"), True, TOLD),
+    ("waiting", ("--gpu", "--max-jobs", "2"), True, TOLD),  # it has chosen to share this card
+    ("waiting", (), True, TOLD),
+    ("recommend", ("--gpu",), True, TOLD),
+    ("off", ("--gpu",), True, NOTHING),
 ])
-def test_a_job_that_would_wait_says_where_its_results_go_or_why_it_stays(
-        world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str, extra: tuple[str, ...], busy_here: bool, said: str | None) -> None:
+def test_a_job_says_where_its_results_go_or_why_it_stays(
+        world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str, extra: tuple[str, ...], busy_here: bool, becomes: str) -> None:
     shared = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x", shards=12),))  # there a job without --max-jobs has a level too
-    world.site, world.gpu_free = dataclasses.replace(world.site, say_where=site_config.Policy(policy), nodes=(shared,)), not busy_here
+    world.site, world.gpu_free = dataclasses.replace(world.site, say_where=site_config.SayWhere(policy), nodes=(shared,)), not busy_here
     monkeypatch.setattr(submit, "known_to_slurm", lambda _: True)
-    argv = ["--project", "p", "--what", "w", "--class", "restart", "--gpu", "--mem", "10G", "--workdir", str(world.repo), "--no-check", "x", "--name", "n", *extra,
+    read: list[str] = []
+    monkeypatch.setattr(submit, "settle_reading", lambda *_a, **_k: read.append("read"))
+    others = "paid, free" if "--gpu" in extra else "lent"
+    if "--gpu" not in extra:
+        lend(world, gpus_free=1)
+    argv = ["--project", "p", "--what", "w", "--class", "restart", "--mem", "10G", "--workdir", str(world.repo), "--no-check", "x", "--name", "n", *extra,
             "--", str(tmp_path / "env" / "python"), "run.py", f"--out={tmp_path}/far.csv", f"{tmp_path}"]
     (tmp_path / "env").mkdir()
     (tmp_path / "env" / "python").touch()  # each machine has its own: no folder to name
-    if said is None:
-        with pytest.raises(submit.Refused, match="could also run on paid, free") as refused:
+    if becomes == REFUSED:
+        with pytest.raises(submit.Refused, match=f"could also run on .*{others}") as refused:
             submit.submit(argv)
         assert "--fetch-back DIR" in str(refused.value) and "--local-reason" in str(refused.value) and f"names {tmp_path}." in str(refused.value)
-        world.site = dataclasses.replace(world.site, outside={})  # a user with no other machine is asked nothing
+        assert ("without --max-jobs, which such a job cannot have" in str(refused.value)) == ("--max-jobs" in extra)
+        assert bool(read) == (policy == "waiting")  # one always refused is not read first, which takes minutes
+        world.site = dataclasses.replace(world.site, outside={}, remotes={})  # a user with no other machine is asked nothing
+    capsys.readouterr()
     job = submit.submit(argv)
-    assert (said or "not applicable") in capsys.readouterr().out
-    assert gpu_jobs.read_sidecar(job).get("local_reason") == (extra[1] if "--local-reason" in extra else None)
+    assert ("could also run on" in capsys.readouterr().err) == (becomes == TOLD)
+    assert gpu_jobs.read_sidecar(job).get("local_reason") == (extra[-1] if "--local-reason" in extra else None)
 
 
 def test_memory_that_nobody_shared_out_is_counted_once_and_the_submitter_is_told(world: World, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1156,7 +1228,7 @@ def test_a_waiting_job_is_told_once_of_a_free_gpu_that_nvidia_code_does_not_run_
     shut: list[str] = []
     monkeypatch.setattr(places.lenders, "away", lambda *_a: "its lid is closed" if shut else "")
     monkeypatch.setattr(submit, "known_to_slurm", lambda _job: True)
-    line = "My Mac (M2, an Apple GPU). If its code runs there too: --runs cuda,mps"
+    line = "My Mac (M2, an Apple GPU). If its code runs there too, and it is not compared with runs on another kind of GPU: --runs cuda,mps"
 
     def ordinary(*extra: str, mem: str = "10G") -> str:
         return submit.submit(["--project", "p", "--what", "w", "--class", "restart", "--gpu", "--mem", mem, "--repo", str(world.repo), "--workdir", str(world.repo),

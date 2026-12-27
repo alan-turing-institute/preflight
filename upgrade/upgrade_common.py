@@ -76,6 +76,8 @@ def submit(
         "restart",
         "--no-check",
         "the weekly upgrade's test job is itself the check",
+        "--local-reason",
+        "it tests the packages installed on this machine",
         "--name",
         name,
         *(["--gpu"] if gpu else []),

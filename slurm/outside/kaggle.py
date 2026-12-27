@@ -40,7 +40,7 @@ from outside.ssh_machine import GPU_USE
 RUN_SCRIPT = Path(kaggle_run.__file__).resolve()
 UNIT = "hours"
 #: Which hours a machine uses, by what it runs; `kaggle_tool.py credit` knows them by these words.
-HOURS = {Runs.CUDA: "gpu", Runs.XLA: "tpu", Runs.CPU: "none"}
+HOURS = {Runs.CUDA: "gpu", Runs.TPU: "tpu", Runs.CPU: "none"}
 #: Kaggle's own limit for a run is this much later than ours, for a command that is slow to end and for saving its results.
 SAVE_S = 480
 #: How much of the log holds its first line, and what is not worth looking for again.
@@ -167,7 +167,7 @@ class Kaggle(OwnTool):
         kinds = {HOURS.get(kind.runs, "") for kind in accelerators}
         if len(kinds) != 1 or "" in kinds:
             raise Refused("Kaggle counts GPU hours, TPU hours and runs on the processor alone each for themselves: give each kind an [outside.NAME] "
-                          "table of its own, with accelerators that run cuda, xla or cpu")
+                          "table of its own, with accelerators that run cuda, tpu or cpu")
         return kinds.pop()
 
     def credit(self) -> Credit:

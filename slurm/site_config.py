@@ -89,11 +89,20 @@ GITHUB_OFFER_HEADER = "X-Gpujobs-Github-Offer"
 
 
 class Policy(StrEnum):
-    """One closed set for every off/recommend/enforce site field (`cpus_from_history`, `memory_from_size`, `sharing_from_history`, `require_check`, `say_where`)."""
+    """One closed set for every off/recommend/enforce site field (`cpus_from_history`, `memory_from_size`, `sharing_from_history`, `require_check`)."""
 
     OFF = "off"  # do nothing: no query, no line
     RECOMMEND = "recommend"  # print what it would do; act as before
     ENFORCE = "enforce"  # do it (or refuse)
+
+
+class SayWhere(StrEnum):
+    """What a site does about a job that names neither its results folder, so that it may run elsewhere, nor why it stays (`say_where`), mildest first."""
+
+    OFF = "off"  # nothing
+    RECOMMEND = "recommend"  # tell it so, and queue it
+    WAITING = "waiting"  # refuse a job with a GPU that would wait here; tell every other
+    ENFORCE = "enforce"  # refuse it
 
 
 class InstallMode(StrEnum):
@@ -420,10 +429,15 @@ class Runs(StrEnum):
     """What a job's code must support to use an accelerator."""
 
     CUDA = "cuda"
-    XLA = "xla"  # TPUs
+    TPU = "tpu"  # Google's
     MPS = "mps"  # Apple GPUs
     XPU = "xpu"  # Intel GPUs
     CPU = "cpu"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Runs | None:
+        """The word for TPUs in tables written before 27 December 2026, when it named a compiler."""
+        return cls.TPU if value == "xla" else None
 
 
 @dataclass(frozen=True)
@@ -493,6 +507,11 @@ class Outside:
     access: Access = Access()  # who may use it, and from which projects (`access.py`)
     slurm: Remote | None = None  # the other slurm a table of `kind = "slurm"` stands for; no key of a table
     cluster: Cluster | None = None  # for `kind = "cluster"`
+
+    @property
+    def timed(self) -> tuple[Accelerator, ...]:
+        """The kinds that are timed and described apart: the cores of a machine with a GPU are timed with that GPU."""
+        return tuple(kind for kind in self.accelerators if kind.runs is not Runs.CPU) or self.accelerators
 
     def accelerator(self, name: str) -> Accelerator | None:
         return next((a for a in self.accelerators if a.name == name), None)
@@ -658,7 +677,7 @@ class Site:
     memory_from_size: Policy = Policy.RECOMMEND  # memory for a job given --size, from runs of its project and unit (D48)
     sharing_from_history: Policy = Policy.RECOMMEND  # the share of a card a GPU job asks for, from how busy its program kept it (D82)
     require_check: Policy = Policy.RECOMMEND  # every submission states --check or --no-check REASON (D47)
-    say_where: Policy = Policy.OFF  # a GPU job that would wait names its results folder, so that it may run elsewhere, or says why it stays (D82)
+    say_where: SayWhere = SayWhere.OFF  # a job names its results folder, so that it may run elsewhere, or says why it stays (D82, D111)
     idle_alternative: str = ""  # a `[remote.NAME]` a local GPU job that cannot start now is refused for while it is idle; "" = none
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
     part_time_group: str = ""  # Unix group (and admins) allowed on the part_time partition (AllowGroups); "" = every user
@@ -1359,7 +1378,7 @@ def parse(raw: dict[str, Any]) -> Site:
             "memory_from_size": Policy.RECOMMEND.value,
             "sharing_from_history": Policy.RECOMMEND.value,
             "require_check": Policy.RECOMMEND.value,
-            "say_where": Policy.OFF.value,
+            "say_where": SayWhere.OFF.value,
             "idle_alternative": "",
             "part_time_group": "",
             "pause_lower_levels": False,
@@ -1484,7 +1503,7 @@ def parse(raw: dict[str, Any]) -> Site:
         memory_from_size=_enum(Policy, top["memory_from_size"], "memory_from_size"),
         sharing_from_history=_enum(Policy, top["sharing_from_history"], "sharing_from_history"),
         require_check=_enum(Policy, top["require_check"], "require_check"),
-        say_where=_enum(Policy, top["say_where"], "say_where"),
+        say_where=_enum(SayWhere, top["say_where"], "say_where"),
         idle_alternative=_idle_alternative(top["idle_alternative"], remotes),
         tuning=_parse_tuning(top["tuning"]),
         part_time_group=top["part_time_group"],

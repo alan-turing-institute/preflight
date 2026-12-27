@@ -32,6 +32,10 @@ from placement.rules import HOUR_S, Network, Paid, Place
 
 #: What `--only` calls this slurm's own machines.
 HERE = "here"
+#: What the GPUs of a slurm of ours are.
+HERE_RUNS = Runs.CUDA
+#: A kind of hardware for a reader.
+RUNS_ON = {Runs.CUDA: "an NVIDIA GPU", Runs.MPS: "an Apple GPU", Runs.XPU: "an Intel GPU", Runs.TPU: "a TPU", Runs.CPU: "a processor"}
 UNKNOWN_MEMORY = "how much memory it needs is not known: say --mem, or --card-gb for the GPU's part"
 
 
@@ -121,9 +125,18 @@ class Now:
         else:
             self.before_here += self.parts(here.gpus, here.shards)
 
-    def options(self, asked: Asked, works: Mapping[str, Work], job: str = "", *, elsewhere_before: bool = False, drives: bool = False) -> list[Option]:
+    def runs_of(self, site: str, kind: str) -> Runs | None:
+        """The hardware of a kind of machine at `site` ("": this slurm's own); None when it is no longer among the user's machines."""
+        if not site:
+            return HERE_RUNS
+        there = {**self.mine.site.remotes, **self.mine.site.outside}.get(site)
+        return next((one.runs for one in lenders.terms(there).accelerators if one.name == kind), None) if there else None
+
+    def options(self, asked: Asked, works: Mapping[str, Work], job: str = "", *, elsewhere_before: bool = False, drives: bool = False,
+                begun_on: str = "") -> list[Option]:
         """Every place for the job, the fastest first. `elsewhere_before`: it has run on another machine, from the frozen copy. `drives`: it
-        has its core here for that already."""
+        has its core here for that already. `begun_on`: the kind of hardware its run has begun on, which a job that goes on from its
+        checkpoints stays on."""
         asked = replace(asked, excluded=self._barred(asked, job))
         found = [self._here(asked, elsewhere_before=elsewhere_before)]
         for name, why in asked.out.items():
@@ -144,6 +157,10 @@ class Now:
         if asked.only:
             found = [option if admitted(asked.only, option) else replace(option, place=replace(option.place, out=option.place.out or f"it is to run only on {', '.join(asked.only)}"))
                      for option in found]
+        if begun_on and asked.resumes:
+            stays = f"its run has begun on {RUNS_ON[Runs(begun_on)]}, and a run stays on one kind"
+            found = [option if option.place.out or self.runs_of(option.site, option.kind) == begun_on else
+                     replace(option, place=replace(option.place, out=stays)) for option in found]
         if not (drives or found[0].place.out) and (none := self._no_core(asked)):  # one that cannot run here waits for its core in its turn
             found = [replace(option, busy=option.busy or none) if option.site and not self._core_comes(option.site, job) else option for option in found]
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
@@ -189,7 +206,7 @@ class Now:
         changed = code_changed(asked) if elsewhere_before else ""
         place = Place("", "this cluster" if cpu_only and len(self.mine.site.nodes) > 1 else node.access.title or node.name, self._ms(asked, node.name, node),
                       out=f"{changed} was changed here since the job was handed in, and it has run elsewhere from the old copy" if changed else
-                      "" if cpu_only or Runs.CUDA in asked.runs else "its code does not run on an NVIDIA GPU")
+                      "" if cpu_only or HERE_RUNS in asked.runs else f"its code does not run on {RUNS_ON[HERE_RUNS]}")
         if self.rooms is None:
             return Option(place, busy="slurm does not say what is free")
         shards = asked.here.shards
@@ -209,7 +226,7 @@ class Now:
         good = good if isinstance(good, sites_view.Reading) else None
         cards = good.cards or (good.facts.cards if good.facts else ()) if good else ()
         here, kind = asked.here, lenders.CORES if asked.here.cpu_only else lenders.ANY_GPU
-        out = left or ("" if here.cpu_only or Runs.CUDA in asked.runs else "its code does not run on an NVIDIA GPU")
+        out = left or ("" if here.cpu_only or HERE_RUNS in asked.runs else f"its code does not run on {RUNS_ON[HERE_RUNS]}")
         if good and not out and here.cpu_only:
             out = f"it needs {here.cpus} cores, and that machine has {good.cpus}" if here.cpus > good.cpus else "" if here.mem_mb <= good.mem_mb else (
                 f"it needs {here.mem_mb / site_config.SLURM_MB_PER_GB:.0f} GB of memory, and that machine has {good.mem_mb / site_config.SLURM_MB_PER_GB:.0f}")
@@ -268,7 +285,8 @@ class Now:
             place = Place(f"{name}@{kind.name}", f"{there.access.title or name} {kind.name}", self._ms(asked, name, there, kind.name),
                           0.0 if free_credit or lapses else price, credit.unit if credit else "", kind.name in there.cheap,
                           kind.name in asked.named, math.inf if there.kind is OutsideKind.PULL else there.session_max_h * HOUR_S)  # nobody ends a machine of one's own
-            why = out or ("" if kind.runs in asked.runs else f"its code does not run on {kind.runs}") or short_of_memory(asked, kind.memory_gb or None, kind.ram_gb)
+            why = out or ("" if kind.runs in asked.runs else f"its code does not run on {RUNS_ON[kind.runs]}") or (
+                f"it needs {asked.here.cpus} cores, and that machine lends {kind.cores}" if asked.here.cpu_only and asked.here.cpus > kind.cores else "") or short_of_memory(asked, kind.memory_gb or None, kind.ram_gb)
             why = why or (f"only for a job that names it: --accel {kind.name}" if not place.named and lenders.by_name_only(there, kind.name) else "")
             why = why or ("" if asked.resumes else rules.cut_off(place, price, mine))
             left_s = max(mine, 0.0) / place.price * HOUR_S if place.paid and mine is not None else math.inf

@@ -637,7 +637,7 @@ def opened(page: str, anchor: str) -> str:
 def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Seen by the owner: the page still had this slurm's machines alone, and a job on a machine that calls here read "on" the node it waits at."""
     fake, view = Fake("bob"), app.pool_view
-    tpu = site_config.Accelerator("v9", site_config.Runs.XLA, 8, 64.0)
+    tpu = site_config.Accelerator("v9", site_config.Runs("xla"), 8, 64.0)  # the word of older tables
     mac = site_config.Outside(site_config.OutsideKind.PULL, (tpu,), access=site_config.Access(title="Mac <b>"))
     site = app.replace(gpu_jobs.load_site(), outside={"mac": mac})
     jobs = [queued("7", "alice"), app.replace(queued("8", "bob"), name="p:resume:lid", gpus=0, outside="mac"), app.replace(queued("9", "bob"), name="p:resume:cores", gpus=0),

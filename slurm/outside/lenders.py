@@ -79,7 +79,8 @@ def lender(name: str, site: Outside, work: Work | None = None) -> Provider:
     if site.kind is OutsideKind.KAGGLE:
         return Kaggle.of(site.tool, site.env_file, hours=Kaggle.hours_of(site.accelerators), idle_stop_s=site.idle_stop_s)
     if site.kind is OutsideKind.PULL:
-        return Pull(spool.of(name), site.sync_every_s)
+        return Pull(spool.of(name), site.sync_every_s, idle_stop_s=site.idle_stop_s,
+                    lent_cores={kind.name: kind.cores for kind in site.accelerators if kind.runs is Runs.CPU})
     whose = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{gpu_jobs.load_site().cluster_name}-{gpu_jobs.current_user()}")
     if site.kind is OutsideKind.CLUSTER and site.cluster:
         return Cluster(site.cluster.login, whose, terms=site, login=Login(site.cluster.login, files.site_dir(name) / "signed-out"))

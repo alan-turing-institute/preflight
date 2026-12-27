@@ -200,6 +200,7 @@ class Pass:
     # -- one job ----------------------------------------------------------------------------------------------------------
 
     def _place(self, one: Placed, works: Mapping[str, There]) -> None:
+        one = self._note_hardware(one, works)
         if one.job.active:
             if one.is_here() or any(spell.begun and not spell.queued for there in works.values() for spell in there.open):
                 self._settle(one, waiting_since=0.0)  # else its driver only asks for a machine: it still waits
@@ -227,6 +228,16 @@ class Pass:
             return  # its driver goes on with that machine when it starts again
         self._wait(one, works, held)
 
+    def _note_hardware(self, one: Placed, works: Mapping[str, There]) -> Placed:
+        """Keep the kind of hardware the job's run has begun on, here or elsewhere: it is where the job first ran. A job without a GPU has none."""
+        if one.state.begun_on or one.asked.here.cpu_only:
+            return one
+        for stay in sorted(stays(one, works, self.now), key=lambda stay: stay.start):
+            site, _, kind = stay.where.partition("@")
+            if runs := self.free.runs_of(site, kind):
+                return dataclasses.replace(one, state=self._settle(one, begun_on=str(runs)))
+        return one
+
     @staticmethod
     def _own_pause(one: Placed, works: Mapping[str, There]) -> Path | None:
         """The folder that names the pause the job is in, when it, or an earlier pass, made it."""
@@ -245,7 +256,7 @@ class Pass:
     def _options(self, one: Placed, works: Mapping[str, There]) -> list[Option]:
         before = any(spell.begun and not spell.queued for there in works.values() for spell in there.spells)
         found = self.free.options(one.asked, {name: there.work for name, there in works.items()}, one.job.job_id, elsewhere_before=before,
-                                  drives=one.job.active and not one.is_here())
+                                  drives=one.job.active and not one.is_here(), begun_on=one.state.begun_on)
         self.choices[one.job.job_id] = found
         return found
 

@@ -70,13 +70,15 @@ def test_a_machine_is_saved_as_the_site_file_would_hold_it(home: Path, capsys: p
 def test_a_machine_that_fetches_its_jobs_adds_itself_and_takes_its_key_along(home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     keys = home / "keys"
     monkeypatch.setattr(pool.outside_door, "KEY_FILE", keys)
-    facts = json.dumps(pull_worker.facts())
+    facts = json.dumps(pull_worker.facts() | {"runs": "mps"})
     words = ["add", "mac", "--kind", "pull", "--worker-key", "ssh-ed25519 AAAA gpujobs-worker-mac", "--facts", facts, "--yes"]
     assert pool.main(["add", "mac", "--kind", "pull", "--yes"]) == 1 and "adds itself" in capsys.readouterr().err
     assert pool.main([*words[:5], 'ssh-ed25519 AAAA" x\nssh-rsa B', *words[6:]]) == 1 and not keys.exists()
     assert pool.main(words) == pool.main([word.replace("AAAA", "BBBB") for word in words]) == 0  # installed there a second time
     mac = machines.mine(gpu_jobs.load_site()).site.outside["mac"]
     assert mac.kind is site_config.OutsideKind.PULL and not mac.spend_required and mac.accelerators[0].name == json.loads(facts)["name"]
+    assert [kind.runs for kind in mac.accelerators][1:] == [site_config.Runs.CPU] and 1 <= mac.accelerators[1].cores <= mac.accelerators[0].cores  # its cores too, in part
+    assert mac.accelerators[1].ram_gb < mac.accelerators[0].ram_gb and mac.timed == mac.accelerators[:1]
     assert keys.read_text().count("outside_door.py mac") == 1 and "BBBB" in keys.read_text()
     assert pool.main(["remove", "mac"]) == 0 and not keys.read_text() and not machines.path_of("mac").exists()
 

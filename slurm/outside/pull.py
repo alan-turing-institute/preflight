@@ -10,14 +10,15 @@ import json
 import math
 import shutil
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 import fetch_record
 import remote
 
-from outside import aside, environment, kaggle_run, packed, pull_run, spool
+from outside import aside, environment, gpu_time, kaggle_run, packed, pull_run, spool
 from outside.arrivals import Arrivals
 from outside.provider import (
     Credit,
@@ -33,7 +34,7 @@ from outside.ssh_machine import LOG_BYTES
 
 UNIT = "hours"
 #: What travels with the work: the runner, and what it uses.
-TOOLS = (*(Path(module.__file__).resolve() for module in (pull_run, kaggle_run, aside)), remote.IMPORT_CHECK, environment.THERE)
+TOOLS = (*(Path(module.__file__).resolve() for module in (pull_run, kaggle_run, aside, gpu_time)), remote.IMPORT_CHECK, environment.THERE)
 #: Beyond the command's grace: the worker calls every 10 s while it has work, and the last results travel.
 STOP_TRAVEL_S = 25.0
 LOOK_S = 0.5
@@ -47,6 +48,8 @@ class PullRun:
     sync_every_s: float
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
+    threads: int = 0  # for the command's arithmetic, where only some of the cores are lent; 0: its own choice
+    idle_stop_s: float = 0.0  # its command may leave the GPU unused so long; 0: no such rule (a kind without a GPU)
 
     @property
     def _folder(self) -> Path:
@@ -57,7 +60,9 @@ class PullRun:
         if there is None:
             raise Unreachable(f"what the worker of {work.site} says of itself cannot be read")
         root = Path(there.root, self.name)
-        plan = packed.plan_of(work, check=check, limit_s=until - self.clock(), root=root) | {"sync_every_s": self.sync_every_s}
+        plan = packed.plan_of(work, check=check, limit_s=until - self.clock(), root=root) | {"sync_every_s": self.sync_every_s, "idle_stop_s": self.idle_stop_s}
+        if self.threads:  # nothing there holds a job to the cores that are lent; what the command sets itself counts
+            plan["command"] = ["env", f"OMP_NUM_THREADS={self.threads}", *plan["command"]]
         beside = self._folder / f"{spool.WORK}.part"
         try:
             packed.pack(work, beside, TOOLS, {pull_run.PLAN: json.dumps(plan)})
@@ -81,7 +86,7 @@ class PullRun:
         began = taken.stat().st_mtime if taken.exists() else None
         if (end := self._outcome()) is not None:
             why = "it was told to stop before this start of the job" if end.get("stopped") else str(end.get("why", ""))
-            return Status(Phase.ENDED, end.get("exit"), time_up=bool(end.get("time_up")), began=began, over=end.get("over"),
+            return Status(Phase.ENDED, end.get("exit"), idle=bool(end.get("idle")), time_up=bool(end.get("time_up")), began=began, over=end.get("over"),
                           refused=str(end.get("refused", "")), unbegun=True, why=why)
         if began is None and not waits:
             return Status(Phase.UNSTARTED)
@@ -120,6 +125,8 @@ class Pull:
     results_while_running: bool = True
     goes_on_alone: bool = True
     clock: Callable[[], float] = time.time
+    idle_stop_s: float = 900.0
+    lent_cores: Mapping[str, int] = MappingProxyType({})  # of each kind there without a GPU
 
     def credit(self) -> Credit:
         if spool.worker(self.spool) is None:
@@ -134,7 +141,8 @@ class Pull:
         return [path.name for path in spool.runs(self.spool)]
 
     def _run(self, name: str, accelerator: str) -> PullRun:
-        return PullRun(name, accelerator, self.spool, self.sync_every_s, self.clock)
+        return PullRun(name, accelerator, self.spool, self.sync_every_s, self.clock,
+                       idle_stop_s=0.0 if accelerator in self.lent_cores else self.idle_stop_s, threads=self.lent_cores.get(accelerator, 0))
 
     def attach(self, name: str, accelerator: str) -> PullRun | None:
         return self._run(name, accelerator) if (self.spool / name).is_dir() else None

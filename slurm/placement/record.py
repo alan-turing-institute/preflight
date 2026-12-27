@@ -96,6 +96,7 @@ class State:
     waiting_since: float = 0.0  # since when it could start and has not; 0: it runs, or waits for something else
     behind: str = ""  # the job it was made to wait for (`placer`, a job with only one machine keeps its turn)
     why: str = ""  # why it is where it is, for a reader
+    begun_on: str = ""  # the kind of hardware (`site_config.Runs`) its run has begun on
 
 
 def base() -> Path:
@@ -140,8 +141,8 @@ def save_state(folder: Path, state: State) -> None:
 def load_state(folder: Path) -> State:
     raw = gpu_jobs.read_json(folder / STATE) or {}
     try:
-        return gpu_jobs.typed(State(**raw))
-    except TypeError:  # of another version, or damaged
+        return gpu_jobs.typed(State(**{name: value for name, value in raw.items() if name in State.__dataclass_fields__}))  # a newer version's fields are left
+    except TypeError:  # damaged
         return State()
 
 

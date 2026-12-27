@@ -60,7 +60,7 @@ from outside.provider import Refused as ServiceRefused
 from outside.provider import Unreadable
 from placement import record as placed_record
 from placement.rules import Paid
-from site_config import Node, OutsideKind, Remote, SiteError
+from site_config import Node, OutsideKind, Remote, Runs, SiteError
 
 #: A machine's name is a file name, a word of `--site` and part of the notes about it.
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*", re.ASCII)
@@ -398,7 +398,7 @@ def kinds_there(host: str, setup: str, rate: Callable[[int], float] | None, run:
         if name in kinds:  # a partition of several sorts of nodes: the first stands for it
             continue
         share_gb = int(memory.rstrip("+")) * gpu_jobs.SLURM_MB / gpu_jobs.GB / each
-        kinds[name] = {"name": name, "runs": str(site_config.Runs.CUDA), "cores": max(int(cores.rstrip("+")) // each, 1), "ram_gb": math.floor(share_gb * 10) / 10,
+        kinds[name] = {"name": name, "runs": str(Runs.CUDA), "cores": max(int(cores.rstrip("+")) // each, 1), "ram_gb": math.floor(share_gb * 10) / 10,
                        **({"rate": rate(each)} if rate else {}), **({"options": words} if (words := [*([] if marked.endswith("*") else [f"--partition={partition}"]), *([f"--gres=gpu:{cards[1]}:1"] if cards[1] else [])]) else {})}
         longest = min(longest, _hours(limit))
     if not kinds:
@@ -432,8 +432,10 @@ def values_of(arguments: argparse.Namespace, run: sites_view.Runner = subprocess
     if a.kind == OutsideKind.PULL:
         try:
             kind = json.loads(a.facts or "")
-            table: dict[str, object] = PULL_TABLE | {"kind": a.kind, "accelerators": [
-                {key: kind[key] for key in ("name", "runs", "cores", "ram_gb")} | {"rate": 1}]}  # so that the account book counts its hours
+            kinds = [{key: kind[key] for key in ("name", "runs", "cores", "ram_gb")} | {"rate": 1}]  # so that the account book counts its hours
+            if kind["runs"] != Runs.CPU:
+                kinds.append({"name": lenders.CORES, "runs": str(Runs.CPU), "cores": max(int(kind["cores"] * CORES_LENT), 1), "ram_gb": round(kind["ram_gb"] * MEMORY_LENT, 1), "rate": 1})
+            table: dict[str, object] = PULL_TABLE | {"kind": a.kind, "accelerators": kinds}
         except (ValueError, KeyError, TypeError):
             raise Refused(ADDS_ITSELF) from None
         given: dict[str, object] = {"torch_python": kind.get("torch_python")}
@@ -463,6 +465,8 @@ def values_of(arguments: argparse.Namespace, run: sites_view.Runner = subprocess
 ADDS_ITSELF = ("a machine that accepts no logins adds itself: run on it `ssh HOST gpujobs-pool worker | python3 - install --host HOST --name NAME`, "
                "HOST being how ssh reaches this machine from there")
 #: A machine of one's own that fetches its work: nothing to pay, no time limit (D4), and it is soon back after a nap.
+#: What such a machine lends to a job without a GPU, beside its owner's own work: the shares the first laptop was given (D22). Its table says it, to be edited.
+CORES_LENT, MEMORY_LENT = 0.4, 0.4
 PULL_TABLE = {"repos_refused": [], "spend_required": False, "session_max_h": 720, "retry_no_machine_s": 600}
 
 

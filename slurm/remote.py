@@ -316,7 +316,7 @@ def require_remote_checks(remote: site_config.Remote) -> None:
 
 
 def chosen_by_its_user(submit_command: str) -> str:
-    """Words for a shell line there: a reason to run on that site, when its `submit.py` takes one. A GPU job that has to wait there would else be
+    """Words for a shell line there: a reason to run on that site, when its `submit.py` takes one. A job would else be
     refused by that site's own rule (`say_where`, `idle_alternative`), though its user or the placer has chosen the site."""
     return f"$({submit_command} --help 2>/dev/null | grep -q -- --local-reason && echo --local-reason=chosen-by-its-user)"
 
@@ -409,7 +409,7 @@ def submit(arguments: argparse.Namespace, site: site_config.Site, build: tuple[s
     python = interpreter(arguments)
     further = onward(arguments, remote) if getattr(arguments, "onward", "") else []
     env = ["env", f"{arguments.data_env}={remote.data_root}"] if arguments.data_env and not further else []  # else the last machine's own folder counts
-    chosen = f"{chosen_by_its_user(remote.submit_command)} " if arguments.gpus and not further else ""
+    chosen = f"{chosen_by_its_user(remote.submit_command)} " if not further else ""
     line = f"{remote.submit_command} {chosen}{shlex.join([*forwarded(arguments, env, remote.takes_reading), *further, '--', *env, *arguments.command])}"
     command = there_line(remote.setup, open_files.LINE + line, inside)  # slurm hands the limits of this shell on to the job (slurm.conf(5), PropagateResourceLimits)
     print(f"[remote] {len(files)} code file(s) and {len(data)} data folder(s) -> {remote.host}:{root}"

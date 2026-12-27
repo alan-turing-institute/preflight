@@ -90,7 +90,7 @@ def test_sync_then_submit_in_the_same_place_with_the_same_arguments(
     assert "--gpus 1" in submitted and "--mem 8G" in submitted and submitted.endswith("-- python run.py 'a b'")
     assert "--max-jobs" not in submitted  # none asked: the other site decides, never the text "None"
     remote.submit(arguments(repo, gpus=0), SimpleNamespace(remotes={"turing": REMOTE}))
-    assert "--local-reason" not in box.calls[-1][-1]  # no rule of that site holds a job without a GPU
+    assert chosen in box.calls[-1][-1]  # one without a GPU too: that site may ask every job why it stays
 
 
 def test_every_call_of_a_submission_shares_one_connection_that_is_not_the_fetch_services(

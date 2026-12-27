@@ -7,6 +7,8 @@ It sets the work up, runs the command within its time, and packs what that write
 from where the worker sends it. Its own end is `RUN/outcome.json`, written last. The worker tells it by files in RUN: `stop` holds the
 seconds the command gets to end, and while `freeze` is there the command stands still.
 
+A command that was given a GPU and leaves it unused for the plan's `idle_stop_s` is ended (`gpu_time.py`), as on Colab and Kaggle.
+
 Time is counted by a clock that stands still while the machine sleeps, so a closed lid costs the work none of its time.
 """
 
@@ -24,7 +26,7 @@ import time
 from pathlib import Path
 
 if __package__:  # here, beside the others of the package; there they lie in one folder
-    from outside import aside
+    from outside import aside, gpu_time
     from outside.kaggle_run import (
         PROJECT,
         TAIL,
@@ -37,6 +39,7 @@ if __package__:  # here, beside the others of the package; there they lie in one
     )
 else:
     import aside
+    import gpu_time
     from kaggle_run import (
         PROJECT,
         TAIL,
@@ -50,6 +53,8 @@ else:
 
 PLAN, OUTCOME, OUT, LOG, ALIVE, STOP, FREEZE, COMMAND = "plan.json", "outcome.json", "out", "log", "alive", "stop", "freeze", "command.json"
 LOOK_S = 0.5
+#: How often the GPU is looked at, at most: a look reads the machine's own lists, and the limit is minutes long.
+GPU_LOOK_S = 30.0
 #: A file unchanged for this long is packed as it is; of a newer one a copy that `aside.py` proved whole.
 SETTLED_S = 60
 #: What the command left behind may still be saving: it gets this long.
@@ -71,6 +76,31 @@ def began(pid: int) -> str:
     """When a process started, as `ps` says it: with its number that names one process, also after a restart of the machine."""
     done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, check=False, env={**os.environ, "LC_ALL": "C"})
     return done.stdout.decode(errors="replace").strip()
+
+
+class Unused:
+    """For how long the GPU time of a command's processes has stood still. Any change of the sum counts as use: a process that ends takes
+    its time out of it. A figure the machine does not tell counts for nothing against the job."""
+
+    def __init__(self, group_id: int, limit_s: float) -> None:
+        self.group, self.limit_s, self.every = group_id, limit_s, min(GPU_LOOK_S, limit_s / 4)
+        self.still, self.figure, self.looked, self.said = 0.0, None, time.monotonic(), False
+
+    def held(self) -> None:
+        """The command stands still: that time is not its own."""
+        self.looked = time.monotonic()
+
+    def too_long(self) -> bool:
+        now = time.monotonic()
+        if now - self.looked < self.every:
+            return False
+        figure = gpu_time.used(self.group)
+        if figure is None and not self.said:
+            self.said = True
+            say("[there] this machine does not tell how long the GPU was used: the job is not stopped for leaving it unused")
+        self.still = self.still + (now - self.looked) if figure is not None and figure == self.figure else 0.0
+        self.figure, self.looked = figure, now
+        return self.still >= self.limit_s
 
 
 def put_json(path: Path, value: object) -> None:
@@ -99,16 +129,20 @@ class Run:
         except (OSError, ValueError):
             return None
 
-    def _follow(self, argv: list[str], cwd: Path, sync_every_s: float = 0.0) -> tuple[int, str]:
-        """Run it until it ends, is told to stop, or its time is up: its code, and which of the last two it was."""
+    def _follow(self, argv: list[str], cwd: Path, sync_every_s: float = 0.0, idle_stop_s: float = 0.0) -> tuple[int, str]:
+        """Run it until it ends, is told to stop, its time is up, or it has left the GPU unused for `idle_stop_s` (0: no such rule): its code,
+        and which of the last three it was."""
         process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True)
+        unused = Unused(process.pid, idle_stop_s) if idle_stop_s else None
         try:
             put_json(self.folder / COMMAND, {"pid": process.pid, "began": began(process.pid)})
-            return self._until_it_ends(process, sync_every_s)
+            return self._until_it_ends(process, sync_every_s, unused)
         finally:
+            if unused and unused.figure is not None:
+                say(f"[there] this job's use of the GPU, by the machine's own count (seconds on most): {unused.figure:.1f}")
             group(process.pid, signal.SIGKILL)  # whatever goes wrong here, nothing of it is left behind
 
-    def _until_it_ends(self, process: subprocess.Popen, sync_every_s: float) -> tuple[int, str]:
+    def _until_it_ends(self, process: subprocess.Popen, sync_every_s: float, unused: Unused | None) -> tuple[int, str]:
         why, kill_at, frozen, synced = "", 0.0, False, time.monotonic()
         while process.poll() is None:
             time.sleep(LOOK_S)
@@ -122,6 +156,13 @@ class Run:
             elif not why and frozen != (self.folder / FREEZE).exists():
                 frozen = not frozen
                 group(process.pid, signal.SIGSTOP if frozen else signal.SIGCONT)
+            if unused and not why:
+                if frozen:
+                    unused.held()
+                elif unused.too_long():
+                    why, kill_at = "idle", now + self.plan["grace_s"]
+                    say(f"[there] the GPU was left unused for {unused.limit_s / 60:g} minutes: the command is ended")
+                    group(process.pid, signal.SIGTERM)
             if sync_every_s and now - synced >= sync_every_s and not self._unsent():  # else an unreachable pool would fill this disk
                 synced = now
                 self._pack(ended=False)
@@ -198,7 +239,7 @@ class Run:
                 raise CannotRun(f"{what} failed (exit {code}): {self._tail()}")
         self.home = [files(folder) for folder in self.results]
         time.sleep(TICK_S)
-        code, why = self._follow(self.plan["command"], inside, self.plan["sync_every_s"])
+        code, why = self._follow(self.plan["command"], inside, self.plan["sync_every_s"], self.plan.get("idle_stop_s", 0.0))
         trouble = self._last()
         return {"exit": code, **({why: True} if why else {}), **({"refused": f"the command ended with {code}, but {trouble}"} if trouble else {})}
 

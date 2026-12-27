@@ -7,11 +7,14 @@ import dataclasses
 import io
 import json
 import os
+import plistlib
+import signal
 import subprocess
 import sys
 import tarfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +22,18 @@ import machines
 import outside_door
 import pytest
 import site_config
-from outside import aside, kaggle_run, packed, pull, pull_run, pull_worker, spool
+import tomllib
+from outside import (
+    aside,
+    gpu_time,
+    kaggle_run,
+    lenders,
+    packed,
+    pull,
+    pull_run,
+    pull_worker,
+    spool,
+)
 from outside.arrivals import Arrivals
 from outside.provider import (
     NoMachine,
@@ -416,7 +430,7 @@ def test_what_runs_there_needs_only_pythons_own_library() -> None:
     old = Path.home() / ".local/share/uv/python/cpython-3.9-linux-aarch64-gnu/bin/python3.9"
     python = str(old) if old.exists() else sys.executable
     folder = Path(pull_run.__file__).parent
-    for name in ("pull_worker", "pull_run"):
+    for name in ("pull_worker", "pull_run", "gpu_time"):
         done = subprocess.run([python, "-S", "-c", f"import {name}"], cwd=folder, capture_output=True, text=True, check=False)
         assert done.returncode == 0, done.stderr
     assert json.dumps(pull_worker.facts())
@@ -443,3 +457,154 @@ def test_a_linux_machine_offers_its_intel_gpu_and_stands_still_on_battery(tmp_pa
     assert pull_worker.on_battery()
     (tmp_path / "power" / "AC1" / "online").write_text("1\n")
     assert not pull_worker.on_battery()
+
+
+@pytest.mark.parametrize(("figure", "frozen", "why", "ends_at"), [
+    (lambda _: 5.0, (0, 0), "idle", 925),  # stands still from the first look on
+    (lambda now: now, (0, 0), "time_up", 2000),  # rises with use
+    (lambda _: None, (0, 0), "time_up", 2000),  # this machine does not tell
+    (lambda _: 5.0, (100, 1100), "idle", 1925),  # the 1000 s it stood still on the owner's word are not its own
+], ids=["unused", "used", "unknown", "frozen"])
+def test_a_command_that_leaves_the_gpu_unused_is_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+                                                       figure: Callable[[float], float | None], frozen: tuple[int, int], why: str, ends_at: int) -> None:
+    now, sent, looks = [0.0], [], []
+
+    def sleep(seconds: float) -> None:
+        now[0] += 5  # a coarser step than the real one: the whole run is a few hundred turns
+        (tmp_path / pull_run.FREEZE).touch() if frozen[0] <= now[0] < frozen[1] else (tmp_path / pull_run.FREEZE).unlink(missing_ok=True)
+
+    def used(_: int) -> float | None:
+        looks.append(now[0])
+        return figure(now[0])
+
+    monkeypatch.setattr(pull_run, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    monkeypatch.setattr(pull_run, "group", lambda _, what: sent.append(what) or False)
+    monkeypatch.setattr(pull_run.gpu_time, "used", used)
+    (tmp_path / pull_run.PLAN).write_text(json.dumps({"limit_s": 2000, "results": [], "grace_s": 1}))
+    ran = pull_run.Run(tmp_path)
+    process = SimpleNamespace(pid=1, returncode=-signal.SIGTERM, poll=lambda: -signal.SIGTERM if signal.SIGTERM in sent else None)
+    assert ran._until_it_ends(process, 0.0, pull_run.Unused(1, 900.0))[1] == why
+    assert abs(now[0] - ends_at) <= 35
+    assert min(later - earlier for earlier, later in pairwise(looks)) >= pull_run.GPU_LOOK_S
+    assert capsys.readouterr().out.count("does not tell") == (figure(0) is None)
+
+
+@pytest.mark.parametrize("limit", [{"idle_stop_s": 0.2}, {}], ids=["a plan with the rule", "one from before it"])
+def test_only_the_jobs_own_command_is_held_to_using_the_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: dict[str, float]) -> None:
+    monkeypatch.setattr(pull_run, "LOOK_S", 0.02)
+    monkeypatch.setattr(pull_run, "TICK_S", 0)
+    monkeypatch.setattr(pull_run.gpu_time, "used", lambda _: 1.0)
+    (tmp_path / "project").mkdir()
+    (tmp_path / pull_run.PLAN).write_text(json.dumps({"limit_s": 9, "results": [], "grace_s": 1, "sync_every_s": 0, "workdir": ".",
+                                                     "steps": [["set-up", "sleep 0.5 && touch set-up", "."]],
+                                                     "command": ["sh", "-c", "touch began; exec sleep 0.8"], **limit}))
+    outcome = pull_run.Run(tmp_path).whole()
+    assert outcome == ({"exit": 128 + signal.SIGTERM, "idle": True} if limit else {"exit": 0})
+    assert (tmp_path / "project" / "set-up").exists() and (tmp_path / "project" / "began").exists()
+
+
+def test_the_rule_goes_out_with_a_job_for_a_gpu_and_its_end_is_told(mac: Mac, work: Callable[..., Work]) -> None:
+    kinds = ", ".join(f'{{name = "{name}", runs = "{runs}", cores = 1, ram_gb = 1}}' for name, runs in (("M2", "mps"), ("PC", "cpu")))
+    table = f'[outside.mac]\nkind = "pull"\nrepos_refused = []\nspend_required = false\naccelerators = [{kinds}]\n'
+    lender = lenders.lender("mac", machines.machine(tomllib.loads(table), machines.path_of("mac"), "me"))
+    mac.look()
+    for name, accelerator, limit_s in (("gj-1-0", "M2", 900.0), ("gj-2-0", "PC", 0.0)):
+        run = lender.open(name, accelerator)
+        run.start(work("true"), check="", until=time.time() + 100)
+        with tarfile.open(spool.of("mac") / name / spool.WORK) as pack:
+            plan = json.load(pack.extractfile(pull_run.PLAN))
+            assert plan["idle_stop_s"] == limit_s and (plan["command"][0] == "env" and plan["command"][1].startswith("OMP_NUM_THREADS=")) == (accelerator == "PC")
+    (spool.of("mac") / "gj-1-0" / spool.OUTCOME).write_text('{"exit": 143, "idle": true}')
+    assert lender.attach("gj-1-0", "M2").poll().idle
+
+
+def test_what_a_command_started_in_a_group_of_its_own_counts_as_the_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    with subprocess.Popen(["sh", "-c", "setsid sleep 30 & echo $!; wait"], stdout=subprocess.PIPE, text=True, start_new_session=True) as leads:
+        try:
+            other = int(leads.stdout.readline())
+            assert {leads.pid, other} <= gpu_time.members(leads.pid) and os.getpid() not in gpu_time.members(leads.pid)
+        finally:
+            os.kill(other, signal.SIGKILL)
+
+    def slow(argv: Sequence[str], **_: object) -> SimpleNamespace:
+        if argv[0] == "ps":
+            raise subprocess.TimeoutExpired(argv, 10)
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    for answers in (slow, lambda *_a, **_k: SimpleNamespace(returncode=1, stdout=b"")):  # a machine short of memory must not cost the job
+        monkeypatch.setattr(gpu_time.subprocess, "run", answers)
+        for system in ("darwin", "linux"):
+            monkeypatch.setattr(gpu_time.sys, "platform", system)
+            assert gpu_time.used(1) is None
+
+
+def test_the_gpu_time_of_a_linux_process_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lines are those of the kernel's drm-usage-stats: i915 counts ns, xe cycles."""
+    proc, drm = tmp_path / "proc", tmp_path / "drm"
+    monkeypatch.setattr(gpu_time, "members", lambda group: {1, 2})
+
+    def holds(pid: int, held: int, text: str, on: str = "/dev/dri/renderD128") -> None:
+        for part in ("fd", "fdinfo"):
+            (proc / str(pid) / part).mkdir(parents=True, exist_ok=True)
+        (proc / str(pid) / "fd" / str(held)).symlink_to(on)
+        (proc / str(pid) / "fdinfo" / str(held)).write_text(text)
+
+    def driven_by(name: str) -> None:
+        (drm / "card0" / "device").mkdir(parents=True, exist_ok=True)
+        (drm / "card0" / "device" / "driver").unlink(missing_ok=True)
+        (drm / "card0" / "device" / "driver").symlink_to(tmp_path / "drivers" / name)
+
+    holds(1, 0, "pos: 0\ndrm-engine-render: 7 ns\n", on="/dev/null")  # no graphics device
+    driven_by("i915")
+    assert gpu_time.linux(0, proc, drm) == 0.0
+    driven_by("nvidia")
+    assert gpu_time.linux(0, proc, drm) is None
+    holds(1, 5, "drm-driver:\ti915\ndrm-client-id:\t7\n")  # a kernel that says nothing of the engines
+    driven_by("i915")
+    assert gpu_time.linux(0, proc, drm) is None
+    i915 = "drm-driver:\ti915\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t7\ndrm-engine-render:\t2000000000 ns\ndrm-engine-capacity-video:\t2\n"
+    holds(1, 6, i915)
+    holds(2, 3, i915)  # the same client, held twice
+    holds(2, 4, "drm-driver:\txe\ndrm-client-id:\t8\ndrm-cycles-rcs:\t500000000\ndrm-total-cycles-rcs:\t7655183225\n")
+    holds(100, 3, i915.replace("\t7\n", "\t9\n"))  # not of the group
+    assert gpu_time.linux(0, proc, drm) == pytest.approx(2.5, rel=0, abs=1e-12)  # the capacity is a count, not a time
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+def test_a_process_whose_files_cannot_be_seen_leaves_the_figure_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gpu_time, "members", lambda group: {int(path.name) for path in (tmp_path / "proc").iterdir()} if (tmp_path / "proc").is_dir() else {1})
+    held = tmp_path / "proc" / "1" / "fd"
+    held.mkdir(parents=True)
+    held.chmod(0)
+    for state, figure in (("S", None), ("Z", 0.0)):  # one that has ended holds nothing
+        (held.parent / "stat").write_text(f"1 (a) {state} 0")
+        (tmp_path / "drm" / "card0" / "device" / "i915").mkdir(parents=True, exist_ok=True)
+        if not (tmp_path / "drm" / "card0" / "device" / "driver").exists():
+            (tmp_path / "drm" / "card0" / "device" / "driver").symlink_to("i915")
+        assert gpu_time.linux(0, tmp_path / "proc", tmp_path / "drm") == figure
+    held.chmod(0o700)
+
+
+def test_the_gpu_time_ioreg_lists(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gpu_time, "members", lambda group: {41})
+
+    def entry(pid: int, **more: object) -> dict[str, object]:
+        return {"IOUserClientCreator": f"pid {pid}, python3.12", **more}
+
+    def read(*entries: dict[str, object]) -> float | None:
+        return gpu_time.apple(0, plistlib.dumps([{"IORegistryEntryChildren": list(entries)}]))
+
+    def parts(*times: int) -> list[dict[str, object]]:
+        return [{"API": "Metal", "accumulatedGPUTime": each} for each in times]
+
+    assert read(entry(41, AppUsage=parts(2_000_000_000, 500_000_000)), entry(42, AppUsage=parts(9))) == pytest.approx(2.5)
+    assert read(entry(41, accumulatedGPUTime=3_000_000_000), entry(41, AppUsage=[])) == pytest.approx(3.0)
+    assert read(entry(42, AppUsage=parts(9))) == 0.0  # no entry of ours, on a machine that tells
+    assert read(entry(41, AppUsage=[{"API": "Metal", "usedTime": 1}]), entry(42, AppUsage=parts(9))) is None
+    assert read(entry(41), entry(42)) is None and read() is None
+    assert gpu_time.apple(0, b"") is None and gpu_time.apple(0, b"+-o AGXDeviceUserClient") is None
+    monkeypatch.setattr(gpu_time.sys, "platform", "darwin")
+    listed = plistlib.dumps([entry(41, accumulatedGPUTime=1_000_000_000)])
+    for code, figure in ((0, 1.0), (1, None)):
+        monkeypatch.setattr(gpu_time.subprocess, "run", lambda *_, code=code, **__: SimpleNamespace(returncode=code, stdout=listed))
+        assert gpu_time.used(0) == (figure if figure is None else pytest.approx(figure))

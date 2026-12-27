@@ -35,9 +35,10 @@ state_dir = "/var/lib/gpujobs"
 # run there instead; `--local-reason 'why'` keeps a job here. A site that does not answer lets the job through.
 # Default: "" (no alternative; every GPU job queues here as before)
 # idle_alternative = "turing"
-# A GPU job that would wait here says where it may run (README, 'The best machine by default'): it names its results folder with
-# --fetch-back, and starts on the best machine that is free, or says with --local-reason why it stays. "off", "recommend" (print the two
-# ways, queue it here) or "enforce" (refuse it). It concerns only users who have another machine with a GPU. Default: off
+# A job says where it may run (README, 'The best machine by default'): it names its results folder with --fetch-back, and starts on
+# the best machine that is free, or says with --local-reason why it stays. "off", "recommend" (print the two ways, queue it here),
+# "waiting" (refuse a GPU job that would wait here, print them for every other) or "enforce" (refuse it). It concerns only users who
+# have another machine for the job. Default: off
 # say_where = "off"
 # The pause rule (README, 'The pause rule'): a waiting CPU job of a higher level gets room from running CPU jobs of a
 # lower level, which the agent pauses (fast cores first; memory short: it requeues resume-class jobs), and a waiting
@@ -201,7 +202,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # Which kinds to offer; leave these tables out to offer those measured for the service (slurm/outside/catalogue.toml):
 # [[outside.colab.accelerators]]
 # name = "T4"
-# runs = "cuda"                # cuda, xla, mps, xpu or cpu
+# runs = "cuda"                # the hardware its jobs' code runs on: cuda (NVIDIA), mps (Apple), xpu (Intel), tpu or cpu
 # cores = 2
 # ram_gb = 12
 # memory_gb = 15

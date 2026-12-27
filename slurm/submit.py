@@ -73,8 +73,9 @@ job here (data that exists only on this box, a job that must run here): the reas
 record. A remote that does not answer, or whose output is not understood, allows the job (fail open) and says so. Every
 decision, a `--dry-run` too, prints one `[submit] turing-first: ...` line. Nothing is moved by itself.
 
-SAY WHERE (site field `say_where`): a job with one GPU that would wait here, and could run on another machine of its user, names its results
-folder (`--fetch-back`, see below) or says why it stays (`--local-reason`); one that does neither is told so (`recommend`) or refused (`enforce`).
+SAY WHERE (site field `say_where`): a job that could run on another machine of its user names its results folder (`--fetch-back`, see below), says why
+it stays (`--local-reason`), or names its machine (`--site`, `--node`). One that does none of these is told so (`recommend`), refused when it has a GPU
+and would wait here (`waiting`), or always refused (`enforce`). Not asked: more than one GPU, `--service`, `--anywhere`, a user with no other machine.
 
 THE BEST MACHINE (`placement/`): a job with one GPU or none that names its results folder (`--fetch-back`) and no `--site` runs on the best
 machine that can take it, here or elsewhere. One with a GPU may move while it runs; one without goes to another slurm only when it would wait here. It stays one job of this slurm: what it asks for changes. The
@@ -387,25 +388,39 @@ def tell_unshared(name: str | None, rooms: list[jobs_view.NodeRoom] | None, queu
               "another machine; without --max-jobs its share comes from how busy its program kept the card in earlier runs")
 
 
+def silent(arguments: argparse.Namespace, site: site_config.Site, gpus: int) -> list[str]:
+    """The user's other machines that this job could run on, when it does not say where it may run (the module docstring's SAY WHERE); else none."""
+    said = ("site", "fetch_back", "local_reason", "node", "service", "anywhere")
+    if site.say_where is site_config.SayWhere.OFF or gpus > 1 or any(getattr(arguments, name, None) for name in said):
+        return []
+    return hand_in.others(machines.mine(site), arguments.project, _place(arguments), gpu=bool(gpus))
+
+
+def say_where(arguments: argparse.Namespace, site: site_config.Site, others: list[str], then: str = turing_first.ON_THE_BEST) -> str:
+    """What such a job is told."""
+    repo = arguments.repo or hand_in.top_of(arguments.workdir) or arguments.workdir
+    folders = carried.outside_folders(hand_in.words_to_find(arguments.command), repo.resolve())
+    without = "--max-jobs" if (arguments.max_jobs or 1) > 1 else "--size" if getattr(arguments, "size", None) else ""
+    kept = hand_in.hours_unsaid(arguments.project, time.time())
+    past = f"\n  In the last week {kept:.1f} hours of this project's jobs stayed on this machine because they said neither." if kept >= 0.1 else ""
+    return turing_first.both_ways(others, folders, pays=hand_in.that_cost(site, others, time.time()), then=then, without=without) + past
+
+
 def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: site_config.Site,
-                        rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> turing_first.Decision:
-    """The module docstring's TURING FIRST and SAY WHERE: print the decision line (a dry run too), `Refused` when it is a refusal.
-    `others`: the machines this job could run on had it named its results folder."""
+                        rooms: list[jobs_view.NodeRoom] | None, unsaid: str) -> turing_first.Decision:
+    """The module docstring's TURING FIRST, and SAY WHERE for a job that would wait: print the decision line (a dry run too), `Refused` when it is a
+    refusal. `unsaid`: what `say_where` tells a job that is refused when it would wait, "" for any other."""
     there = site.remotes.get(site.idle_alternative)
     closed = there.access.refusal(site.idle_alternative, gpu_jobs.current_user(), arguments.project, _place(arguments)) if there else ""
     decision = turing_first.decide(
-        alternative=site.idle_alternative, closed=closed, others=bool(others), say_where=site.say_where, gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
+        alternative=site.idle_alternative, closed=closed, asks=bool(unsaid), gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
         local=turing_first.local_verdict(rooms), reason=arguments.local_reason or "",
         read_remote=lambda: turing_first.read(site, site.idle_alternative))
     print(gpu_jobs.printable(decision.line(site.idle_alternative)))  # the reason is what its submitter typed
     if decision.verdict is turing_first.Verdict.REFUSED:
         raise Refused(turing_first.remedy(argv, site.idle_alternative, arguments))
-    if decision.verdict in (turing_first.Verdict.UNSAID, turing_first.Verdict.ADVISED):
-        repo = arguments.repo or hand_in.top_of(arguments.workdir) or arguments.workdir
-        ways = turing_first.both_ways(others, carried.outside_folders(hand_in.words_to_find(arguments.command), repo.resolve()))
-        if decision.verdict is turing_first.Verdict.UNSAID:
-            raise Refused(f"this GPU job would wait here, and {ways}")
-        warn(f"this GPU job will wait here, and {ways}")
+    if decision.verdict is turing_first.Verdict.UNSAID:
+        raise Refused(unsaid)
     return decision
 
 
@@ -1057,6 +1072,10 @@ def submit(argv: list[str]) -> str:
     if arguments.site:
         site = own_machine(site, arguments.site)
     closed = refuse_by_access(arguments, site)
+    others = silent(arguments, here, arguments.gpus)
+    unsaid = say_where(arguments, here, others) if others else ""
+    if unsaid and here.say_where is site_config.SayWhere.ENFORCE:  # before its reader and its check, which take minutes
+        raise Refused(unsaid)
     settle_reading(arguments, here)
     outside = drive_outside(arguments, site) if arguments.site in site.outside else None
     if arguments.onward and arguments.site not in site.remotes:
@@ -1199,17 +1218,15 @@ def submit(argv: list[str]) -> str:
     if handed:  # it goes to the idle one by itself
         first = turing_first.Decision(turing_first.Verdict.NOT_APPLICABLE, "it may run on any machine")
     else:
+        first = settle_turing_first(argv, arguments, site, rooms, unsaid if site.say_where is site_config.SayWhere.WAITING and not shares_by_hand else "")
+        if unsaid:
+            warn(unsaid)
         # one that asks for a machine or a share of the card by name has chosen
-        one = arguments.gpus == 1 or not (arguments.gpus or arguments.service or arguments.anywhere or site.say_where is site_config.Policy.OFF)
-        free = one and not outside and not arguments.node and not shares_by_hand and (bool(arguments.after) or turing_first.local_verdict(rooms) is turing_first.Local.WAITS)
-        others = hand_in.others(machines.mine(site), arguments.project, _place(arguments), gpu=bool(arguments.gpus)) if free else []
-        first = settle_turing_first(argv, arguments, site, rooms, others)
-        if first.verdict not in (turing_first.Verdict.ADVISED, turing_first.Verdict.DECLARED) and not arguments.local_reason:
-            say_where_else(arguments, site, rooms, others)
-            if free and arguments.gpus and not arguments.after:
-                total_gb = need.mem_mb * gpu_jobs.SLURM_MB / gpu_jobs.GB if need.mem_mb else None  # None or 0: the whole machine
-                for line in hand_in.another_gpu(machines.mine(site), arguments.project, _place(arguments), total_gb, queue, time.time(), more=", with --fetch-back RESULTS"):
-                    print(gpu_jobs.printable(f"[submit] {line}"))
+        chosen = outside or arguments.node or shares_by_hand or arguments.local_reason or arguments.after
+        if arguments.gpus == 1 and not chosen and turing_first.local_verdict(rooms) is turing_first.Local.WAITS:
+            total_gb = need.mem_mb * gpu_jobs.SLURM_MB / gpu_jobs.GB if need.mem_mb else None  # None or 0: the whole machine
+            for line in hand_in.another_gpu(machines.mine(site), arguments.project, _place(arguments), total_gb, queue, time.time(), more=", with --fetch-back RESULTS"):
+                print(gpu_jobs.printable(f"[submit] {line}"))
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
     if arguments.dry_run:
@@ -1275,6 +1292,7 @@ def submit(argv: list[str]) -> str:
                              "local_reason": arguments.local_reason}}
            if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
         **({"local_reason": arguments.local_reason} if arguments.local_reason else {}),
+        **({"asked_node": arguments.node} if arguments.node else {}),
         **({"size": {"count": size[0], "unit": size[1]}, "size_memory": sized} if size else {}),
     )
     pauses = {
@@ -1309,12 +1327,6 @@ def place(arguments: argparse.Namespace, site: site_config.Site, here: placement
     for line in handed.lines:
         print(gpu_jobs.printable(f"[submit] place: {line}"))
     return handed
-
-
-def say_where_else(arguments: argparse.Namespace, site: site_config.Site, rooms: list[jobs_view.NodeRoom] | None, others: list[str]) -> None:
-    """One line for a job with one GPU or none that will wait here, or for another job (what that one leaves on this machine can be sent along)."""
-    if arguments.gpus <= 1 and (arguments.after or (rooms is not None and all(room.lacks for room in rooms))) and (line := hand_in.where_else(site, others, time.time())):
-        print(f"[submit] {line}")
 
 
 def note_sent(arguments: argparse.Namespace, site: site_config.Site, output: str, began: float) -> None:

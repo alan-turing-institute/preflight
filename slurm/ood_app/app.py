@@ -1680,7 +1680,7 @@ def _driven_on(record: Mapping[str, object], site: site_config.Site | None) -> s
     there = record.get(gpu_jobs.OUTSIDE)
     catalogue = site.outside.get(str(there.get("site"))) if site is not None and isinstance(there, Mapping) else None
     runs = {a.name: a.runs for a in catalogue.accelerators} if catalogue else {}
-    if any(runs.get(name) == site_config.Runs.XLA for name in jobs_view.accelerators(record)):
+    if any(runs.get(name) == site_config.Runs.TPU for name in jobs_view.accelerators(record)):
         return "TPU"
     processors = {name for name, what in runs.items() if what == site_config.Runs.CPU}
     return "GPU" if record.get("gpu") or set(jobs_view.accelerators(record)) - processors - {lenders.CORES} else CPU

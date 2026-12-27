@@ -34,7 +34,7 @@ from placement import places, record, rules
 from placement.placer import Choice, points_at, ready, settle
 from placement.places import Now, Option
 from placement.record import DRIVER, Asked, Shape, State
-from placement.rules import DAY_S, Network, Paid
+from placement.rules import DAY_S, HOUR_S, Network, Paid
 
 #: How the line for a machine that is free, costs nothing and is left out only for how the job is written begins; tools that try a job first look for it.
 ONLY_THE_WORDING = "free now, and this job waits only for how it is written"
@@ -43,8 +43,8 @@ ONLY_THE_WORDING = "free now, and this job waits only for how it is written"
 OWNERS_WORDS = re.compile(r"""\bowner:\s*(['"]).+\1""")
 #: Options of a job sent to one named site that a placed job cannot have.
 NOT_WITH = submission.FETCH_ONLY | {"fetch_to": "--fetch-to", "service": "--service", "anywhere": "--anywhere", "node": "--node", "size": "--size"}
-#: The GPUs that code written for NVIDIA's does not run on by itself, and whose they are.
-OTHER_GPUS = {Runs.MPS: "an Apple GPU", Runs.XPU: "an Intel GPU"}
+#: The GPUs that code written for NVIDIA's does not run on by itself.
+OTHER_GPUS = frozenset({Runs.MPS, Runs.XPU})
 
 
 def add_arguments(p: argparse.ArgumentParser) -> None:
@@ -56,7 +56,7 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--network", type=Network, choices=list(Network), default=Network.LARGE,
                    help="which timed network the job is most like: small for one that does not keep the GPU busy; it ranks the machines")
     p.add_argument("--card-gb", type=float, default=None, metavar="GB", help="how much of the GPU's own memory the job needs (default: as measured under --name, else all of --mem)")
-    p.add_argument("--runs", default=Runs.CUDA.value, metavar="KIND[,KIND]", help=f"what the job's code can run on: {', '.join(Runs)} (default cuda)")
+    p.add_argument("--runs", default=Runs.CUDA.value, metavar="KIND[,KIND]", help=f"the hardware the job's code runs on: {', '.join(Runs)} (default cuda, an NVIDIA GPU)")
     p.add_argument("--same-home", action=argparse.BooleanOptionalAction, default=None,
                    help="on another machine ~ is the home the --data and --fetch-back folders came from (HOME is changed for the job there: what it keeps in its "
                         "own home there, such as a sign-in, is not found). default: when a file of the job names one of those folders as ~/...")
@@ -128,7 +128,7 @@ def refuse(arguments: argparse.Namespace) -> None:
         raise Refused("--fetch-back without --site is for a job with one GPU or none: one with several runs here or at the --site it names")
     given = {**given_only_here(arguments), "--accel": arguments.accel, "--spend": arguments.spend}
     if not arguments.gpus and (odd := [flag for flag, value in given.items() if value and flag not in FOR_ANY]):
-        raise Refused(f"{', '.join(odd)}: for a job with a GPU. One without (no --gpu) goes only to another slurm of yours, when it would wait here")
+        raise Refused(f"{', '.join(odd)}: for a job with a GPU. One without (no --gpu) goes to another machine of yours that costs nothing, when it would wait here")
     if arguments.max_jobs and arguments.max_jobs > 1:
         raise Refused("--max-jobs: a job that may run on several machines has a whole GPU on each")
     if arguments.card_gb is not None and not 0 < arguments.card_gb < float("inf"):
@@ -400,11 +400,12 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     there = {each: found for each, found in {**site.remotes, **site.outside}.items()
              if found.access.admits(user) and each not in mine.leaving and (not isinstance(found, Remote) or found.submit_command)}
     runs, paid = _runs(arguments.runs) if arguments.gpus else (Runs.CPU,), arguments.paid or Paid.DEFAULT
-    if not arguments.gpus:  # a service's machines are for jobs with a GPU
-        there = {each: found for each, found in there.items() if isinstance(found, Remote)}
+    if not arguments.gpus:  # what costs credit is for jobs with a GPU
+        there = {each: found for each, found in there.items() if isinstance(found, Remote) or not found.spend_required}
     there = {each: found for each, found in there.items() if any(kind.runs in runs for kind in lenders.terms(found).accelerators)}
-    if arguments.setup and not arguments.gpus and not any(found.guests for found in there.values()):
-        raise Refused("--setup: for a job with a GPU. One without (no --gpu) takes it only where one of your other slurms takes guests (guests = true)")
+    if arguments.setup and not arguments.gpus and not any(isinstance(found, site_config.Outside) or found.guests for found in there.values()):
+        raise Refused("--setup: for a job with a GPU. One without (no --gpu) takes it only where a machine starts it from nothing: one that fetches its work, "
+                      "or a slurm of yours that takes guests (guests = true)")
     named, spends, pythons = _named(arguments, there, paid, now), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
@@ -466,7 +467,8 @@ def others(mine: machines.Mine, project: str, place: Path, *, gpu: bool = True) 
     """The user's other machines with an NVIDIA GPU, or without `gpu` those that take a job without one, that take jobs of this project; none
     where a job cannot change machines."""
     user, site = gpu_jobs.current_user(), mine.site
-    lent = {name: there for name, there in site.outside.items() if gpu and any(kind.runs is Runs.CUDA for kind in there.accelerators) and project not in there.projects_refused}
+    lent = {name: there for name, there in site.outside.items() if project not in there.projects_refused and (gpu or not there.spend_required)
+            and any(kind.runs is (Runs.CUDA if gpu else Runs.CPU) for kind in there.accelerators)}
     slurms = {name: there for name, there in site.remotes.items() if there.submit_command}
     found = [name for name, there in {**slurms, **lent}.items() if name not in mine.leaving and not there.access.refusal(name, user, project, place)]
     return found if found and not too_old() else []
@@ -487,16 +489,22 @@ def another_gpu(mine: machines.Mine, project: str, place: Path, total_gb: float 
            for kind in found.accelerators if kind.runs in OTHER_GPUS and total_gb <= (kind.memory_gb or kind.ram_gb)]
     if not fit:
         return []
-    named = " and ".join(f"{title} ({kind.name}, {OTHER_GPUS[kind.runs]})" for title, kind in fit)
-    return [f"free now, and this job waits: {named}. If its code runs there too: --runs {','.join(dict.fromkeys([Runs.CUDA, *(kind.runs for _, kind in fit)]))}{more}"]
+    named = " and ".join(f"{title} ({kind.name}, {places.RUNS_ON[kind.runs]})" for title, kind in fit)
+    return [f"free now, and this job waits: {named}. If its code runs there too, and it is not compared with runs on another kind of GPU: --runs {','.join(dict.fromkeys([Runs.CUDA, *(kind.runs for _, kind in fit)]))}{more}"]
 
 
-def where_else(site: site_config.Site, others: Sequence[str], now: float) -> str:
-    """The line for an ordinary job that will wait, here or for another job: how it could run on another machine; "" for a user who has none."""
-    if not others:
-        return ""
-    pays = [name for name in others if name in site.outside and site.outside[name].cheap and site.outside[name].use_up_until(now) is None]
-    more = f"; one that costs credit ({', '.join(pays)}) also needs --spend N, and is used after an hour of waiting (--paid now: at once, --paid no: never)" if pays else ""
-    return (f"it could also run on {', '.join(others)}: with --fetch-back RESULTS (and --data for folders it reads) it starts on the best "
-            f"machine that is free{more}")
+def hours_unsaid(project: str, now: float) -> float:
+    """How long the project's jobs of the last week ran on this machine because they did not say where else they may run."""
+    def silent(record: Mapping[str, object]) -> bool:
+        return (record.get("project") == project and float(record.get("submitted_at") or 0) >= now - 7 * DAY_S
+                and not any(record.get(said) for said in ("local_reason", "fetch_back", "asked_node", gpu_jobs.PLACED, gpu_jobs.OUTSIDE, "may_suspend"))
+                and int(record.get("gpus") or 0) <= 1)
+
+    legs = (leg for record in gpu_jobs.own_records_where(silent) for leg in gpu_jobs.legs_here(record) if leg.get("ended_at") and leg.get("started_at"))
+    return sum(float(leg["ended_at"]) - float(leg["started_at"]) for leg in legs) / HOUR_S
+
+
+def that_cost(site: site_config.Site, names: Sequence[str], now: float) -> list[str]:
+    """Those of these machines that cost credit now."""
+    return [name for name in names if name in site.outside and site.outside[name].cheap and site.outside[name].use_up_until(now) is None]
 

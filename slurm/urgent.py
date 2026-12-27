@@ -44,6 +44,7 @@ import jobs_view  # noqa: E402
 import site_config  # noqa: E402
 import reading  # noqa: E402
 import submit  # noqa: E402
+import turing_first  # noqa: E402
 from gpu_jobs import mem_mb  # noqa: E402
 from placement.rules import Paid  # noqa: E402
 
@@ -190,6 +191,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--fetch-back", action="append", default=[], metavar="PATH",
                    help="the folder of --repo with the job's results: when it cannot start here, it is handed in as `gpujobs-submit --paid now`, "
                         "for the best machine that is free")
+    p.add_argument("--local-reason", default=None, metavar="TEXT", help="why it must run on this machine, for a job without --fetch-back; kept in the job's record")
     p.add_argument("--spend", action="append", default=[], metavar="N|NAME=N", help="with --fetch-back: the most it may use at a service that costs credit")
     checks.add_arguments(p)
     reading.add_arguments(p)
@@ -252,6 +254,16 @@ def run(argv: list[str]) -> int:
         return 1
     if ruled:
         print(gpu_jobs.printable(f"[urgent] {ruled}"), file=sys.stderr)
+    gpus = arguments.gpus or int(arguments.gpu or arguments.whole_box or arguments.mem is None)
+    if arguments.local_reason is not None and not arguments.local_reason.strip():
+        print("[urgent] REFUSED: --local-reason needs the reason as its text: why this job must run on this machine", file=sys.stderr)
+        return 1
+    if others := submit.silent(arguments, site, gpus):
+        told = submit.say_where(arguments, site, others, turing_first.HERE_OR_ELSEWHERE if gpus else turing_first.AS_AN_ORDINARY_JOB)
+        if site.say_where is site_config.SayWhere.ENFORCE:
+            print(f"[urgent] REFUSED: {told}", file=sys.stderr)
+            return 1
+        print(f"[urgent] warning: {told}", file=sys.stderr)
     try:
         submit.settle_reading(arguments, site, said="[urgent]")
     except submit.Refused as refused:
@@ -422,6 +434,8 @@ def run(argv: list[str]) -> int:
         gpu=arguments.gpu, gpus=arguments.gpus, mem=mem, command=arguments.command, log=str(log), script=str(path), entry=arguments.entry,
         manifest=str(manifest) if manifest else None, after=[], preempts=victims, submitted_at=int(time.time()),
         check=checked.record if checked else None,
+        **({"local_reason": arguments.local_reason} if arguments.local_reason else {}),
+        **({"fetch_back": arguments.fetch_back} if arguments.fetch_back else {}),
     )
     print(f"[urgent] job {job_id} submitted; log {log}")
     return 0

@@ -31,7 +31,7 @@ import layouts
 import render
 import site_config
 import user_build
-from site_config import ContainerRuntime, MetricsMode, Policy, PortalMode, UserAuth
+from site_config import ContainerRuntime, MetricsMode, PortalMode, SayWhere, UserAuth
 
 if TYPE_CHECKING:
     from layouts import Layout
@@ -204,7 +204,7 @@ def site_refusals(site: Site) -> list[str]:
     if site.pause_lower_levels:
         out.append("pause_lower_levels = true: the pause rule is run by the agent, a root service that user mode does not "
                    "install, so the setting would do nothing; remove pause_lower_levels")
-    if site.say_where is not Policy.OFF:
+    if site.say_where is not SayWhere.OFF:
         out.append(f"say_where = {site.say_where.value!r}: it asks jobs to name a results folder so that they may run on another machine, "
                    "and the timer that moves them is not installed in user mode; remove say_where")
     gaps = [f"[[nodes]] {n.name}: part_time (another person's machine needs root to open and close it)"

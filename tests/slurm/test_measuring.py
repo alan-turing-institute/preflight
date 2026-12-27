@@ -159,7 +159,7 @@ def test_only_what_costs_nothing_and_is_ones_own_to_time_is_timed_unasked(mine: 
     assert due() == {"pc"}
     monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [gpu_jobs.QueuedJob("9", "p", "PENDING", "Resources", "gpujobs:resume:measure-pc", user="another-admin")])
     assert due() == set()  # somebody else has it timed already
-    tpu = dataclasses.replace(COLAB, accelerators=(dataclasses.replace(COLAB.accelerators[0], runs=site_config.Runs.XLA),))
+    tpu = dataclasses.replace(COLAB, accelerators=(dataclasses.replace(COLAB.accelerators[0], runs=site_config.Runs.TPU),))
     assert [measuring.has_gpu(measuring.Target("lent", there, "T4")) for there in (COLAB, tpu)] == [True, False]
 
 

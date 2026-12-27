@@ -214,7 +214,7 @@ def targets(mine: machines.Mine, user: str) -> Iterator[Target]:
         if not (machine.access.admits(user) and may_time(site, machine, user)) or name in mine.leaving:
             continue
         if isinstance(machine, Outside):
-            yield from (Target(name, machine, kind.name) for kind in machine.accelerators)
+            yield from (Target(name, machine, kind.name) for kind in machine.timed)
         elif not isinstance(machine, Remote) or machine.submit_command:
             yield Target(name, machine)
 
@@ -295,7 +295,7 @@ def _words(target: Target, site: site_config.Site, level: str, folder: Path) -> 
     if not isinstance(there, Outside):
         out += ["--mem", MEMORY, *(["--gpu"] if gpu else [])]
     if isinstance(there, Node):
-        out += ["--node", there.name, *(["--anywhere"] if there.part_time else []), *(["--local-reason", "it times this very machine"] if gpu else [])]
+        out += ["--node", there.name, *(["--anywhere"] if there.part_time else []), "--local-reason", "it times this very machine"]
         out += [] if gpu else ["--cpus", str(min(measure.CORES, there.cores_lent))]
         python, program = site.node_python, [str(TOOLS / "slurm" / "measure.py")]
     else:

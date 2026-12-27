@@ -73,7 +73,7 @@ how it was checked, and gives the command after `--`:
 | `--log PATH` | where its log goes |
 | `--dry-run` | print the batch script and change nothing; add `--run-check` to run the check too |
 
-One of `--check` or `--no-check` is required. A job with one GPU that would have to wait may be refused until it says where its results go (`--fetch-back DIR`, section 5,
+One of `--check` or `--no-check` is required. A job may be refused until it says where its results go (`--fetch-back DIR`, section 5,
 "A job for the best machine that is free") or why it must run here (`--local-reason 'why'`). `gpujobs-submit` prints the job number and its log:
 
     [submit] job 4012 (steady: ...); log /var/lib/gpujobs/logs/baseline-20261211-153000.log

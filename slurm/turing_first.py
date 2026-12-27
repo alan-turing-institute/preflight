@@ -52,8 +52,7 @@ class Verdict(StrEnum):
     REMOTE_BUSY = "remote_busy"
     REMOTE_UNREADABLE = "remote_unreadable"
     REFUSED = "refused"
-    ADVISED = "advised"  # it said neither where its results go nor why it stays, and the site only recommends it
-    UNSAID = "unsaid"  # ... and the site refuses it
+    UNSAID = "unsaid"  # it says neither where its results go nor why it stays, and the site refuses one that waits (`say_where`)
 
 
 @dataclass(frozen=True)
@@ -76,7 +75,6 @@ class Decision:
             Verdict.REMOTE_BUSY: f"allowed: {alternative} is not idle ({self.detail})",
             Verdict.REMOTE_UNREADABLE: f"allowed: {alternative} could not be read ({self.detail}); failing open",
             Verdict.REFUSED: f"refused: it would wait here and {alternative} is idle ({self.detail})",
-            Verdict.ADVISED: "allowed, but it would wait here, and it says neither where its results go nor why it must stay",
             Verdict.UNSAID: "refused: it would wait here, and it says neither where its results go nor why it must stay",
         }[self.verdict]
         return f"{PREFIX if alternative or self.verdict is Verdict.NOT_APPLICABLE else WHERE} {text}"
@@ -116,11 +114,10 @@ def read(site: site_config.Site, name: str) -> Reading:
 
 
 def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str], local: Local, reason: str,
-           read_remote: Callable[[], Reading], closed: str = "", others: bool = False,
-           say_where: site_config.Policy = site_config.Policy.OFF) -> Decision:
+           read_remote: Callable[[], Reading], closed: str = "", asks: bool = False) -> Decision:
     """The rule. `read_remote` is called only when the answer depends on it (the job would wait here, no reason given).
-    `closed`: why the alternative does not take this job (`access.py`), "" when it does. `others`: the user has another machine
-    this job could run on had it named its results folder; `say_where` is what the site does about that.
+    `closed`: why the alternative does not take this job (`access.py`), "" when it does. `asks`: the job says neither where
+    its results go nor why it stays, has another machine to run on, and the site refuses such a job when it would wait.
 
     A job queued `--after` a job of this box's slurm is not the rule's: a slurm dependency does not cross boxes, and
     such a job usually reads its upstream's output here. It is also the case the room figures misread, since the card
@@ -132,7 +129,6 @@ def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str],
         return Decision(Verdict.NOT_APPLICABLE, "CPU-only job")
     if after:
         return Decision(Verdict.NOT_APPLICABLE, f"queued after job {', '.join(after)} on this box")
-    asks = others and say_where is not site_config.Policy.OFF
     if not alternative and not asks:
         return Decision(Verdict.NOT_APPLICABLE, "no idle_alternative in the site file")
     if closed and not asks:
@@ -143,7 +139,7 @@ def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str],
         return Decision(Verdict.ROOM_UNKNOWN)
     if reason:
         return Decision(Verdict.DECLARED, reason)
-    unsaid = Decision(Verdict.UNSAID if say_where is site_config.Policy.ENFORCE else Verdict.ADVISED)
+    unsaid = Decision(Verdict.UNSAID)
     if closed or not alternative:
         return unsaid
     reading = read_remote()
@@ -156,13 +152,23 @@ def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str],
     return Decision(Verdict.REMOTE_UNREADABLE, reading.detail)
 
 
-def both_ways(others: Sequence[str], folders: Sequence[str]) -> str:
-    """What a GPU job says instead of nothing. `folders`: those outside the repository that its own command names."""
+#: Where a job that names its results folder starts; an urgent one with a GPU, and one without, which goes nowhere by itself.
+ON_THE_BEST = "It then starts on the best machine that is free, this one included"
+HERE_OR_ELSEWHERE = "It starts here, or on the best machine that is free when what runs here cannot be paused"
+AS_AN_ORDINARY_JOB = f"For that hand it in with {SUBMIT_COMMAND} --level high, not as urgent work. It then starts on the best machine that is free, this one included"
+
+
+def both_ways(others: Sequence[str], folders: Sequence[str], *, pays: Sequence[str] = (), then: str = ON_THE_BEST, without: str = "") -> str:
+    """What a job says instead of nothing. `folders`: those outside the repository that its own command names. `pays`: those of `others` that cost credit.
+    `without`: an option of the job that one for any machine cannot have."""
     named = f" Its command names {', '.join(folders)}." if folders else ""
-    return (f"it could also run on {', '.join(others)}. Say one of two things.\n"
-            "  1. Where its results go: --fetch-back DIR for each folder it writes, and --data DIR for each it only reads (inside the project or not). It then starts on "
-            f"the best machine that is free, this one included; code, data and settings are sent, the command's paths follow, and the results come home.{named}\n"
-            "  2. Why it must run here: --local-reason 'why'. Data or earlier results that lie on this machine are no reason: --data sends them.")
+    first = f"without {without}, which such a job cannot have, " if without else ""
+    credit = f" One that costs credit ({', '.join(pays)}) also needs --spend N." if pays else ""
+    return (f"this job says neither where its results go nor why it stays here, and it could also run on {', '.join(others)}. Say one of two things.\n"
+            f"  1. Where its results go: {first}--fetch-back DIR for each folder it writes, and --data DIR for each it only reads (inside the project or not). "
+            f"{then}; code, data and settings are sent, the command's paths follow, and the results come home.{credit}{named}\n"
+            "  2. Why it must run here: --local-reason 'why' (it times this machine, it talks to a program here, it takes a minute). "
+            "Data or earlier results that lie on this machine are no reason: --data sends them.")
 
 
 def remedy(argv: list[str], alternative: str, arguments: object) -> str:
