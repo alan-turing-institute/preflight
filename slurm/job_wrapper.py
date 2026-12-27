@@ -73,6 +73,7 @@ import busy  # noqa: E402 - path set just above
 import cores  # noqa: E402
 import gpu_jobs  # noqa: E402
 import memory_guard  # noqa: E402
+import open_files  # noqa: E402
 import portability  # noqa: E402
 import site_config  # noqa: E402
 from gpu_jobs import (  # audit.py imports gpu_mib_by_pid from here
@@ -927,6 +928,8 @@ def main() -> int:
     # host whose cores differ, and slurm does not choose among them. Read before the command starts; None on a host of alike cores.
     received = best_effort("cores", lambda: cores.CoreSpeeds.read().received(os.sched_getaffinity(0)))
     print(hide_gpu_unless_held(os.environ, gpu_asked=arguments.needs_card or arguments.needs_lease), flush=True)
+    if line := open_files.raise_limit():
+        print(line, flush=True)
     # core time and memory-cap kills are read right around the command, on a monotonic clock (D37's report)
     before, clock_start = cgroup_counters(cgroup), time.monotonic()
     one_card = arguments.needs_card and holds_gpu(os.environ) and "," not in os.environ.get(JOB_GPUS_ENV, "")

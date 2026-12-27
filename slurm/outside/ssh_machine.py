@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import gpu_jobs
+import open_files
 import remote
 
 from outside import environment
@@ -96,7 +97,7 @@ class SshMachine:
         if done.returncode == SSH_FAILED:
             raise Unreachable(f"ssh to {self.name} failed: {done.stderr.decode(errors='replace').strip()[-300:]}")
         if done.returncode:
-            raise Refused(f"on {self.name}, `{line[:120]}` failed (exit {done.returncode}): "
+            raise Refused(f"on {self.name}, `{line.replace(open_files.LINE, '')[:120]}` failed (exit {done.returncode}): "
                           f"{(done.stderr or done.stdout).decode(errors='replace').strip()[-800:]}")
         return done.stdout
 

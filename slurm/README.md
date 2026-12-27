@@ -1573,6 +1573,12 @@ Nothing installed there is used, nor its user's settings of `uv`. It takes about
   seconds, once), which `CC` and `CXX` then name in that environment; those the job names itself stay.
 - `--setup` or `--remote-python` switches this off. For the machine's own packages: `--remote-python python3` with `--site`, `NAME=python3` without.
 
+#### How many files a job may have open
+
+A job's soft limit on open files goes up to the machine's hard one (`ulimit -Hn`), to 524288 at most, before it starts: here and on every other machine, `--check` included.
+Many systems start a program with 1024 and macOS with 256; PyTorch keeps a file open for each tensor that crosses between processes, and fails there with
+"Too many open files" or "received 0 items of ancdata". A job here says so in its log when its limit was raised.
+
 ### The Machines page
 
 The jobs page lists every machine the signed-in person may use: those of this slurm, the other slurm sites and their accounts at a

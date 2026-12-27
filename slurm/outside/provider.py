@@ -14,6 +14,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
+import open_files
+
 #: What the credit of an account is counted in that was never asked for its balance.
 UNIT = "units"
 #: What stands in a job's command for the project's folder on the machine, and for its folder of data from outside the project.
@@ -122,11 +124,12 @@ class Work:
     guest: bool = False  # its project is not one that machine takes as its own: nothing of the run may stay there
 
     def at(self, project: str, data: str) -> Work:
-        """The work as this machine runs it: `PROJECT` and `DATA` are these folders."""
+        """The work as this machine runs it: `PROJECT` and `DATA` are these folders, and as many files may be open as the machine allows."""
         def words(given: tuple[str, ...]) -> tuple[str, ...]:
             return tuple(word.replace(PROJECT, project).replace(DATA, data) for word in given)
 
-        return replace(self, command=words(self.command), python=words(self.python), asks=words(self.asks), check=words((self.check,))[0])
+        return replace(self, command=(*open_files.UNDER, *words(self.command)), python=words(self.python), asks=words(self.asks),
+                       check=open_files.LINE + words((self.check,))[0] if self.check else "")
 
     def made_first(self) -> list[str]:
         """The folders below the project that stand before the command starts, as they do here: a result folder, or the one it is made in."""
