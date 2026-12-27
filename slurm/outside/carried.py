@@ -116,6 +116,10 @@ class Places:
             return self.there(self.repo / real.relative_to(top))
         return None
 
+    def found_from_home(self, word: str) -> bool:
+        """Whether `~/x` in a file of the job is found there once `~` means this home (`--same-home`): only what lies there by its whole path."""
+        return word.startswith("~/") and self.there(path := _whole(word)) == f"{PROJECT}/{landing(path)}"
+
     def _goes(self, inside: Path) -> bool:
         """Whether a place of the repository goes, or something below it."""
         return any(inside.is_relative_to(name) or Path(name).is_relative_to(inside) for name in self.sent)
@@ -284,9 +288,9 @@ def outside_folders(texts: Iterable[str], repo: Path, workdir: Path = Path("/"))
     return list(found)
 
 
-def named_in_files(places: Places, files: Iterable[str], *, same_home: bool) -> dict[str, str]:
-    """The paths of this machine that the job's own files name and that will not be found elsewhere, each with a file that names it. Files are
-    sent as they are: `~/x` is found there only with `--same-home`, and only when it is sent; a whole path never is."""
+def named_in_files(places: Places, files: Iterable[str]) -> dict[str, str]:
+    """The paths of this machine that the job's own files name, each with a file that names it. Files are sent as they are, so none is found
+    elsewhere, but for `~/x` when `~` means this home there (`Places.found_from_home`)."""
     found: dict[str, str] = {}
     for name in files:
         try:
@@ -295,7 +299,7 @@ def named_in_files(places: Places, files: Iterable[str], *, same_home: bool) -> 
             continue
         for word in _FROM_HOME.findall(text):
             path = _whole(word)
-            if path != Path.home() and _exists(path) and not (same_home and places.there(path)):
+            if path != Path.home() and _exists(path):
                 found.setdefault(word, name)
         if Path(name).suffix != ".py":  # in a program an absolute path is as often an example
             for path in outside_folders([_FROM_HOME.sub("", line.partition("#")[0]) for line in text.splitlines()], places.repo):

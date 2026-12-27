@@ -57,9 +57,9 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="which timed network the job is most like: small for one that does not keep the GPU busy; it ranks the machines")
     p.add_argument("--card-gb", type=float, default=None, metavar="GB", help="how much of the GPU's own memory the job needs (default: as measured under --name, else all of --mem)")
     p.add_argument("--runs", default=Runs.CUDA.value, metavar="KIND[,KIND]", help=f"what the job's code can run on: {', '.join(Runs)} (default cuda)")
-    p.add_argument("--same-home", action="store_true",
-                   help="for a job whose settings files name folders as ~/...: on another machine ~ is the home the --data and --fetch-back folders came from "
-                        "(HOME is changed for the job there: what it keeps in its own home there, such as a sign-in, is not found)")
+    p.add_argument("--same-home", action=argparse.BooleanOptionalAction, default=None,
+                   help="on another machine ~ is the home the --data and --fetch-back folders came from (HOME is changed for the job there: what it keeps in its "
+                        "own home there, such as a sign-in, is not found). default: when a file of the job names one of those folders as ~/...")
     p.add_argument("--only", default="", metavar="MACHINE[,MACHINE]",
                    help="run only on these: `here`, a machine's name, or NAME@KIND (colab@A100). For runs that are compared with each other on equal hardware")
     p.add_argument("--wait-first", default="0", metavar="TIME", help="wait up to this long for the fastest machine that can take the job, before it goes to another (2h)")
@@ -72,7 +72,7 @@ FOR_ANY = frozenset({"--wait-first", "--same-home", "--only"})
 def given_only_here(arguments: argparse.Namespace) -> dict[str, object]:
     """The options above that were given."""
     said = {"--paid": arguments.paid, "--paid-why": arguments.paid_why, "--network": arguments.network is not Network.LARGE, "--card-gb": arguments.card_gb,
-            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home, "--only": arguments.only}
+            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home is not None, "--only": arguments.only}
     return {flag: value for flag, value in said.items() if value}
 
 
@@ -169,17 +169,30 @@ def words_to_find(command: Sequence[str], check: str = "") -> list[str]:
 SHOWN = 5
 
 
-def _not_found_there(known: carried.Places, sent: Sequence[str], words: Sequence[str], *, same_home: bool) -> list[str]:
+def _not_found_there(known: carried.Places, in_files: Mapping[str, str], words: Sequence[str]) -> list[str]:
     """Lines for the submitter: folders that the command may name, and the paths in the job's own files, that another machine does not have."""
     named = known.folders_named(words)
-    found = [f"{path} ({name})" for path, name in carried.named_in_files(known, sent, same_home=same_home).items()]
+    found = [f"{path} ({name})" for path, name in in_files.items()]
     said = [f"note: {', '.join(named)}: in the command, and also {'folders' if len(named) > 1 else 'a folder'} here that do{'' if len(named) > 1 else 'es'} not go. If it is meant: --data, or --fetch-back when the job writes it"] if named else []
     if part := known.folders_in_part(words):
         said.append(f"note: of {', '.join(f'{name} only what git tracks goes ({left} does not)' for name, left in part.items())}. If the job needs the rest: --data")
     if not found:
         return said
     return [*said, (f"note: its files name paths that another machine does not have: {', '.join(found[:SHOWN])}{f' and {len(found) - SHOWN} more' if len(found) > SHOWN else ''}. If this job "
-            "uses one: --data DIR sends it, and --same-home makes ~ find it; an absolute path goes on the command line instead")]
+            "uses one: --data DIR sends it, and one named as ~/... is then found; an absolute path goes on the command line instead")]
+
+
+def _home_there(arguments: argparse.Namespace, known: carried.Places, sent: Sequence[str]) -> tuple[bool, dict[str, str], list[str]]:
+    """Whether `~` means this home on another machine; the paths in the job's files that are still not found there; the line that says so when
+    nobody asked for it. Without it a job that names a folder it sends as `~/x` looks for it in the home of that machine's own user."""
+    in_files = carried.named_in_files(known, sent)
+    found = {path: name for path, name in in_files.items() if known.found_from_home(path)}
+    same_home = bool(found) if arguments.same_home is None else arguments.same_home
+    if not same_home:
+        return False, in_files, []
+    told = ", ".join(f"{path} ({name})" for path, name in list(found.items())[:SHOWN])
+    said = [f"note: on another machine ~ is your home here for this job, because its files name what is sent as {told}. --no-same-home leaves ~ as it is there"]
+    return True, {path: name for path, name in in_files.items() if path not in found}, said if arguments.same_home is None else []
 
 
 def _program(arguments: argparse.Namespace) -> int:
@@ -325,7 +338,7 @@ def _as_written() -> Iterator[None]:
         raise Wording(str(why)) from None
 
 
-def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, python: str, spend: float | None, mem: str | None, runs: Sequence[Runs], held: str) -> tuple[Work, environment.Recipe | None]:
+def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sent: submission.Parcel, places_: carried.Places, work_id: str, *, same_home: bool, python: str, spend: float | None, mem: str | None, runs: Sequence[Runs], held: str) -> tuple[Work, environment.Recipe | None]:
     """The job's work at one machine and the environment built for it there (`held`: why its results folder cannot go to any); raises `Refused` with why it cannot go
     there, `Wording` when another command line would do."""
     terms, user = lenders.terms(there), gpu_jobs.current_user()
@@ -347,7 +360,7 @@ def _work(arguments: argparse.Namespace, name: str, there: machines.Machine, sen
     with _as_written():
         words = submission.words_there(arguments.command, arguments.check or "", there.access.torch_python or "python3", named=python, translate=places_.translate,
                                       translate_word=places_.word,
-                                      home_there=f"{PROJECT}/{carried.landing(Path.home())}" if arguments.same_home else "")
+                                      home_there=f"{PROJECT}/{carried.landing(Path.home())}" if same_home else "")
     asks = _asks(arguments, there, words.check, mem) if isinstance(there, Remote) else ()
     work = submission.work_of(arguments, name, terms, sent, words, work_id=work_id, code=record.folder_of(work_id) / record.CODE,
                               kinds=tuple(kind.name for kind in kinds), spend=spend, check="" if asks else words.check, asks=asks, placed=True, guest=guest,
@@ -398,11 +411,12 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
     mem = mem if arguments.gpus or mem else f"{here.mem_mb}M"
     (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
+    same_home, in_files, home_said = _home_there(arguments, known, sent.plan.files) if there else (False, {}, [])
     works, recipes, out, wording = {}, {}, {}, {}
     held = unfit(Path(here) for _, here in sent.folders)
     for each, found in there.items():
         try:
-            works[each], recipes[each] = _work(there_asked, each, found, sent, known, work_id, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, runs=runs, held=held)
+            works[each], recipes[each] = _work(there_asked, each, found, sent, known, work_id, same_home=same_home, python=pythons.get(each, ""), spend=spends.get(each, spends.get("")), mem=mem, runs=runs, held=held)
         except Refused as error:
             out[each] = str(error)
             if isinstance(error, Wording):
@@ -413,7 +427,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
                   tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, _only(arguments.only, there), seconds(arguments.wait_first), split_known)
     places.look(mine, {**works, **wording}, now)
     options = Now(mine, queue, now).options(asked, works)
-    lines, ask = _not_found_there(known, sent.plan.files, words_to_find(arguments.command, arguments.check or ""), same_home=arguments.same_home) if works else [], ""
+    lines, ask = [*home_said, *_not_found_there(known, in_files, words_to_find(arguments.command, arguments.check or ""))] if works else [], ""
     set_for_all = record.projects()
     state = State(str(arguments.paid or ""), arguments.paid_why.strip(), waiting_since=0.0 if arguments.after else now)
     if record.paid_of(asked, state, set_for_all) is not Paid.NO and not OWNERS_WORDS.search(arguments.paid_why):

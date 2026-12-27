@@ -31,7 +31,7 @@ from outside import book, files, slurm_job, submission
 from outside.arrivals import Arrivals
 from outside.driver import End, Spell
 from outside.lenders import ANY_GPU, CORES
-from outside.provider import Credit
+from outside.provider import PROJECT, Credit
 from outside.slurm_job import WISH, SlurmJob
 from placement import hand_in, placer, places, record
 from placement.placer import Pass
@@ -948,6 +948,24 @@ def test_what_a_placed_job_cannot_ask_for_is_refused_before_anything_is_written(
     with pytest.raises((submit.Refused, SystemExit)) as refused:
         world.hand_in(*(each.replace("REPO", str(world.repo)) for each in extra))
     assert word in str(refused.value) + capsys.readouterr().err and not world.jobs and not record.base().exists()
+
+
+def test_a_sent_folder_that_a_settings_file_names_from_the_home_is_found_there_unasked(world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    home = tmp_path / "home"
+    (home / "cache" / "data").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    (world.repo / "set.yaml").write_text("root: ~/cache/data\n")
+    world.gpu_free = False
+    settings, there = ("--also", "set.yaml"), f"HOME={PROJECT}/.from-here{home}"
+
+    def command(*extra: str) -> tuple[str, ...]:
+        job = world.hand_in(*settings, *extra)
+        del world.jobs[job]  # the machine is free again for the next
+        return files.load_work(world.folder(job) / "work.json").command
+
+    assert there in command("--data", "~/cache/data") and "what is sent as ~/cache/data (set.yaml)" in capsys.readouterr().out
+    assert there not in command("--data", "~/cache/data", "--no-same-home") and "does not have: ~/cache/data (set.yaml)" in capsys.readouterr().out
+    assert there not in command() and "does not have: ~/cache/data (set.yaml)" in capsys.readouterr().out  # not sent: no home finds it
 
 
 def test_a_dry_run_shows_the_table_and_leaves_nothing(world: World, capsys: pytest.CaptureFixture[str]) -> None:

@@ -183,8 +183,11 @@ def test_paths_in_the_jobs_own_files_are_told_unless_they_will_be_found(tmp_path
     (repo / "a.py").write_text(f"ROOT = '~/sets/a'\nEXAMPLE = '{home}'\n")
     (repo / "a.bin").write_bytes(b"\xff\xfe")
     known = Places(repo, repo, (home / "sets" / "a",))
-    assert carried.named_in_files(known, ["a.py", "a.bin", "a.yaml"], same_home=False) == {"~/sets/a": "a.py", "~/sets/b/": "a.yaml", str(home / "sets"): "a.yaml"}
-    assert set(carried.named_in_files(known, ["a.py", "a.yaml"], same_home=True)) == {"~/sets/b/", str(home / "sets")}
+    named = carried.named_in_files(known, ["a.py", "a.bin", "a.yaml"])
+    assert named == {"~/sets/a": "a.py", "~/sets/b/": "a.yaml", str(home / "sets"): "a.yaml"}
+    assert [path for path in named if known.found_from_home(path)] == ["~/sets/a"]
+    assert not Places(repo, repo, base=home / "sets", based=("a",)).found_from_home("~/sets/a")  # it goes to the data folder there, not below the home
+    assert not Places(home, home, sent=("sets/a",)).found_from_home("~/sets/a")  # it goes with the repository
 
 
 def test_what_goes_with_the_code_and_which_script_is_run(tmp_path: Path) -> None:

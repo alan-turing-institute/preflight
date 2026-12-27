@@ -1222,7 +1222,7 @@ job is refused, and the whole path settles it. A folder may be named by any path
 A folder outside the repository keeps its whole path there, below `.from-here` in the project, and the paths in the command
 and in `--check` are changed to match: with `--fetch-back /big/results/mine --data /big/results/other`, a command that says
 `RESULTS=/big/results` finds both. `~/`, `$HOME/` and `../` are read as they are here, and a folder the repository holds as a link keeps its name. Paths inside your settings files are not changed; `gpujobs-submit` lists those another machine will not have. One
-that begins with `~/` is found with `--data ~/THAT/FOLDER --same-home`, which makes `~` mean your home folder here; give an absolute one on the command line. A command that names a path of
+that begins with `~/` is found with `--data ~/THAT/FOLDER`: `~` then means your home folder here for that job, and a line says so (`--same-home` asks for it, `--no-same-home` keeps the home there); give an absolute one on the command line. A command that names a path of
 this machine which is not sent, a file of the repository that git does not track too, leaves the other machines out, and the table says which path.
 
 | Option | Meaning |
