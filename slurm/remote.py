@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import command_words
+import open_files
 import site_config
 import transfer
 
@@ -410,11 +411,11 @@ def submit(arguments: argparse.Namespace, site: site_config.Site, build: tuple[s
     env = ["env", f"{arguments.data_env}={remote.data_root}"] if arguments.data_env and not further else []  # else the last machine's own folder counts
     chosen = f"{chosen_by_its_user(remote.submit_command)} " if arguments.gpus and not further else ""
     line = f"{remote.submit_command} {chosen}{shlex.join([*forwarded(arguments, env, remote.takes_reading), *further, '--', *env, *arguments.command])}"
-    command = there_line(remote.setup, line, inside)
+    command = there_line(remote.setup, open_files.LINE + line, inside)  # slurm hands the limits of this shell on to the job (slurm.conf(5), PropagateResourceLimits)
     print(f"[remote] {len(files)} code file(s) and {len(data)} data folder(s) -> {remote.host}:{root}"
           + (f"; {len(outside)} outside it -> {remote.data_root}" if outside else ""))
     if arguments.dry_run:
-        return f"[remote] dry run: nothing copied or queued; would run on {remote.host}: {command}"
+        return f"[remote] dry run: nothing copied or queued; would run on {remote.host}: {command.replace(open_files.LINE, '')}"
     if getattr(arguments, "check", None) or getattr(arguments, "no_check", None):
         require_remote_checks(remote)  # before anything is copied
     there = there_of(remote)

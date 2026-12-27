@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import fetch_back
+import open_files
 import pytest
 import remote
 import site_config
@@ -85,7 +86,7 @@ def test_sync_then_submit_in_the_same_place_with_the_same_arguments(
     assert order.index("rsync") < order.index("cd") and "md5sum" in " ".join(c[-1] for c in box.calls)  # verified before submitting
     submitted = box.calls[-1][-1]
     chosen = remote.chosen_by_its_user("gpujobs-submit")
-    assert submitted.startswith(f"cd sync/p/. || exit\ngpujobs-submit {chosen} --project p --what w --class restart --name n")
+    assert submitted.startswith(f"cd sync/p/. || exit\n{open_files.LINE}gpujobs-submit {chosen} --project p --what w --class restart --name n")
     assert "--gpus 1" in submitted and "--mem 8G" in submitted and submitted.endswith("-- python run.py 'a b'")
     assert "--max-jobs" not in submitted  # none asked: the other site decides, never the text "None"
     remote.submit(arguments(repo, gpus=0), SimpleNamespace(remotes={"turing": REMOTE}))
@@ -331,7 +332,7 @@ def test_every_command_of_a_site_with_a_setup_gets_it_and_the_shell_reads_its_wo
     remote.status(site, "turing")
     ours = [call[-1] for call in box.calls if "submit.py" in call[-1] or "status" in call[-1] or " - '{" in call[-1]]
     assert len(ours) == len(("--help", "import check", "submit", "status")) and all("{ source ~/x; echo hello\n} >&2 </dev/null\n" in line for line in ours)
-    assert "\n~/bin/py ~/tools/submit.py $(~/bin/py ~/tools/submit.py --help" in ours[2]  # not one quoted word: the shell expands ~
+    assert f"\n{open_files.LINE}~/bin/py ~/tools/submit.py $(~/bin/py ~/tools/submit.py --help" in ours[2]  # not one quoted word: the shell expands ~
 
 
 def test_too_much_for_the_link_is_refused_before_anything_is_copied(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
