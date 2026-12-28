@@ -450,6 +450,8 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
         lines.append(f"{ONLY_THE_WORDING}: " + "; ".join(f"{there[name].access.title or name}: {out[name]}" for name in shut))
     guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]
     lines += submission.not_locked(recipes.values())
+    if choice.to and choice.to.site and lenders.sends_whole((terms := lenders.terms(there[choice.to.site])).kind):
+        lines.append(f"note: {choice.to.place.title} has a queue of its own that it does not show; a job that has not begun there after {terms.sync_every_s // 60} minutes comes back to the line here")
     lines = [*places.table(options, paid, choice.to), *guests, *lines, choice.why]
     return Handed(record.folder_of(work_id), asked, dataclasses.replace(state, why=choice.why), works, choice, tuple(lines))
 

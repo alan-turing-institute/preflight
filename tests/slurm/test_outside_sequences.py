@@ -137,6 +137,16 @@ class Slurm:
     def let_next(self, places: int) -> None:
         pass
 
+    def silent_since(self, now: float) -> float:
+        self.silent = getattr(self, "silent", None) or now
+        return self.silent
+
+    def answered(self) -> None:
+        self.silent = None
+
+    def has_results(self) -> bool:
+        return True
+
     def wish(self) -> str | None:
         return getattr(self, "wanted", None)
 

@@ -72,6 +72,16 @@ class Slurm:
     def let_next(self, places: int) -> None:
         self.told = getattr(self, "told", 0) + 1
 
+    def silent_since(self, now: float) -> float:
+        self.silent = getattr(self, "silent", None) or now
+        return self.silent
+
+    def answered(self) -> None:
+        self.silent = None
+
+    def has_results(self) -> bool:
+        return getattr(self, "home", True)
+
     def wish(self) -> str | None:
         return getattr(self, "wanted", None)
 
@@ -151,6 +161,7 @@ class Service:
 
     def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
         self.seen.append(f"fetch ended={ended}")
+        self.limit_s = limit_s
         if self.copies:
             raise self.copies.pop(0) if len(self.copies) > 1 else self.copies[0]
 
@@ -510,6 +521,37 @@ def test_a_long_wait_in_that_queue_keeps_no_core_and_the_run_is_found_again(driv
     later.time[0] = 90000.0
     assert later.run() == 7 and sum(s.startswith("start") for s in service.seen) == 1
     assert next(iter(book.read(tmp_path / "book.jsonl").values())).used == pytest.approx(1.25 * 600 / 3600)  # not until it was found
+    placed, slurm = Batch(UNSTARTED, QUEUED), Slurm()  # one that was to start at once does not stay in that queue
+    assert drive(placed, slurm, placed=True).run() == 0 and not placed.open_now and slurm.saved[-1].ended is End.NOT_OPENED and "T4" in slurm.refusals()
+    slurm.none_free = {}  # sent there again, it waits: nothing else may be able to take it
+    assert drive(placed := Batch(UNSTARTED, QUEUED), slurm, placed=True, id="again").run() == 0 and not slurm.saved[-1].ended and placed.open_now
+    cluster, slurm = Service(UNSTARTED, QUEUED), Slurm()  # a queue of days is what a cluster has
+    cluster.goes_on_alone = True
+    assert drive(cluster, slurm, placed=True, id="cluster").run() == 0 and cluster.open_now and not slurm.saved[-1].ended
+
+
+@pytest.mark.parametrize(("placed", "home", "silent_h", "leaves"), [(True, True, 0.6, False), (True, True, 1.1, True), (True, False, 1.1, False), (True, False, 5.1, True), (False, True, 9.0, False)])
+def test_a_machine_that_stays_silent_is_left_when_that_loses_less_than_waiting(drive: Callable[..., Driver], placed: bool, home: bool, silent_h: float, leaves: bool) -> None:
+    service, slurm = Service(RUNNING), Slurm()
+    service.goes_on_alone, service.unreadable, service.open_now, slurm.home = True, True, {"gj-50-0": "T4"}, home
+    slurm.saved = [Spell("gj-50-0", "T4", 1000.0, begun=1000.0, worked=True)]
+    driver = drive(service, slurm, placed=placed)
+    book.write(driver.ledger, reading(driver.work, "50", slurm.saved[0], seen := 1000.0 + 5 * 3600, SITE))
+    slurm.silent, driver.time[0] = seen, (now := seen + silent_h * 3600)
+    assert driver.run() == 0 and (slurm.saved[0].ended is End.LOST) == leaves == ("T4" in slurm.refusals())
+    slurm.saved, slurm.silent = [Spell("gj-50-0", "T4", 1000.0, begun=1000.0, worked=True)], None  # the first look in vain, however long this machine was off
+    assert driver.run() == 0 and not slurm.saved[0].ended
+    slurm.saved, slurm.silent = [Spell("gj-50-0", "T4", 1000.0, begun=1000.0, worked=True, exit=0)], seen
+    assert (drive(service, slurm, placed=placed, id="ended").run(), slurm.saved[0].ended)[1] is not End.LOST  # its code is known: it never runs again
+    assert slurm.parked[0][0] - now == (1800 if leaves else pytest.approx(min(max(silent_h * 3600, 1800), SITE.retry_no_credit_s)))
+
+
+def test_a_copy_home_while_the_command_runs_ends_when_its_time_does(drive: Callable[..., Driver]) -> None:
+    service, slurm = Service(RUNNING), Slurm()
+    service.open_now, slurm.saved, service.copies = {"gj-50-0": "T4"}, [Spell("gj-50-0", "T4", 900.0, until=1400.0, begun=900.0)], [KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        drive(service, slurm).run()
+    assert service.limit_s == 1400.0 - 1300.0
 
 
 def test_a_run_stopped_at_its_time_is_told_from_a_command_that_ends_like_that(drive: Callable[..., Driver]) -> None:

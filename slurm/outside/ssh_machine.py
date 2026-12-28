@@ -53,6 +53,8 @@ FROM_THERE = ("rsync", "-rt", f"--partial-dir={PARTS}", "--modify-window=-1")
 
 
 #: What `find -path` reads as a pattern (find(1)).
+#: Prints which of the names it is given, each ended by a zero byte, are not in the folder it runs in.
+MISSING = "import os, sys; sys.stdout.buffer.write(b''.join(n + b'\\0' for n in sys.stdin.buffer.read().split(b'\\0') if n and not os.path.lexists(n)))"
 _PATTERN = re.compile(r"[\[\]*?\\]")
 
 
@@ -62,6 +64,10 @@ def _literal(path: str) -> str:
 
 def _size(folder: Path) -> int:
     return sum(path.lstat().st_size for path in ([folder] if folder.is_file() else folder.rglob("*")) if path.is_file())
+
+
+class TookTooLong(Unreachable):
+    """A copy used all the time it had."""
 
 
 @dataclass(frozen=True)
@@ -106,7 +112,7 @@ class SshMachine:
             done = self.run([*argv[:1], "-e", shlex.join(self.there.ssh), *argv[1:]], input=stdin, capture_output=True,
                             check=False, timeout=limit_s or self.copy_timeout_s)
         except subprocess.TimeoutExpired:
-            raise Unreachable(f"rsync with {self.name} took over {limit_s or self.copy_timeout_s:g} s") from None
+            raise TookTooLong(f"rsync with {self.name} took over {limit_s or self.copy_timeout_s:g} s") from None
         if done.returncode not in fine:
             kind = Unreachable if done.returncode in remote.CONNECTION_FAILED else NotCopied
             raise kind(f"rsync with {self.name} failed (exit {done.returncode}): {done.stderr.decode(errors='replace').strip()[-300:]}")
@@ -220,8 +226,34 @@ class SshMachine:
 
     def _send_results(self, work: Work) -> None:
         standing = [(inside, here) for inside, here in work.fetch if Path(here).exists()]
-        if self.there.link_max_mb and (over := remote.over_link(sum(_size(Path(here)) for _, here in standing), self.there.link_max_mb)):
-            raise Refused(f"the earlier results in {', '.join(here for _, here in standing)}: {over}")
+        left_out = {here: Arrivals.of(work).left_out(Path(here)) for _, here in standing}
+        old = sum(_size(Path(here, name)) for here, names in left_out.items() for name in names)
+        aside = sum(_size(kept) for _, here in standing for kept in (Path(here, ASIDE_HERE), Path(here, PARTS)) if kept.exists())  # these never go
+        size, named = sum(_size(Path(here)) for _, here in standing) - old - aside, ", ".join(here for _, here in standing)
+        if self.there.link_max_mb and (over := remote.over_link(size, self.there.link_max_mb)):
+            raise Refused(f"the earlier results in {named}: {over}")
+        if old or size >= gpu_jobs.GB:
+            self.out(f"[outside] sending {size / gpu_jobs.GB:.1f} GB of earlier results: {size / 1e6 / self.copy_timeout_s:.1f} MB a second are needed, for the copy may take "
+                     f"{self.copy_timeout_s / 60:.0f} minutes" + (f". {old / gpu_jobs.GB:.1f} GB that this job has deleted at its last machine stay here" if old else ""))
+        if size < gpu_jobs.GB:  # it crosses in minutes: a try that failed was cut
+            self._copy_results(standing, left_out)
+            return
+        before = self._stands_there(standing)
+        try:
+            self._copy_results(standing, left_out)
+        except TookTooLong:
+            there = self._stands_there(standing)
+            if size - there > there - before:  # another try as good as this one would not end it
+                raise Refused(f"the earlier results in {named} are too large for the way to {self.name}: {there / gpu_jobs.GB:.1f} of {size / gpu_jobs.GB:.1f} GB are there after "
+                              f"{self.copy_timeout_s / 60:.0f} more minutes. Move aside what the job does not need to go on") from None
+            raise
+
+    def _stands_there(self, standing: list[tuple[str, str]]) -> int:
+        """How many bytes of these results the machine has."""
+        targets = shlex.join(f"{self.root}/{inside}" for inside, _ in standing)
+        return int(self._call(f"find {targets} -type f -printf '%s\\n' 2>/dev/null | awk '{{s += $1}} END {{printf \"%.0f\", s}}'"))
+
+    def _copy_results(self, standing: list[tuple[str, str]], left_out: dict[str, list[str]]) -> None:
         for inside, here in standing:
             target = f"{self.root}/{inside}"
             if Path(here).is_file():  # the result is one file, by whatever link it is named here
@@ -229,7 +261,8 @@ class SshMachine:
                 self._rsync(["rsync", "-aL", here, f"{self.there.host}:{target}"], fine=remote.SENT)
                 continue
             self._call(f"mkdir -p {shlex.quote(target)}")
-            self._rsync(["rsync", "-a", f"--exclude=/{ASIDE_HERE}", f"--exclude=/{PARTS}", f"{here}/", f"{self.there.host}:{target}/"], fine=remote.SENT)
+            self._rsync(["rsync", "-a", f"--exclude=/{ASIDE_HERE}", f"--exclude=/{PARTS}", "--from0", "--exclude-from=-", f"{here}/", f"{self.there.host}:{target}/"],
+                        stdin=b"".join(os.fsencode(f"/{_literal(name)}") + b"\0" for name in left_out[here]), fine=remote.SENT)
 
     def poll(self) -> Status:
         state = shlex.quote(self._state)
@@ -250,6 +283,7 @@ class SshMachine:
 
     def fetch(self, work: Work, *, ended: bool, limit_s: float | None = None) -> None:
         state, arrivals, failed = shlex.quote(self._state), Arrivals.of(work), []
+        limit_s = min(limit_s or self.copy_timeout_s, self.copy_timeout_s)
 
         def bring(folder: str, here: str, names: bytes, *how: str) -> None:
             try:
@@ -259,7 +293,7 @@ class SshMachine:
 
         for number, (inside, here) in enumerate(work.fetch):
             folder = f"{self.root}/{inside}"
-            written = self._written(folder)
+            written, missing, so_far = self._written(folder), self._missing(arrivals, folder, Path(here)), len(failed)  # asked first: what replaced those is then among what comes
             bring(folder, here, self._new_in(number, folder, ended=ended))
             if ended and self._wrote_file(folder):
                 bring(os.path.dirname(folder), str(Path(here).parent), os.fsencode(Path(inside).name) + b"\0")
@@ -267,10 +301,22 @@ class SshMachine:
                 newer = self._call(f"{written} ! -mmin +{SETTLED_MIN} -print0 > {state}/newer || exit 0; python3 - {state}/newer {state}/aside",
                                    stdin=ASIDE.read_bytes(), timeout=limit_s or self.copy_timeout_s)
                 bring(f"{self._state}/aside", here, newer, "--remove-source-files")
+            if missing is not None and len(failed) == so_far:
+                arrivals.note_deleted(Path(here), missing)
         if failed:
             raise NotCopied("; ".join(failed))
         if ended:
             self._say_left(work)
+
+    def _missing(self, arrivals: Arrivals, folder: str, here: Path) -> list[str] | None:
+        """The files the job ever brought into `here` that `folder` there has no more; None when that says nothing: a folder that is not there as the
+        run left it, or a result that is one file."""
+        if not here.is_dir():
+            return None
+        line = f"[ -f {shlex.quote(self._state)}/sent ] && cd {shlex.quote(folder)} && python3 -c {shlex.quote(MISSING)}"
+        with contextlib.suppress(Refused):
+            return [os.fsdecode(name) for name in self._call(line, stdin=b"".join(os.fsencode(name) + b"\0" for name in arrivals.known(here))).split(b"\0") if name]
+        return None
 
     def _written(self, folder: str) -> str:
         """The shell line that finds what changed in a folder there since all was sent. By the change time, which no program can set: a file sent
@@ -318,8 +364,8 @@ class SshMachine:
         try:
             parts.mkdir(parents=True, exist_ok=True)
             try:
-                self._rsync([*FROM_THERE, *(f"--compare-dest={known}" for known in (home, home / arrivals.beside)), *how, "--from0", "--files-from=-",
-                             f"{self.there.host}:{folder}/", f"{parts}/"], stdin=names, limit_s=limit_s)
+                self._rsync([*FROM_THERE, *(f"--compare-dest={known}" for known in (home, home / arrivals.beside)), *how, "--from0", "--files-from=-", "--ignore-missing-args",
+                             f"{self.there.host}:{folder}/", f"{parts}/"], stdin=names, limit_s=limit_s, fine=remote.SENT)  # a running job deletes files too
             finally:  # one file that cannot be copied, or a copy that is cut, keeps no other away: rsync gives a file its name when it is whole
                 arrivals.put(home, parts, said)
         except OSError as error:

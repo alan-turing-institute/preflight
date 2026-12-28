@@ -242,6 +242,15 @@ class Job(Protocol):
     def leave(self, why: str) -> None:
         """Write down that this job never goes to this machine again: `placement` takes it back to the line."""
 
+    def silent_since(self, now: float) -> float:
+        """When the first look in vain was, now if this is that one."""
+
+    def answered(self) -> None:
+        """The service did answer: a silence is over."""
+
+    def has_results(self) -> bool:
+        """Whether any file of its present run has come home."""
+
     def wish(self) -> str | None:
         """Where the job is to go from here: a kind of machine of this service, "" for anywhere else, None when it stays."""
 
@@ -539,6 +548,8 @@ class Driver:
     def _bring_home(self, machine: Machine, spell: Spell, *, ended: bool, limit_s: float | None = None) -> Spell:
         failed: NotCopied | None = None
         try:
+            if not ended and spell.until and limit_s is None:  # the last copy needs the time after that
+                limit_s = max(spell.until - self.clock(), 1.0)
             machine.fetch(self.work, ended=ended, limit_s=limit_s)
         except NotCopied as error:
             failed = error  # what the command said comes home all the same
@@ -584,6 +595,9 @@ class Driver:
                         return self._settled(dataclasses.replace(spell, ended=End.MOVED))
                 if status.phase is Phase.QUEUED and self.clock() >= leaves_at:
                     self._update(spell)
+                    # sent there to start at once: back to the line, but only once, for a job that nothing else can take has to wait there
+                    if self.work.placed and not (spell.worked or self.provider.results_while_running or any(s.ended is End.NOT_OPENED for s in self.job.spells())):
+                        raise NoMachine(f"it still waited in the queue there after {self.site.sync_every_s / 60:.0f} minutes")
                     return self._leave_alone(spell, f"{spell.name} waits in the queue of {self.work.site} and starts there by itself", works=False)
                 if status.why and not spell.over:  # nobody knows when it ended: only what was seen of it counts
                     spell = dataclasses.replace(spell, over=max(book.read(self.ledger)[spell.name].at, spell.opened_at))
@@ -622,14 +636,28 @@ class Driver:
                 spell, booked = self._update(spell), self.clock()  # what it uses counts for other jobs, whatever fails here
             self.sleep(self.site.poll_every_s)
 
-    def _leave_alone(self, spell: Spell, why: str, *, works: bool | None = None) -> int | None:
+    def _silent(self, spell: Spell, why: str) -> int | None:
+        """The service did not answer when the job looked again. A placed job that can go on from its checkpoints leaves such a machine after an hour of looks in
+        vain, or, where nothing of its run has come home yet, once they have gone on for as long as the work that is lost. The leak guard ends that run once there is
+        an answer. Any other job waits as long again as the silence has lasted."""
+        entry, longest = book.read(self.ledger).get(spell.name), self.site.retry_no_credit_s
+        seen = entry.at if entry else spell.opened_at
+        silent_s = self.clock() - self.job.silent_since(self.clock())  # not since `seen`: this machine may have been off itself
+        lost_s = 0.0 if self.job.has_results() else seen - spell.begun
+        if self.work.placed and self.work.resumes and spell.worked and self.provider.goes_on_alone and self.provider.results_while_running and silent_s >= max(2 * self.site.retry_no_machine_s, lost_s):
+            self.job.note_refusal(spell.accelerator, self.clock())
+            self._update(dataclasses.replace(spell, over=seen, ended=end_of(spell, End.LOST)))
+            return self._wait(self.site.retry_no_machine_s, f"{why}, for {silent_s / 60:.0f} minutes now: it goes on elsewhere, from the results that are home")
+        return self._leave_alone(spell, why, wait_s=min(max(silent_s, self.site.retry_no_machine_s), longest))
+
+    def _leave_alone(self, spell: Spell, why: str, *, works: bool | None = None, wait_s: float = 0.0) -> int | None:
         """Hold the job while its run goes on. `works`: None when that is only known from the last look. None when slurm refuses: the run has to
         be looked after all the same, so the job goes on with it after a while."""
         works = spell.worked and not spell.queued if works is None else works
         if not (self.provider.goes_on_alone and (works or spell.queued)):  # nobody ever saw a run there
             return self._wait(self.site.retry_no_machine_s, why)
         left = gpu_jobs.RunThere(max(spell.opened_at, spell.begun), works, stays=not self.provider.results_while_running)
-        code = self._wait(self.site.retry_no_machine_s, why, left=left)
+        code = self._wait(wait_s or self.site.retry_no_machine_s, why, left=left)
         if code == Exit.NOT_PARKED:
             self.sleep(self.site.sync_every_s)
             return None
@@ -763,8 +791,9 @@ class Driver:
         if spell:
             try:
                 machine = self._find(spell)
+                self.job.answered()
             except Unreadable as error:
-                return self._leave_alone(spell, f"{spell.name} could not be asked for ({error})")
+                return self._silent(spell, f"{spell.name} could not be asked for ({error})")
             if machine:
                 self.out(f"{PREFIX} {spell.name} is still open: going on there")
                 return self._watch(machine, spell)

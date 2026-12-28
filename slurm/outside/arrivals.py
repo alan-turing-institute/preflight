@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable
@@ -26,6 +27,8 @@ from outside.provider import Refused, Work
 
 ASIDE, PARTS = ".from-there", ".gpujobs-partial"
 RECORD = "arrivals.json"
+#: Beside the job's frozen code, which its work at every machine shares: the files it ever brought, and which of them it has deleted since.
+DELETED = "deleted.json"
 GIT = ".git"
 #: Without a file of this name git takes no folder for a repository (gitrepository-layout(5)), so it runs nothing that stands in one.
 HEAD = "HEAD"
@@ -68,11 +71,12 @@ class Arrivals:
 
     record: Path
     run: str  # its name, for folders of its own in a result folder that others use too
+    job: Path  # `DELETED` of its job
     out: Callable[[str], None] = print
 
     @classmethod
     def of(cls, work: Work) -> Arrivals:
-        return cls(files.folder_of(work) / RECORD, work.id)
+        return cls(files.folder_of(work) / RECORD, work.id, work.code.parent / DELETED)
 
     @property
     def beside(self) -> str:
@@ -96,6 +100,30 @@ class Arrivals:
     def brought(self) -> set[Path] | None:
         """The files this work brought since its results were last sent; None when nothing was noted."""
         return None if not self.record.exists() else {Path(folder, name) for folder, kept in self._read().items() for name in _ours(Path(folder), kept)}
+
+    def known(self, folder: Path) -> list[str]:
+        """All files this job ever brought into a result folder."""
+        noted = (gpu_jobs.read_json(self.job) or {}).get(str(folder), {"brought": {}})
+        return sorted({*noted["brought"], *_ours(folder, self._read().get(str(folder), {"ours": {}}))})
+
+    def note_deleted(self, folder: Path, missing: Iterable[str]) -> None:
+        """Note which of these files its machine did not have any more, once all that it had then is here. Here they stay; the next machine does not
+        get them (`left_out`)."""
+        noted = gpu_jobs.read_json(self.job) or {}
+        before = noted.get(str(folder), {"brought": {}, "gone": []})
+        brought = {**before["brought"], **_ours(folder, self._read().get(str(folder), {"ours": {}}))}
+        now = {"brought": brought, "gone": sorted(missing)}
+        if now != before:
+            gpu_jobs.write_json(self.job, {**noted, str(folder): now})
+
+    def left_out(self, folder: Path) -> list[str]:
+        """The files of a result folder that no machine gets any more: this job brought them, has deleted them since, nobody has changed them here, and one
+        at least as new of the same name but for its numbers has come home too. So the last checkpoint always goes, whatever the job deleted."""
+        noted = (gpu_jobs.read_json(self.job) or {}).get(str(folder), {"brought": {}, "gone": []})
+        gone, newest = set(noted["gone"]), {}
+        for name in noted["brought"].keys() - gone:
+            newest[_kind(name)] = max(newest.get(_kind(name), 0), _written(folder / name))
+        return sorted(name for name in gone if _change_time(folder / name) == noted["brought"].get(name, 0) and _written(folder / name) <= newest.get(_kind(name), 0))
 
     def parts(self, folder: Path) -> Path:
         """Where the files of this run for a result folder are put together: on its disk, and no other run's."""
@@ -179,6 +207,18 @@ def _make_way(ours: Path, name: Path) -> None:
             (ours / way).unlink()
     if (ours / name).is_dir():
         shutil.rmtree(ours / name)
+
+
+def _kind(name: str) -> str:
+    """What the checkpoints of one row have in common: `best-0137.ckpt`, or `step200/model.pt`, without the numbers."""
+    return re.sub(r"\d+", "", name)
+
+
+def _written(path: Path) -> int:
+    try:
+        return path.lstat().st_mtime_ns
+    except OSError:
+        return 0
 
 
 def _change_time(path: Path) -> int | None:

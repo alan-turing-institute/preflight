@@ -1227,7 +1227,7 @@ Your code is frozen when the job is queued, and each other machine gets that cop
 | the code | `--repo` (default: the git checkout of `--workdir`) and `--entry` (default: the script or `-m` module in the command), with all it imports |
 | settings and other files of the repository | `--also PATH`, a file or a folder (of a folder, what git tracks); a Python file takes its package and all it imports along; a tracked file the command names goes by itself. A folder of settings that only the program's code names, such as Hydra's `conf`, is not found by itself: name it here |
 | data | `--data DIR`, inside the repository or not. With `--data-base` or `--data-env` it goes to the machine's own data folder, as for another site |
-| earlier results | the `--fetch-back` folder itself, with what is in it, for a `restart` job too. It may be a folder or one file, and lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from (a Python environment, `.git`), or one with source files: another machine writes into it. No `--data` or other `--fetch-back` folder may lie in it, nor it in one. One that holds a link which leads nowhere there, or a checkout below it, keeps the job here |
+| earlier results | the `--fetch-back` folder itself, with what is in it, for a `restart` job too. It may be a folder or one file, and lie outside the repository, but not be your home folder, a hidden folder in it, a folder programs start from (a Python environment, `.git`), or one with source files: another machine writes into it. No `--data` or other `--fetch-back` folder may lie in it, nor it in one. One that holds a link which leads nowhere there, or a checkout below it, keeps the job here. A file the job itself brought home and has deleted at its machine since stays here and goes to no further machine, once a newer one of the same name but for its numbers is home; the log says how much. Results of 1 GB or more are refused, with the figures, when another copy as good as the last would not finish them |
 
 **A results folder that others write into too** is safe to name. A file that somebody changed here while the job ran elsewhere is not replaced: the
 job's own version goes to `RESULTS/.from-there/NAME-OF-THE-RUN/`, and the log says which files. So does a file whose way leads through a link, into a checkout or
@@ -1283,7 +1283,10 @@ time it has run where it is, run again there, would save more than the move cost
 since its last checkpoint. It goes on from the results that came home, so write checkpoints into that folder. A job on a
 machine that costs credit goes home once the machine without a price is free and it has run longer than the move costs.
 A `restart` job never moves. Within an account that may have one machine at once (`max_open = 1`) a job keeps the machine it has. A run at work at Kaggle never moves; one still in Kaggle's own queue comes back when this
-machine has room.
+machine has room, and once, after 5 minutes (`sync_every_s`), in any case: no job is placed on that kind for half an hour then. Sent there again, it waits.
+
+A placed `resume` job leaves a machine that has not answered for an hour; where none of its results have come home yet, once the silence is as long as the work that is
+lost. The leak guard ends the run there when the machine answers again. Any other job stays, and asks less and less often, every 6 hours at the longest.
 
 **Credit.**
 
@@ -1519,7 +1522,7 @@ takes whole:
   When Kaggle cuts a run off, its files are lost and the log names Kaggle's reason: that counts as a lost machine. A run that somebody
   stops at its page on Kaggle ends the job with exit code 22.
 - **A run may wait in Kaggle's own queue.** That uses no hours, none of the job's time and no core here. On 24 December 2026 two GPU runs waited about 4 minutes;
-  users report waits of many hours that month.
+  users report waits of many hours that month. A job sent there by name (`--site`) waits it out; a placed one comes back once after 5 minutes.
 - **A paused job's run goes on**, since stopping it would lose all it did; the job finds it when it goes on. **Killing the job deletes
   the run** with everything on it. Kaggle offers no other way to stop one.
 - **Results that cannot be copied here** stay at Kaggle, where they cost nothing: the job ends with exit code 24, and the leak guard goes

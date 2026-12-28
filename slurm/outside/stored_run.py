@@ -164,10 +164,13 @@ class StoredRun(SlurmRun):
         arrivals, failed = Arrivals.of(work), []
         for number, (inside, here) in enumerate(work.fetch):
             folder = f"{self.root}/{inside}"
+            missing = self._missing(arrivals, folder, Path(here))
             try:
                 self._home(arrivals, folder, Path(here), self._new_in(number, folder, ended=True), limit_s)
                 if self._wrote_file(folder):
                     self._home(arrivals, os.path.dirname(folder), Path(here).parent, os.fsencode(Path(inside).name) + b"\0", limit_s)
+                if missing is not None:
+                    arrivals.note_deleted(Path(here), missing)
             except NotCopied as error:  # it keeps no other folder away
                 failed.append(str(error))
         if failed:

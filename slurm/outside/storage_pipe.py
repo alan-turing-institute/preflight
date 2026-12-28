@@ -133,10 +133,12 @@ def connect(bucket: Bucket, port: int, command: list[str], here: int = 0, out: i
             os.dup2(os.open(os.devnull, os.O_RDWR), file)
         used = [*(f"up{place}" for place in range(min(PLACES, end.frames["sent"]))), *(f"down{place}" for place in range(min(PLACES, end.frames["got"] + 1))),
                 "up-read", "down-read"]
-        with ThreadPoolExecutor(DROPPERS) as each:
-            list(each.map(lambda name: bucket.drop(f"{prefix}/{name}"), used))
-        with contextlib.suppress(Refused):  # past the limit nothing can be given back either
-            counter.settle(end.frames["sent"] // (PLACES // 2))
+        try:
+            with ThreadPoolExecutor(DROPPERS) as each:
+                list(each.map(lambda name: bucket.drop(f"{prefix}/{name}"), used))
+        finally:
+            with contextlib.suppress(Refused):  # past the limit nothing can be given back either
+                counter.settle(end.frames["sent"] // (PLACES // 2))
     return not failed
 
 

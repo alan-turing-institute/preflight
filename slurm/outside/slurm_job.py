@@ -17,6 +17,7 @@ import levels
 import pauses
 
 from outside import files, lent_runs
+from outside.arrivals import RECORD
 from outside.driver import Rival, Spell, Why
 from outside.provider import Unreadable, Work
 
@@ -29,6 +30,8 @@ PARKED = "parked.json"
 OVER = "over.json"
 #: There once a machine cannot serve this job, with the reason: `placement` never sends it there again.
 LEFT = "left.json"
+#: There while the service does not answer, with the time of the first look in vain.
+SILENT = "silent.json"
 #: Where `placement` wants the job to go from here.
 WISH = "wish.json"
 #: In `PARKED`: a run of the job goes on without it, so it may be let go as soon as that has ended.
@@ -104,6 +107,19 @@ class SlurmJob:
 
     def leave(self, why: str) -> None:
         gpu_jobs.write_json(self.folder / LEFT, {"why": why})
+
+    def silent_since(self, now: float) -> float:
+        at = (gpu_jobs.read_json(self.folder / SILENT) or {}).get("at")
+        if isinstance(at, int | float):
+            return float(at)
+        gpu_jobs.write_json(self.folder / SILENT, {"at": now})
+        return now
+
+    def answered(self) -> None:
+        (self.folder / SILENT).unlink(missing_ok=True)
+
+    def has_results(self) -> bool:
+        return any(kept.get("ours") for kept in (gpu_jobs.read_json(self.folder / RECORD) or {}).values())
 
     def wish(self) -> str | None:
         to = (gpu_jobs.read_json(self.folder / WISH) or {}).get("to")

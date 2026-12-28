@@ -557,3 +557,62 @@ def test_results_that_became_unfit_after_the_hand_in_are_not_sent(machine: SshMa
     with pytest.raises(Refused, match="holds a checkout"):
         packed.pack(work, tmp_path / "pack.tar")
     assert not list(Path(machine.root).rglob(".env")) and not (tmp_path / "pack.tar").exists()
+
+
+def test_what_the_job_has_deleted_goes_to_no_further_machine(machine: SshMachine, work: Work, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out, there = work.repo / "out", Path(machine.root, "out")
+    out.mkdir()
+    (out / "before").write_text("0")
+    line = "touch out/ready; while [ ! -e out/stop ]; do sleep 0.05; done"
+    machine.start(replace(work, command=("sh", "-c", line)), **PLAIN)
+    for at, name in enumerate(("best[1].ckpt", "changed", "best[2].ckpt", "last")):
+        (there / name).write_text(name)
+        os.utime(there / name, (at, at))
+    machine.fetch(work, ended=False)
+    for name in ("best[1].ckpt", "changed", "before", "last"):  # nothing at home stands in for `last`
+        (there / name).unlink()
+    (out / "changed").write_text("by somebody here")
+    machine.fetch(work, ended=False)
+    assert (out / "best[1].ckpt").exists() and Arrivals.of(work).left_out(out) == ["best[1].ckpt"]
+    (down := tmp_path / "bin" / "down").touch()
+    with pytest.raises(Unreachable):
+        machine.fetch(work, ended=False)
+    down.unlink()
+    (there / "stop").touch()
+    wait(machine)
+    shutil.rmtree(there)  # a folder that is gone says nothing of its files
+    assert machine._missing(Arrivals.of(work), str(there), out) is None
+    assert Arrivals.of(work).left_out(out) == ["best[1].ckpt"]
+    shutil.rmtree(machine.root)
+    machine.start(replace(work, command=("true",)), **PLAIN)
+    wait(machine)
+    machine.fetch(work, ended=True)  # the second machine never had it, and it is still not sent on
+    assert {path.name for path in there.iterdir()} == {"before", "changed", "best[2].ckpt", "last", "ready"} and "that this job has deleted" in capsys.readouterr().out
+    packed.pack(replace(work, id="n-2", site="elsewhere"), tmp_path / "pack.tar")  # the same job at another service
+    with tarfile.open(tmp_path / "pack.tar") as made:
+        names = {Path(name).name for name in made.getnames() if "/out/" in name}
+    assert names == {"before", "changed", "best[2].ckpt", "last", "ready"}
+
+
+def test_results_too_large_for_the_way_are_refused_when_another_try_would_not_do(machine: SshMachine, work: Work, monkeypatch: pytest.MonkeyPatch) -> None:
+    (work.repo / "out" / ".from-there").mkdir(parents=True)
+    (work.repo / "out" / ".from-there" / "aside").write_bytes(b"0" * 500_000)  # never sent, so not counted
+    (work.repo / "out" / "big").write_bytes(b"0" * 100_000)
+    there = Path(machine.root, "out", "part")
+
+    def crosses(size: int) -> None:
+        def slow(*_: object, **__: object) -> None:
+            there.write_bytes(b"0" * size)
+            raise ssh_machine.TookTooLong("took over")
+        monkeypatch.setattr(SshMachine, "_rsync", slow)
+
+    crosses(20_000)
+    with pytest.raises(Unreachable):  # so little is tried again
+        machine._send_results(work)
+    there.unlink()
+    monkeypatch.setattr(ssh_machine.gpu_jobs, "GB", 50_000)
+    crosses(60_000)
+    with pytest.raises(Unreachable):
+        machine._send_results(work)
+    with pytest.raises(Refused, match="too large for the way"):  # nothing more has crossed
+        machine._send_results(work)

@@ -39,7 +39,7 @@ def add_results(made: tarfile.TarFile, work: Work, project: Path) -> None:
     """The results of earlier runs, as far as this machine has them."""
     for inside, here in work.fetch:  # the job finds what it would find here
         if Path(here).exists():
-            _add(made, Path(here), project / inside)
+            _add(made, Path(here), project / inside, {project / inside / name for name in Arrivals.of(work).left_out(Path(here))})
 
 
 def pack(work: Work, target: Path, tools: Iterable[Path] = (WARDEN, remote.IMPORT_CHECK, environment.THERE), texts: Mapping[str, str] = MappingProxyType({})) -> None:
