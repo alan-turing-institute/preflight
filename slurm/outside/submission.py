@@ -172,9 +172,9 @@ def uv_files(setup: str, repo: Path) -> list[str]:
 
 def parcel(arguments: argparse.Namespace) -> Parcel:
     """The files, data and result folders; refuses what cannot be shipped, and a result folder that holds code."""
-    more = uv_files(arguments.setup or "", arguments.repo.resolve())
-    arguments = argparse.Namespace(**{**vars(arguments), "also": list(dict.fromkeys([*(getattr(arguments, "also", None) or ()), *more]))})
     try:
+        more = uv_files(arguments.setup or "", remote.checkout(arguments))
+        arguments = argparse.Namespace(**{**vars(arguments), "also": list(dict.fromkeys([*(getattr(arguments, "also", None) or ()), *more]))})
         shipped = remote.plan(arguments, SimpleNamespace(data_root="there"))  # where it lands is the machine's own business
         folders = remote.fetch_folders(arguments)
     except remote.RemoteRefused as error:

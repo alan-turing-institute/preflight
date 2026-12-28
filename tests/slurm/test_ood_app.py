@@ -524,6 +524,9 @@ def test_the_job_page_of_a_job_that_is_over_says_why_what_it_asked_and_what_happ
     assert "<summary>Gave way to higher jobs 2 times, last today 09:52</summary>" in over and over.count("Gave way") == 1 and "m40" in over
     assert "Gave way: m31" in page(gave[:1]) and "Gave way to higher jobs" not in page(gave[:1])
     assert "Today 07:00</span><span>Submitted<" in over and "Today 09:00</span><span>Put back in the queue<" in over
+    failed = [gpu_jobs.Event("8", gpu_jobs.EventAction.FAILED, "slurm", int(at(hour, 1).timestamp() * 1e9), {}) for hour in (9, 10)]
+    told = page(failed)  # the end the agent saw is told once, an earlier run's failure stays
+    assert "Today 09:01</span><span>Failed by slurm<" in told and "Today 10:01<" not in told and "Today 10:00</span><span>Failed after" in told
     record["submitted_at"] = int(at(9).timestamp()) - 2
     assert "Put back" not in page() and page().count("<span>Submitted<") == 1
     assert "a/<wbr>long_<wbr>name/<wbr>x.<wbr>log" in over

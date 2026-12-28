@@ -176,14 +176,19 @@ def refuse_stray_links(folder: Path, given: str) -> None:
         )
 
 
+def checkout(arguments: argparse.Namespace) -> Path:
+    """The project's folder, whole; refuses a submission that does not say what is sent."""
+    if not arguments.entry or arguments.repo is None:
+        raise RemoteRefused("--site needs --repo and --entry: the entry script's imports decide which files are sent")
+    return arguments.repo.resolve()
+
+
 def plan(arguments: argparse.Namespace, remote: site_config.Remote) -> Plan:
     """What to ship, from the arguments. Refuses what cannot be shipped."""
     for dest, flag in LOCAL_ONLY.items():
         if getattr(arguments, dest, None):
             raise RemoteRefused(f"{flag} belongs to the site that owns the queue; it cannot go with --site")
-    if not arguments.entry or arguments.repo is None:
-        raise RemoteRefused("--site needs --repo and --entry: the entry script's imports decide which files are sent")
-    repo = arguments.repo.resolve()
+    repo = checkout(arguments)
     parity = _parity()
     entry = repo / arguments.entry
     found = parity.plan_comparison(argparse.Namespace(entry=entry, search=arguments.search, allow_diff=[], also=getattr(arguments, "also", None) or []), repo)
@@ -378,7 +383,7 @@ def fetch_folders(arguments: argparse.Namespace) -> list[tuple[str, str]]:
     targets = getattr(arguments, "fetch_to", None) or []
     if targets and len(targets) != len(arguments.fetch_back):
         raise RemoteRefused("give one --fetch-to for each --fetch-back, in the same order, or none")
-    repo = arguments.repo.resolve()
+    repo = checkout(arguments)
     pairs = []
     for index, given in enumerate(arguments.fetch_back):
         path = (repo / given).resolve()

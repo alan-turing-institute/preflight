@@ -166,13 +166,16 @@ RESUME = [*JOB, "--class", "resume"]
     ids=["default", "no-anywhere", "anywhere", "opt-in node", "anywhere on opt-in node", "gpu", "restart"],
 )
 def test_part_time_is_in_the_partition_list_of_an_eligible_job_only(
-    argv: list[str], nodes: list, partition: str, checked: bool | None, monkeypatch: pytest.MonkeyPatch
+    argv: list[str], nodes: list, partition: str, checked: bool | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     fake_site(monkeypatch, lease=None, dgx_gate=False, part_time_nodes=tuple(nodes))
     calls = fake_decide(monkeypatch, portability.Verdict("fedora", None))
     script = dry(*JOB, *(argv if "--class" in argv else ["--class", "resume", *argv]), "--", "x")
     assert f"{DIRECTIVE} --partition={partition}\n" in script
     assert [c["check_paths"] for c in calls] == ([] if checked is None else [checked])
+    with pytest.MonkeyPatch.context() as queued:
+        record = submit_for_real(queued, tmp_path, job=[*JOB, *(argv if "--class" in argv else ["--class", "resume", *argv]), "--", "x"])
+    assert record.get("anywhere", False) == ("--anywhere" in argv)  # its hours here are not asked about (`hand_in.hours_unsaid`)
     assert ("--require" in script) == (checked is True)  # only a checked job carries what the wrapper re-checks
     # the machine has no copy of the submitter's venv: the wrapper runs with the site's node_python, and only there
     assert (f"exec /usr/bin/python3 {submit.HERE / 'job_wrapper.py'}" in script) == ("part_time" in partition)

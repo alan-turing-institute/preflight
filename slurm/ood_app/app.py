@@ -2598,8 +2598,11 @@ def _timeline_html(row: jobs_view.HistoryRow | None, events: list[gpu_jobs.Event
     folded = _gave_way_item(events, now)
     if folded:
         items.append(folded)
+    ended = row.end if row and row.end and _is_finished(row) else None
     for event in events:
         moment = datetime.fromtimestamp(event.at / 1e9)  # noqa: DTZ006 - local, like slurm's times above
+        if event.action == gpu_jobs.EventAction.FAILED and ended and moment >= ended:  # the agent saw the end that is told below
+            continue
         if event.action in gpu_jobs.AGENT_NOTICES:  # the agent's findings (D41, D44); anyone else's are ignored
             if gpu_jobs.is_agent_notice(event, gpu_jobs.AGENT_NOTICES) and not (folded and event.action == gpu_jobs.EventAction.GAVE_WAY):
                 items.append((moment, esc(f"{EVENT_WORDS[event.action]}: {event.fields['message']}")))
@@ -2621,8 +2624,8 @@ def _timeline_html(row: jobs_view.HistoryRow | None, events: list[gpu_jobs.Event
         because = (f": {event.fields['message']}" if gpu_jobs.is_agent_notice(event, frozenset({gpu_jobs.EventAction.RELEASE}))
                    else "")
         items.append((moment, esc(f"{words} by {event.actor}{ends}{because}")))
-    if row and row.end and _is_finished(row):
-        items.append((row.end, esc(f"{_result(row.state)[1]} after {_duration(row.elapsed_s)}")))
+    if row and ended:
+        items.append((ended, esc(f"{_result(row.state)[1]} after {_duration(row.elapsed_s)}")))
     if not items:
         return '<p class="muted">Slurm has no times for this job yet.</p>'
     items.sort(key=lambda item: item[0])

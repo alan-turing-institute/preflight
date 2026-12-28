@@ -116,6 +116,9 @@ def test_an_interrupted_pull_leaves_no_truncated_file_and_the_rerun_completes_it
         time.sleep(0.05)
     running.send_signal(signal.SIGTERM)
     running.wait()
+    until = time.monotonic() + BEGUN_WITHIN_S
+    while not (dest / fb.PARTIAL_DIR / "big.bin").exists() and time.monotonic() < until:  # rsync's second process keeps the part, after the first has ended
+        time.sleep(0.05)
     assert not (dest / "big.bin").exists()
     assert (dest / fb.PARTIAL_DIR / "big.bin").exists()  # it really was stopped part-way
     done = subprocess.run(pull(source, dest, fake_ssh), capture_output=True, text=True, check=False)

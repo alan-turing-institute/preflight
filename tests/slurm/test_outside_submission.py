@@ -121,6 +121,7 @@ def test_the_job_gets_the_environment_of_its_lock_file_unless_its_submitter_sees
     ({"--fetch-back": "src"}, [], "it holds source files"),
     ({"--fetch-back": "docs"}, [], "it holds source files"),
     ({"--fetch-back": "old"}, [], "holds a link that would lead nowhere there"),
+    ({"--repo": None, "--entry": None}, [], "--site needs --repo and --entry"),
     ({"--project": "secret"}, [], "project secret may not go to c"),
     ({}, ["--gpu"], "--gpu does not go with c"),
     ({}, ["--mem", "8G"], "--mem does not go with c"),

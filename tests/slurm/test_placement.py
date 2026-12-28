@@ -581,7 +581,7 @@ def test_a_job_without_a_gpu_goes_to_a_machine_that_fetches_its_work(world: Worl
     world.site = dataclasses.replace(world.site, outside={"mac": dataclasses.replace(mine, accelerators=(dataclasses.replace(mine.accelerators[1], cores=3),))})
     assert cores(world, world.hand_in(gpu=False)) != "mac" and "it needs 4 cores, and that machine lends 3" in capsys.readouterr().out
     now = time.time()
-    for number, day, more in (("901", 1, {}), ("902", 1, {"local_reason": "x"}), ("903", 9, {}), ("904", 1, {"project": "q"}), ("905", 1, {"gpus": 4}), ("906", 1, {"asked_node": "n1"}), ("907", 1, {"may_suspend": []})):
+    for number, day, more in (("901", 1, {}), ("902", 1, {"local_reason": "x"}), ("903", 9, {}), ("904", 1, {"project": "q"}), ("905", 1, {"gpus": 4}), ("906", 1, {"asked_node": "n1"}), ("907", 1, {"may_suspend": []}), ("908", 1, {"anywhere": True})):
         gpu_jobs.update_sidecar(number, **{"project": "p", "submitted_at": now - day * 86400, "legs": [{"started_at": 1, "ended_at": 1 + 4.25 * 3600}], **more})
     submit.submit(["--project", "p", "--what", "w", "--class", "restart", "--mem", "1G", "--workdir", str(world.repo), "--no-check", "x", "--name", "n", "--", "true"])
     said = capsys.readouterr().err

@@ -499,7 +499,7 @@ def hours_unsaid(project: str, now: float) -> float:
     """How long the project's jobs of the last week ran on this machine because they did not say where else they may run."""
     def silent(record: Mapping[str, object]) -> bool:
         return (record.get("project") == project and float(record.get("submitted_at") or 0) >= now - 7 * DAY_S
-                and not any(record.get(said) for said in ("local_reason", "fetch_back", "asked_node", gpu_jobs.PLACED, gpu_jobs.OUTSIDE))
+                and not any(record.get(said) for said in ("local_reason", "fetch_back", "asked_node", "anywhere", gpu_jobs.PLACED, gpu_jobs.OUTSIDE))
                 and "may_suspend" not in record and int(record.get("gpus") or 0) <= 1)  # a stand-in of a service, or a job with several GPUs, is not asked
 
     legs = (leg for record in gpu_jobs.own_records_where(silent) for leg in gpu_jobs.legs_here(record) if leg.get("ended_at") and leg.get("started_at"))

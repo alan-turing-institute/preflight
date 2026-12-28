@@ -282,6 +282,8 @@ def test_fetch_back_folders_must_be_inside_the_repo_and_land_where_asked(repo: P
     ]:
         with pytest.raises(remote.RemoteRefused, match=re.escape(fragment)):
             remote.fetch_pairs(arguments(repo, fetch_back=[given], **extra), REMOTE)
+    with pytest.raises(remote.RemoteRefused, match="--site needs --repo and --entry"):
+        remote.fetch_pairs(argparse.Namespace(**{**vars(arguments(repo, fetch_back=["out"])), "repo": None}), REMOTE)
     box = Box(repo)
     monkeypatch.setattr(remote.subprocess, "run", box)
     fetch_only = site_config.Remote("box", "sync", submit_command="")

@@ -1326,6 +1326,7 @@ def submit(argv: list[str]) -> str:
            if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
         **({"local_reason": arguments.local_reason} if arguments.local_reason else {}),
         **({"asked_node": arguments.node} if arguments.node else {}),
+        **({"anywhere": True} if arguments.anywhere else {}),
         **({"can_wait": arguments.can_wait} if arguments.can_wait else {}),
         **({"size": {"count": size[0], "unit": size[1]}, "size_memory": sized} if size else {}),
     )
