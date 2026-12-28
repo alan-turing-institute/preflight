@@ -367,13 +367,13 @@ class Bucket:
         used = sum(getattr(one, cost) for one in self._account())
         limit = self.storage.writes_max if cost is Cost.WRITE else self.storage.reads_max
         ledger = self._load(self.record)
-        if used + uses > limit:
+        if uses > 0 and used + uses > limit:
             raise Spent(f"storage {self.storage.name}: {used} of {limit} {cost} of {ledger.month} are used; nothing more is sent "
                         "until the next calendar month (UTC), except deletes")
-        self._save(dataclasses.replace(ledger, **{cost: getattr(ledger, cost) + uses}))
+        self._save(dataclasses.replace(ledger, **{cost: max(0, getattr(ledger, cost) + uses)}))  # booked last month, given back in this one: not below 0
 
     def book(self, cost: Cost, uses: int) -> None:
-        """Count calls that go out by links, before they do."""
+        """Count calls that go out by links, before they do; ``uses`` below 0 gives back what was booked and not sent."""
         with self._locked():
             self._count(cost, uses)
 

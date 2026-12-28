@@ -10,6 +10,7 @@ at most a minute. Every call is counted before it is sent, for both ends, in the
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import signal
@@ -34,8 +35,8 @@ THERE = Path(pipe.__file__)
 PLACES = 32
 #: How long the links live: a connection older than this breaks, and ssh makes a new one.
 LINKS_S = 86400
-#: Calls are booked this many at a time, for both ends.
-BOOKED = 200
+#: Calls are booked this many at a time, for both ends; what is not sent is given back when the connection ends.
+BOOKED = 50
 #: How long the other end has to say goodbye.
 GOODBYE_S = 10.0
 DROPPERS = 8
@@ -48,15 +49,24 @@ class Counter:
     """Books calls of both ends a batch at a time, before they are sent."""
 
     def __init__(self, bucket: Bucket) -> None:
-        self.bucket, self.left, self.lock = bucket, dict.fromkeys((Cost.READ, Cost.WRITE), 0), threading.Lock()
+        self.bucket, self.left, self.lock, self.ahead = bucket, dict.fromkeys((Cost.READ, Cost.WRITE), 0), threading.Lock(), BOOKED
 
     def __call__(self, reads: int, writes: int) -> None:
         with self.lock:
             for cost, uses in ((Cost.READ, reads), (Cost.WRITE, writes)):
                 if self.left[cost] < uses:
-                    self.bucket.book(cost, BOOKED)
-                    self.left[cost] += BOOKED
+                    more = max(self.ahead, uses)
+                    self.bucket.book(cost, more)
+                    self.left[cost] += more
                 self.left[cost] -= uses
+
+    def settle(self, notes: int) -> None:
+        """Give back what was booked and not sent, but for ``notes``: writes of the other end that this one never sees. What is sent after this is booked call by call."""
+        with self.lock:
+            self.left[Cost.WRITE] -= notes
+            for cost, unsent in self.left.items():
+                self.bucket.book(cost, -unsent)
+            self.left, self.ahead = dict.fromkeys(self.left, 0), 0
 
 
 def ends(bucket: Bucket, prefix: str) -> tuple[pipe.Links, pipe.Links]:
@@ -84,7 +94,8 @@ def connect(bucket: Bucket, port: int, command: list[str], here: int = 0, out: i
     bucket.ready()
     prefix = f"pipe/{uuid.uuid4().hex}"
     mine, theirs = ends(bucket, prefix)
-    end = pipe.End(mine, Counter(bucket))
+    counter = Counter(bucket)
+    end = pipe.End(mine, counter)
     done = subprocess.run([*command, START_LINE], input=program(theirs, port), capture_output=True, check=False, timeout=START_S)
     if done.returncode:
         raise Unreachable(f"the other end could not be started (exit {done.returncode}): {done.stderr.decode(errors='replace').strip()[-300:]}")
@@ -124,6 +135,8 @@ def connect(bucket: Bucket, port: int, command: list[str], here: int = 0, out: i
                 "up-read", "down-read"]
         with ThreadPoolExecutor(DROPPERS) as each:
             list(each.map(lambda name: bucket.drop(f"{prefix}/{name}"), used))
+        with contextlib.suppress(Refused):  # past the limit nothing can be given back either
+            counter.settle(end.frames["sent"] // (PLACES // 2))
     return not failed
 
 

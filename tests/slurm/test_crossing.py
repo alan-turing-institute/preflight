@@ -532,3 +532,5 @@ def test_a_connection_crosses_the_storage_and_leaves_nothing(answers: bool, serv
     assert service.held == []
     used, sent = bucket.use(), service.calls
     assert used.reads >= sent["GET object"] and used.writes >= sent["PUT object"]
+    others = sum(calls for call, calls in sent.items() if call not in ("GET object", "PUT object", "DELETE object"))
+    assert used.writes <= sent["PUT object"] + others + 2, "what was booked and not sent is given back"
