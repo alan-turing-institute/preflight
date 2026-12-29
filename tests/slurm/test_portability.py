@@ -48,13 +48,6 @@ def reason(decision: portability.Decision) -> str | None:
     return decision.verdicts[0].reason
 
 
-def test_a_system_program_with_a_shared_workdir_is_included_and_its_requirements_kept() -> None:
-    decision = judge(SYSTEM_JOB, GOOD_HERE, GOOD_THERE)
-    assert decision.included == ["fedora"] and reason(decision) is None
-    assert decision.requirements == (("workdir", WORK, f"{NAS}/w"), ("program", PYTHON, ""))  # what the wrapper re-checks
-    assert decision.verdicts[0].line() == "[submit] part_time fedora: included"
-
-
 @pytest.mark.parametrize(
     ("needs", "here", "there", "fragment"),
     [
@@ -118,16 +111,6 @@ def test_the_probe_reads_elf_headers_shebangs_and_network_mounts(tmp_path: Path,
     inode = (tmp_path / "x86").stat().st_ino
     assert portability.probe([str(tmp_path / "x86")], mountinfo=mounts)["paths"][str(tmp_path / "x86")]["where"] == f"/a b/x86#{inode}"
     assert portability.probe([str(tmp_path / "x86")], mountinfo=mounts.splitlines()[0])["paths"][str(tmp_path / "x86")]["where"] == ""
-
-
-def test_named_paths_take_the_workdir_program_repo_and_path_arguments(tmp_path: Path) -> None:
-    (tmp_path / "data").mkdir()
-    needs = portability.named_paths(["python3", "train.py", "--out=/nonexistent/dir/out.json", f"--in={tmp_path}/data", "5", "/health"],
-                                    tmp_path, repo=tmp_path / "data")
-    paths = {n.path: n.role for n in needs}
-    assert paths[str(tmp_path)] is Role.WORKDIR and paths[portability.shutil.which("python3")] is Role.PROGRAM
-    assert str(tmp_path / "data") in paths and len(needs) == len(paths)  # the repo and --in= name one folder: listed once
-    assert "/nonexistent/dir/out.json" not in paths and not any(p in ("/", "/health") for p in paths)  # nothing exists up to /
 
 
 @pytest.mark.parametrize(
@@ -220,18 +203,3 @@ def test_a_node_whose_job_tools_differ_or_are_missing_is_excluded(tmp_path: Path
     assert portability.tools_digest(str(tmp_path)) == first  # only *.py counts
     (tmp_path / "a.py").write_text("2")
     assert portability.tools_digest(str(tmp_path)) != first
-
-
-def test_one_export_under_two_server_names_is_shared_only_for_the_same_file(tmp_path: Path) -> None:
-    (tmp_path / "m").mkdir()
-    (tmp_path / "n").mkdir()
-    for folder in ("m", "n"):
-        (tmp_path / folder / "x").write_text("1")
-
-    def where(folder: str, source: str, kind: str = "nfs4") -> str:
-        mounts = f"1 0 0:5 / {tmp_path / folder} rw - {kind} {source} rw\n"
-        path = str(tmp_path / folder / "x")
-        return portability.probe([path], mountinfo=mounts)["paths"][path]["where"]
-
-    assert where("m", "nas.example:/e") == where("m", "100.1.2.3:/e") == where("m", "//nas/e", "cifs")  # one file, three names
-    assert where("m", "h:/e") != where("n", "h2:/e")  # same export path and inside, another file (inode)

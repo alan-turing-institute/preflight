@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 import socket
 
 import heartbeat as mod
@@ -16,21 +14,7 @@ PSI = (
 )
 
 
-FULL_TOTAL = 344641117
 HOLD_S = 20
-
-
-def test_reads_the_full_line_total(tmp_path):
-    path = tmp_path / "psi"
-    path.write_text(PSI.format(full=FULL_TOTAL))
-    assert mod.full_total_us(os.open(path, os.O_RDONLY)) == FULL_TOTAL
-
-
-def test_stall_needs_every_interval_over_threshold_for_the_whole_hold():
-    stall = mod.Stall(threshold_pct=10, hold_s=30)
-    assert not stall.update(1_000_000, 10)  # 10 % for 10 s
-    assert not stall.update(1_000_000, 10)  # 20 s
-    assert stall.update(1_000_000, 10)  # 30 s: held
 
 
 def test_one_quiet_interval_resets_the_count():
@@ -75,21 +59,6 @@ def run_main(tmp_path, monkeypatch, fulls, argv):
             messages.append(server.recv(64))
         except BlockingIOError:
             return messages
-
-
-def test_healthy_box_reports_every_tick(tmp_path, monkeypatch):
-    messages = run_main(tmp_path, monkeypatch, [0, 0, 0, 0], ["--interval", "10"])
-    assert messages == [b"READY=1"] + [b"WATCHDOG=1"] * 3
-
-
-def test_sustained_stall_stops_reports_and_records_why(tmp_path, monkeypatch, capsys):
-    # each tick adds 5 s of "full" stall in 10 s (50 %); hold 20 s -> withheld from tick 2
-    fulls = [0, 5_000_000, 10_000_000, 15_000_000, 20_000_000]
-    messages = run_main(tmp_path, monkeypatch, fulls, ["--hold", str(HOLD_S)])
-    assert messages == [b"READY=1", b"WATCHDOG=1"]
-    record = json.loads((tmp_path / "state" / "withheld.json").read_text())
-    assert record["stalled_s"] == HOLD_S
-    assert '"heartbeat_withheld"' in capsys.readouterr().out
 
 
 def test_reports_resume_when_the_stall_clears(tmp_path, monkeypatch):

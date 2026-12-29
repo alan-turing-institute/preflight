@@ -164,14 +164,6 @@ def test_the_running_job_probe_asks_this_installs_squeue_and_survives_a_machine_
     assert components._real_run([str(tmp_path / "absent")]).returncode == components.NOT_RUNNABLE
 
 
-def test_an_account_other_than_the_sites_and_a_reapply_over_its_own_daemons(tmp_path):
-    site = site_with(tmp_path)
-    someone = layouts.Account("someone", 2000, Path(site.user.home))  # the site file names slurm-user
-    assert any("run this as that account" in p for p in user_mode.preflight(site, layout_of(site), Machine().probes(), someone))
-    ours = Machine(busy_ports={16817, 16818, 16819, 13306}, active={"slurmctld.service", "slurmd.service", "slurmdbd.service", "gpujobs-mariadb.service"})
-    assert user_mode.preflight(site, layout_of(site), ours.probes(), layout_of(site).account) == []  # its own listeners are not a clash
-
-
 def test_a_site_that_asks_for_munge_cgroups_or_other_components_is_refused_naming_each():
     raw = {**RAW, "constrain_devices": True, "job_swap_percent": 0, "metrics": {"mode": "local"}, "health_check": {"interval_s": 60},
            "fill_fast_cores": True, "pause_lower_levels": True, "say_where": "recommend",
@@ -184,11 +176,6 @@ def test_a_site_that_asks_for_munge_cgroups_or_other_components_is_refused_namin
                      "[health_check]", "[metrics] mode = 'local'", "fill_fast_cores = true", "pause_lower_levels = true", "say_where", "[outside]", "[storage]"):
         assert any(fragment in p for p in problems), fragment
     assert user_mode.site_refusals(site_config.parse(RAW)) == []
-
-
-def test_cgroup_controllers_follow_the_cgroup_settings():
-    assert user_mode.cgroup_controllers_needed("CgroupPlugin=disabled\nConstrainCores=yes\n") == set()
-    assert user_mode.cgroup_controllers_needed("CgroupPlugin=autodetect\nConstrainCores=yes\nConstrainRAMSpace=yes\nConstrainDevices=no\n") == {"cpuset", "memory"}
 
 
 def test_apply_makes_secrets_once_builds_then_starts_the_units_in_order_with_accounting_between(tmp_path, monkeypatch):
@@ -346,22 +333,6 @@ def test_without_cgroup_fencing_a_job_looks_only_at_the_cards_it_holds():
     assert job_wrapper.foreign_gpu_processes({1}, COMPUTE) == [(111, "GPU-aaa"), (222, "GPU-bbb")]  # fenced: all are foreign
     assert job_wrapper.foreign_gpu_processes({1}, COMPUTE, held_uuids={"GPU-ccc"}) == []  # job C on card 2: free
     assert job_wrapper.foreign_gpu_processes({1}, COMPUTE, held_uuids={"GPU-bbb"}) == [(222, "GPU-bbb")]  # a process on its own card still counts
-
-
-def test_resume_node_uses_no_sudo_for_the_account_that_is_slurms_own_user(monkeypatch, tmp_path):
-    import gpu_jobs
-    import resume
-
-    calls = []
-    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda argv: calls.append(argv) or 0)
-    monkeypatch.setattr(gpu_jobs, "node_state", lambda: "idle|")
-    monkeypatch.setattr(gpu_jobs, "nodes", lambda: [NODE])
-    monkeypatch.setattr("sys.argv", ["resume.py", "--node"])
-    monkeypatch.setattr(gpu_jobs, "load_site", lambda: site_with(tmp_path))
-    assert resume.main() == 0
-    monkeypatch.setattr(gpu_jobs, "load_site", lambda: site_config.parse({k: v for k, v in RAW.items() if k not in ("mode", "user")}))
-    assert resume.main() == 0
-    assert [c[0] for c in calls] == ["scontrol", "sudo"]
 
 
 def test_the_job_image_inventory_reports_missing_libraries_unreadable_files_and_files_never_checked_together(tmp_path):

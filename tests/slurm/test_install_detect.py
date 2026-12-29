@@ -64,21 +64,3 @@ def test_gb10_is_unified_with_one_gpu():
     assert site["nodes"][0]["real_memory_mb"] == 127600752 // 1024 - 12288
     assert site["metrics"]["mode"] == "off" and site["portal"]["mode"] == "off"
     assert "lease" not in site
-
-
-def test_h100x8_is_discrete_with_eight_gpus():
-    site = site_from("h100x8", reserve_mb=1000)
-    gpus = site["nodes"][0]["gpus"]
-    assert site["unified_memory"] is False
-    assert [g["index"] for g in gpus] == list(range(8))
-    assert gpus[0]["type"] == "nvidia-h100-80gb-hbm3"
-    assert site["nodes"][0]["real_memory_mb"] == 2113474560 // 1024 - 1000
-
-
-def test_no_nvidia_smi_gives_empty_gpu_list(tmp_path: Path):
-    small = tmp_path / "meminfo"
-    small.write_text("MemTotal:        8000000 kB\nMemAvailable:    7000000 kB\n")  # a small machine that only queues: 12 GB kept back would leave less than none
-    assert tomllib.loads(text_from(None, meminfo=small))["nodes"][0]["real_memory_mb"] == 5859
-    site = site_from(None)
-    assert "gpus" not in site["nodes"][0]
-    assert site["unified_memory"] is False

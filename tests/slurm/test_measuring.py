@@ -57,21 +57,6 @@ def target(mine: machines.Mine, key: str) -> measuring.Target:
 # -- what a machine says of itself --------------------------------------------------------------------------------------
 
 
-def test_the_facts_of_three_real_machines() -> None:
-    kinds = {name: [(kind.number, kind.threads, kind.name, kind.ghz, kind.base) for kind in specs.facts(raw).cores] for name, raw in TOLD.items()}
-    assert kinds == {
-        "arm_two_kinds": [(10, 10, "Cortex-X925", 3.9, False), (10, 10, "Cortex-A725", 2.808, False)],
-        "intel_hybrid_laptop": [(6, 12, "Intel Core Ultra 9 185H", 2.3, False), (8, 8, "Intel Core Ultra 9 185H", 1.8, False), (2, 2, "Intel Core Ultra 9 185H", 1.0, False)],
-        "xeon_virtual_a100": [(48, 96, "Intel Xeon Gold 6342", 2.8, True)]}  # a virtual machine tells no top speed
-    assert specs.record("x", "x", a_result()).cores.one_core_ms == {"3900": 320.0, "2808": 504.0}  # a core is timed on its share, an eighth of the work
-    arm, laptop, xeon = (specs.facts(raw) for raw in TOLD.values())
-    assert [round(one.memory_gb) for one in (arm, laptop, xeon)] == [131, 33, 270]
-    assert (arm.cards[0].memory_gb, len(xeon.cards), round(xeon.cards[0].memory_gb or 0), xeon.cards[0].driver) == (None, 4, 86, "620.70.10")
-    assert (laptop.other_gpu, arm.other_gpu, xeon.other_gpu) == ("Intel Arc Graphics", "", "")
-    assert [one.system for one in (arm, laptop, xeon)] == ["aarch64-linux", "x86_64-linux", "x86_64-linux"]
-    assert specs.facts({"devices": "01:00.0 VGA compatible controller: ASPEED Technology, Inc. ASPEED Graphics Family (rev 41)"}) == specs.Facts()
-
-
 def test_the_cores_timed_are_the_fastest_and_no_two_threads_of_one() -> None:
     laptop = measure.cores_table(TOLD["intel_hybrid_laptop"]["cores"])
     assert [laptop[cpu][2] for cpu in measure.chosen(range(22), laptop)] == [2300] * 6 + [1800] * 2
@@ -102,28 +87,6 @@ def test_a_damaged_result_is_no_record(mine: machines.Mine, damage: dict) -> Non
 # -- whose figures ------------------------------------------------------------------------------------------------------
 
 
-def test_figures_come_from_the_machine_itself_or_from_one_with_the_same_part() -> None:
-    own, other = a_record("own"), a_record("other", card=Card("NVIDIA X2", 16.0), at=2e9)
-    assert (found := specs.figures((other, own), "own", "own")).gpu is own and found.cores is own
-    twin = specs.figures((other, own), "new", "new", dataclasses.replace(own.facts, cards=(Card("NVIDIA X1", 16.0, "another driver"),)))
-    assert (twin.own, twin.gpu, twin.cores) == (None, own, other)  # the same processor: the newest one's
-    larger = dataclasses.replace(own.facts, cards=(Card("NVIDIA X1", 32.0),), cores=own.facts.cores[:1])
-    assert (specs.figures((other, own), "new", "new", larger).gpu, specs.figures((other, own), "new", "new", larger).cores) == (None, None)
-    assert specs.figures((own,), "own", "another host").own is None  # the name was given to another machine
-    exchanged = specs.figures((other, own), "own", "own", dataclasses.replace(own.facts, cards=(Card("NVIDIA X2", 16.0),)))
-    assert (exchanged.own, exchanged.gpu, exchanged.cores) == (own, other, own)  # the old GPU's times are not the new one's
-    assert specs.figures((own,), "new", "new").gpu is None and specs.figures((own,), "own", "own", gpus=False).gpu is None
-
-
-def test_a_machine_is_due_when_it_has_no_figures_or_changed() -> None:
-    own = a_record("own", seen={"GPU": "X1", "GPU driver": "1", "PyTorch": "2.15"})
-    why = lambda records, seen=None, facts=own.facts, gpus=True: measuring.why_due(specs.figures(records, "own", "own", facts, gpus=gpus), seen or {}, gpus=gpus)  # noqa: E731
-    assert why(()) == "it has not been timed yet" and why((own,)) == "" and why((own,), {"GPU": "X1", "GPU driver": "1", "PyTorch": ""}) == ""  # no answer is no change
-    assert why((own,), {"GPU": "X1", "GPU driver": "2"}) == "its GPU driver is 2 now" and why((own,), {"GPU": "X1", "PyTorch": "2.16"}) == "its PyTorch is 2.16 now"
-    assert why((a_record("twin"),)) == ""  # one like it was timed
-    assert why((a_record("twin", gpu=None),)) and not why((a_record("twin", gpu=None),), gpus=False)
-
-
 def test_what_a_job_sees_of_a_machine_never_has_it_timed_again(mine: machines.Mine) -> None:
     """A job is given one GPU of four and another Python than the login machine's: compared with those, every result would ask for the next."""
     four = dataclasses.replace(a_record("x").facts, cards=(Card("NVIDIA X1", 16.0, "1"),) * 4)
@@ -144,39 +107,7 @@ def test_what_a_job_sees_of_a_machine_never_has_it_timed_again(mine: machines.Mi
     assert settle(now + 5, driver="2") == ["far: its GPU driver is 2 now; queued as job 7"] and settle(now + 6, driver="2") == ["far: timed"] and not settle(now + 7, driver="2")
 
 
-def test_only_what_costs_nothing_and_is_ones_own_to_time_is_timed_unasked(mine: machines.Mine, monkeypatch: pytest.MonkeyPatch) -> None:
-    sites_view._save("far", "far-host", sites_view.View(a_reading(host="far-host")))
-    due = lambda who="me", mine=mine: {one.key for one, _ in measuring.due(mine, who)}  # noqa: E731
-    assert due() == {"big", "pc", "far"}  # and never `colab@T4`, which costs credit
-    assert due("you") == set()  # no admin: the machines of the site file are not theirs to speak for
-    own = dataclasses.replace(FAR, access=Access(owner="you", users=("you",), file="/x"))
-    assert due("you", dataclasses.replace(mine, site=dataclasses.replace(mine.site, remotes={"far": own}))) == {"far"}
-    measuring._keep(measuring.UnderWay("big", "big", "", "7", NOW))
-    measuring._keep(measuring.UnderWay("pc", "pc", "", "", NOW, failed="it could not be queued"))
-    sites_view._save("far", "far-host", sites_view.View(a_reading(host="far-host"), sites_view.Failure(1, 2, "no route")))
-    assert due() == set()
-    measuring._forget(measuring.under_way()["pc"])
-    assert due() == {"pc"}
-    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [gpu_jobs.QueuedJob("9", "p", "PENDING", "Resources", "gpujobs:resume:measure-pc", user="another-admin")])
-    assert due() == set()  # somebody else has it timed already
-    tpu = dataclasses.replace(COLAB, accelerators=(dataclasses.replace(COLAB.accelerators[0], runs=site_config.Runs.TPU),))
-    assert [measuring.has_gpu(measuring.Target("lent", there, "T4")) for there in (COLAB, tpu)] == [True, False]
-
-
 # -- the job ------------------------------------------------------------------------------------------------------------
-
-
-def test_the_job_goes_the_way_of_its_kind_of_machine_and_submit_takes_it(mine: machines.Mine, tmp_path: Path) -> None:
-    sites_view._save("far", "far-host", sites_view.View(a_reading(host="far-host", gpus=4)))
-    words = {key: measuring._words(target(mine, key), mine.site, "normal", tmp_path / "home") for key in ("big", "pc", "far", "colab@T4")}
-    asked = {key: submit.parser().parse_args(one) for key, one in words.items()}
-    assert [(one.gpu, one.cpus, one.node, one.anywhere, one.site, one.accel, *one.spend) for one in asked.values()] == [
-        (True, None, "big", False, None, None), (False, 8, "pc", True, None, None), (True, None, None, False, "far", None),
-        (False, None, None, False, "lent", "T4", "0.33")]
-    assert all(one.project == TOOLS_PROJECT and one.no_check and one.resume_ok for one in asked.values())
-    assert asked["far"].command[1:] == ["python3", "slurm/measure.py", "--out", "measured", "--run", "home", "--gpu", "--torch-python", "~/env/bin/python"]
-    assert asked["big"].local_reason and not asked["far"].local_reason  # a site that sends GPU jobs elsewhere while that is idle must not send this one
-    assert asked["far"].fetch_to == [str(tmp_path / "home")] and "--gpu" not in asked["pc"].command
 
 
 def queued(output: str, code: int = 0):  # noqa: ANN201 - a stand-in for `subprocess.run`

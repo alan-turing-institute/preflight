@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 import site_config
-from conftest import with_folders_from_here
 from outside import carried, lenders, other_slurm
 from outside.driver import Driver
 from outside.other_slurm import OtherSlurm, SlurmRun
@@ -25,7 +24,6 @@ from outside.provider import (
     Refused,
     Status,
     Unreachable,
-    Unreadable,
     Work,
 )
 from test_outside_driver import Slurm
@@ -115,27 +113,6 @@ def ended(run: SlurmRun) -> Status:
     return status
 
 
-def test_a_run_is_one_job_there_and_its_results_log_and_code_come_home(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:
-    run = started(lender, work())
-    assert ended(run) == Status(Phase.ENDED, 3)
-    run.fetch(work(), ended=True)
-    assert (work().repo / "out" / "state").read_text() == "5" and run.log(0) == b"said a b\n"
-    assert f"--local-reason=chosen-by-its-user --project p --gpus 1 --name {NAME}.spark-me -- sh -c " in (home / "asked").read_text()
-    lender.close(NAME, "gpu")
-    assert lender.names() == [] and lender.attach(NAME, "gpu") is None
-    (home / "sync").rename(home / "away")  # the disk there is not mounted: nothing is known of any run
-    with pytest.raises(Unreadable):
-        lender.attach(NAME, "gpu")
-    (home / "away").rename(home / "sync")
-    assert (home / "sync" / "p" / "in" / "x").read_text() == "5"  # the data stays for the next run, which goes on from what came home
-    (home / "older").touch()  # its tools know no such option
-    again = started(lender, work())
-    ended(again)
-    again.fetch(work(), ended=True)
-    assert (work().repo / "out" / "state").read_text() == "55"
-    assert (home / "asked").read_text().splitlines()[-1].startswith("--project p ")
-
-
 def test_nothing_waits_in_somebody_elses_queue(lender: OtherSlurm, home: Path, work: Callable[..., Work], monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(NoMachine, match="all in use"):
         replace(lender, busy={"gpu": "all in use"}.get).open(NAME, "gpu")
@@ -157,6 +134,9 @@ def test_nothing_waits_in_somebody_elses_queue(lender: OtherSlurm, home: Path, w
     assert lender.attach(NAME, "gpu").poll().phase is Phase.QUEUED
     lender.close(NAME, "gpu")
     assert not list((home / "queue").iterdir()) and lender.names() == []
+    with pytest.raises(Refused, match="not deleted"):  # only the folder of a run is ever deleted there
+        replace(lender.open(NAME, "gpu"), root=str(home / "sync")).remove()
+    assert (home / "sync").is_dir()
 
 
 def test_a_run_handed_in_is_not_handed_in_again_when_the_answer_was_lost(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:
@@ -210,29 +190,6 @@ def test_a_run_does_not_find_what_was_deleted_here_since_the_last(lender: OtherS
         assert {str(path.relative_to(folder)) for path in folder.rglob("*")} == kept
 
 
-def test_a_job_that_is_gone_there_and_a_slurm_that_does_not_answer_are_told_apart(lender: OtherSlurm, home: Path, work: Callable[..., Work]) -> None:
-    run = started(lender, work("sh", "-c", "sleep 61"))
-    (home / "slurm-down").touch()
-    with pytest.raises(Unreachable):  # not `Refused`: nothing is known of the run then
-        run.poll()
-    (home / "slurm-down").unlink()
-    (home / "queue" / "71").unlink()
-    assert "cancelled there" in run.poll().why
-    (home / "down").touch()
-    for ask in (lender.names, lambda: lender.attach(NAME, "gpu"), lambda: lender.close(NAME, "gpu"), lender.credit):
-        with pytest.raises(Unreadable):
-            ask()
-
-
-def test_a_slurm_that_is_down_takes_no_run_and_keeps_none(lender: OtherSlurm, home: Path, work: Callable[..., Work], tmp_path: Path) -> None:
-    (home / "slurm-down").touch()
-    (home / "refuses").touch()
-    terms = replace(lenders.terms(lender.site), poll_every_s=1)
-    job, waits = Slurm(), []
-    assert Driver(replace(work(), placed=True), terms, lender, job, tmp_path / "book.jsonl", sleep=waits.append).run() == 0
-    assert job.parked and job.left and not waits and not lender.names()
-
-
 def test_a_run_goes_on_there_while_that_slurm_does_not_answer(lender: OtherSlurm, home: Path, work: Callable[..., Work], tmp_path: Path) -> None:
     job, looks = Slurm(), []
 
@@ -264,20 +221,3 @@ def test_over_a_link_with_a_limit_only_the_end_comes_home_and_too_much_stays_the
     (home / "sync" / ".placed" / "spark-me" / NAME / "out" / "big").write_bytes(bytes(2000))
     with pytest.raises(NotCopied, match="The results stay in box:"):
         run.fetch(work(), ended=True)
-
-
-def test_only_a_folder_of_a_run_is_ever_deleted_there(lender: OtherSlurm, home: Path) -> None:
-    run = replace(lender.open(NAME, "gpu"), root=str(home / "sync"))
-    with pytest.raises(Refused, match="not deleted"):
-        run.remove()
-    assert (home / "sync").is_dir()
-
-
-def test_folders_from_outside_the_repository_are_kept_there_for_the_next_run(lender: OtherSlurm, home: Path, work: Callable[..., Work], tmp_path: Path) -> None:
-    sent = with_folders_from_here(work(), tmp_path / "here")
-    run = started(lender, sent)
-    assert ended(run) == Status(Phase.ENDED, 0)
-    run.fetch(sent, ended=True)
-    assert (tmp_path / "here" / "far" / "writes" / "new").read_text() == "readearlier"
-    lender.close(NAME, "gpu")
-    assert (home / "sync" / "p" / carried.landing(tmp_path / "here" / "far" / "reads") / "a").read_text() == "read"

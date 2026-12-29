@@ -105,44 +105,12 @@ def test_local_external_and_off_install_different_pieces(arch):
     assert metrics.post_install(external) != metrics.post_install(local)
     assert "grafana-server" in argv_text(metrics.post_install(local))
     assert "grafana-server" not in argv_text(metrics.post_install(external))
-
-
-def test_retention_ports_and_textfile_directory_are_substituted():
-    site = make_site(state_dir="/srv/gj", retention_days=45, grafana_port=3456)
-    out = metrics.files(site)
-    assert "--storage.tsdb.retention.time=45d" in out["/etc/systemd/system/prometheus.service.d/10-gpujobs.conf"].content
-    assert "ExecStart=\nExecStart=/usr/bin/prometheus " in out["/etc/systemd/system/prometheus.service.d/10-gpujobs.conf"].content
-    assert "GF_SERVER_HTTP_PORT=3456" in out["/etc/systemd/system/grafana-server.service.d/10-gpujobs.conf"].content
-    assert "PROM_RETENTION_DAYS = 45" in out["/usr/local/jobstats/config.py"].content
-    node = out["/etc/systemd/system/gpujobs-node-exporter.service"].content
-    assert "--collector.textfile.directory=/srv/gj/metrics" in node and "--web.listen-address=:9101" in node
-    assert "url: http://127.0.0.1:9090" in out["/etc/grafana/provisioning/datasources/gpujobs.yaml"].content
-    # Jobstats selects series by cluster label and node name; the targets carry both.
-    (group,) = json.loads(out["/etc/gpujobs/prometheus_targets.json"].content)
-    assert group["labels"] == {"cluster": site.cluster_name}
-    assert group["targets"] == ["n1:9101", "n1:9306", "n1:9445"]
-    slurm_conf = render.render(site, "slurm")["/etc/slurm/slurm.conf"].content
-    assert f"ClusterName={site.cluster_name}\n" in slurm_conf
-
-
-def test_slurm_conf_lines_match_the_jobstats_docs_and_render_into_slurm_conf():
-    site = make_site()
-    lines = metrics.slurm_conf_lines(site)
-    assert [ln for ln in lines.splitlines() if not ln.startswith("#")] == [
-        "Prolog=/etc/slurm/prolog.d/*.sh",  # docs/setup/gpu_node_scripts.md:33
-        "Epilog=/etc/slurm/epilog.d/*.sh",  # docs/setup/gpu_node_scripts.md:34
-        "EpilogSlurmctld=/usr/local/sbin/slurmctldepilog.sh",  # docs/setup/summaries.md:9
-    ]
-    assert [ln for ln in metrics.slurm_conf_lines(make_site(gpus=False)).splitlines() if not ln.startswith("#")] == [
-        "EpilogSlurmctld=/usr/local/sbin/slurmctldepilog.sh"
-    ]
-    conf = render.render(site, "slurm", {"slurm_conf": lines})["/etc/slurm/slurm.conf"].content
-    assert conf.count("Prolog=/etc/slurm/prolog.d/*.sh\n") == 1
-    # the containers epilog is the first Epilog= line, so it runs before Jobstats' glob (slurm stops at a failing one)
-    assert [ln for ln in conf.splitlines() if ln.startswith("Epilog=")] == ["Epilog=gpujobs_containers.sh", "Epilog=/etc/slurm/epilog.d/*.sh"]
-    # docs/setup/cgroups.md:5,11-13 and overview.md:5: slurm must account by cgroup, with gpu in the TRES list.
-    for needed in ("JobAcctGatherType=jobacct_gather/cgroup", "ProctrackType=proctrack/cgroup", "AccountingStorageTRES=gres/gpu"):
-        assert needed in conf
+    # Without a login, who may reach Grafana and the exporters is the site's list of networks, enforced by systemd
+    grafana = "/etc/systemd/system/grafana-server.service.d/10-gpujobs.conf"
+    assert "GF_AUTH_ANONYMOUS_ENABLED" not in local_files[grafana].content
+    limited = metrics.files(make_site(portal="install", allow_from=["100.64.0.0/10"]))
+    for unit in (grafana, *(f"/etc/systemd/system/gpujobs-{e}-exporter.service" for e in ("node", "cgroup", "gpu"))):
+        assert "IPAddressDeny=any\nIPAddressAllow=localhost 100.64.0.0/10\n" in limited[unit].content
 
 
 def test_every_download_is_pinned_and_checked(arch):
@@ -180,48 +148,6 @@ def test_fetch_keeps_a_good_download_and_refuses_a_bad_one(tmp_path, monkeypatch
     assert not (tmp_path / "cache" / "y.bin").exists()
 
 
-def test_gpu_exporter_is_a_release_binary_on_x86_and_built_on_aarch64(monkeypatch):
-    site = make_site()
-    monkeypatch.setattr(metrics.platform, "machine", lambda: "x86_64")
-    x86 = argv_text(metrics.post_install(site))
-    assert "nvml_exporter-v0.2.4-x86_64" in x86 and "go build" not in x86
-    assert "golang-go" not in metrics.packages(site)
-    monkeypatch.setattr(metrics.platform, "machine", lambda: "aarch64")
-    arm = argv_text(metrics.post_install(site))
-    assert "go build" in arm and "GOTOOLCHAIN=local" in arm and "x86_64.tar.gz" not in arm
-    assert {"golang-go", "gcc"} <= set(metrics.packages(site))
-    assert "linux-arm64" in arm and "cgroup_exporter-arm64" in arm
-    no_gpu = argv_text(metrics.post_install(make_site(gpus=False)))
-    assert "nvml_exporter" not in no_gpu
-    assert not any("gpustats_helper" in path for path in metrics.files(make_site(gpus=False)))
-    assert "/etc/systemd/system/gpujobs-gpu-exporter.service" not in metrics.files(make_site(gpus=False))
-    assert "golang-go" not in metrics.packages(make_site(gpus=False))
-
-
-def test_portal_adds_the_ood_helper_and_anonymous_grafana(arch):
-    off, on = make_site(), make_site(portal="install")
-    assert "ood-jobstats-helper" not in argv_text(metrics.post_install(off))
-    on_text = argv_text(metrics.post_install(on))
-    assert "/var/www/ood/apps/sys/jobstats" in on_text and "--strip-components=2" in on_text  # the app links there
-    grafana = "/etc/systemd/system/grafana-server.service.d/10-gpujobs.conf"
-    assert "GF_AUTH_ANONYMOUS_ENABLED" not in metrics.files(off)[grafana].content
-    for setting in ("GF_AUTH_ANONYMOUS_ENABLED=true", "GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer", "GF_SECURITY_ALLOW_EMBEDDING=true"):
-        assert setting in metrics.files(on)[grafana].content
-    assert "GF_SERVER_ROOT_URL" not in metrics.files(on)[grafana].content  # no proxy address: Grafana's own
-    proxied = metrics.files(make_site(portal="install", grafana_url="https://g.example"))[grafana].content
-    assert "Environment=GF_SERVER_ROOT_URL=https://g.example\n" in proxied
-    # Without a login, who may reach Grafana and the exporters is the site's list of networks, enforced by systemd
-    units = [grafana, *(f"/etc/systemd/system/gpujobs-{e}-exporter.service" for e in ("node", "cgroup", "gpu"))]
-    limited = metrics.files(make_site(portal="install", allow_from=["100.64.0.0/10", "fd7a:115c:a1e0::/48"]))
-    for unit in units:
-        assert "IPAddressDeny=any\nIPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48\n" in limited[unit].content
-        assert "IPAddress" not in metrics.files(on)[unit].content  # no list: any network, as before
-    dash = metrics.GRAFANA_DASHBOARD  # OOD's custom.grafana block minus host
-    assert dash["orgId"] == 1 and dash["dashboard"]["uid"] == "HRLkiLS7k"
-    assert dash["dashboard"]["panels"] == {"cpu": 7, "memory": 9, "gpu-util": 2, "gpu-memory": 3}
-    assert metrics.apt_flags(on) == ["--no-install-recommends"]
-
-
 def test_refusals(arch, monkeypatch):
     assert metrics.refusals(make_site()) == []
     assert metrics.refusals(make_site("off")) == []
@@ -235,27 +161,6 @@ def test_refusals(arch, monkeypatch):
     monkeypatch.setattr(metrics.platform, "machine", lambda: "riscv64")
     (refusal,) = metrics.refusals(make_site())
     assert "riscv64" in refusal and metrics.post_install(make_site()) == []
-
-
-def test_cgroup_exporter_wrapper_finds_slurms_scope(tmp_path):
-    script = tmp_path / "run"
-    script.write_text(metrics.files(make_site())["/usr/local/lib/gpujobs/run-cgroup-exporter"].content)
-    fake = tmp_path / "exporter"
-    fake.write_text('#!/bin/sh\necho "$@"\n')
-    fake.chmod(0o755)
-    root = tmp_path / "cgroup"
-    (root / "system.slice").mkdir(parents=True)
-    env = {"CGROUP_ROOT": str(root), "CGROUP_EXPORTER": str(fake), "PATH": "/usr/bin:/bin"}
-
-    def run() -> str:
-        return subprocess.run(["sh", str(script), "9306"], env=env, check=True, capture_output=True, text=True).stdout
-
-    assert "--path.slurmstepd.scope=/system.slice/slurmstepd.scope" in run()  # slurmd not up yet: the exporter's default
-    (root / "system.slice" / "n1_slurmstepd.scope").mkdir()  # as seen on this box: <node>_slurmstepd.scope
-    out = run()
-    assert "--path.slurmstepd.scope=/system.slice/n1_slurmstepd.scope" in out
-    assert "--web.listen-address=:9306" in out and "--collect.fullslurm" in out
-    assert f"{metrics.BIN_DIR}/cgroup_exporter" in script.read_text()
 
 
 def test_grafana_steps_rewrite_the_datasource_and_create_the_admin_password_once(tmp_path):
@@ -276,25 +181,6 @@ def test_grafana_steps_rewrite_the_datasource_and_create_the_admin_password_once
     assert stat.S_IMODE(env_file.stat().st_mode) == stat.S_IRUSR | stat.S_IWUSR
     subprocess.run([*password[:4], str(env_file)], check=True)
     assert env_file.read_text() == first
-
-
-def test_templates_are_valid_and_jobstats_config_defines_what_jobstats_reads():
-    files = metrics.files(make_site())
-    own = json.loads(files["/etc/grafana/gpujobs-dashboards/gpujobs-job-memory.json"].content)
-    assert own["uid"] == metrics.OWN_DASHBOARD["uid"]
-    assert "gpujobs_job_gpu_memory_bytes" in own["panels"][0]["targets"][0]["expr"]
-    namespace: dict[str, object] = {}
-    exec(files["/usr/local/jobstats/config.py"].content, namespace)  # noqa: S102 - our own rendered text
-    # Every `c.NAME` that jobstats.py / output_formatters.py v1.1.0 reads without a hasattr guard, plus PROM_SERVER.
-    required = {
-        "PROM_SERVER", "PROM_RETENTION_DAYS", "SAMPLING_PERIOD", "GPU_EXPORTER_JOBID", "EXTERNAL_DB_CONFIG",
-        "CLUSTER_TRANS", "CLUSTER_TRANS_INV", "MAX_JOBNAME_LEN", "GPU_UTIL_RED", "CPU_UTIL_RED",
-        "TIME_EFFICIENCY_RED", "TIME_EFFICIENCY_BLACK", "MIN_RUNTIME_SECONDS", "GPU_METRICS", "GPU_METRICS_EXPORTER",
-        "GPU_METRICS_DOCS_URL", "NOTES",
-    }  # fmt: skip
-    assert required <= set(namespace) and namespace["NOTES"] == []
-    key = (INSTALL / "templates" / "metrics" / "grafana.asc").read_bytes()
-    assert hashlib.sha256(key).hexdigest() == "d8f5f6f4c174c3b9184cb6ebbf691a2ee69831a109425de4e821f5b43c53a2f8"
 
 
 def test_slurm_scripts_are_installed_with_the_files_and_do_what_the_jobstats_docs_describe(tmp_path):

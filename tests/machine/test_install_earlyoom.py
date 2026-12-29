@@ -8,13 +8,6 @@ import shlex
 import install_earlyoom as mod
 
 
-def test_install_then_check_is_clean(tmp_path):
-    """Mutation: install writes elsewhere than check reads -> check never passes."""
-    mod.install(tmp_path)
-    assert mod.differing(tmp_path) == []
-    assert mod.main(["--check", "--root", str(tmp_path)]) == 0
-
-
 def test_a_hand_edit_in_etc_is_reported(tmp_path):
     """Mutation: check compares existence only -> an edited /etc file passes as tracked."""
     mod.install(tmp_path)

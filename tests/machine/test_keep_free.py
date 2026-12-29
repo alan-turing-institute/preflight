@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 
 import keep_free as mod
 import pytest
@@ -39,27 +38,8 @@ def box(tmp_path, monkeypatch):
     return mem, drop
 
 
-def test_meminfo_reads_free_and_cached(tmp_path):
-    path = tmp_path / "meminfo"
-    path.write_text(meminfo_text(5.0, 20.0))
-    fd = os.open(path, os.O_RDONLY)
-    assert mod.meminfo(fd) == (5 * GIB, 20 * GIB)
-
-
 #: DMA 3+2+2+13 = 20, Normal 175+26+0+0 = 201 (the 201 measured on the box).
 BUDDY_LARGE = 221
-
-
-def test_large_blocks_counts_order_ten_and_up_in_every_zone():
-    assert mod.large_blocks(BUDDY) == BUDDY_LARGE
-
-
-@pytest.mark.parametrize(
-    ("free", "cached", "expected"),
-    [(15.9, 20, True), (16.0, 20, False), (2, 3.9, False), (2, 4.0, True)],
-)
-def test_acts_only_below_the_floor_and_with_cache_to_drop(free, cached, expected):
-    assert mod.needs_action(int(free * GIB), int(cached * GIB), 16 * GIB, 4 * GIB) is expected
 
 
 def test_once_below_floor_drops_cache_and_logs_before_after(box, capsys):

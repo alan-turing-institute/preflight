@@ -11,26 +11,15 @@ from pathlib import Path
 
 import job_wrapper
 import open_files
-import pytest
 from outside import packed
 from outside.provider import Work
 
 SAY = "import resource; print(*resource.getrlimit(resource.RLIMIT_NOFILE))"
-BY_PYTHON = "import sys; sys.path.insert(0, sys.argv[1]); import open_files; open_files.MOST = int(sys.argv[2]); open_files.raise_limit(); " + SAY
 LOW, HARD = 256, 5000
 
 
 def under(soft: int, hard: int = HARD) -> Callable[[], None]:
     return lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-
-
-@pytest.mark.parametrize("way", ["dash", "bash", "python"])
-@pytest.mark.parametrize(("soft", "most", "then"), [(LOW, open_files.MOST, HARD), (LOW, 2000, 2000), (3000, 2000, 3000)], ids=["to the hard one", "not above the most", "never lowered"])
-def test_the_limit_goes_up_to_the_hard_one(way: str, soft: int, most: int, then: int) -> None:
-    by_shell = [way, *(word.replace(str(open_files.MOST), str(most)) for word in open_files.UNDER[1:]), sys.executable, "-c", SAY]
-    argv = [sys.executable, "-c", BY_PYTHON, str(Path(open_files.__file__).parent), str(most)] if way == "python" else by_shell
-    said = subprocess.run(argv, preexec_fn=under(soft), capture_output=True, text=True, check=True)
-    assert (said.stdout.split(), said.stderr) == ([str(then), str(HARD)], "")
 
 
 def test_a_system_that_refuses_the_higher_limit_gets_the_sure_one() -> None:

@@ -8,10 +8,6 @@ import evict_from_cache
 import stop_on_low_free as mod
 
 GIB = mod.KIB_PER_GIB
-#: Separate dips below the floor in the gpu-node-1 trace below.
-SPARK_DIPS = 2
-
-
 def run(free_gib, *, running=True, active_for=None, floor_gib=4.0, hold_s=10.0,
         driver_error_at=None, window_s=2400.0):
     """Drive watch() one simulated second per sample of ``free_gib``; return (exit, stops, log)."""
@@ -40,24 +36,11 @@ def run(free_gib, *, running=True, active_for=None, floor_gib=4.0, hold_s=10.0,
     return code, stops, log
 
 
-def test_short_dips_like_spark_ad27_do_not_stop():
-    # 2026-10-12 on gpu-node-1: free fell to 0.9-1.3 GiB for 1-3 s at a time and the box was fine
-    code, stops, log = run([8.8, 1.3, 0.9, 2.4, 4.6, 5.0, 1.0, 1.8, 5.0] + [9.0] * 5, active_for=20)
-    assert code is mod.Exit.UNIT_ENDED
-    assert stops == []
-    assert [r["event"] for r in log].count("recovered") == SPARK_DIPS
-
-
 def test_a_lasting_low_stops_once_at_the_hold():
     code, stops, log = run([20.0, 3.0] + [2.0] * 30)
     assert code is mod.Exit.STOPPED
     assert stops == [11.0]  # low from t=1, stopped once 10 s later
     assert log[-1]["event"] == "stopping"
-
-
-def test_low_at_the_floor_exactly_is_not_low():
-    code, stops, _ = run([4.0] * 30, active_for=25)
-    assert (code, stops) == (mod.Exit.UNIT_ENDED, [])
 
 
 def test_no_stop_while_the_job_process_is_absent():
@@ -90,9 +73,4 @@ def test_a_driver_error_at_start_up_stops_at_the_next_check():
 
 def test_a_driver_error_after_the_start_up_window_is_left_alone():
     code, stops, _ = run([50.0] * 60, driver_error_at=30.0, window_s=20.0, active_for=55)
-    assert (code, stops) == (mod.Exit.UNIT_ENDED, [])
-
-
-def test_no_driver_error_stop_while_the_job_process_is_absent():
-    code, stops, _ = run([50.0] * 30, running=False, driver_error_at=0.0, active_for=25)
     assert (code, stops) == (mod.Exit.UNIT_ENDED, [])

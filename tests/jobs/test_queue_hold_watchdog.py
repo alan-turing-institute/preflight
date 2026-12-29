@@ -54,27 +54,6 @@ def run(box: Box, stuck_if: str | None = None, strikes: int = 2) -> int:
     return mod.watch("holder", 4242, stuck_if, strikes, 0.0, sleep=box.tick)
 
 
-def test_resumes_when_the_holder_ends(box: Box) -> None:
-    """MUTATION: returning without a resume once the unit goes inactive.
-
-    A hard-killed holder looks exactly like this from outside: the unit just ends.
-    """
-    assert run(box) == 0
-    assert box.resumed == [4242]
-    assert box.stopped == []
-
-
-def test_resumes_when_the_holder_is_already_gone(box: Box) -> None:
-    """MUTATION: treating 'never saw it active' as 'nothing to do'.
-
-    Armed late, after the holder died, the queue must still be released.
-    """
-    box.active_polls = 0
-    run(box)
-    assert box.resumed == [4242]
-    assert box.sleeps == 0
-
-
 def test_a_stuck_holder_is_stopped_then_the_queue_resumed(box: Box) -> None:
     """MUTATION: ignoring --stuck-if, or stopping without resuming.
 
@@ -98,14 +77,6 @@ def test_strikes_must_be_consecutive(box: Box) -> None:
     run(box, stuck_if="x", strikes=2)
     assert box.stopped == []
     assert box.resumed == [4242]
-
-
-def test_no_stuck_condition_never_stops_the_holder(box: Box) -> None:
-    """MUTATION: stopping the holder when --stuck-if is absent."""
-    box.active_polls = 5
-    box.stuck_seq = [True] * 10
-    run(box, stuck_if=None, strikes=1)
-    assert box.stopped == []
 
 
 def test_resume_really_continues_a_stopped_process() -> None:

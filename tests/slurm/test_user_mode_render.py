@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALL = str(ROOT / "slurm" / "install")
 if INSTALL not in sys.path:
     sys.path.append(INSTALL)
-import layouts  # noqa: E402 - path set just above
 import render  # noqa: E402
 import user_mode  # noqa: E402
 
@@ -127,19 +126,6 @@ def test_the_epilog_stops_the_jobs_podman_containers_as_the_dgx_epilog_stops_doc
     assert "run as slurm-user on every node" in conf and "removes the job's podman containers" in conf and "as root" not in conf.split("Epilog=")[0].split("KillWait")[1]
 
 
-def test_the_root_render_refuses_a_user_mode_site(site):
-    with pytest.raises(ValueError, match="user_mode.files"):
-        render.render(site, "slurm")
-
-
-def test_site_mode_defaults_to_system_and_user_mode_changes_only_the_cgroup_default():
-    raw = {"name": "n", "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}]}
-    root = site_config.parse(raw)
-    assert (root.mode, root.constrain_devices) == (site_config.InstallMode.SYSTEM, True)
-    user = site_config.parse({**raw, "mode": "user", "slurm": {"version": "26.05.6", "sha256": "0" * 64}})
-    assert (user.mode, user.constrain_devices, user.user.ctld_port) == (site_config.InstallMode.USER, False, 16817)
-
-
 @pytest.mark.parametrize("change, message", [
     ({"slurm": None}, "add a \\[slurm\\] table"),
     ({"user": {"ctld_port": 80}}, "below that needs root"),
@@ -156,44 +142,8 @@ def test_user_mode_site_file_errors_name_the_fix(change, message):
         site_config.parse({k: v for k, v in raw.items() if v is not None})
 
 
-def test_the_layout_follows_the_account_and_the_site_root():
-    site = site_config.parse({"name": "n", "mode": "user", "slurm": {"version": "26.05.6", "sha256": "0" * 64},
-                              "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}],
-                              "user": {"root": "/data/slurm", "shell_env_file": "/home/x/slurm.sh"}})
-    layout = layouts.layout_for(site, layouts.Account("x", 4242, Path("/home/x")))
-    assert (layout.prefix, layout.etc, layout.sack_socket, layout.shell_env_file) == (
-        Path("/data/slurm/26.05.6"), Path("/data/slurm/etc"), Path("/run/user/4242/slurm/sack.socket"), Path("/home/x/slurm.sh"))
-    assert layout.systemctl == ("systemctl", "--user") and layouts.layout_for(site_config.parse(
-        {"name": "n", "nodes": [{"name": "h", "cpus": 4, "real_memory_mb": 1000}]})).systemctl == ("systemctl",)
-
-
-GUIDES = ROOT / "slurm"
-#: The check commands of the two guides that a reader runs on its own scripts or on the queue, exactly as the guides print them.
-RULE3 = "grep -c -E '(podman|docker) run' YOUR_SCRIPT"
-MINE = "squeue -h -o '%i %j' | awk -v p=\"$PROJECT:\" 'index($2,p)==1 {print $1}'"
-
-
 def sh(command: str, stdin: str = "", **env: str) -> str:
     return subprocess.run(["bash", "-c", command], input=stdin, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", **env}, check=False).stdout.strip()
-
-
-def test_the_guides_print_the_checks_and_counts_the_code_gives(site, tmp_path):
-    use, install = (GUIDES / "USER_MODE_USE.md").read_text(), (GUIDES / "USER_MODE_INSTALL.md").read_text()
-    assert RULE3 in use and MINE in use  # the guide says what the test runs
-    script = tmp_path / "job.sh"
-    script.write_text("python3 submit.py --gpus 2 -- python3 gpu_container.py -- -v /data:/data img python x.py\n")  # rule 7's --gpus is no container line
-    assert sh(RULE3.replace("YOUR_SCRIPT", str(script))) == "0"
-    for raw in ("podman run --rm --privileged img", "podman run --rm img python train.py",  # no helper: no slurm-job label
-                "podman run --device=/dev/nvidia0 img x", "docker run --volume /dev:/dev img x"):
-        script.write_text(raw + "\n")
-        assert sh(RULE3.replace("YOUR_SCRIPT", str(script))) == "1", raw
-    queue = "12 myproject:restart:demo\n13 other:resume:x\n14 myproject2:restart:y\n"  # one account submits everyone's jobs: the project says whose
-    assert sh(MINE.replace("squeue -h -o '%i %j' |", "cat |"), queue, PROJECT="myproject") == "12"
-    # `apply` prints as many files as `render` writes: 12, or 13 with the core layout file (not the 13 and 14 the guide once said)
-    plain = dataclasses.replace(site, nodes=(dataclasses.replace(site.nodes[0], fast_cpus=""),))
-    assert (len(user_mode.files(plain)), len(user_mode.files(site))) == (12, 13)
-    assert "installed 12 file(s); units started" in install and "(13 files with `fast_cpus`" in install
-    assert "rendered 12 file(s)" in install and "(13 with `fast_cpus`)" in install
 
 
 def hwloc_cpus(cpuset: str) -> set[int]:

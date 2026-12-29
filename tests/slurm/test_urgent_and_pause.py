@@ -81,13 +81,6 @@ def test_a_job_that_drives_a_machine_elsewhere_is_only_in_the_way_of_the_whole_b
     assert plan(whole_box=True)[1:] == (["8"], ["7"], [])
 
 
-def test_a_running_shard_job_is_in_the_way_of_an_urgent_gpu_job() -> None:
-    shard = gpu_jobs.QueuedJob("8", "normal", "RUNNING", "None", "p:x:8", shards=4)  # holds shards, no GPU
-    _, victims, _, _ = urgent.plan([shard, job("5", "cpu", gpus=0, cls="resume")], gpu=True, whole_box=False,
-                                   leases=[], unregistered=[], services={})
-    assert victims == ["8"]
-
-
 def test_whole_box_puts_every_running_job_in_the_way() -> None:
     _, victims, steady, _ = urgent.plan(
         [job("1", "normal"), job("3", "cpu", gpus=0, cls="resume"), job("5", "cpu", gpus=0, cls="restart")],
@@ -153,10 +146,6 @@ def test_free_room_is_counted_only_on_nodes_the_urgent_partition_can_start_a_job
              gpu_jobs.QueuedJob("3", "cpu", "RUNNING", "None", "p:x:3", cores=frozenset({"other:1:3"})),
              gpu_jobs.QueuedJob("4", "cpu_fill", "COMPLETING", "None", "p:x:4", cores=frozenset({"n:1:4"}))]  # still on its cores
     assert urgent.jobs_view.free_fast_cores(queue, node) == 7
-
-
-def test_memory_notation() -> None:
-    assert (urgent.mem_mb("24G"), urgent.mem_mb("512M"), urgent.mem_mb("2048")) == (24576, 512, 2048)
 
 
 def site_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

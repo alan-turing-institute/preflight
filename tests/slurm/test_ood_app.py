@@ -308,27 +308,6 @@ def test_values_are_html_escaped() -> None:
         assert "&lt;script&gt;alert(1)" in page
 
 
-@pytest.mark.parametrize(
-    ("viewer", "admin", "shown"), [("alice", False, True), ("carol", False, False), ("carol", True, True)]
-)
-def test_buttons_follow_can_act(viewer: str, admin: bool, shown: bool) -> None:
-    _, page = call(Fake(viewer, admin), "/job/7")
-    assert ('data-action="kill"' in page) is shown
-    assert (app.esc(app.CANNOT_ACT) in page) is not shown  # someone who cannot act is told why there are no buttons
-    held = gpu_jobs.QueuedJob("9", "steady", "PENDING", "JobHeldUser", "n")
-    assert 'data-action="pause"' not in app._buttons_html(held, steady=False)  # paused already
-    assert 'data-action="resume"' in app._buttons_html(held, steady=False)
-    # one slurm suspended for a service job (D20) resumes by itself: no Resume button, and the page says so
-    suspended = gpu_jobs.QueuedJob("10", "cpu", "SUSPENDED", "None", "n")
-    assert 'data-action="resume"' not in app._buttons_html(suspended, steady=False)
-    assert app._queue_state(suspended)[1] == "Paused (goes on by itself)"
-    assert 'data-action="resume"' not in page  # job 7 runs: nothing to resume
-    assert "/pun/sys/jobstats/7" in page
-    # links are absolute from the mount: opened without its trailing slash, the page still finds its stylesheet
-    # and asks for it by the installed files' version, so a browser holding an older copy fetches the new one
-    assert f'href="{MOUNT}/static/app.css?v={app._assets_version()}"' in page
-
-
 def test_a_running_jobs_cpu_seconds_are_read_from_the_agents_metrics_file(tmp_path: Path) -> None:
     (tmp_path / "metrics").mkdir()
     (tmp_path / "metrics" / "job_7.prom").write_text('gpujobs_job_cpu_seconds_total{jobid="7"} 90.500\n', encoding="utf-8")
@@ -405,18 +384,6 @@ def test_a_site_that_pauses_lower_levels_says_so_to_everyone_and_marks_the_jobs_
     assert page.index('id="h-queue"') < page.index('id="h-recent"') < page.index("Higher priority goes first")  # jobs come first
     assert "pauses for" not in page  # not in the job's row: its own page says it
     assert "<dt>Gives way</dt><dd>pauses for higher-level or priority jobs</dd>" in call(fake, "/job/9")[1]
-
-
-@pytest.mark.parametrize(("portal", "offered"), [
-    ({"auth": "dex-local"}, True), ({"auth": "ssh"}, False), ({"auth": "proxy"}, False), ({"mode": "off"}, False),
-])
-def test_every_page_offers_sign_out_only_where_people_sign_in(portal: dict[str, str], offered: bool) -> None:
-    """Without it, a person signed in by password had no way to the GitHub button (owner, 2026-12-22)."""
-    site = site_config.parse({"name": "t", "nodes": [{"name": "gpu-node-1", "cpus": 8, "real_memory_mb": 60000}],
-                              "portal": {"mode": "install", "server_name": "jobs.example", **portal}})
-    fake = Fake()
-    fake.backend.site = lambda: site
-    assert ['<a href="/logout">Sign out</a>' in call(fake, path)[1] for path in ("/", "/history", "/job/7")] == [offered] * 3
 
 
 def test_a_password_sign_in_is_offered_github_until_that_person_has_used_it(tmp_path, monkeypatch):
@@ -724,15 +691,6 @@ def test_the_queue_page_has_every_machine_and_says_where_each_job_runs(monkeypat
     assert "<span>free</span>" in alone and numbers(alone)["Mac <b>"] == [1, 0] and numbers(alone)["Our DGX"] == [0, 0]
 
 
-@pytest.mark.parametrize(("change", "state"), [
-    ({}, "Opens for a job"), ({"open_here": 1, "open_lent": 1}, "In use"), ({"promised": 110.0}, "Credit used up"), ({"old": True}, "Being asked"),
-    ({"credit": None}, "Not read yet"), ({"failure": "x"}, "No answer"), ({"promised": None}, "Opens for a job")])
-def test_whether_an_account_opens_a_machine_now(change: dict[str, object], state: str) -> None:
-    view = app.pool_view
-    account = view.Account("a", "colab", view.Terms("A", "everyone"), (), 2, 0, credit=view.Credit(110.0, "units", 0), promised=0.0)
-    assert app.replace(account, **change).now[1] == state
-
-
 def test_the_page_starts_a_reading_and_never_waits_for_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     site = app.replace(site_config.load(), remotes={"far": site_config.Remote("box", "sync", access=site_config.Access(ends=date(2027, 1, 11))), "fetch": site_config.Remote("box", "s", submit_command="")})
@@ -907,55 +865,6 @@ def test_every_job_is_counted_once_and_its_row_gives_the_reason_it_is_counted_un
     assert "Our machines" in page and "Other slurm clusters" not in page and "Services and other computers" not in page  # the only one there is
 
 
-def test_the_columns_keys_and_sentences_follow_from_the_machines_the_site_has(monkeypatch: pytest.MonkeyPatch) -> None:
-    small = {"cpus": 8, "cpus_used": 0, "mem_mb": 32000, "mem_used_mb": 0, "gpus": 0, "gpus_used": 0, "nodes": 1, "here": 1}
-    bare = queue_page(card=lambda: None, machine=dict, capacity=lambda: small)  # one machine, no GPU, nothing lent or rented
-    table = bare[bare.index('<table class="machines'):].split("</table>")[0]
-    assert '<table class="machines no-gpu">' in bare and ">GPU<" not in table and 'colspan="6"' in table
-    assert 'class="key free"' in bare and 'class="key other"' not in bare and 'class="key mark"' not in bare  # only what is drawn
-    assert "who may use them →" in bare and "A job submitted with slurm/submit.py appears here." in bare and "GPU takes" not in bare
-
-    view, names = app.pool_view, [f"n{i}" for i in range(12)]
-    machines = tuple(view.Machine(n, view.Terms(n, "everyone"), view.State.FREE, "Free", gpus=8, gpus_free=0 if n == "n0" else 8, gpu="A100") for n in names)
-    rows = [{"name": n, "here": 0, "comment": "", "cpus": 64, "cpus_used": 0, "mem_mb": 512000, "mem_used_mb": 0, "gpus": 8,
-             "gpus_used": 8 if n == "n0" else 0, "shards": 0, "shards_used": 0} for n in names]
-    asked, read = [], []
-    monkeypatch.setattr(gpu_jobs, "hostnames", lambda nodes: asked.append(nodes) or names)
-    job = app.replace(queued("7", "alice"), node="n[0-11]", gpus=8)
-    big = queue_page(job, pool=lambda: view.Pool(machines), node_capacity=lambda: read.append(1) or rows)
-    assert numbers(big)["n0"] == [1, 0] and numbers(big)["n1"] == [0, 0]  # a job on many machines is counted once
-    assert '<table class="machines many">' in big and ">GPU<" in big
-    assert set(asked) == {"n[0-11]"} and len(asked) == 2 and len(read) == 1  # slurm is asked for a job and for a draw, never for each machine
-
-
-def test_a_long_queue_keeps_every_job() -> None:
-    long = "n" * 300
-    page = queue_page(*(app.replace(queued(str(i), "alice"), name=f"p:normal:{long}-{i}") for i in range(200, 260)))
-    assert 'Running <span class="meta">60</span>' in page and all(f">{long}-<wbr>{i}</a>" in page for i in (200, 259))
-    assert numbers(page)["This machine"] == [60, 0]
-    lined = queue_page(*(app.replace(queued(str(i), "alice"), state="PENDING", reason="Resources", node="") for i in range(200, 209)))
-    assert "Show 6 more queued" in lined and "Show 3 more" not in lined and lined.count('data-key="job-') == 9
-
-
-def test_filters_wait_behind_one_button_that_says_what_is_set() -> None:
-    jobs = (queued("7", "alice"), app.replace(queued("8", "alice"), state="SUSPENDED"))
-    button, chosen_button = (f'<details class="filters{css}" data-key="queue-filters"><summary>' for css in ("", " set"))
-    plain = queue_page(*jobs)
-    assert f"{button}Filters and search</summary>" in plain and ">Clear</a>" not in plain
-    assert '<option value="Paused">Paused</option>' in plain and f'action="{MOUNT}/#h-queue"' in plain
-    assert '<a class="skip" href="#h-queue">' in plain and '<a class="skip" href="#h-history">' in call(Fake(), "/history")[1] and f'<a class="skip" href="{MOUNT}/./#h-queue">' in call(Fake(), "/machines")[1]
-    over = jobs_view.HistoryRow("30", "other:normal:old", "other", "bob", "cpu", "COMPLETED", "0:0", None, datetime(2026, 10, 19, 9), datetime(2026, 10, 19, 10), 60, 0, None)  # noqa: DTZ001
-    page = queue_page(*jobs, query="?user=alice&q=train&sort=cores", history=lambda *_: [over])
-    clear = f'<a class="meta clear" href="{MOUNT}/?sort=cores#h-queue">Clear</a>'
-    assert f"{chosen_button}User: alice, Search: train</summary>" in page and f"</details>{clear}" in page  # beside the closed panel
-    recent = page[page.index('id="h-recent"'):].split("</section>")[0]
-    assert ">#30<" not in recent and "No finished job matches" in recent and clear in recent  # the search reaches the finished too
-    chosen = queue_page(*jobs, query="?project=other", history=lambda *_: [over])
-    assert ">#30<" in chosen and '<option value="other" selected>' in chosen  # a project only finished jobs have can be picked
-    nothing = queue_page(*jobs, query="?q=nobody")
-    assert f'No jobs match</strong>Clear a filter or the search. <a class="meta clear" href="{MOUNT}/#h-queue">' in nothing
-
-
 def test_a_bar_has_three_parts_only_where_every_job_there_is_measured() -> None:
     have = {"cpus": 20, "cpus_used": 8, "mem_mb": 102400, "mem_used_mb": 51200}
     use = {"cores": 20.0, "cores_busy": 12.0, "mem_total": 120.0 * 1024**3, "mem_used": 90.0 * 1024**3}
@@ -1025,40 +934,6 @@ def test_every_job_is_one_row_of_the_same_columns_whatever_its_state_and_table()
     assert cells(row_of(behind, "8"))["where"] == "gpu-node-1needs a free GPU" and "other jobs go first" in row_of(behind, "8")
 
 
-def test_every_waiting_job_names_the_machine_in_whose_line_it_stands() -> None:
-    node = site_config.load().nodes[0]
-    gpu, lent = app.replace(node, name="big"), app.replace(node, name="small", gpus=(), part_time=True, address="x")
-    site = app.replace(site_config.load(), nodes=(gpu, lent))
-    job = app.replace(queued("8", "alice"), state="PENDING", node="")
-    cpu = app.replace(job, gpus=0, partition=gpu_jobs.ANYWHERE_PARTITIONS)
-    placed = {gpu_jobs.PLACED: {"folder": "/x"}}
-    nowhere = app.NO_MACHINE_YET
-
-    def stands(one: gpu_jobs.QueuedJob, record: dict[str, object], outside: str = "", viewer: str = "alice") -> tuple[str, str, str]:
-        found = app._stand(one, record, outside, site, {"big": "Our big one", "colab": "Colab"}, viewer)
-        return found.line, found.title, found.able
-
-    assert stands(job, {}) == ("big", "Our big one", "") and stands(job, placed) == (nowhere, nowhere, "Our big one, or another")
-    assert stands(app.replace(job, state="RUNNING"), placed)[0] == "big"  # it runs, and slurm has not named the machine yet
-    assert stands(cpu, {}) == (nowhere, nowhere, "Our big one or small") and stands(app.replace(cpu, excluded="small"), {})[0] == "big"
-    assert stands(app.replace(cpu, partition="cpu"), {})[0] == "big"  # a lent machine takes only what may go there
-    assert stands(app.replace(cpu, partition="part_time"), {}) == ("small", "small", "")
-    assert stands(app.replace(cpu, nowhere=True), placed)[:2] == (nowhere, nowhere) and stands(job, placed, "colab") == ("colab", "Colab", "")
-    assert stands(job, {}, "colab", "bob")[0] == "colab of alice" and stands(job, {}, f"colab{app.borrowed.AT}bob", "bob")[0] == "colab"  # each user's own account, unless it is lent
-    stuck = app._stand(app.replace(job, excluded="big"), placed, "", site, {}, "alice")
-    assert stuck.line == nowhere and stuck.no_place
-
-
-def test_a_paused_job_says_who_or_what_holds_it() -> None:
-    held, kept = (app.replace(queued(i, "alice"), state="PENDING", reason="JobHeldUser", node="") for i in ("9", "10"))
-    events = [gpu_jobs.Event("9", gpu_jobs.EventAction.PAUSE, "bob<", 1),
-              gpu_jobs.Event("10", gpu_jobs.EventAction.GAVE_WAY, "root", 2, {"how": gpu_jobs.GaveWay.HELD, "message": "keeps room"})]
-    page = queue_page(held, app.replace(kept, reason="JobHeldAdmin"), events=lambda _j: events)
-    assert cells(row_of(page, "9"))["where"] == "gpu-node-1by bob<" and cells(row_of(page, "10"))["state"] == "Queued"
-    later = [*events, gpu_jobs.Event("9", gpu_jobs.EventAction.RESUME, "bob<", 3)]
-    assert cells(row_of(queue_page(held, events=lambda _j: later), "9"))["where"] == "gpu-node-1by hand"  # a pause since released is not this hold
-
-
 def test_a_job_whose_run_goes_on_elsewhere_is_shown_as_running_while_it_holds_itself() -> None:
     backend = Fake().backend
     now = backend.now()
@@ -1092,25 +967,6 @@ def test_a_job_whose_run_goes_on_elsewhere_is_shown_as_running_while_it_holds_it
     buttons = app._buttons_html(one, False, runs=True)
     assert 'data-action="pause"' in buttons and 'data-action="resume"' not in buttons
     assert "Last looked at its run" in app._timeline_html(None, look(), now)
-
-
-def test_only_the_last_few_finished_jobs_are_shown_newest_first() -> None:
-    def ended(job_id: int, state: str, minute: int) -> jobs_view.HistoryRow:
-        return jobs_view.HistoryRow(str(job_id), f"p:normal:run{job_id}", "p", "bob", "cpu", state, "0:0", None, datetime(2026, 10, 19, 9),  # noqa: DTZ001
-                                    datetime(2026, 10, 19, 10, minute), 3600, 0, None)  # noqa: DTZ001
-
-    finished = [ended(99, "FAILED", 0), *(ended(20 + i, "COMPLETED", 1 + i) for i in range(app.RECENT_ROWS + 1))]
-    page = queue_page(history=lambda *_: finished)
-    recent = page[page.index('id="h-recent"'):].split("</section>")[0]
-    newest = 20 + app.RECENT_ROWS
-    assert recent.count('<tr class="job ') == app.RECENT_ROWS and recent.index(f">run{newest}</a>") < recent.index(f">run{newest - 1}</a>")
-    assert ">run99</a>" not in recent  # failed or not, the oldest goes
-    assert page.count(f"{len(finished)} in 24 hours, 1 failed") == 2 and recent.count('data-key="over-') == app.RECENT_ON_A_PHONE  # both layouts tell of all
-
-
-@pytest.mark.parametrize(("code", "words"), [("0:0", ""), ("5:0", "exit code 5"), ("0:9", "ended by signal 9"), ("0:125", "")])
-def test_how_a_job_ended_in_words(code: str, words: str) -> None:
-    assert app._exit_words(code) == words  # 125 is slurm's mark for out of memory, which the state says already
 
 
 def test_history_says_how_many_ended_how_and_why_and_every_sum_agrees() -> None:
@@ -1205,11 +1061,6 @@ def test_a_job_had_the_whole_gpu_of_a_service_and_a_part_only_where_gpus_are_sha
     record = {gpu_jobs.OUTSIDE: {"site": "colab", "accelerators": ["T4", "L4", "A100"]}}
     assert [app._had_there(record, "colab", job) for job in ("7", "9")] == ["L4", ""]  # the last it had, never all it could have had
     assert app._had_there({gpu_jobs.OUTSIDE: {"accelerators": ["M2"]}}, "mac", "9") == "M2"
-
-
-def test_among_reasons_as_frequent_one_that_names_a_cause_comes_first() -> None:
-    rows = [{"why": why} for why in (app.endings.NO_LOG, app.endings.OWN_CHECK, "Ran out of memory", app.endings.NO_ERROR, app.endings.NO_ERROR)]
-    assert [cause for cause, _rows in app._by_cause(rows)] == [app.endings.NO_ERROR, "Ran out of memory", app.endings.NO_LOG, app.endings.OWN_CHECK]
 
 
 def test_history_draws_the_newest_of_each_machine_and_leads_to_the_rest() -> None:

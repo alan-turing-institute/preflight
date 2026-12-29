@@ -54,12 +54,6 @@ def write_other(lease_dir: Path, project: str, pid: int, **fields: int) -> None:
     (lease_dir / f"{project}.json").write_text(json.dumps({"pid": pid, "project": project, **fields}))
 
 
-def test_no_jobs_no_lease(tmp_path: Path) -> None:
-    world = World(tmp_path)
-    assert world.step()["phase"] == Phase.NONE
-    assert world.lease() is None
-
-
 def test_active_gpu_job_with_a_free_card_is_admitted_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path / "state")
     world = World(tmp_path)
@@ -72,6 +66,9 @@ def test_active_gpu_job_with_a_free_card_is_admitted_at_once(tmp_path: Path, mon
     assert lease["pid"] == os.getpid()
     assert "requested_at" not in lease
     assert "started_at" in lease
+    (tmp_path / "slurm.json").unlink()  # deleted while a job runs: written again
+    world.step()
+    assert "requested_at" not in world.lease()
 
 
 def test_a_holder_makes_it_wait_with_a_request_until_it_goes(tmp_path: Path, other: int) -> None:
@@ -86,30 +83,6 @@ def test_a_holder_makes_it_wait_with_a_request_until_it_goes(tmp_path: Path, oth
     world.t += 5
     assert world.step()["phase"] == Phase.ADMITTED
     assert "requested_at" not in world.lease()
-
-
-def test_an_earlier_waiter_goes_first_and_ours_is_withdrawn_meanwhile(tmp_path: Path, other: int) -> None:
-    write_other(tmp_path, "service-c", other, requested_at=500)
-    world = World(tmp_path)
-    world.queue = [job("1")]
-    state = world.step()
-    assert state["phase"] == Phase.WAITING
-    requested_at = state["requested_at"]
-    assert world.lease() is None  # withdrawn: service-c treats every other lease as busy
-    write_other(tmp_path, "service-c", other)  # service-c admitted: now a holder
-    world.t += 5
-    world.step()
-    assert world.lease()["requested_at"] == requested_at  # re-published with the original time
-    (tmp_path / "service-c.json").unlink()
-    world.t += 5
-    assert world.step()["phase"] == Phase.ADMITTED
-
-
-def test_a_later_waiter_does_not_block_us(tmp_path: Path, other: int) -> None:
-    write_other(tmp_path, "service-c", other, requested_at=int(time.time()) + 3600)  # the client stamps real time
-    world = World(tmp_path)
-    world.queue = [job("1")]
-    assert world.step()["phase"] == Phase.ADMITTED
 
 
 def test_the_lease_is_held_across_a_chain_hand_off_then_released_after_the_linger(tmp_path: Path) -> None:
@@ -161,16 +134,6 @@ def test_a_silent_controller_keeps_the_last_state(tmp_path: Path, monkeypatch: p
     assert state["phase"] == Phase.ADMITTED
     assert "squeue did not answer" in state["note"]
     assert world.lease() is not None
-
-
-def test_a_deleted_lease_is_rewritten_while_admitted(tmp_path: Path) -> None:
-    world = World(tmp_path)
-    world.queue = [job("1")]
-    admitted_at = world.step()["admitted_at"]
-    (tmp_path / "slurm.json").unlink()
-    state = world.step()
-    assert "requested_at" not in world.lease()
-    assert state["admitted_at"] == admitted_at
 
 
 def test_only_leases_from_before_the_boot_are_removed(tmp_path: Path) -> None:

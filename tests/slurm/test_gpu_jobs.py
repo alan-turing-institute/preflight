@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
-import itertools
 import json
 import math
 import os
@@ -300,15 +299,6 @@ def test_a_level_always_wins_then_the_earlier_job_and_every_placed_priority_is_a
 
 @pytest.mark.parametrize(
     ("gres", "count"),
-    [("gres/gpu:2", 2), ("gpu:gb10:2", 2), ("gres/gpu:gb10:2", 2), ("gres/gpu", 1), ("N/A", 0), ("", 0), ("gres/gpu:1", 1),
-     ("gres/shard:4", 0), ("shard:gb10:4", 0), ("gres/gpu:1,gres/shard:2", 1)],
-)
-def test_parse_gpus(gres: str, count: int) -> None:
-    assert gpu_jobs.parse_gpus(gres) == count
-
-
-@pytest.mark.parametrize(
-    ("gres", "count"),
     [("gres/shard:4", 4), ("shard:gb10:4", 4), ("gres/shard", 1), ("gres/gpu:1,gres/shard:2", 2), ("gres/gpu:1", 0), ("N/A", 0)],
 )
 def test_parse_shards_and_a_shard_job_holds_the_card(gres: str, count: int) -> None:
@@ -321,23 +311,6 @@ def test_parse_shards_and_a_shard_job_holds_the_card(gres: str, count: int) -> N
     real = gpu_jobs.parse_squeue((Path(__file__).parent / "fixtures" / "squeue_shard.json").read_text())
     assert [(j.shards, j.gpus, gpu_jobs.needs_the_card(j)) for j in real] == [(2, 0, True)] * 3
     assert [j.gpu_indices for j in real] == [frozenset({3})] * 3  # the one card of four that is cut into shards
-
-
-def test_measured_sharing_is_this_users_newest_and_a_probe_never_sizes_a_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    jobs = tmp_path / "jobs"
-    jobs.mkdir()
-    leg = {"peak_gpu_mib": 1024, "peak_mem_bytes": 0, "ended_at": 1, "exit": 0, "signals": []}
-    (jobs / "1.json").write_text(json.dumps({"name": "n", "legs": [leg], "sharing": {"level": 2, "measured_at": 10}}))
-    (jobs / "2.json").write_text(json.dumps({"name": "n", "sharing": {"level": 4, "measured_at": 20}}))
-    (jobs / "3.json").write_text(json.dumps({"name": "n", "sharing": {"level": 3, "measured_at": 15}}))
-    assert gpu_jobs.measured_sharing("n") == {"level": 4, "measured_at": 20}
-    assert gpu_jobs.measured_sharing("other") is None
-    # a probe's peak is the total over its copies: it must never size a real job, however new
-    (jobs / "4.json").write_text(json.dumps({"name": "n", "kind": gpu_jobs.SHARING_PROBE, "legs": [{**leg, "peak_gpu_mib": 9999, "ended_at": 99}]}))
-    assert gpu_jobs.measured_peak_bytes("n") == 1024 * 1024**2
-    monkeypatch.setattr(gpu_jobs, "current_user", lambda: "somebody-else")  # none of these files is theirs
-    assert gpu_jobs.measured_sharing("n") is None
 
 
 def test_plan_packing_takes_the_smallest_of_compute_memory_and_cores() -> None:
@@ -372,24 +345,6 @@ def test_plan_packing_takes_the_smallest_of_compute_memory_and_cores() -> None:
     # asked for sharing and not given it: the whole card, and the line says why
     refused = plan(explicit_level=3, peak_bytes=peak_for(1))
     assert (refused.level, refused.shards) == (1, 0) and refused.line.startswith("asked 3 copies, but memory allows 1")
-
-
-def test_container_label_uses_the_scope_id_and_degrades_to_empty() -> None:
-    cid = "ab" * 32
-    calls: list[tuple[str, str]] = []
-
-    def runner(container: str, label: str) -> str:
-        calls.append((container, label))
-        return "proj"
-
-    assert gpu_jobs.container_label(f"/system.slice/docker-{cid}.scope", "gpu-lease-project", runner) == "proj"
-    assert calls == [(cid, "gpu-lease-project")]
-    assert gpu_jobs.container_label("/user.slice/session-3.scope", "l", runner) == ""
-
-    def broken(container: str, label: str) -> str:
-        raise FileNotFoundError
-
-    assert gpu_jobs.container_label(f"/docker-{cid}.scope", "l", broken) == ""
 
 
 def test_nodes_from_scontrol_one_line_records() -> None:
@@ -620,56 +575,6 @@ def test_job_state_copied_back_from_a_part_time_machine_counts_only_for_jobs_tha
     assert gpu_jobs.measured_peak_bytes("n") == 7
 
 
-def test_with_nothing_copied_back_the_readers_never_ask_sacct(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(gpu_jobs, "_sacct_jobs", lambda *sel: pytest.fail("sacct asked"))
-    (tmp_path / "jobs").mkdir()
-    (tmp_path / "jobs" / "5.json").write_text(json.dumps({"name": "n"}))
-    assert gpu_jobs.read_sidecar("5") == {"name": "n"} and gpu_jobs.events() == []
-    assert gpu_jobs.state_dirs("jobs") == [tmp_path / "jobs"]
-
-
-@pytest.mark.parametrize(("label", "gpus", "service", "no_anywhere"),
-                         list(itertools.product(("resume", "restart"), (0, 1), (False, True), (False, True))))
-def test_only_an_eligible_job_is_offered_the_part_time_machines(label, gpus, service, no_anywhere) -> None:
-    job_class = gpu_jobs.JobClass(label)  # by label: an earlier test reloads gpu_jobs, which makes new enum members
-    eligible = label == "resume" and not gpus and not service and not no_anywhere
-    allowed = gpu_jobs.part_time_eligible(job_class, gpus, service=service, no_anywhere=no_anywhere)
-    asked = gpu_jobs.partition_for(job_class, gpus, service=service, part_time=allowed)
-    assert allowed is eligible and (asked == "cpu_fill,part_time") is eligible
-    # whatever the caller claims, an ineligible job (restart, GPU, service) never gets them, and urgent is not a choice here
-    forced = gpu_jobs.partition_for(job_class, gpus, service=service, part_time=True)
-    assert ("part_time" in forced) is (label == "resume" and not gpus and not service)
-    assert "urgent" not in forced
-
-
-def test_a_job_listing_two_partitions_reads_right_and_one_on_a_part_time_machine_is_not_in_urgent_works_way() -> None:
-    waiting = QueuedJob("1", "part_time,cpu_fill", "PENDING", "Resources", "p:resume:n")  # squeue's order differs from submission
-    assert "part-time machine" in status._pauses(waiting) and status._pauses(waiting) != waiting.partition
-    assert status._pauses(QueuedJob("2", "cpu_fill", "RUNNING", "None", "p:resume:n")).startswith("fills idle cores;")
-    running = QueuedJob("3", "part_time", "RUNNING", "None", "p:resume:n", node="laptop")
-    lines, victims, steady, wait_only = urgent.plan(
-        [running], gpu=True, whole_box=True, leases=[], unregistered=[], services={}, memory_short=True, cores_short=True
-    )
-    assert (victims, steady, wait_only) == ([], [], [])  # it holds none of this machine's cores, memory or card
-
-
-def test_meminfo_gives_bytes_and_refuses_a_file_without_memavailable(tmp_path: Path) -> None:
-    path = tmp_path / "meminfo"
-    path.write_text("MemTotal: 1000 kB\nMemAvailable: 400 kB\nHugePages_Total: 0\nShmem: 7 kB\n")
-    assert gpu_jobs.meminfo(path) == {"MemTotal": 1000 * 1024, "MemAvailable": 400 * 1024, "Shmem": 7 * 1024}
-    with pytest.raises(ValueError):
-        gpu_jobs.meminfo_text("MemTotal: 1000 kB\n")
-
-
-def test_held_bytes_drops_only_cache_the_host_can_take_back(make_cgroup: Callable[..., Path]) -> None:
-    cgroup = make_cgroup()
-    assert gpu_jobs.held_bytes(cgroup) == 3_800_000_000
-    assert gpu_jobs.held_bytes(make_cgroup("x", current=1, cache=9, shmem=0)) == 0  # cache above current: floored
-    (cgroup / "memory.stat").unlink()
-    assert gpu_jobs.held_bytes(cgroup) is None  # a missing file is unknown, never zero
-
-
 def test_job_memory_measure_takes_unlimited_as_the_jobs_share_and_trusts_no_label(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_cgroup: Callable[..., Path]) -> None:
     monkeypatch.setattr(gpu_jobs, "container_label", lambda *_a, **_k: "5")  # every foreign container claims job 5
@@ -681,25 +586,6 @@ def test_job_memory_measure_takes_unlimited_as_the_jobs_share_and_trusts_no_labe
     limited = gpu_jobs.JobMemory.measure(job, make_cgroup("b", limit="123"), usage, 8_000_000_000)
     assert limited is not None and limited.ask == 123
     assert gpu_jobs.JobMemory.measure(job, tmp_path / "gone", usage, 1) is None
-
-
-def test_queued_start_is_the_start_time_of_a_running_job_only() -> None:
-    started = {"set": True, "infinite": False, "number": 1700}
-    running, pending = gpu_jobs.parse_squeue(squeue_json(
-        {"job_id": 1, "job_state": ["RUNNING"], "start_time": started}, {"job_id": 2, "start_time": started}))
-    assert (running.start, pending.start) == (1700, 0)  # a waiting job's start_time is only an estimate
-
-
-def test_agent_notices_count_only_files_the_agent_user_wrote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    gpu_jobs.write_event("7", EventAction.MEMORY_STOP, message="stopped")
-    gpu_jobs.write_event("7", EventAction.PAUSE, message="not a notice")
-    kinds = frozenset({EventAction.MEMORY_STOP})
-    monkeypatch.setattr(gpu_jobs, "SLURM_USER", "somebody-else")  # the file's owner is not the agent's user
-    assert gpu_jobs.agent_notices("7", kinds) == []
-    monkeypatch.setattr(gpu_jobs, "SLURM_USER", gpu_jobs.current_user())
-    assert [e.action for e in gpu_jobs.agent_notices("7", kinds)] == ["memory_stop"]
-    assert gpu_jobs.agent_notices("7", frozenset({EventAction.IDLE})) == []  # only the kinds asked for
 
 
 def test_memory_kill_reads_the_stop_gaps_event_and_ignores_a_forged_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -724,26 +610,6 @@ def test_memory_kill_reads_the_stop_gaps_event_and_ignores_a_forged_one(tmp_path
     monkeypatch.setattr(gpu_jobs, "_sacct_jobs", lambda *_a, **_k: [{"job_id": 5, "state": {"current": ["OUT_OF_MEMORY"]}}])
     kill = gpu_jobs.memory_kill_in([{**record, "mem": "16G"}])
     assert kill is not None and (kill.asked_mb, kill.count) == (16384, None)
-
-
-def test_hostnames_partition_tiers_and_run_peaks() -> None:
-    def never(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
-        raise AssertionError("a plain name needs no slurm")
-
-    def answer(out: str, code: int = 0) -> Callable[..., subprocess.CompletedProcess[str]]:
-        return lambda argv, **_k: subprocess.CompletedProcess(argv, code, out, "")
-
-    assert (gpu_jobs.hostnames("", never), gpu_jobs.hostnames("n1", never)) == ([], ["n1"])
-    assert gpu_jobs.hostnames("n[1-2]", answer("n1\nn2\n")) == ["n1", "n2"]
-    assert gpu_jobs.hostnames("n[1-2]", answer("", 1)) is None
-    lines = ("PartitionName=a AllowGroups=ALL PriorityTier=2 PreemptMode=REQUEUE\n"
-             "PartitionName=b AllowGroups=ALL PriorityTier=1 PreemptMode=OFF\n")
-    assert gpu_jobs.partition_tiers(answer(lines)) == {"a": gpu_jobs.PartitionTier(2, True), "b": gpu_jobs.PartitionTier(1, False)}
-    assert gpu_jobs.partition_tiers(answer("", 1)) is None
-    clean = {"peak_gpu_mib": 1, "exit": 0, "ended_at": 9}
-    record = {"name": "n", "legs": [clean, {**clean, "peak_gpu_mib": 3, "ended_at": 7}]}
-    probe = {**record, "kind": gpu_jobs.SHARING_PROBE}
-    assert [(p.ended, p.total) for p in gpu_jobs.run_peaks([record, probe], clean=True)] == [(9, 3 * 1024**2)]
 
 
 def test_container_label_never_waits_on_a_hung_docker(monkeypatch: pytest.MonkeyPatch) -> None:

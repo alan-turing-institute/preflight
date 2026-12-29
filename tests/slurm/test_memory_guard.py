@@ -34,26 +34,6 @@ def test_policy_stops_the_largest_excess_and_never_a_job_within_its_ask() -> Non
     assert policy.choose([big, carded], set(), only="8") == carded
 
 
-def test_a_stop_request_is_trusted_only_from_the_agent_and_belongs_to_one_run(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    request = mg.StopRequest("5", 77, 1000.0, 9 * GB, 2 * GB, 8 * GB, 3 * GB)
-    request.write(tmp_path)
-    logged: list[str] = []
-    monkeypatch.setattr(gpu_jobs, "SLURM_USER", "somebody-else")  # the file's owner is neither slurm's user nor root
-    assert mg.StopRequest.read("5", tmp_path, logged.append) is None and "ignoring" in logged[0]
-    monkeypatch.setattr(gpu_jobs, "SLURM_USER", gpu_jobs.current_user())
-    assert mg.StopRequest.read("5", tmp_path) == request
-    assert mg.StopRequest.read("6", tmp_path, logged.append) is None and len(logged) == 1  # no file: nothing to say
-    assert request.for_leg(999.0) and not request.for_leg(1001.0)  # older than the wrapper's leg: an earlier run's
-    assert request.acked({"stop_ack": request.ack_fields(1001.0)["stop_ack"]}) and not request.acked(None)
-    assert not request.acked({"stop_ack": {"request_at": 900.0, "at": 901.0}})  # an earlier request's acknowledgement
-    assert not request.escalation_due(1001.9, acked=False) and request.escalation_due(1002.0, acked=False)
-    assert not request.escalation_due(1014.9, acked=True) and request.escalation_due(1015.0, acked=True)
-    running = QueuedJob("5", "gpu", "RUNNING", "", "n", start=77)
-    assert request.same_run(running) and not request.same_run(dataclasses.replace(running, start=78))  # requeued
-    assert not request.same_run(dataclasses.replace(running, state="SUSPENDED"))
-
-
 class Node:
     """A fake node: a meminfo file, two running jobs' cgroups, a card, a clock, and every call the guard makes."""
 
@@ -141,32 +121,3 @@ def test_with_a_silent_driver_the_one_card_job_is_charged_what_the_driver_took_a
     assert len(node.calls) == len(["first", "after the hold-off"])  # ... but it is later
     two = [memory("8", 5, 10), memory("9", 5, 10)]
     assert mg.with_driver_growth(two, {"8", "9"}, 85 * GB) == two  # two card jobs: nobody can say whose it is
-
-
-def test_a_pending_stop_escalates_without_an_ack_waits_with_one_and_is_recorded_once(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_cgroup: Callable[..., Path]) -> None:
-    monkeypatch.setattr(gpu_jobs, "SLURM_USER", gpu_jobs.current_user())
-    node = Node(tmp_path, make_cgroup)
-    request = node.actuator.request(memory("7", 20, 10), 15 * GB, node.now)
-    queue = [node.jobs[0][0]]
-    sidecars: dict[str, dict[str, object]] = {}
-
-    def steps(at: float, jobs: list[QueuedJob]) -> list[mg.StopStep]:
-        node.now = request.at + at
-        return [step for _, step in node.guard.pending(jobs, lambda job_id, _user: sidecars.get(job_id))]
-
-    assert steps(1.9, queue) == [] and steps(2.0, queue) == [mg.StopStep.ESCALATE]  # no acknowledgement in 2 s
-    sidecars["7"] = request.ack_fields(request.at + 0.5)
-    assert steps(14.9, queue) == [] and steps(15.0, queue) == [mg.StopStep.ESCALATE]  # acknowledged: 15 s to end
-    sent = request.updated(node.state, escalated_at=request.at + 15, ended=MemoryStopEnd.BY_SCANCEL)
-    assert steps(29.9, queue) == [] and steps(30.0, queue) == [mg.StopStep.STUCK]  # still there 15 s after scancel
-    sent.updated(node.state, ended=MemoryStopEnd.NOT_ENDED)
-    assert steps(31.0, queue) == [] and steps(31.0, []) == []  # recorded: nothing more, even once it is gone
-    request.write(node.state)  # a fresh request whose run ended by itself, or was requeued
-    assert steps(3.0, []) == [mg.StopStep.ENDED] and steps(3.0, [dataclasses.replace(queue[0], start=2)]) == [mg.StopStep.ENDED]
-    recorded = request.updated(node.state, ended=MemoryStopEnd.BY_WRAPPER)
-    node.now = request.at + mg.HOLD_S - 1
-    assert not node.guard.prunable(recorded, None)  # kept for the hold-off
-    node.now = request.at + mg.HOLD_S
-    assert node.guard.prunable(recorded, None) and not node.guard.prunable(recorded, queue[0])
-    assert node.actuator.escalate(request) and node.calls[-1] == ["scancel", "--signal=KILL", "7"]

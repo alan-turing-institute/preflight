@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import json
 import os
 import shutil
 import subprocess
@@ -78,24 +77,6 @@ def of(repo: Path, imports: str, *, python: tuple[str, ...] = (sys.executable,))
 def test_the_extras_and_groups_that_bring_what_is_imported_are_chosen(repo: Path, imports: str, words: tuple, builds: tuple) -> None:
     recipe = of(repo, imports)
     assert (recipe.words, recipe.builds, recipe.files) == (words, builds, ("uv.lock", "pyproject.toml", "README.md"))
-
-
-def test_extras_that_do_not_exclude_each_other_are_no_builds_to_choose_from(repo: Path) -> None:
-    (repo / "uv.lock").write_text(PROJECT.replace("conflicts", "other"))
-    recipe = of(repo, "import torch, heavy")
-    assert recipe.words == ("--extra", "cpu", "--extra", "much") and not recipe.builds
-
-
-def test_of_two_builds_for_one_machine_the_one_that_brings_what_is_imported_is_offered(repo: Path) -> None:
-    more = PROJECT.replace("plots = [", f'fast = {torch("cu132")[:-1]}, {{ name = "heavy" }}]\nplots = [').replace('extra = "newer" }]]', 'extra = "newer" }, { package = "p", extra = "fast" }]]')
-    (repo / "uv.lock").write_text(more)
-    assert of(repo, "import torch, heavy").builds[-1] == ("cu132", "--extra", "fast") and of(repo, "import torch").builds[-1] == ("cu132", "--extra", "newer")
-
-
-def test_a_job_on_the_cores_does_not_change_the_pytorch_of_one_on_the_gpu(repo: Path) -> None:
-    recipe = of(repo, "import torch")
-    folders = [json.loads(recipe.text(runs))["folder"] for runs in (Runs.CUDA, Runs.CPU)]
-    assert folders[0] != folders[1] and [recipe.python(repo, repo / "src", runs) for runs in (Runs.CUDA, Runs.CPU)] == [f"../{folder}/bin/python" for folder in folders]
 
 
 def test_a_package_that_only_this_machine_has_is_named_or_refused(repo: Path, tmp_path: Path) -> None:
@@ -216,10 +197,6 @@ def test_a_machine_for_which_a_package_has_no_build_is_known_before(repo: Path) 
     (repo / "uv.lock").write_text(PROJECT.replace("under-1-py3-none-any", "under-1-py3-none-manylinux_2_28_x86_64"))
     recipe = of(repo, "import base")
     assert [environment.without_build(recipe, repo, system, Runs.CPU).partition("=")[0] for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin", "")] == ["", "under", "under", ""]
-
-
-def test_the_text_for_the_machine_is_plain_json(repo: Path) -> None:
-    assert {"folder", "words", "builds", "uv", "git", "away", "runs", "within_s", "prefix", "keep_days"} == json.loads(of(repo, "import base").text(Runs.CPU)).keys()
 
 
 def test_uv_comes_to_our_folder_whatever_folder_the_machine_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

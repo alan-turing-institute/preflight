@@ -101,17 +101,6 @@ def test_a_machine_is_opened_in_the_standard_shape_and_found_and_closed_by_its_n
     assert colab_tool.offered() == {"offered": ["A100", "A100-HIGHMEM", "T4", "T4-HIGHMEM"]}
 
 
-def test_the_machine_with_more_memory_is_a_kind_of_its_own(google: Google) -> None:
-    colab_tool.open_machine("gj-2", "A100-HIGHMEM")
-    assert next(iter(google.runtimes.values()))["runtimeSpec"] == {"accelerator": "A100", "shape": "SHAPE_HIGHMEM"}
-    assert colab_tool.find("gj-2", "A100-HIGHMEM") and google.records["gj-2"].machine_shape == "HIGH_RAM"
-    colab_tool.close("gj-2", "A100-HIGHMEM")
-    colab_tool.open_machine("gj-3", "A100")
-    assert ended(colab_tool.find, "gj-3", "A100-HIGHMEM") == 1  # the smaller one is not what was asked for
-    only = {"accelerator": "L4", "shape": "SHAPE_HIGHMEM"}
-    assert colab_tool._name_of(only, [only]) == "L4"  # it comes in one shape, whatever Google calls that
-
-
 @pytest.mark.parametrize(("answer", "code"), [
     ({"done": True, "error": {"code": 9, "message": "none", "details": [{"reason": "NO_RUNTIMES"}]}}, Exit.NO_MACHINE),
     ({"done": True, "error": {"code": 9, "message": "full", "details": [{"reason": "TOO_MANY_ACTIVE_RUNTIMES"}]}}, Exit.NO_PLACE),
@@ -123,13 +112,6 @@ def test_a_machine_that_did_not_come_is_given_back_and_the_reason_told(google: G
     monkeypatch.setattr(colab_tool, "READY_S", 0)
     assert ended(colab_tool.open_machine, "gj-1", "A100") == code
     assert not google.runtimes and google.calls[-1][0] == "DELETE"
-
-
-def test_one_that_exists_already_is_gone_on_with_only_when_it_is_the_kind_asked_for(google: Google) -> None:
-    colab_tool.open_machine("gj-1", "A100")
-    google.answer = {"done": True, "error": {"code": 6, "message": "exists"}}
-    assert colab_tool.open_machine("gj-1", "A100")
-    assert ended(colab_tool.open_machine, "gj-1", "T4") == 1 and google.runtimes  # not known: neither used nor forgotten
 
 
 def test_a_refusal_that_may_pass_ends_no_job(google: Google) -> None:

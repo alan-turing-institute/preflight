@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-import json
-import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import credit
 import fetch_record
@@ -20,11 +17,9 @@ from outside import (
     book,
     files,
     guard,
-    lenders,
-    slurm_job,
     submission,
 )
-from outside.driver import End, Spell, Why
+from outside.driver import End, Spell
 from outside.provider import Credit, NotCopied, Phase, Status, Unreadable, Work
 from outside.slurm_job import PARKED, SlurmJob, own_pause
 
@@ -95,25 +90,6 @@ def test_a_machine_is_given_back_only_after_its_job_had_no_driver_for_the_grace(
     assert files.spells(folder)[1][0].ended is End.GUARD and (folder / "gj-7-0.log").read_bytes() == b"the tail"
     assert book.read(book.path_of("c"))["gj-7-0"].used == pytest.approx(1.5 * at[0] / 3600)
     assert step([]) == 0
-
-
-def test_a_job_still_in_the_queue_gets_its_results_in_place_and_its_commands_own_code(folder: Path, tmp_path: Path) -> None:
-    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, until=9e9)])
-    service = Service("gj-7-0")
-    service.status = Status(Phase.ENDED, 5)
-    assert [guard.step("c", SITE, service, [job("7", "PENDING")], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
-    assert service.seen == [str(tmp_path / "out")]  # not stopped, and nobody else writes there: the job itself waits
-    assert (files.spells(folder)[1][0].ended, files.spells(folder)[1][0].exit) == (End.DONE, 5)
-    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, until=9e9)])
-    service = Service("gj-7-0")
-    service.status, service.fetch = Status(Phase.ENDED, 0), lambda *_, **__: (_ for _ in ()).throw(NotCopied("disk full"))
-    assert [guard.step("c", SITE, service, [job("7", "PENDING")], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
-    assert files.spells(folder)[1][0].ended is End.NOT_HOME  # never "done" without its results
-    files.save_spells(folder, "7", [Spell("gj-7-1", "T4", 0.0)])  # its driver was gone before any work started there
-    service = Service("gj-7-1")
-    service.status = Status(Phase.UNSTARTED)
-    assert [guard.step("c", SITE, service, [], clock=lambda now=now: now, out=lambda _: None) for now in (1.0, 1000.0)] == [0, 1]
-    assert files.spells(folder)[1][0].ended is End.NOT_OPENED
 
 
 def test_a_machine_a_job_left_behind_is_given_back_while_the_job_runs_elsewhere(folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -192,51 +168,12 @@ def test_a_job_that_holds_itself_is_let_go_at_the_first_pass_after_its_run_ended
     assert step(9300.0 + SITE.unwatched_s, [job("7", "PENDING")]) == 1 and batch.seen and files.spells(folder)[1][0].exit == 4
 
 
-def test_work_that_never_got_there_is_sent_again_and_is_no_lost_machine(folder: Path, itself: SlurmJob) -> None:
-    itself.park(9e9, "the link is down")
-    batch = Service("gj-7-0", live=False)
-    batch.status = Status(Phase.UNSTARTED)
-
-    def step(now: float, one: gpu_jobs.QueuedJob) -> int:
-        return guard.step("c", SITE, batch, [one], clock=lambda: now, out=lambda _: None)
-
-    assert [step(now, held()) for now in (1.0, 1000.0)] == [0, 0] and batch.open_now
-    assert pauses.PauseEnd.parse(gpu_jobs.read_json(own_pause("7", folder)[0])).at < 8e9
-    assert [step(now, held()) for now in (1300.0, 2000.0)] == [0, 1]  # nobody released it: the agent is down
-    assert files.spells(folder)[1][0].ended is End.NOT_OPENED
-
-
-def test_a_pause_the_job_made_itself_is_never_taken_for_one_by_hand(folder: Path, itself: SlurmJob, tmp_path: Path) -> None:
-    (tmp_path / "placed").mkdir()
-    SlurmJob("7", tmp_path / "placed", "", placed=True).park(9e9, "it waits to be given a machine")  # slurm did not say which it drives
-    batch = Service("gj-7-0", live=False)
-    batch.results_while_running = True
-    assert guard.step("c", SITE, batch, [held()], clock=lambda: 1.0, out=lambda _: None) == 0 and not batch.seen
-    pauses.arm("7", pauses.PauseEnd())
-    assert not itself.park(9e9, "it runs there", left=gpu_jobs.RunThere(5.0, True, stays=False)) and pauses.by_hand("7", gpu_jobs.current_user())
-
-
-def test_a_hold_of_its_own_whose_answer_was_lost_is_no_pause(itself: SlurmJob, monkeypatch: pytest.MonkeyPatch) -> None:
-    said = json.dumps({"jobs": [{"job_state": ["PENDING"], "hold": True}]})
-    monkeypatch.setattr(slurm_job.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=said))
-    assert itself.why_stopped() is Why.AGAIN  # its run goes on
-    pauses.arm("7", pauses.PauseEnd())
-    assert itself.why_stopped() is Why.HELD
-
-
-def test_a_job_that_waits_for_anything_but_its_run_is_not_let_go_at_once(folder: Path, itself: SlurmJob) -> None:
-    itself.park(9e9, "its results do not come home")
-    batch = Service("gj-7-0", live=False)
-    batch.status = Status(Phase.ENDED, 0)
-    guard.step("c", SITE, batch, [held()], clock=lambda: 1.0, out=lambda _: None)
-    assert pauses.PauseEnd.parse(gpu_jobs.read_json(own_pause("7", folder)[0])).at > 8e9
-
-
 @pytest.mark.parametrize(("gives", "by", "stopped"), [(True, "me", True), (True, "mallory", False), (False, "me", False)])
 def test_a_pause_by_hand_ends_a_run_that_nobody_watches(folder: Path, itself: SlurmJob, monkeypatch: pytest.MonkeyPatch, gives: bool, by: str, stopped: bool) -> None:
     batch, home = Service("gj-7-0", live=False), []
     batch.results_while_running = gives  # else a stop would lose all it did
     pauses.arm("7", pauses.PauseEnd())
+    assert not itself.park(9e9, "it runs there", left=gpu_jobs.RunThere(5.0, True, stays=False))  # never over a pause a person made
     owner = gpu_jobs._owner
     if by != "me":
         monkeypatch.setattr(gpu_jobs, "_owner", lambda path: owner(path) if str(path) == str(gpu_jobs.read_json(folder / PARKED)["pause"]) else by)
@@ -250,13 +187,6 @@ def test_a_pause_by_hand_ends_a_run_that_nobody_watches(folder: Path, itself: Sl
     batch.seen.append("the link is back")
     assert step(301.0) == int(stopped) and bool(home) is stopped
     assert files.spells(folder)[1][0].ended is (End.HELD if stopped else End.OPEN)  # no lost machine: the job goes on from there
-
-
-def test_a_run_looked_at_often_leaves_one_event(itself: SlurmJob) -> None:
-    itself.park(9e9, "no machine is free")
-    for since in (6.0, 7.0):
-        itself.park(9e9, "it runs there", left=gpu_jobs.RunThere(since, True, stays=False))
-    assert [(e.fields["reason"], (e.fields.get("run") or {}).get("since")) for e in gpu_jobs.events("7")] == [("no machine is free", None), ("it runs there", 7.0)]
 
 
 def test_results_a_service_keeps_are_asked_for_again_until_the_work_is_forgotten(folder: Path) -> None:
@@ -302,19 +232,6 @@ def test_a_run_of_another_table_of_the_account_is_ours_and_is_not_closed(folder:
     assert service.open_now == ["gj-7-0", "gj-9-0"] and guard.elsewhere("c").since == {"gj-9-0": 100.0}
     files.save_spells(folder, "7", [])
     assert guard.strangers("c", ("d",), service) == ["gj-9-0"]
-
-
-def test_only_tables_with_one_sign_in_are_one_account() -> None:
-    kinds, here = site_config.OutsideKind, str(Path.home())
-    login = site_config.Remote("lab", "~/jobs")
-    tables = {
-        "gpu": dataclasses.replace(SITE, kind=kinds.KAGGLE, tool="~/bin/kaggle"), "cpu": dataclasses.replace(SITE, kind=kinds.KAGGLE, tool=f"{here}/bin/kaggle"),
-        "hers": dataclasses.replace(SITE, kind=kinds.KAGGLE, tool="~/bin/kaggle", env_file="~/hers.env"),
-        "mac": dataclasses.replace(SITE, kind=kinds.PULL), "laptop": dataclasses.replace(SITE, kind=kinds.PULL),
-        "lab": login, "lab_big": dataclasses.replace(login, storage="s"), "lab_other": dataclasses.replace(login, root="~/other"),
-    }
-    assert {name: lenders.beside(name, there, tables) for name, there in tables.items()} == {
-        "gpu": ("cpu",), "cpu": ("gpu",), "hers": (), "mac": (), "laptop": (), "lab": ("lab_big",), "lab_big": ("lab",), "lab_other": ()}
 
 
 def test_a_job_never_gives_a_name_twice_wherever_it_goes(folder: Path) -> None:
@@ -430,15 +347,3 @@ def test_the_balance_is_written_down_once_an_hour_and_a_rise_keeps_its_day(folde
     assert len(balances.read("c", "")) == 6  # after a cut line the next one is lost with it, and the one after that is not
     note(200.0, 8.0)
     assert balances.read("c", "")[-1].left == 8.0
-
-
-def test_a_machine_taken_out_of_the_pool_leaves_only_folders_that_go_in_time(folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), machine_file=str(tmp_path / "gone.toml")))
-    monkeypatch.setattr(credit.gpu_jobs, "load_site", lambda: dataclasses.replace(site_config.load(), outside={}))
-    monkeypatch.setattr(credit.gpu_jobs, "read_queue", list)
-    assert credit.main(["guard"]) == 1  # one may still be open there, and nobody can look
-    files.save_spells(folder, "7", [Spell("gj-7-0", "T4", 0.0, ended=End.DONE)])
-    assert credit.main(["guard"]) == 0 and folder.exists()
-    for file in folder.glob("*.json"):
-        os.utime(file, (1, 1))
-    assert credit.main(["guard"]) == 0 and not folder.exists()

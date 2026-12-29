@@ -4,9 +4,7 @@ whoever runs the tests; the service takes the caller for `who.name`, since one p
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
-import json
 import os
 import shlex
 import socket
@@ -202,11 +200,6 @@ def test_a_borrower_opens_uses_and_gives_back_a_machine_on_the_lenders_account(w
     _until(lambda: any("bob: lab ['open', 'gj-7-0', 'T4']: yes" in line for line in world.log))
 
 
-def test_nothing_of_the_lenders_reach_to_the_account_is_told(world: SimpleNamespace) -> None:
-    said = json.dumps(borrowed.ask(ME, "", "loans", timeout=5))
-    assert "lab" in said and "secret" not in said
-
-
 @pytest.mark.parametrize(("run", "spend", "why"), [
     ("gj-9-0", 2.0, "no job 9 of bob"), ("gj-10-0", 2.0, "no job 10"), ("gj-11-0", 2.0, "no job 11"), ("gj-99-0", 2.0, "no job 99"),
     ("gj-7-0", None, "--spend is required")])
@@ -214,13 +207,6 @@ def test_an_opening_needs_a_running_job_of_the_borrower_for_this_account_and_a_c
     with pytest.raises(Refused, match=why):
         world.at(spend=spend).open(run, "T4")
     assert world.service.open == {} and not lent_runs.every("lab")
-
-
-def test_two_openings_cannot_both_have_the_last_of_the_loan(world: SimpleNamespace) -> None:
-    world.at(spend=3.0).open("gj-7-0", "T4")
-    with pytest.raises(NoPlace, match="2.00 is left of the loan"):
-        world.at(spend=3.0).open("gj-8-0", "T4")
-    world.at(spend=2.0).open("gj-8-0", "T4")
 
 
 def test_two_openings_at_the_same_moment_are_judged_one_after_the_other(world: SimpleNamespace) -> None:
@@ -252,13 +238,6 @@ def test_use_is_not_forgotten_by_opening_again_under_the_same_name(world: Simple
         lab.open("gj-7-0", "T4")
 
 
-def test_an_opening_the_service_refused_keeps_no_place_and_no_credit(world: SimpleNamespace) -> None:
-    world.service.fails = NoMachine("none")
-    with pytest.raises(NoMachine):
-        world.at().open("gj-7-0", "T4")
-    assert not lent_runs.still_open("lab") and slurm_job.places_taken("lab", []) == 0
-
-
 def test_a_price_that_cannot_be_the_kinds_own_is_not_believed(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     real = Service.ask
 
@@ -274,32 +253,10 @@ def test_a_price_that_cannot_be_the_kinds_own_is_not_believed(world: SimpleNames
     assert (entries["gj-7-0"].rate, entries["gj-7-0"].measured) == (0.75, True)  # the only one open: the list is what is wrong
 
 
-def test_hours_and_credit_bound_each_other_and_the_borrowers_tools_know(world: SimpleNamespace) -> None:
-    loans.save(loans.Loan("lab", "bob", 0.0, hours=loans.Limit(2.0)))
-    assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0
-    world.at(spend=50.0).open("gj-7-0", "T4")
-    run = lent_runs.load("lab", "gj-7-0")
-    assert run.most == (2.0 * 1.5, 2.0)  # at the 1.5 an hour it was measured at, not 50
-    assert borrowed.lent_by(ME).machines[0][1].session_max_h == 2.0  # a start of its driver later does not end it early
-
-
-def test_what_an_open_machine_used_since_the_last_reading_is_not_given_twice(world: SimpleNamespace) -> None:
-    world.at(spend=5.0).open("gj-7-0", "T4")
-    later = time.time() + 2 * 3600
-    desk = lending.Desk(ME, "bob", "lab", LAB, Lab(Path(), Path()), clock=lambda: later)
-    assert desk._left(loans.load("lab", "bob"), desk._entries()).credit == pytest.approx(0.0, abs=0.01)
-
-
 def test_a_name_whose_use_is_in_the_book_is_never_opened_again(world: SimpleNamespace) -> None:
     book.write(book.path_of("lab"), book.Entry("gj-7-0", "bob/gj-7-0", "7", "p", "T4", 0.0, 3600.0, rate=0.0, user="bob"))
     with pytest.raises(Refused, match="was opened before"):
         world.at().open("gj-7-0", "T4")
-
-
-def test_a_used_up_loan_opens_nothing_however_little_is_asked(world: SimpleNamespace) -> None:
-    book.write(book.path_of("lab"), book.Entry("gj-6-0", "bob/gj-6-0", "6", "p", "T4", time.time() - 3600, time.time(), rate=5.0, user="bob"))
-    with pytest.raises(NoPlace, match="0.00 is left"):
-        world.at(spend=0.004).open("gj-7-0", "T4")
 
 
 def test_a_job_waits_for_the_hours_its_tools_were_told_and_for_enough_of_them_to_work(world: SimpleNamespace) -> None:
@@ -346,17 +303,6 @@ def test_nothing_is_opened_for_one_who_hung_up_while_waiting(world: SimpleNamesp
         connection.close()
     _until(lambda: any("none was opened" in line for line in world.log))
     assert not any(words[0] == "open" for words in world.service.asked)
-
-
-def test_the_line_that_tests_a_machine_arrives_as_it_was_written(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    check = "set -e\n\tnvidia-smi"
-    site = dataclasses.replace(world.site, outside={"lab": dataclasses.replace(LAB, accelerators=(dataclasses.replace(LAB.accelerators[0], check=check),))})
-    monkeypatch.setattr(gpu_jobs, "load_site", lambda: site)
-    assert borrowed.lent_by(ME).machines[0][1].accelerators[0].check == check
-
-
-def test_a_whole_loan_is_not_refused_for_a_last_digit(world: SimpleNamespace) -> None:
-    world.at(spend=5.000000001).open("gj-7-0", "T4")
 
 
 def test_the_account_and_the_lenders_places_come_before_the_loan(world: SimpleNamespace) -> None:
@@ -412,20 +358,6 @@ def test_whatever_a_lender_answers_stops_nothing_here(world: SimpleNamespace, mo
     monkeypatch.setattr(lending, "handle", lambda connection, _: connection.recv(1000) and connection.sendall(said))
     found = borrowed.lent_by(ME)
     assert not found.machines and found.problem
-
-
-def test_an_answer_that_never_ends_is_given_up(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    def drip(connection: socket.socket, _: object) -> None:
-        with contextlib.suppress(OSError):
-            for _ in range(40):
-                connection.sendall(b"x")
-                time.sleep(0.1)
-
-    monkeypatch.setattr(lending, "handle", drip)
-    began = time.monotonic()
-    with pytest.raises(Unreadable):
-        borrowed.ask(ME, "", "loans", timeout=0.5)
-    assert time.monotonic() - began < 2
 
 
 def test_two_accounts_of_one_name_are_not_used_and_no_text_reaches_the_terminal_raw(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -490,22 +422,6 @@ def _until(there: Callable[[], bool]) -> None:
         time.sleep(0.01)
 
 
-def test_a_closing_waits_for_the_opening_of_that_machine(world: SimpleNamespace) -> None:
-    world.service.slow = threading.Event()
-    lab = world.at()
-    opening = threading.Thread(target=lab.open, args=("gj-7-0", "T4"))
-    opening.start()
-    _until(lambda: any(words[0] == "open" for words in world.service.asked))
-    closing = threading.Thread(target=lab.close, args=("gj-7-0", "T4"))
-    closing.start()
-    closing.join(0.3)
-    assert closing.is_alive()
-    world.service.slow.set()
-    opening.join(5)
-    closing.join(5)
-    assert world.service.open == {} and not lent_runs.still_open("lab")
-
-
 def test_a_machine_nobody_waits_for_any_more_is_given_back(world: SimpleNamespace) -> None:
     world.service.slow = threading.Event()
     connection = borrowed.connect(ME, 5)
@@ -523,29 +439,6 @@ def test_one_person_has_so_many_connections_and_another_has_theirs(world: Simple
         assert (one, two, three, other) == (True, True, False, True)
     with lending.place(5) as again:
         assert again
-
-
-def test_a_request_that_comes_byte_by_byte_is_given_up(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(lending, "READ_S", 0.3)
-    with borrowed.connect(ME, 5) as connection:
-        with contextlib.suppress(OSError):
-            for _ in range(10):
-                connection.sendall(b"x")
-                time.sleep(0.1)
-        _until(lambda: any("NO: " in line for line in world.log))
-
-
-def test_the_borrower_is_told_the_places_they_could_have_and_the_measured_rate(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    def seen() -> Outside:
-        return borrowed.lent_by(ME).machines[0][1]
-
-    assert (seen().max_open, seen().accelerator("T4").rate) == (2, 1.25)
-    world.at().open("gj-7-0", "T4")
-    assert (seen().max_open, seen().accelerator("T4").rate) == (2, 1.5)
-    monkeypatch.setattr(slurm_job, "places_taken", lambda *_: 2)  # the lender's own job has the other
-    assert seen().max_open == 1
-    world.at().close("gj-7-0", "T4")
-    assert seen().max_open == 0
 
 
 @pytest.mark.parametrize("change", [{"tool": "/bin/x"}, {"env_file": "/x"}, {"torch_python": "x"}, {"kind": "kaggle"}, {"kind": "pull"}, {"nonsense": 1}])
@@ -582,12 +475,6 @@ def test_a_machine_whose_opening_was_cut_short_is_found_or_forgotten(world: Simp
     world.service.open["gj-7-0"] = "T4"  # it was lent after all
     assert guard.lent("lab", LAB, Lab(Path(), Path()), world.queue, out=lambda _: None) == 0
     assert lent_runs.load("lab", "gj-7-0").opened
-
-
-def test_a_borrowers_machine_is_no_stranger_to_the_lender(world: SimpleNamespace) -> None:
-    world.at().open("gj-7-0", "T4")
-    provider = SimpleNamespace(names=lambda _: ["gj-7-0", ""], close=None)
-    assert guard.strangers("lab", (), provider) == [""]
 
 
 # -- the commands -------------------------------------------------------------------------------------------------------

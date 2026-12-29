@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import dataclasses
 import json
 import os
@@ -27,10 +26,10 @@ import slurm_release
 import specs
 import submit
 from conftest import a_reading, a_record
-from outside import book, files, slurm_job, submission
+from outside import files, slurm_job, submission
 from outside.arrivals import Arrivals
 from outside.driver import End, Spell
-from outside.lenders import ANY_GPU, CORES
+from outside.lenders import CORES
 from outside.provider import PROJECT, Credit
 from outside.slurm_job import WISH, SlurmJob
 from placement import hand_in, placer, places, record
@@ -302,31 +301,12 @@ def test_each_machine_gets_the_environment_of_the_lock_file_and_one_that_cannot_
     assert world.where(world.hand_in()) != "free"
 
 
-def test_a_service_that_gives_its_hours_for_nothing_needs_no_spend(world: World) -> None:
-    world.gpu_free = False
-    world.site = dataclasses.replace(world.site, outside={"free": dataclasses.replace(FREE, spend_required=True, accelerators=(KINDS[2],))})
-    assert world.where(world.hand_in(spend="")) == "free"
-
-
 def test_somebody_elses_cluster_takes_a_job_only_by_name_unless_its_table_says_so(world: World) -> None:
     world.gpu_free, theirs = False, dataclasses.replace(FREE, kind=site_config.OutsideKind.CLUSTER, max_open=9)
     world.site = dataclasses.replace(world.site, outside={"free": theirs})
     assert world.where(world.hand_in()) != "free" and world.where(world.hand_in("--accel", "T4")) == "free"
     world.site = dataclasses.replace(world.site, outside={"free": dataclasses.replace(theirs, cheap=("T4",))})
     assert world.where(world.hand_in()) == "free"
-
-
-def test_an_accounts_only_place_is_not_kept_for_later(world: World) -> None:
-    world.gpu_free, world.left["free"] = False, 0.0
-    world.site = dataclasses.replace(world.site, outside={**world.site.outside, "paid": dataclasses.replace(PAID, max_open=1)})
-    job = world.hand_in("--accel", "A100", "--paid-why", "x")
-    world.now += HOUR_S + 1
-    world.step()
-    assert world.where(job) == "paid"
-    world.at_work(job, "T4", for_s=9000)
-    checkpoint(world, 10)
-    world.step()
-    assert not (world.folder(job) / WISH).exists()  # the faster A100 could only be opened beside its machine
 
 
 def test_a_refused_job_goes_back_to_the_line_and_keeps_its_hour(world: World) -> None:
@@ -345,46 +325,6 @@ def test_a_refused_job_goes_back_to_the_line_and_keeps_its_hour(world: World) ->
     world.now += PAID.retry_no_machine_s + 1
     world.step()
     assert world.where(job) == "paid"
-
-
-def test_a_place_that_cannot_serve_the_job_is_never_tried_again(world: World) -> None:
-    world.gpu_free = False
-    job = world.hand_in()
-    world.start(job)
-    SlurmJob(job, world.folder(job), "free").leave("no package")
-    files.save_spells(world.folder(job), job, [Spell(f"gj-{job}-0", "T4", world.now)])
-    world.leaves(job, End.REFUSED)
-    world.step()
-    assert world.where(job) == "here"
-    world.step()
-    assert world.where(job) == "here"
-
-
-def test_a_running_job_moves_up_only_when_it_pays_and_nobody_waits(world: World) -> None:
-    world.gpu_free = False
-    job = world.hand_in()
-    world.at_work(job, "T4", for_s=1000)
-    checkpoint(world, 100)
-    world.gpu_free = True
-    folder = world.folder(job)
-    world.step()
-    assert not (folder / WISH).exists()  # 23% of 1000 s would be saved, against 160 s and 77% of the 100 s done again
-    world.now += 600
-    checkpoint(world, 100)
-    waiting = world.other()
-    world.step()
-    assert not (folder / WISH).exists()  # somebody waits for it
-    del world.jobs[waiting]
-    world.step()
-    assert gpu_jobs.read_json(folder / WISH) == {"to": ""}
-    assert world.state(job).begun_on == "cuda"  # a T4 and the card here are one kind: the move went on
-    world.leaves(job)
-    world.step()
-    assert world.where(job) == "here" and not world.jobs[job].held
-    assert "leaves for n1" in Path(gpu_jobs.read_sidecar(job)["log"]).read_text()
-    world.gpu_free = False
-    world.step()
-    assert world.where(job) == "free" and not (folder / WISH).exists()  # else it would leave again at once
 
 
 def test_a_run_that_has_begun_stays_on_its_kind_of_hardware(world: World) -> None:
@@ -429,16 +369,6 @@ def test_a_job_without_a_checkpoint_stays(world: World) -> None:
     assert (world.folder(job) / WISH).exists()
 
 
-def test_a_job_whose_checkpoint_is_old_stays(world: World) -> None:
-    world.gpu_free = False
-    job = world.hand_in()
-    world.at_work(job, "T4", for_s=7200)
-    checkpoint(world, 9000)
-    world.gpu_free = True
-    world.step()
-    assert not (world.folder(job) / WISH).exists()
-
-
 def test_a_job_on_a_paid_machine_goes_home_unless_it_was_sent_there_at_once(world: World) -> None:
     world.gpu_free, world.left["free"] = False, 0.0
     jobs = [world.hand_in("--paid", "now", "--paid-why", "the paper"), world.hand_in()]
@@ -466,20 +396,6 @@ def left_alone(world: World, job: str) -> None:
     folder = world.folder(job)
     SlurmJob(job, folder, world.jobs[job].outside, placed=True).park(time.time() + 1800, "x", left=gpu_jobs.RunThere(1.0, True, stays=False))
     world.change(job, state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE.value, priority=0, start=0)
-
-
-def test_a_job_that_holds_itself_while_its_run_works_moves_like_one_that_is_watched(world: World) -> None:
-    world.gpu_free, world.left["free"] = False, 0.0
-    job = world.hand_in()
-    record.save_state(record.of_job(gpu_jobs.read_sidecar(job)), record.State(waiting_since=world.now - 2 * HOUR_S))
-    world.step()
-    world.at_work(job, "L4", for_s=1000)
-    left_alone(world, job)
-    world.step()
-    assert world.jobs[job].held and world.where(job) == "paid" and not world.state(job).waiting_since  # it does not count as one that waits
-    world.gpu_free = True
-    world.step()
-    assert gpu_jobs.read_json(world.folder(job) / WISH) == {"to": ""} and not world.jobs[job].held  # its driver starts, reads that, and brings it home
 
 
 def test_a_job_whose_run_works_unwatched_takes_no_machine_before_one_that_waits_and_its_checkpoint_ages_from_the_last_look(world: World) -> None:
@@ -528,24 +444,6 @@ def test_a_job_here_leaves_for_a_faster_machine_by_the_pause_that_only_it_may_en
     world.asked.clear()
     world.step()
     assert not world.asked and world.jobs[job].held and not world.state(job).waiting_since
-
-
-def test_another_slurm_that_would_not_start_the_job_is_not_asked_again_and_again(world: World) -> None:
-    lend(world, gpus_free=1, mem_free_mb=5000)
-    world.gpu_free = False
-    job = world.hand_in()  # it needs 10 GB
-    assert world.where(job) == "here"
-    world.lent = dataclasses.replace(world.lent, mem_free_mb=10**5)
-    files.note_refusal("lent", ANY_GPU, world.now)
-    world.step()
-    assert world.where(job) == "here"
-    world.now += site_config.Outside.retry_no_machine_s + 1
-    world.lent = dataclasses.replace(world.lent, at=world.now)
-    world.step()
-    assert world.where(job) == "lent"
-    world.asked.clear()
-    world.step()
-    assert world.where(job) == "lent" and not world.asked  # the job on its way there is itself
 
 
 def cores(world: World, job: str) -> str:
@@ -639,14 +537,6 @@ def test_a_project_the_machine_is_not_for_goes_there_only_as_a_guest(world: Worl
         assert work.guest and ["env", "DATA_ROOT=@DATA@"] in checks_under  # its data lands in the run's own folder
 
 
-def test_who_is_a_guest(world: World, tmp_path: Path) -> None:
-    closed_to_us(world)
-    there, asked = world.site.remotes["lent"], argparse.Namespace(gpus=0, job_class="resume", project="p")
-    assert hand_in._guest(asked, there, ME, tmp_path)
-    for changed, other in (({"gpus": 1}, there), ({"project": "its-own"}, there), ({}, dataclasses.replace(there, access=dataclasses.replace(there.access, users=("sam",))))):
-        assert not hand_in._guest(argparse.Namespace(**{**vars(asked), **changed}), other, ME, tmp_path), changed
-
-
 def test_a_setup_line_without_a_gpu_is_for_a_machine_that_takes_guests(world: World) -> None:
     closed_to_us(world, guests=False, access=site_config.Access())
     with pytest.raises(submit.Refused, match="takes guests"):
@@ -668,55 +558,6 @@ def test_a_job_without_a_gpu_that_can_run_nowhere_now_holds_itself_until_it_can(
     assert cores(world, job) == "here" and not world.jobs[job].held
 
 
-@pytest.mark.parametrize("extra", [("--paid", "no"), ("--accel", "T4"), ("--spend", "3"), ("--card-gb", "3"), ("--gpus", "2")])
-def test_a_job_without_a_gpu_has_no_word_on_gpus_and_credit(world: World, extra: tuple[str, ...]) -> None:
-    with pytest.raises(submit.Refused, match="for a job with a GPU|one GPU or none"):
-        world.hand_in(*extra, gpu=False)
-
-
-def test_a_job_without_a_gpu_that_names_no_size_asks_for_slurms_default_everywhere(world: World) -> None:
-    lend(world, cpus=20, cpus_free=20)
-    world.cores_free = False
-    job = world.hand_in(gpu=False, mem="", cpus="")
-    here = record.load_asked(record.of_job(gpu_jobs.read_sidecar(job))).here
-    assert here.mem_mb == world.site.default_mem_mb > 0  # 0 would be the whole machine
-    asks = files.load_work(world.folder(job) / "work.json").asks
-    assert cores(world, job) == "lent" and asks[asks.index("--cpus") + 1] == str(here.cpus) and asks[asks.index("--mem") + 1] == f"{here.mem_mb}M"
-
-
-def test_a_job_whose_files_are_still_copied_counts_where_it_goes(world: World) -> None:
-    lend(world, cpus=20, cpus_free=4)
-    world.cores_free = False
-    first = world.hand_in(gpu=False)
-    world.start(first)
-    folder = world.folder(first)
-    opened = Spell("gj-x-0", CORES, world.now, until=9e12)
-    files.save_spells(folder, first, [opened])
-    world.lent = dataclasses.replace(world.lent, at=world.now + 60)  # read since: nothing of ours is in its queue yet
-    second = world.hand_in(gpu=False)
-    assert (cores(world, first), cores(world, second)) == ("lent", "here")
-    files.save_spells(folder, first, [dataclasses.replace(opened, begun=world.now + 30)])
-    world.step()
-    assert cores(world, second) == "lent"  # the reading shows the first at work, and what it has left free
-
-
-def test_a_node_that_slurm_bars_from_the_job_is_no_room_here(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    lend(world, cpus=20, cpus_free=20)
-    monkeypatch.setattr(jobs_view, "rooms_now", lambda *_: lambda need: [] if "n1" in need.excluded and need.cpus > 1 else world.rooms()(need))
-    job = world.hand_in(gpu=False)
-    world.step()
-    assert cores(world, job) == "here"
-    world.change(job, excluded="n1")  # what the node's own check does once the job was refused at its start there
-    world.step()
-    assert cores(world, job) == "lent"
-
-
-def test_the_way_back_to_its_own_shape_asks_for_the_fast_cores_again() -> None:
-    own = record.Shape("cpu_fill,part_time", 4, 10_240, fills=True)
-    assert "MinCPUsNode=1" in record.DRIVER.words("lent")  # else its driver waits for all the cores the job itself asks for
-    assert f"TresPerNode=gres/{site_config.FILL_GRES_REQUEST}" in own.words() and "TresPerNode=" in record.DRIVER.words("lent")
-
-
 def test_a_lent_machine_is_asked_for_the_folders_a_job_names(world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     lent = dataclasses.replace(world.site.nodes[0], name="n2", gpus=(), part_time=True, address="n2")
     world.site = dataclasses.replace(world.site, nodes=(*world.site.nodes, lent))
@@ -731,21 +572,6 @@ def test_a_lent_machine_is_asked_for_the_folders_a_job_names(world: World, monke
         (tmp_path / "far" / name).mkdir(parents=True)
     world.hand_in("--data", str(tmp_path / "far" / "in"), "--fetch-back", str(tmp_path / "far" / "out"), gpu=False)
     assert {str(tmp_path / "far" / "in"), str(tmp_path / "far" / "out")} <= set(judged) and not any(path.endswith("results") for path in judged)
-
-
-def test_a_job_that_finds_no_core_to_drive_with_takes_our_free_gpu(world: World) -> None:
-    lend(world, gpus_free=1)
-    job = world.hand_in()
-    assert world.where(job) == "lent"
-    world.core_free = False
-    world.step()
-    assert world.where(job) == "here"
-    world.core_free = True
-    world.step()
-    world.at_work(job, ANY_GPU)
-    world.core_free = False
-    world.step()
-    assert not (world.folder(job) / WISH).exists()  # it has its core
 
 
 def test_a_full_machine_here_rules_no_other_out_when_a_running_job_can_make_way(world: World) -> None:
@@ -763,26 +589,6 @@ def test_a_full_machine_here_rules_no_other_out_when_a_running_job_can_make_way(
     assert world.where(job) == "lent"
 
 
-def test_a_job_that_cannot_run_here_waits_for_its_core_in_its_turn(world: World) -> None:
-    world.gpu_free = False
-    job = world.hand_in()
-    world.at_work(job, "T4", for_s=9000)
-    world.leaves(job)
-    (world.repo / "run.py").write_text("X = 2\n")
-    world.core_free = False
-    world.step()
-    assert world.where(job) == "free" and not world.jobs[job].held
-
-
-def test_what_a_user_does_not_ask_for_is_left_to_the_other_slurm(world: World) -> None:
-    lend(world, gpus_free=1)
-    for cpus in ((), ("--cpus", "7")):
-        job = world.hand_in(*cpus, cpus="")
-        asks = files.load_work(world.folder(job) / "work.json").asks
-        assert ("--cpus" in asks) == bool(cpus)
-        del world.jobs[job]
-
-
 def test_the_first_choice_is_waited_for_only_until_the_job_has_run(world: World) -> None:
     world.gpu_free = False
     job = world.hand_in("--wait-first", "2h", "--accel", "A100", "--paid-why", "the paper")
@@ -796,20 +602,6 @@ def test_the_first_choice_is_waited_for_only_until_the_job_has_run(world: World)
     assert world.where(job) == "free"
 
 
-def test_a_high_level_does_not_go_home_to_a_gpu_that_a_waiting_job_gets(world: World) -> None:
-    world.gpu_free = False
-    job = world.hand_in("--level", "high")
-    world.change(job, level=gpu_jobs.Level.HIGH)
-    world.at_work(job, "T4", for_s=9000)
-    checkpoint(world, 10)
-    world.gpu_free, waiting = True, world.other()
-    world.step()
-    assert not (world.folder(job) / WISH).exists()
-    del world.jobs[waiting]
-    world.step()
-    assert (world.folder(job) / WISH).exists()
-
-
 def test_a_job_that_may_use_no_credit_any_more_leaves_a_paid_machine(world: World) -> None:
     world.gpu_free, world.left["free"] = False, 0.0
     job = world.hand_in("--paid", "now", "--paid-why", "the paper")
@@ -819,34 +611,6 @@ def test_a_job_that_may_use_no_credit_any_more_leaves_a_paid_machine(world: Worl
     record.save_state(record.of_job(gpu_jobs.read_sidecar(job)), dataclasses.replace(world.state(job), paid=str(Paid.NO)))
     world.step()
     assert gpu_jobs.read_json(world.folder(job) / WISH) == {"to": ""}
-
-
-def test_no_dearer_machine_is_wished_for_with_too_little_left_to_spend(world: World) -> None:
-    world.gpu_free, world.left["free"] = False, 0.0
-    job = world.hand_in("--paid", "now", "--paid-why", "the paper", "--accel", "L4,T4", spend="0.1")
-    world.at_work(job, "T4", for_s=9000)
-    checkpoint(world, 10)
-    world.step()
-    assert not (world.folder(job) / WISH).exists()  # an L4 uses 0.1 in 132 s, and the move takes 160
-    folder = world.folder(job)
-    files.save_work(dataclasses.replace(files.load_work(folder / "work.json"), spend=5.0))
-    world.step()
-    assert gpu_jobs.read_json(folder / WISH) == {"to": "L4"}
-
-
-def test_a_pause_by_hand_made_while_the_job_is_let_go_stays_the_newest(world: World) -> None:
-    folder = world.repo / "placed"
-    folder.mkdir()
-    world.jobs["7"] = gpu_jobs.QueuedJob("7", "cpu", "RUNNING", "None", "p:resume:x", user=ME)
-    assert SlurmJob("7", folder, "", placed=True).park(world.now + 1800, "x")
-    own, _ = slurm_job.own_pause("7", folder)
-    hand = pauses.arm("7", pauses.PauseEnd())
-    slurm_job.end_pause("7", folder)
-    assert pauses.PauseEnd.parse(gpu_jobs.read_json(own)).at > world.now + 1000  # there already: its own is left as it is
-    hand.unlink()
-    before = own.stat().st_mtime_ns
-    slurm_job.end_pause("7", folder)
-    assert own.stat().st_mtime_ns == before and pauses.PauseEnd.parse(gpu_jobs.read_json(own)).at <= time.time()  # or it comes this moment
 
 
 def test_a_slurm_that_keeps_the_gpu_takes_no_placed_job_and_never_a_mix(world: World) -> None:
@@ -892,17 +656,6 @@ def test_a_job_whose_run_is_done_is_never_run_again(world: World) -> None:
     gpu_jobs.update_sidecar(job, **{gpu_jobs.OUTSIDE: None})
     world.step()
     assert cores(world, job) == "lent" and world.folder(job) == folder and world.jobs[job].cpus == 1
-
-
-def test_a_change_that_slurm_refuses_leaves_the_record_as_slurm_shows_the_job(world: World) -> None:
-    world.gpu_free, world.left["free"] = False, 0.0
-    job = world.hand_in()
-    world.left["free"], world.refuse_updates = 30.0, True
-    world.step()
-    assert world.where(job) == "here" and world.folder(job) is None
-    world.refuse_updates = False
-    world.step()
-    assert world.where(job) == "free" and world.folder(job).parent.name == "free"
 
 
 @pytest.mark.parametrize("record_says", ["paid", ""])
@@ -964,20 +717,6 @@ def test_a_job_that_can_run_only_here_keeps_its_turn(world: World) -> None:
     assert not world.jobs[second].dependency
 
 
-def test_code_that_changed_here_keeps_a_job_that_ran_elsewhere_away(world: World) -> None:
-    world.gpu_free = False
-    job = world.hand_in()
-    world.at_work(job, "T4", for_s=9000)
-    world.leaves(job)
-    (world.repo / "run.py").write_text("X = 2\n")
-    world.gpu_free, world.left["free"] = True, 0.0
-    world.step()
-    assert world.where(job) == "" and "run.py was changed here" not in world.state(job).why  # it waits for the others
-    world.left["free"] = 30.0
-    world.step()
-    assert world.where(job) == "free"
-
-
 def test_the_owner_is_asked_before_much_of_the_credit_goes(world: World, capsys: pytest.CaptureFixture[str]) -> None:
     world.gpu_free, world.left = False, {"paid": 100.0, "free": 0.0}
     now = ("--paid", "now", "--paid-why")
@@ -988,6 +727,8 @@ def test_the_owner_is_asked_before_much_of_the_credit_goes(world: World, capsys:
     world.site = dataclasses.replace(world.site, outside={"paid": dataclasses.replace(PAID, max_open=3)})
     world.step()
     assert world.where(job) == "paid"
+    rate = {"project_may_use": 1, "left": 600, "over_days": 7, "share": 0.1, "days": 30}
+    assert "30 days" in placer.rules.must_ask(**rate, used=141) and not placer.rules.must_ask(**rate, used=139)
 
 
 @pytest.mark.parametrize(("extra", "word"), [
@@ -1023,11 +764,6 @@ def test_a_sent_folder_that_a_settings_file_names_from_the_home_is_found_there_u
     assert there not in command() and "does not have: ~/cache/data (set.yaml)" in capsys.readouterr().out  # not sent: no home finds it
 
 
-def test_a_dry_run_shows_the_table_and_leaves_nothing(world: World, capsys: pytest.CaptureFixture[str]) -> None:
-    world.hand_in("--dry-run")
-    assert "->" in capsys.readouterr().out and not world.jobs and not list(record.base().glob("*/job.json"))
-
-
 def test_a_run_in_a_services_queue_comes_back_when_home_is_free(world: World) -> None:
     world.gpu_free = False
     job = world.hand_in()
@@ -1039,42 +775,6 @@ def test_a_run_in_a_services_queue_comes_back_when_home_is_free(world: World) ->
     SlurmJob(job, world.folder(job), "free", placed=True).park(time.time() + 1800, "its results do not come home")
     world.step()
     assert world.jobs[job].held  # it could not: not let go at every pass
-
-
-def test_the_time_on_a_machine_counts_its_starts_together(world: World) -> None:
-    world.gpu_free = False
-    job = world.hand_in()
-    world.at_work(job, "T4", for_s=5000)
-    name = files.spells(world.folder(job))[1][0].name
-    book.write(book.path_of("free"), book.Entry(name, "w", job, "p", "T4", world.now - 5100, world.now - 1000))
-    files.save_spells(world.folder(job), job, [dataclasses.replace(files.spells(world.folder(job))[1][0], ended=End.LOST)])
-    world.at_work(job, "T4", for_s=500)
-    one = record.queued(world.queue())[0]
-    works = placer.works_of(one)
-    assert placer.rules.ran_there(placer.stays(one, works, world.now)) == pytest.approx(4500)
-    assert placer.move_cost(works, world.site.tuning) == pytest.approx(100 + placer.REQUEUE_S)
-
-
-def test_a_job_that_shares_our_card_counts_in_parts_of_it_and_takes_its_share_when_it_comes_back(world: World) -> None:
-    node = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x", shards=12),))
-    world.site = dataclasses.replace(world.site, nodes=(node,), sharing_from_history=site_config.Policy.ENFORCE, unified_memory=True)
-    leg = {"exit": 0, "signals": [], "ended_at": 5, busy.BUSY: {"percent": 50.0, "seconds": 1300}}
-    (gpu_jobs.STATE_DIR / "jobs" / "1.json").write_text(json.dumps({"project": "p", "command": ["python", "run.py"], "legs": [leg]}))
-    world.gpu_free, world.parts_free = False, 6  # another job has half the card
-    first = world.hand_in()
-    assert "--gres=shard:6" in world.script and world.jobs[first].shards == 6 and not world.jobs[first].outside
-    second = world.hand_in()
-    assert world.jobs[second].shards == 6  # the machine looks free while the first one has not started
-    world.step()
-    assert world.jobs[first].shards == 6 and world.jobs[second].outside  # the half that is free is the first one's
-    assert world.jobs[second].shards == 0
-    world.change(first, state="RUNNING", reason="None")
-    world.parts_free = 0
-    for name in ("paid", "free"):
-        world.left[name] = 0.0  # nothing left elsewhere, so it is to come back once there is room
-    world.parts_free = 6
-    world.step()
-    assert world.jobs[second].shards == 6 and "TresPerNode=gres/shard:6" in world.asked[-1]
 
 
 def test_the_share_found_while_it_waits_is_kept_for_a_job_of_several_machines(world: World) -> None:

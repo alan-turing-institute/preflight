@@ -8,7 +8,6 @@ import threading
 import time
 from collections import namedtuple
 from pathlib import Path
-from typing import BinaryIO
 
 import pytest
 from outside import aside
@@ -62,16 +61,6 @@ def test_a_copy_never_takes_the_room_the_command_needs(tmp_path: Path, monkeypat
         monkeypatch.setattr(aside.shutil, "disk_usage", lambda _, free=free: room(free))
         assert aside.whole(["big", "small"], tmp_path / "aside") == copied
         assert (tmp_path / "aside" / "big").exists() == ("big" in copied)
-
-
-def test_one_that_is_written_to_during_its_copy_is_left_for_the_next_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    Path("file").write_text("one")
-    copyfileobj = shutil.copyfileobj
-
-    def slow(source: BinaryIO, made: BinaryIO) -> None:
-        copyfileobj(source, made)
-        Path("file").write_text("other")
-
-    monkeypatch.setattr(aside.shutil, "copyfileobj", slow)
-    assert aside.whole(["file"], tmp_path / "aside") == [] and not (tmp_path / "aside" / "file").exists()
+    copyfileobj = shutil.copyfileobj  # and one that is written to during its copy waits for the next time
+    monkeypatch.setattr(aside.shutil, "copyfileobj", lambda source, made: (copyfileobj(source, made), Path("big").write_text("other")))
+    assert aside.whole(["big"], tmp_path / "again") == [] and not (tmp_path / "again" / "big").exists()

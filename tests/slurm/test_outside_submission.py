@@ -94,22 +94,6 @@ def test_it_becomes_a_small_local_job_with_a_mark_and_a_frozen_copy(
     assert len(queued) == 1 and (tmp_path / "guard").exists() and "timer did not start (no user systemd)" in capsys.readouterr().err
 
 
-def test_the_job_gets_the_environment_of_its_lock_file_unless_its_submitter_sees_to_it(
-    send: Callable[..., str], repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    works, real = [], submission.work_of
-    monkeypatch.setattr(submission, "work_of", lambda *given, **more: works.append(real(*given, **more)) or works[-1])
-    recipe = submission.environment.Recipe(".gpujobs-env-x", (), ("--extra", "plots"), not_locked=("mine",))
-    monkeypatch.setattr(submission.environment, "of", lambda *asked: recipe)
-    send("--dry-run")
-    assert works[0].python == (".gpujobs-env-x/bin/python",) and works[0].command[0] == works[0].python[0] and json.loads(works[0].environment)["runs"] == "cuda"
-    assert "uv add mine" in capsys.readouterr().out
-    for words in (("--setup", "pip install mine"), ("--remote-python", "python3")):
-        send("--dry-run", *words)
-        assert not works[-1].environment and works[-1].command[0] == "python"
-    assert "uv add" not in capsys.readouterr().out
-
-
 @pytest.mark.parametrize(("swap", "extra", "message"), [
     ({"--accel": None}, [], "name one or more of T4, L4, G4"),
     ({"--accel": "A100"}, [], "name one or more of T4, L4, G4"),

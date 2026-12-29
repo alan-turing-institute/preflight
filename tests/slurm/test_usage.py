@@ -57,19 +57,6 @@ def hours(uses: list[usage.Use], by: usage.By = usage.By.PERSON) -> dict[str, tu
     return {total.key[0]: (total.gpu_hours, total.core_hours) for total in usage.totals(uses, [by])}
 
 
-def test_every_leg_counts_what_it_held_of_the_window() -> None:
-    lost = tres(4, node=False)  # a restart of slurm's daemons dropped the node and the GPU
-    assert hours(read(leg(T0, 2, tres(4, 1)), leg(T0 + 9 * HOUR, 3, lost, requested=tres(4, 1)))) == {"ann": (5.0, 20.0)}  # a requeued job's two
-    assert hours(read(leg(T0, 8, tres(2, 1), running=2))) == {"ann": (2.0, 4.0)}  # suspended for six of its eight hours
-    assert hours(read(leg(T0 - 3 * HOUR, 4, tres(2, 1)))) == {"ann": (1.0, 2.0)}  # began before the window
-    assert hours(read(leg(UNTIL.timestamp() - HOUR, 4, tres(2, 1), running=2))) == {"ann": (0.5, 1.0)}  # goes on past it
-    assert read(leg(T0, 0, tres(2, 1)), leg(T0, 1, tres(2, 1), nodes=jobs_view.NO_NODE)) == []  # never started
-    two = read(leg(T0, 1, tres(8, 2), nodes=f"{NODE},far-node"))
-    assert hours(two, usage.By.MACHINE) == {NODE: (1.0, 4.0), "far-node": (1.0, 4.0)}
-    (shared,) = read(leg(T0, 6, tres(3, shards=3)))
-    assert (shared.gpu_hours, shared.kind, shared.project) == (1.5, "gb10", "p")  # 3 of the card's 12 shards
-
-
 def test_a_use_counts_in_each_day_for_the_hours_it_had_there() -> None:
     evening = T0 + 22 * HOUR  # Sunday 1 March, 22:00: two hours of it, two of Monday
     def read(*legs: dict) -> list[usage.Use]:
@@ -86,6 +73,9 @@ def test_a_use_counts_in_each_day_for_the_hours_it_had_there() -> None:
     assert [(str(r.first), r.project, r.gpu_hours) for r in weeks] == [("2026-02-23", "p", 2.0), ("2026-02-23", "q", 0.0), ("2026-03-02", "p", 2.0), ("2026-03-02", "q", 0.0)]
     before = usage.by_period(read(leg(T0 - 3 * HOUR, 4, tres(2, 1), spent_h=4)), usage.Bucket.DAY)  # an hour of it lies in the window
     assert [(str(r.first), r.gpu_hours, r.spent_core_hours) for r in before] == [("2026-03-01", 1.0, 1.0)]
+    assert read(leg(T0, 0, tres(2, 1)), leg(T0, 1, tres(2, 1), nodes=jobs_view.NO_NODE)) == []  # never started
+    (shared,) = read(leg(T0, 6, tres(3, shards=3)))
+    assert (shared.gpu_hours, shared.kind) == (1.5, "gb10")  # 3 of the card's 12 shards
 
 
 def test_an_account_book_counts_the_borrower_and_outlives_its_site() -> None:

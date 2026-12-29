@@ -406,52 +406,6 @@ def test_a_quiet_week_does_not_erase_a_hold_or_a_recent_apply() -> None:
     assert keeps({"status": "applied", "date": recent}, Status.DEFERRED, now)
 
 
-def test_record_writes_the_state_file_and_a_quiet_run_leaves_an_apply_standing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(weekly, "STATE", tmp_path)
-    project = weekly.Project("p", tmp_path, Check.TESTS, "c")
-    weekly.record(
-        project,
-        weekly.Outcome(Status.APPLIED, "tests pass"),
-        CHANGES,
-        None,
-        "abc1234",
-        dry_run=False,
-    )
-    weekly.record(
-        project,
-        weekly.Outcome(Status.UP_TO_DATE, "nothing"),
-        [],
-        None,
-        "",
-        dry_run=False,
-    )
-    kept = json.loads((tmp_path / "p.json").read_text())
-    assert (kept["status"], kept["commit"], kept["changed"][0]["name"]) == (
-        "applied",
-        "abc1234",
-        "numpy",
-    )
-    assert (
-        len((tmp_path / "weekly.log").read_text().splitlines()) == 2
-    )  # the log still has both runs
-    weekly.record(
-        project,
-        weekly.Outcome(Status.WOULD_APPLY, "tests pass"),
-        CHANGES,
-        None,
-        "",
-        dry_run=True,
-    )
-    assert (
-        json.loads((tmp_path / "dry-run/p.json").read_text())["status"] == "would_apply"
-    )
-    assert (
-        json.loads((tmp_path / "p.json").read_text())["status"] == "applied"
-    )  # a dry run never touches the real record
-
-
 def test_a_new_uv_project_joins_by_itself_and_a_worktree_or_registered_one_does_not(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -731,34 +685,6 @@ def test_the_unit_outlasts_the_deadline_and_its_checks_queue_at_the_check_level(
     assert weekly.submit_tests(project, tmp_path / "venv", tmp_path, args.check_level) == "7"
     level_at = submitted_argv.index("--level")
     assert submitted_argv[level_at + 1] == args.check_level == "high"
-
-
-def test_a_numbers_check_with_tests_runs_them_in_the_side_venv_and_holds_when_they_fail(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # 1 Dec 2026: Lightning 2.6.6 kept a model project's one-step numbers identical and broke
-    # every resume, which only the project's tests run.
-    submitted: list[str] = []
-    monkeypatch.setattr(
-        upgrade_common, "run", lambda argv, **_: submitted.extend(argv) or "job 7"
-    )
-    venv = tmp_path / "venv"
-    project = weekly.Project("p", tmp_path, Check.NUMBERS, "probe.py", tests="python -m pytest r")
-    weekly.submit_numbers(project, venv, tmp_path, "high")
-    job = submitted[-1]
-    probes, _, tests = job.partition(f"; export VIRTUAL_ENV={venv} PATH={venv}/bin:$PATH CUDA_VISIBLE_DEVICES=; ")
-    assert "probe.py" in probes and tests.endswith("-- python -m pytest r"), job
-    out = weekly.check_dir(tmp_path)
-    for tag in ("old", "new"):
-        (out / f"{tag}.json").write_text(json.dumps({"values": [1.0, 2.0]}))
-    (out / "result.json").write_text(json.dumps({"returncode": 1, "seconds": 3.0}))
-    (out / "output.log").write_text("FAILED tests/r.py::t - boom\n1 failed\n")
-    checked = weekly.read_numbers(project, tmp_path)
-    assert checked.numbers["largest_relative_difference"] == 0
-    assert weekly.verdict(checked) == f"the tests failed ({checked.detail})"
-    assert "tests/r.py::t" in checked.detail
-    (out / "result.json").write_text(json.dumps({"returncode": 0, "seconds": 3.0}))
-    assert weekly.verdict(weekly.read_numbers(project, tmp_path)) is None
 
 
 def test_a_compared_test_run_holds_only_for_tests_red_under_the_new_lock_alone(

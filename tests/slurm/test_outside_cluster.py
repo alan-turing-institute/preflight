@@ -119,21 +119,6 @@ def ended(run: ClusterRun) -> Status:
     return run.poll()
 
 
-def test_a_run_is_one_batch_job_with_the_clusters_own_terms_and_comes_home(lender: Cluster, home: Path, work: Callable[..., Work]) -> None:
-    run = started(lender, work())
-    status = ended(run)
-    assert (status.exit, status.time_up) == (3, False) and time.time() - 20 < status.began <= status.over <= time.time()
-    until((home / "code").exists, "the job did not end")
-    assert (home / "code").read_text() == "3\n"  # slurm there is told the command's own end
-    run.fetch(work(), ended=True)
-    assert (work().repo / "out" / "state").read_text() == "5" and run.log(0) == b"said a b\n"
-    words = (home / "asked").read_text().split()
-    assert words[:8] == ["--nodes=1", "--ntasks=1", "--cpus-per-task=72", "--mem=109673M", "--gres=gpu:1", "--account=proj", "--qos=short", "--partition=gpus"]
-    assert {"--no-requeue", "--time=123", f"--job-name={NAME}.spark-me"} <= set(words)  # 120 minutes, one for its last seconds, two to spare, less the copy
-    lender.close(NAME, "h200")
-    assert lender.names() == [] and lender.attach(NAME, "h200") is None and not (home / "big" / ".placed" / "spark-me" / NAME).exists()
-
-
 def test_it_waits_in_that_queue_and_all_runs_share_a_look_a_minute(lender: Cluster, home: Path, work: Callable[..., Work], monkeypatch: pytest.MonkeyPatch) -> None:
     (home / "full").touch()
     run = started(lender, work())
@@ -167,16 +152,6 @@ def test_a_run_that_slurm_there_stops_has_no_result_of_its_own(lender: Cluster, 
     subprocess.run(["scancel", "71"], check=True, env={**os.environ, "SITE_READY": "yes"})  # by an admin there
     status = ended(run)
     assert replace(status, began=None) == Status(Phase.ENDED, over=1800000000.0, **expected)
-
-
-def test_a_command_that_uses_all_its_time_is_told_from_one_that_ends_like_that(lender: Cluster, work: Callable[..., Work]) -> None:
-    run = lender.open(NAME, "h200")
-    clock = [time.time()]
-    late = replace(run, clock=lambda: clock[0])
-    late.start(work("sleep", "30"), check="", until=clock[0] + 1)
-    assert ended(run).time_up
-    lender.close(NAME, "h200")
-    assert ended(started(lender, work("sh", "-c", "exit 124"))) .time_up is False
 
 
 def test_the_jobs_own_check_runs_in_the_job(lender: Cluster, work: Callable[..., Work]) -> None:

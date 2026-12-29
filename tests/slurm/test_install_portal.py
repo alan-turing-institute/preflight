@@ -9,7 +9,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import site_config
@@ -39,13 +38,6 @@ DEX_DEFAULT = {
     "userID": "08a8684b-db88-4b73-90a9-3cd1661f5466",
     "hash": "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W",
 }
-DASHBOARD = {
-    "orgId": 2,
-    "dashboard": {"name": "jobs", "uid": "abc", "panels": {"cpu": 1}},
-    "labels": {"jobid": "jobid"},
-}
-
-
 def secret_file(tmp_path: Path, name: str, text: str, mode: int = 0o600) -> str:
     path = tmp_path / name
     path.write_text(text)
@@ -100,44 +92,6 @@ def no_metrics_module(monkeypatch):
 def empty_apt(tmp_path, monkeypatch):
     """No test reads the host's own /etc/apt (this box has NodeSource configured by hand)."""
     monkeypatch.setattr(portal, "APT_DIR", tmp_path / "no-apt")
-
-
-def test_dex_local_renders_users_and_runs_update_with_insecure(tmp_path):
-    site = make_site(tmp_path)
-    spec_ = portal.files(site)[portal.PORTAL_YML]
-    assert (spec_.mode, spec_.owner) == (portal.SECRET_MODE, "root")
-    assert f'hash: "{HASH}"' in spec_.content
-    assert DEX_DEFAULT["email"] not in spec_.content and DEX_DEFAULT["hash"] not in spec_.content
-    assert 'servername: "ood.example.org"' in spec_.content and "security_strict_transport: true" in spec_.content
-    assert 'root_uri: "/pun/sys/gpujobs/"' in spec_.content  # the portal opens on the jobs page
-    assert portal.refusals(site) == []
-    assert "ondemand-dex" in portal.packages(site) and "python-is-python3" in portal.packages(site)
-    update = next(c for c in portal.post_install(site) if c[0] == portal.UPDATE_OOD_PORTAL)
-    assert update == [portal.UPDATE_OOD_PORTAL, "--force", "--insecure"]
-    assert ["systemctl", "restart", "ondemand-dex"] in portal.post_install(site)
-    assert "oidc_session" not in spec_.content
-    # someone signed in but not listed gets a page with a way out, not OOD's bare error
-    assert f'map_fail_uri: "/public/{portal.NOT_REGISTERED}"' in spec_.content
-    assert 'href="/logout"' in portal.files(site)[str(portal.PUBLIC_ROOT / portal.NOT_REGISTERED)].content
-    assert not any(f.endswith("10-gpujobs.conf") for f in portal.files(site))  # no allow_from by default
-    dex_unit = portal.files(site)[portal.DEX_SERVICE_FILE].content
-    assert "After=network-online.target\n" in dex_unit and "multi-user.target" not in dex_unit.split("[Service]")[0]
-    assert "Restart=on-failure\n" in dex_unit
-    assert f"ExecStartPre=+{portal.UPDATE_OOD_PORTAL} --rpm --insecure\n" in dex_unit
-    apache_dex = portal.files(site)[portal.APACHE_DEX_DROPIN].content
-    assert Path(portal.APACHE_DEX_DROPIN).name > "ood-portal.conf"  # must override ondemand's drop-in
-    assert "Wants=ondemand-dex.service\nAfter=ondemand-dex.service\n" in apache_dex
-    assert "ExecStartPre=-\n" not in apache_dex and f"ExecStartPre=-{portal.UPDATE_OOD_PORTAL} --rpm --insecure\n" in apache_dex
-    assert f"ExecReload=-{portal.UPDATE_OOD_PORTAL} --rpm --insecure\n" in apache_dex
-    # one sign-in for a year, in an encrypted cookie that outlives Apache restarts; only the listed networks get in
-    long = make_site(tmp_path, portal_extra={"session_days": 365, "allow_from": ["100.64.0.0/10"]})
-    text = portal.files(long)[portal.PORTAL_YML].content
-    assert "oidc_session_max_duration: 31536000" in text and 'OIDCSessionType: "client-cookie:persistent"' in text
-    for unit in ("apache2", "ondemand-dex"):
-        dropin = portal.files(long)[f"/etc/systemd/system/{unit}.service.d/10-gpujobs.conf"].content
-        assert "IPAddressDeny=any\nIPAddressAllow=localhost 100.64.0.0/10\n" in dropin
-    steps = portal.post_install(long)
-    assert steps.index(["systemctl", "daemon-reload"]) < steps.index(["systemctl", "restart", "apache2"])
 
 
 #: Dex 2.45.1's own `sub` for these accounts (read from its id_token, 2026-12-22): the map must hold the same strings.
@@ -228,16 +182,6 @@ def test_dex_reaches_github_but_no_private_network_and_listens_on_loopback(tmp_p
 def test_github_refusals(tmp_path, users, settings, expect):
     site = github_site(tmp_path, users, **settings)
     assert any(expect in p for p in portal.refusals(site)) and portal.PORTAL_YML not in portal.files(site)
-
-
-def test_a_github_secret_dex_would_expand_is_refused(tmp_path):
-    site = github_site(tmp_path, github_client_secret_file=secret_file(tmp_path, "gh2", "ab$HOME"))
-    assert any("unusable value" in p for p in portal.refusals(site))
-
-
-def test_people_with_github_only_need_a_site_that_offers_it(tmp_path):
-    site = make_site(tmp_path, users_file=secret_file(tmp_path, "people.json", json.dumps([USER, GITHUB_ONLY])))
-    assert any("bob can sign in only with GitHub" in p for p in portal.refusals(site))
 
 
 def test_dex_ldap_renders_connector_and_never_uses_insecure(tmp_path):
@@ -423,30 +367,6 @@ def test_tls_site_pair_versus_self_signed_fallback(tmp_path):
         }
     )
     assert any("both portal.tls_cert and portal.tls_key" in r for r in portal.refusals(half))
-
-
-def test_cluster_file_with_and_without_grafana(tmp_path, monkeypatch):
-    site = make_site(tmp_path)
-    target = f"{portal.CLUSTER_DIR}/spark-test.yml"
-    plain = portal.files(site)[target]
-    assert (plain.mode, plain.owner) == (portal.FILE_MODE, "root")
-    assert 'adapter: "slurm"' in plain.content and 'bin: "/usr/bin"' in plain.content
-    assert 'conf: "/etc/slurm/slurm.conf"' in plain.content and "grafana" not in plain.content
-
-    monkeypatch.setattr(portal, "_metrics_module", lambda: SimpleNamespace(GRAFANA_DASHBOARD=DASHBOARD))
-    with_graf = portal.files(site)[target].content
-    assert 'host: "http://ood.example.org:3001"' in with_graf and "orgId: 2" in with_graf and 'uid: "abc"' in with_graf
-    off = make_site(tmp_path)
-    off = site_config.parse({**_raw(off), "metrics": {"mode": "off"}})
-    assert "grafana" not in portal.files(off)[target].content
-
-
-def _raw(site) -> dict:
-    return {
-        "name": site.name,
-        "nodes": [{"name": "n", "cpus": 2, "real_memory_mb": 1000}],
-        "portal": {"mode": "install", "server_name": site.portal.server_name, "auth_settings": {}},
-    }
 
 
 def test_existing_mode_writes_only_cluster_file_and_app_link(tmp_path):

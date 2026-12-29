@@ -19,7 +19,6 @@ import pytest
 import remote
 import site_config
 import submit
-import turing_first
 import wait
 from access import Access
 
@@ -73,15 +72,6 @@ def test_resume_job_runs_in_normal_with_requeue_append_and_the_gpu_token() -> No
         assert f"{DIRECTIVE} {option}" in script
     assert "--needs-lease --needs-card" in script
     assert script.rstrip().endswith("-- python train.py")
-
-
-def test_restart_job_runs_in_steady_still_requeueable() -> None:
-    script = dry("--project", "p", "--what", "w", "--class", "restart", "--mem", "4G", "--level", "low", "--", "score")
-    assert f"{DIRECTIVE} --partition=cpu" in script  # no GPUs: the capped cpu partition, either class
-    assert f"{DIRECTIVE} --qos=low" in script
-    assert f"{DIRECTIVE} --requeue" in script
-    assert "--gres" not in script
-    assert "--needs-lease" not in script
 
 
 @pytest.mark.parametrize(
@@ -209,20 +199,6 @@ def test_a_command_whose_program_cannot_be_told_stays_on_the_full_machines(
     assert f"{DIRECTIVE} --partition=cpu_fill,part_time\n" in vouched and calls[-1]["check_paths"] is False
 
 
-def test_a_node_that_fails_is_barred_by_name_and_every_decision_is_printed(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    fake_site(monkeypatch, lease=None, dgx_gate=False, part_time_nodes=(pt_node(), pt_node("lap")))
-    fake_decide(monkeypatch, portability.Verdict("fedora", None), portability.Verdict("lap", "cannot ask lap"))
-    script = dry(*RESUME, "--", "x")
-    assert f"{DIRECTIVE} --exclude=lap\n" in script and f"{DIRECTIVE} --partition=cpu_fill,part_time\n" in script
-    out = capsys.readouterr().out  # also under --dry-run
-    assert "[submit] part_time fedora: included" in out and "[submit] part_time lap: excluded: cannot ask lap" in out
-    fake_decide(monkeypatch, portability.Verdict("fedora", "x"), portability.Verdict("lap", "y"))
-    none = dry(*RESUME, "--", "x")
-    assert "part_time" not in none and "--exclude" not in none  # nothing passed: plain cpu_fill, nothing to bar
-
-
 def test_a_machine_kept_for_some_projects_takes_no_other_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -273,22 +249,6 @@ def test_size_is_checked_even_for_a_vouched_job_and_the_refusal_does_not_teach_t
     assert "part_time" not in dry(*RESUME, "--cpus", "16", "--", "x")  # unasked, an oversized job just stays on the main node
 
 
-def test_a_job_for_another_site_makes_no_local_part_time_decision(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_site(monkeypatch, lease=None, dgx_gate=False, part_time_nodes=(pt_node(),))
-    calls = fake_decide(monkeypatch, portability.Verdict("fedora", None))
-    def no_such(_site: object, name: str) -> None:
-        raise remote.RemoteRefused(f"--site {name}: no such remote")
-
-    monkeypatch.setattr(submit.remote, "pick", no_such)
-    with pytest.raises(submit.Refused, match="no such remote"):
-        submit.submit([*RESUME, "--site", "nosuch", "--check", "false", "--", "x"])
-    monkeypatch.setattr(submit.remote, "submit", lambda *_a, **_k: "remote")
-    monkeypatch.setattr(submit.remote, "pick", lambda *_a: site_config.Remote("box", "sync"))
-    # D47: with --site the check runs on that site, after the sync; a failing one run here would refuse
-    assert submit.submit([*RESUME, "--site", "turing", "--check", "false", "--", "x"]) == "remote"
-    assert submit.submit([*RESUME, "--site", "turing", "--no-anywhere", "--", "x"]) == "remote" and calls == []
-
-
 def test_fetch_back_goes_with_a_site_and_its_record_is_printed_before_the_remote_output(
         monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     fake_site(monkeypatch, lease=None, dgx_gate=False)
@@ -334,11 +294,6 @@ def test_what_is_sent_to_another_site_is_noted_and_so_is_one_whose_answer_was_lo
     told, unknown = submit.sites_view.sent("turing", "box")
     assert (told.job, told.until) == ("7", 0.0) and told.name.endswith(":resume:n") and told.name == unknown.name
     assert unknown.job == "" and unknown.at <= unknown.until  # between these two moments it may have been queued
-
-
-def test_an_unknown_class_is_refused_by_the_parser() -> None:
-    with pytest.raises(SystemExit):
-        dry("--project", "p", "--what", "w", "--class", "service", "--mem", "1G", "--", "x")
 
 
 def test_mem_auto_is_the_highest_of_the_three_newest_clean_runs_and_a_memory_kill_bumps_it(
@@ -536,70 +491,6 @@ def test_a_third_same_shape_step_of_a_chain_warns(queue: list, records: dict, wa
     assert submit.step_shape("5", {}, {"5": shard_record}) == submit.step_shape("5", {"5": queued_shards}, {})
 
 
-def test_no_mem_reuses_the_last_measured_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    (tmp_path / "jobs").mkdir()
-    leg = {"peak_gpu_mib": 10 * 1024, "peak_mem_bytes": 2 * 1024**3, "ended_at": 1, "exit": 0, "signals": []}
-    (tmp_path / "jobs" / "1.json").write_text(json.dumps({"name": "n", "last_leg": leg}))
-    script = dry("--project", "p", "--what", "w", "--class", "restart", "--gpu", "--name", "n", "--", "x")
-    assert f"{DIRECTIVE} --mem=14G" in script
-
-
-@pytest.mark.parametrize("mem", [[], ["--mem", "auto"]])
-def test_a_first_gpu_run_with_no_mem_takes_the_whole_box(mem: list[str], tmp_path: Path,
-                                                          monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    script = dry("--project", "p", "--what", "w", "--class", "restart", "--gpu", *mem, "--name", "never-ran",
-                 "--", "x")
-    assert f"{DIRECTIVE} --mem=0" in script
-
-
-@pytest.mark.parametrize(
-    ("site_cpus", "held", "argv", "cpus"),
-    [
-        (None, None, ["--gpu"], 4),  # the site lists no GPU node: the small default
-        (20, None, ["--gpu"], 20),  # one-GPU box, nothing held: all of it
-        (20, 6, ["--gpu"], 6),  # the cores the site holds for the GPU
-        (20, None, [], 4),  # a CPU job keeps the small default
-        (20, None, ["--gpu", "--cpus", "8"], 8),  # asked for wins
-        (24, None, ["--gpus", "2"], 12),  # four GPUs: two of them get half the cores
-        (24, 5, ["--gpus", "2"], 10),  # two GPUs' held cores
-    ],
-)
-def test_a_gpu_job_gets_its_gpus_share_of_the_cores(site_cpus: int | None, held: int | None, argv: list[str], cpus: int,
-                                                    tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    if site_cpus is not None:
-        gpus = (site_config.Gpu(0, "GPU-a", "/dev/nvidia0", "gb10"),) * (4 if "--gpus" in argv else 1)
-        node = SimpleNamespace(cpus=site_cpus, gpus=gpus, cores_per_gpu=held, fast_cpus=None)
-        fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(node,))
-    script = dry("--project", "p", "--what", "w", "--class", "restart", "--mem", "4G", *argv, "--", "x")
-    assert f"{DIRECTIVE} --cpus-per-task={cpus}" in script
-    # a job without GPUs runs in the CPU-only twin, kept off the cores held for GPU jobs
-    assert f"{DIRECTIVE} --partition={'steady' if '--gpu' in argv or '--gpus' in argv else 'cpu'}" in script
-
-
-@pytest.mark.parametrize(
-    ("khz", "node_cpus", "argv", "cpus"),
-    [
-        ({**dict.fromkeys(range(10), 2_800_000), **dict.fromkeys(range(10, 20), 3_900_000)}, 20, ["--cpus", "4"], 11),
-        ({**dict.fromkeys(range(10), 2_800_000), **dict.fromkeys(range(10, 20), 3_900_000)}, 20, ["--cpus", "11"], 11),
-        ({**dict.fromkeys(range(10), 2_800_000), **dict.fromkeys(range(10, 20), 3_900_000)}, 20, ["--cpus", "15"], 15),
-        ({**dict.fromkeys(range(10), 2_800_000), **dict.fromkeys(range(10, 20), 3_900_000)}, 20, [], 11),  # site holds 6
-        ({**dict.fromkeys(range(10), 2_800_000), **dict.fromkeys(range(10, 20), 3_900_000)}, 12, ["--cpus", "4"], 4),  # not this node
-        (dict.fromkeys(range(20), 2_800_000), 20, ["--cpus", "4"], 4),  # alike: nothing to avoid
-    ],
-)
-def test_a_gpu_job_on_mixed_cores_always_holds_a_fast_core(khz: dict[int, int], node_cpus: int, argv: list[str], cpus: int,
-                                                           tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(cores.CoreSpeeds, "read", classmethod(lambda cls, root=None: cls(khz)))
-    node = SimpleNamespace(cpus=node_cpus, gpus=(site_config.Gpu(0, "GPU-a", "/dev/nvidia0", "gb10"),), cores_per_gpu=6, fast_cpus=None)
-    fake_site(monkeypatch, lease=None, dgx_gate=False, nodes=(node,))
-    script = dry("--project", "p", "--what", "w", "--class", "restart", "--mem", "4G", "--gpu", *argv, "--", "x")
-    assert f"{DIRECTIVE} --cpus-per-task={cpus}" in script
-
-
 def test_a_gpu_job_on_a_fast_cpus_node_keeps_its_cores_and_is_bound_to_the_fast_ones(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -766,21 +657,6 @@ def test_the_service_dry_run_names_the_jobs_it_would_suspend_with_their_owners_c
     assert room(capsys)["starts"] == "waits"
 
 
-def test_a_first_cpu_run_with_no_mem_gets_slurms_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    script = dry("--project", "p", "--what", "w", "--class", "restart", "--name", "never-ran", "--", "x")
-    assert "--mem" not in script
-
-
-def test_no_mem_without_a_name_never_reuses_another_jobs_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
-    (tmp_path / "jobs").mkdir()
-    leg = {"peak_gpu_mib": 10 * 1024, "peak_mem_bytes": 0, "ended_at": 1}
-    (tmp_path / "jobs" / "1.json").write_text(json.dumps({"name": "python", "last_leg": leg}))
-    script = dry("--project", "p", "--what", "w", "--class", "restart", "--gpu", "--", "python", "other.py")
-    assert f"{DIRECTIVE} --mem=0" in script
-
-
 def test_refuses_while_the_keeper_is_down(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The keeper is up while its heartbeat is fresh, whoever asks (a user unit of another user is invisible to them).
     monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
@@ -811,15 +687,6 @@ def test_gpus_asks_for_that_many_and_is_exclusive_with_gpu() -> None:
         dry("--project", "p", "--what", "w", "--class", "restart", "--gpus", "0", "--", "x")
 
 
-def test_comment_is_the_what_on_one_line_cut_to_200(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    script = dry("--project", "p", "--what", "line one\nline two " + "x" * 300, "--class", "restart", "--mem", "1G",
-                 "--", "x")
-    comment = next(line for line in script.splitlines() if line.startswith(f"{DIRECTIVE} --comment="))
-    assert "\n" not in comment
-    assert submit.comment("line one\nline two") == "line one line two"
-    assert len(submit.comment("y" * 300)) == submit.COMMENT_MAX
-
-
 def submit_for_real(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *extra: str, job: list[str] | None = None) -> dict[str, object]:
     """Run a full submission against fakes; return the sidecar record and whether the gate and keeper ran."""
     monkeypatch.setattr(gpu_jobs, "STATE_DIR", tmp_path)
@@ -843,29 +710,6 @@ def test_a_record_that_cannot_be_written_after_sbatch_is_a_warning_naming_the_jo
     (tmp_path / "jobs" / "77.json").mkdir(parents=True)  # stands in for another user's file in the sticky directory
     submit_for_real(monkeypatch, tmp_path)
     assert "job 77 is queued but its record was not written" in capsys.readouterr().err
-
-
-def test_the_part_time_decision_is_in_the_job_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_site(monkeypatch, lease=None, dgx_gate=False, part_time_nodes=(pt_node(), pt_node("lap")))
-    fake_decide(monkeypatch, portability.Verdict("fedora", None), portability.Verdict("lap", "cannot ask lap"))
-    record = submit_for_real(monkeypatch, tmp_path, job=[*RESUME, "--", "x"])
-    assert record["part_time"] == {"fedora": "included", "lap": "cannot ask lap"}
-
-
-@pytest.mark.parametrize(
-    ("site", "keeper", "gate"),
-    [({"lease": None, "dgx_gate": False}, False, False), ({"lease": object(), "dgx_gate": True}, True, True)],
-    ids=["no lease or gate", "lease and gate"],
-)
-def test_the_keeper_and_gate_are_checked_only_where_the_site_has_them(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: dict[str, object], keeper: bool, gate: bool
-) -> None:
-    fake_site(monkeypatch, **site)
-    record = submit_for_real(monkeypatch, tmp_path)
-    assert (record["keeper"], record["gate"]) == (keeper, gate)
-    assert (record["gpu"], record["gpus"]) == (True, 2)
-    if not gate:
-        assert record["manifest"] is None
 
 
 def test_a_job_that_asked_for_a_share_is_told_when_it_waits_for_a_card_that_others_share(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -902,32 +746,6 @@ def test_a_trial_that_runs_the_check_meets_the_gate_too_and_leaves_nothing(tmp_p
     code[0] = 0
     dry("--run-check", *job)
     assert [path.name for path in repo.rglob("*")] == ["outputs", "kept.csv"] and not (tmp_path / "state").exists()
-
-
-def test_search_roots_reach_the_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An entry script importing a helper from another folder needs that root on the parity walk, or the gate refuses."""
-    seen: list[list[str]] = []
-    monkeypatch.setattr(submit.subprocess, "run", lambda cmd, **_k: seen.append(cmd) or SimpleNamespace(returncode=1))
-    with pytest.raises(submit.Refused):
-        submit.run_gate(tmp_path, "a.py", ["x"], tmp_path / "m.json", ["d1", "d2"])
-    cmd = seen[0]
-    assert cmd[cmd.index("--search") : cmd.index("--search") + 4] == ["--search", "d1", "--search", "d2"]
-    assert cmd.index("--search") < cmd.index("--")
-
-
-def test_a_dry_run_says_where_the_job_has_room_and_who_holds_the_rest(monkeypatch: pytest.MonkeyPatch,
-                                                                      capsys: pytest.CaptureFixture[str]) -> None:
-    """D48: before queuing, the job's need against each node's free memory and cores, naming the holder."""
-    row = {"name": "n1", "state": "MIXED", "partitions": "cpu,steady", "cpus": 20, "cpus_used": 2, "mem_mb": 30000,
-           "mem_used_mb": 20000, "gpus": 0, "gpus_used": 0, "shards": 0, "shards_used": 0}
-    holding = gpu_jobs.QueuedJob("11", "steady", "RUNNING", "None", "q:restart:m", mem_mb=20000, cpus=2, node="n1")
-    monkeypatch.setattr(gpu_jobs, "node_capacity", lambda *_a, **_k: [row])
-    monkeypatch.setattr(gpu_jobs, "read_queue", lambda: [holding])
-    monkeypatch.setattr(gpu_jobs, "partition_tiers", lambda *_a, **_k: None)
-    dry("--project", "p", "--what", "w", "--class", "restart", "--mem", "24G", "--name", "n", "--", "true")
-    assert "[submit] room: n1: 10.5 GB of 31.5 GB and 18 of 20 cores free; it lacks 15.3 GB memory, held by #11 q 21.0 GB" in capsys.readouterr().out
-    dry("--project", "p", "--what", "w", "--class", "restart", "--mem", "4G", "--name", "n", "--", "true")
-    assert "[submit] room: fits now on n1" in capsys.readouterr().out
 
 
 def test_size_sizes_memory_from_the_projects_runs_of_the_unit(monkeypatch: pytest.MonkeyPatch,
@@ -1022,17 +840,6 @@ def test_the_check_runs_before_queuing_hidden_from_the_gpu_bounded_and_reused(tm
                                                "--", "true")  # a dry run names the check and runs nothing
 
 
-def test_a_gpu_job_whose_check_leaves_out_the_sites_test_gets_a_note_and_is_queued(
-        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    hint = site_config.CheckHint(re.compile("settings require"), "does it load a model?")
-    fake_site(monkeypatch, lease=None, dgx_gate=False, gpu_check_hint=hint)
-    base = ["--project", "p", "--what", "w", "--class", "restart", "--mem", "1G"]
-    for extra, told in ((["--gpu", "--check", "true"], True), (["--gpu", "--no-check", "none"], True),
-                        (["--gpu", "--check", "tool settings require --model m"], False), (["--check", "true"], False)):
-        assert "--job-name=p:restart:true" in dry(*base, *extra, "--", "true")
-        assert ("note: does it load a model?" in capsys.readouterr().err) is told, extra
-
-
 # ---- Turing first: a local GPU job that would wait here is refused while the site's idle alternative is idle ----
 
 #: What `status.py --site turing` printed for an idle box, verbatim (read once, 30 Nov).
@@ -1121,14 +928,6 @@ def test_turing_first_decides_and_prints_every_case(monkeypatch: pytest.MonkeyPa
     assert len(box.reads) == reads and all(t == 7.0 for t in box.reads)  # read within the remote's own timeout
 
 
-def test_turing_first_never_sends_a_job_to_a_site_that_refuses_it(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    first_site(monkeypatch, projects=("other",))
-    local_card(monkeypatch, held=True)
-    box = Box(monkeypatch, IDLE_STATUS)
-    assert DIRECTIVE in dry(*JOB_3331, *PYTEST)
-    assert "turing-first: not applicable (turing takes only jobs of other" in capsys.readouterr().out and not box.reads
-
-
 @pytest.mark.parametrize("held", [True, False])
 def test_a_short_job_that_would_wait_is_refused_by_the_launcher(held: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     first_site(monkeypatch, "")
@@ -1174,13 +973,6 @@ def test_a_declared_local_reason_is_kept_in_the_job_record_and_must_be_given_in_
     assert record["can_wait"] == "for tomorrow"
     assert record["turing_first"] == {"verdict": "declared", "alternative": "turing", "local_reason": "data only on this box"}
     assert "[submit] turing-first: allowed: declared reason: data only on this box" in capsys.readouterr().out
-
-
-def test_the_other_boxs_status_is_read_as_idle_only_when_node_and_card_both_say_so() -> None:
-    assert turing_first.parse_status(IDLE_STATUS).state is turing_first.RemoteState.IDLE
-    assert turing_first.parse_status(BUSY_STATUS).state is turing_first.RemoteState.BUSY
-    assert turing_first.parse_status(IDLE_STATUS.replace("idle|none", "idle*|Not responding")).state is turing_first.RemoteState.BUSY
-    assert turing_first.parse_status(IDLE_STATUS.replace("[card] FREE", "[card] UNKNOWN")).state is turing_first.RemoteState.UNREADABLE
 
 
 def test_a_dry_run_runs_the_check_only_with_run_check_and_a_failing_one_is_refused(

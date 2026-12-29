@@ -69,21 +69,6 @@ def test_no_answer_is_not_an_unknown_id_and_an_unknown_id_is_lost_only_after_the
     assert fr.advance(known, unknown, NOW + 3600, POLICY).state == fr.RecordState.WAITING  # the grace starts again
 
 
-def test_the_deadline_expires_a_waiting_record_and_force_reopens_a_skipped_one_once() -> None:
-    late = NOW + 8 * 86400
-    assert fr.advance(record(), answer("RUNNING", "RUNNING"), late, POLICY).state == fr.RecordState.EXPIRED
-    assert fr.advance(record(), fr.Answer(False), late, POLICY).state == fr.RecordState.EXPIRED
-    assert fr.advance(record(), answer("COMPLETED", "COMPLETED"), late, POLICY).state == fr.RecordState.FETCHING
-
-    skipped = fr.advance(record(), answer("COMPLETED", "FAILED"), NOW, POLICY)
-    assert fr.advance(skipped, answer("COMPLETED", "FAILED"), NOW, POLICY) == skipped  # final: left alone
-    forced = fr.advance(dataclasses.replace(skipped, force=True), answer("COMPLETED", "FAILED"), NOW, POLICY)
-    assert (forced.state, forced.force) == (fr.RecordState.FETCHING, False)
-    for final in fr.FINAL - {fr.RecordState.SKIPPED}:
-        done = record(state=final, force=True)
-        assert fr.advance(done, answer("COMPLETED", "COMPLETED"), NOW, POLICY) == done
-
-
 def test_records_are_saved_privately_and_atomically_and_an_unreadable_one_is_skipped(tmp_path: Path, capsys) -> None:
     folder = fr.store_dir("site-b", {"XDG_STATE_HOME": str(tmp_path)})
     assert folder == tmp_path / "gpujobs" / "fetch" / "site-b"

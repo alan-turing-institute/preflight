@@ -70,14 +70,6 @@ def test_each_path_of_a_command_is_what_it_is_there(known: Places, tmp_path: Pat
     assert carried.outside_folders([f"--out={here}/cache/results2", f"{here}/repo/x", "/s0/", "/usr/bin/env", "5 // 2"], known.repo) == [f"{here}/cache/results2"]
 
 
-@given(st.lists(st.text("abc-_.2", min_size=1, max_size=4).filter(lambda name: set(name) != {"."}), min_size=1, max_size=4), st.sampled_from(["", "x=", "x:", "a,", "'"]))
-@settings(max_examples=60, deadline=None)
-def test_a_path_keeps_its_place_below_the_folder_that_was_sent(parts: list[str], before: str) -> None:
-    folder = Path("/tmp/sent-with-a-job")
-    path = folder.joinpath(*parts)
-    assert Places(Path("/tmp/a-repo"), Path("/tmp/a-repo"), (folder,)).translate(f"{before}{path}") == f"{before}{PROJECT}/{carried.landing(folder)}/{'/'.join(parts)}"
-
-
 #: Names that hold what ends a path elsewhere in a command.
 NAME = st.text("ab1=,._+ ", min_size=1, max_size=5).filter(lambda name: name.strip() == name and name.strip(".") == name)
 

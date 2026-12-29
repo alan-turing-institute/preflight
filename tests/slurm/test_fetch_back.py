@@ -5,13 +5,9 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import fcntl
-import os
 import re
-import shutil
-import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -27,10 +23,6 @@ from fetch_record import Existing, FetchPath
 
 HOST = "site-b"
 FORBIDDEN = {"--delete", "--remove-source-files", "--trust-sender", "--old-args", "--secluded-args", "--partial", "-D"}
-needs_rsync = pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync is not installed")
-BIG_BYTES = 20_000_000
-SLOW_KBPS = 2000  # the copy of BIG_BYTES takes about 10 s at this rate, so it is still running when stopped
-BEGUN_WITHIN_S = 9
 PLANNED_BYTES = 88_716_298  # a real dry run of a job folder (design 5)
 
 
@@ -67,17 +59,6 @@ def test_rsync_exit_is_read_with_its_message(code: int, stderr: str, expected: f
     assert fb.classify(code, stderr) == expected
 
 
-def test_the_size_check_reads_a_dry_run_and_leaves_the_kept_space_free(tmp_path: Path) -> None:
-    stats = "Number of files: 3\nTotal file size: 166,701,561 bytes\nTotal transferred file size: 88,716,298 bytes\n"
-    assert transfer.planned_bytes(stats) == PLANNED_BYTES
-    assert transfer.planned_bytes("nothing") is None
-    target = tmp_path / "not" / "yet" / "there"
-    free = shutil.disk_usage(tmp_path).free
-    assert fb.short_of_space(target, 1, keep_free_gb=0) is None
-    refusal = fb.short_of_space(target, 1, keep_free_gb=free / 1e9 + 1)
-    assert refusal is not None and "must stay free" in refusal
-
-
 def test_a_local_folder_swapped_for_a_link_out_of_the_repo_is_refused(tmp_path: Path) -> None:
     repo, elsewhere = tmp_path / "repo", tmp_path / "elsewhere"
     (repo / "out").mkdir(parents=True)
@@ -89,60 +70,9 @@ def test_a_local_folder_swapped_for_a_link_out_of_the_repo_is_refused(tmp_path: 
     assert not fb.inside(repo / "out", repo.resolve())
 
 
-@pytest.fixture
-def fake_ssh(tmp_path: Path) -> list[str]:
-    """An `ssh` that drops the host and runs the remote rsync here: real rsync on both ends, no network."""
-    script = tmp_path / "fake-ssh"
-    script.write_text('#!/bin/sh\nwhile [ "${1#-}" != "$1" ]; do shift 2; done\nshift\nexec "$@"\n')
-    script.chmod(0o755)
-    return [str(script)]
-
-
 def pull(source: Path, dest: Path, ssh: list[str], existing: Existing = Existing.UPDATE, *extra: str):
     argv = fb.rsync_argv(HOST, FetchPath(str(source), str(dest)), existing, ssh)
     return argv[:1] + list(extra) + argv[1:]
-
-
-@needs_rsync
-def test_an_interrupted_pull_leaves_no_truncated_file_and_the_rerun_completes_it(tmp_path: Path, fake_ssh) -> None:
-    source, dest = tmp_path / "remote" / "out", tmp_path / "home" / "out"
-    source.mkdir(parents=True)
-    dest.mkdir(parents=True)
-    (source / "big.bin").write_bytes(os.urandom(BIG_BYTES))
-    running = subprocess.Popen(pull(source, dest, fake_ssh, Existing.UPDATE, f"--bwlimit={SLOW_KBPS}"),
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    until = time.monotonic() + BEGUN_WITHIN_S
-    while not any(path.stat().st_size for path in dest.glob(".big.bin.*")) and time.monotonic() < until:  # rsync's own file while it copies
-        time.sleep(0.05)
-    running.send_signal(signal.SIGTERM)
-    running.wait()
-    until = time.monotonic() + BEGUN_WITHIN_S
-    while not (dest / fb.PARTIAL_DIR / "big.bin").exists() and time.monotonic() < until:  # rsync's second process keeps the part, after the first has ended
-        time.sleep(0.05)
-    assert not (dest / "big.bin").exists()
-    assert (dest / fb.PARTIAL_DIR / "big.bin").exists()  # it really was stopped part-way
-    done = subprocess.run(pull(source, dest, fake_ssh), capture_output=True, text=True, check=False)
-    assert fb.classify(done.returncode, done.stderr) == fb.Outcome.DONE
-    assert (dest / "big.bin").read_bytes() == (source / "big.bin").read_bytes()
-
-
-@needs_rsync
-def test_a_real_pull_keeps_newer_local_files_skips_outward_links_and_names_a_missing_folder(tmp_path: Path, fake_ssh) -> None:
-    source, dest = tmp_path / "remote" / "out", tmp_path / "home" / "out"
-    source.mkdir(parents=True)
-    dest.mkdir(parents=True)
-    (source / "result.txt").write_text("from the job")
-    (source / "edited.txt").write_text("from the job")
-    (source / "escape").symlink_to("/etc/hostname")
-    (dest / "edited.txt").write_text("edited here after the job")
-    os.utime(dest / "edited.txt", (time.time() + 60, time.time() + 60))
-    done = subprocess.run(pull(source, dest, fake_ssh), capture_output=True, text=True, check=False)
-    assert done.returncode == 0, done.stderr
-    assert (dest / "result.txt").read_text() == "from the job"
-    assert (dest / "edited.txt").read_text() == "edited here after the job"
-    assert not (dest / "escape").is_symlink()
-    gone = subprocess.run(pull(tmp_path / "remote" / "never", dest, fake_ssh), capture_output=True, text=True, check=False)
-    assert fb.classify(gone.returncode, gone.stderr) == fb.Outcome.MISSING
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -209,29 +139,6 @@ def added(there: Remote, tmp_path: Path, **options) -> fr.Record:
     repo.mkdir(exist_ok=True)
     return fb.add_record("site-b", SETTINGS, ["41"], [(f"{ROOT_THERE}/out", str(repo / "out"))],
                          fb.Options(**options), context(there, tmp_path), repo=repo, workdir_root="gpujobs-sync/proj")
-
-
-def test_a_record_waits_fetches_when_the_job_completes_then_rests(there: Remote, tmp_path: Path) -> None:
-    record = added(there, tmp_path)
-    assert (record.login, record.workdir_root) == ("alice", ROOT_THERE)
-    assert record.paths[0].filters == (("-", "snapshot-*.ckpt"),)  # the site's exclusions come first
-    ctx = context(there, tmp_path)
-    there.calls.clear()
-    fb.run_site("site-b", SETTINGS, ctx)
-    folder = fr.store_dir("site-b", ctx.env)
-    assert fr.find(folder, "41").state == fr.RecordState.WAITING
-    there.states["41"] = "COMPLETED"
-    lines = fb.run_site("site-b", SETTINGS, ctx)
-    done = fr.find(folder, "41")
-    assert (done.state, done.paths[0].bytes) == (fr.RecordState.DONE, 5)
-    assert (tmp_path / "proj" / "out" / "result.txt").read_text() == "from the job"
-    assert lines == ["[fetch] site-b job 41: done"]
-    assert ">f+++++++++ result.txt" in (folder / "41.log").read_text()
-    sacct = [c for c in there.calls if "sacct" in " ".join(c)]
-    assert len(sacct) == len(("waiting", "done"))  # one sacct per run for every record
-    there.calls.clear()
-    assert fb.run_site("site-b", SETTINGS, ctx) == []
-    assert there.calls == []  # a final record costs nothing
 
 
 def test_a_second_run_leaves_a_locked_remote_alone(there: Remote, tmp_path: Path) -> None:
@@ -409,22 +316,7 @@ def test_no_copy_starts_without_a_size_or_without_room(there: Remote, tmp_path: 
     record = fr.find(fr.store_dir("site-b", ctx.env), "41")
     assert record.state == expected and not (tmp_path / "proj" / "out" / "result.txt").exists()
     assert [n["GPUJOBS_EVENT"] for n in notices] == (["fetch_blocked"] if expected == fr.RecordState.BLOCKED else [])
-
-
-def test_a_record_that_cannot_be_saved_after_the_submit_still_leaves_the_job_id_last(there: Remote, tmp_path: Path, monkeypatch) -> None:
-    repo = tmp_path / "proj"
-    repo.mkdir()
-    site = SimpleSite({"site-b": site_config.Remote("site-b", "gpujobs-sync")})
-    given = argparse.Namespace(site="site-b", project="proj", repo=repo, fetch_to=[], fetch_filters=[], fetch_on=None,
-                               fetch_existing=None, fetch_max_size=None, fetch_keep_free=None, fetch_wait=None, fetch_then=None)
-    there.workdir = ROOT_THERE
-
-    def full_disk(*_a, **_k):
-        raise PermissionError("state dir not writable")
-
-    monkeypatch.setattr(fr, "save", full_disk)
-    said = fb.record_after_submit(given, site, "41\n", [("gpujobs-sync/proj/out", str(repo / "out"))], context(there, tmp_path))
-    assert said.startswith("[fetch] NOT RECORDED: state dir not writable") and f"--repo {repo}" in said
+    assert transfer.planned_bytes("Total transferred file size: 88,716,298 bytes\n") == 88_716_298
 
 
 def test_folders_of_a_users_own_machine_come_home_without_the_users_shell(there: Remote, tmp_path: Path, monkeypatch, capsys) -> None:

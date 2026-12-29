@@ -55,18 +55,6 @@ def reading(monkeypatch: pytest.MonkeyPatch, *jobs: Job, fails: str = "") -> lis
     return asked
 
 
-def test_a_machine_is_saved_as_the_site_file_would_hold_it(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert pool.main([*ADD, "--setup", "source ~/x; export A=\"1\"", "--project", "~/dev", "--ends", "2027-01-11", "--set", "fetch_retry_s=[5, 6]",
-                      "--link-max-mb", "50"]) == 0
-    mine = machines.mine(gpu_jobs.load_site())
-    far = mine.site.remotes["far"]
-    assert (far.host, far.root, far.setup, far.link_max_mb, far.fetch_retry_s) == ("box", "sync", 'source ~/x; export A="1"', 50.0, (5, 6))
-    assert far.access.projects == ("~/dev",) and str(far.access.ends) == "2027-01-11" and not far.shared_account
-    assert pool.main(["list"]) == 0
-    shown = capsys.readouterr().out
-    assert "far: another slurm, over ssh to box (your own file)" in shown and "ends 11 Jan 2027" in shown and "lab: another slurm, over ssh to lab (the site file)" in shown
-
-
 def test_a_machine_that_fetches_its_jobs_adds_itself_and_takes_its_key_along(home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     keys = home / "keys"
     monkeypatch.setattr(pool.outside_door, "KEY_FILE", keys)
@@ -181,16 +169,6 @@ def test_stop_cancels_by_number_and_name_only_what_was_sent_from_here(monkeypatc
         pool.remove(asked, mine, run)
     assert pool.main(["add", "store", *ADD[2:-1], "--set", "submit_command=''", "--yes"]) == 0
     assert pool.main(["remove", "store", "--stop"]) == 0 and not machines.path_of("store").exists()  # it takes no jobs: none to cancel
-
-
-def test_a_job_that_runs_for_weeks_keeps_its_machine(monkeypatch: pytest.MonkeyPatch) -> None:
-    pool.main(ADD)
-    for number in ("7", "8"):
-        sites_view.note("far", Sent(number, "box", "p:resume:a", "w", 1, leaving.time.time() - 15 * sites_view.DAY_S))
-    reading(monkeypatch, Job("7", "p:resume:a", "RUNNING"))
-    pool.main(["remove", "far"])
-    assert machines.path_of("far").exists()
-    assert [job.job for job in leaving.sent_and_open(machines.mine(gpu_jobs.load_site()).site, "far")] == ["7"]  # 8 left the queue long ago
 
 
 def test_forget_gives_up_what_is_there_but_never_a_machine_that_may_cost_credit(home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

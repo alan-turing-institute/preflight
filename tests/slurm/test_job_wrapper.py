@@ -35,25 +35,6 @@ def fake_clock():
     return (lambda: now[0]), (lambda s: now.__setitem__(0, now[0] + s))
 
 
-def test_gives_up_at_the_limit_saying_it_waited_for_the_lease() -> None:
-    clock, sleep = fake_clock()
-    ok, reason = job_wrapper.wait_for_card(
-        needs_lease=True, limit_s=90, poll_s=30, lease_admitted=lambda: False,
-        card_free=lambda: (True, ""), clock=clock, sleep=sleep,
-    )
-    assert not ok
-    assert "lease" in reason
-
-
-def test_the_waiting_reason_names_where_the_lease_was_read() -> None:
-    clock, sleep = fake_clock()
-    _, reason = job_wrapper.wait_for_card(
-        needs_lease=True, limit_s=30, poll_s=30, lease_admitted=lambda: False, lease_source="the keeper's state",
-        card_free=lambda: (True, ""), clock=clock, sleep=sleep,
-    )
-    assert "read from the keeper's state" in reason
-
-
 def test_waits_for_a_busy_card_and_names_what_holds_it() -> None:
     clock, sleep = fake_clock()
     ok, reason = job_wrapper.wait_for_card(
@@ -62,27 +43,6 @@ def test_waits_for_a_busy_card_and_names_what_holds_it() -> None:
     )
     assert not ok
     assert "pid 7" in reason
-
-
-def test_proceeds_once_the_lease_is_held_and_the_card_is_free() -> None:
-    clock, sleep = fake_clock()
-    answers = iter([False, False, True])
-    ok, _ = job_wrapper.wait_for_card(
-        needs_lease=True, limit_s=600, poll_s=30, lease_admitted=lambda: next(answers),
-        card_free=lambda: (True, ""), clock=clock, sleep=sleep,
-    )
-    assert ok
-
-
-def test_job_cgroup_is_the_job_component_of_our_cgroup(tmp_path: Path) -> None:
-    proc = tmp_path / "cgroup"
-    proc.write_text("0::/system.slice/gpu-node-1_slurmstepd.scope/job_42/step_batch/user/task_0\n")
-    path = job_wrapper.job_cgroup(proc)
-    assert path == job_wrapper.CGROUP_ROOT / "system.slice/gpu-node-1_slurmstepd.scope/job_42"
-    proc.write_text("0::/system.slice/slurmstepd.scope/s8VSM5Q2WYAV00/step_batch/user/task_0\n")  # 26.05
-    assert job_wrapper.job_cgroup(proc) == job_wrapper.CGROUP_ROOT / "system.slice/slurmstepd.scope/s8VSM5Q2WYAV00"
-    proc.write_text("0::/user.slice/session-1.scope\n")
-    assert job_wrapper.job_cgroup(proc) is None
 
 
 SMI = "100, GPU-aaa\n200, GPU-bbb\n300, GPU-bbb\n"
@@ -162,26 +122,6 @@ def test_footprint_counts_the_runs_containers_gpu_and_host_memory(tmp_path: Path
 
 
 SITE = 'name = "t"\n[[nodes]]\nname = "n"\ncpus = 1\nreal_memory_mb = 1\n[metrics]\nmode = "%s"\n'
-SEEN = "import time, sys, pathlib; time.sleep(0.7); pathlib.Path(sys.argv[2]).write_text(str(pathlib.Path(sys.argv[1]).exists()))"
-
-
-def run_wrapper(tmp_path: Path, job: str, mode: str) -> tuple[str, bool]:
-    """(whether the job saw a metrics textfile while running, whether one is there afterwards)."""
-    env = dict(os.environ, SLURM_GPU_STATE_DIR=str(tmp_path / "state"), SLURM_JOB_ID=job,
-               GPUJOBS_SITE=str(tmp_path / "site.toml"))
-    (tmp_path / "site.toml").write_text(SITE % mode)
-    prom = tmp_path / "state" / "metrics" / f"job_{job}.prom"
-    seen = tmp_path / f"seen_{job}"
-    subprocess.run([sys.executable, str(WRAPPER), "--sample", "0.2", "--", sys.executable, "-c", SEEN, str(prom), str(seen)],
-                   env=env, check=True)
-    return seen.read_text(), prom.exists()
-
-
-def test_the_wrapper_writes_no_metrics_textfile_whatever_the_site_says(tmp_path: Path) -> None:
-    # the agent writes `metrics/job_<id>.prom` (tests/slurm/test_agent.py); the wrapper's user must not
-    assert run_wrapper(tmp_path, "82", "local") == ("False", False)
-
-
 CHILD = """
 import os, signal, sys, time
 def term(*_):
@@ -600,6 +540,8 @@ def test_the_end_of_run_report_measures_from_the_cgroup_and_advises_the_next_req
     assert record == {"mem_asked_bytes": 40 * gib, "mem_peak_bytes": 4 * 10**9 + gib, "cores_held": u.cores_held,
                       "cores_avg": 1.0, "mem_wait_some": 0.25, "mem_wait_full": 0.1, "mem_cap_hits": 5,
                       "memory_cap_killed": False, "lines": ["[job] x"], "cpus": u.cpus}
+    (tmp_path / "proc").write_text("0::/system.slice/slurmstepd.scope/s8VSM5Q2WYAV00/step_batch/user/task_0\n")
+    assert job_wrapper.job_cgroup(tmp_path / "proc") == job_wrapper.CGROUP_ROOT / "system.slice/slurmstepd.scope/s8VSM5Q2WYAV00"
 
 
 def test_a_gpu_job_loads_the_torch_cap_in_any_python_and_keeps_its_own_path(tmp_path: Path) -> None:

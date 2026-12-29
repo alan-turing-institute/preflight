@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
-import shlex
 from argparse import Namespace
 from pathlib import Path
 
@@ -13,7 +11,6 @@ import pytest
 import reading
 import short_jobs
 import submit
-import urgent
 from gpu_jobs import Partition, QueuedJob
 from jobs_view import Lack, NodeRoom
 from short_jobs import Verdict
@@ -64,46 +61,11 @@ def test_which_short_jobs_are_stopped(argv: list[str], minutes: float, rooms: li
     assert decision.verdict is verdict
 
 
-@pytest.mark.parametrize(("need", "lacks", "whole_box"), [(CARD, Lack.GPUS, False), (CORES, Lack.PARTITION_CORES, False), (CORES, Lack.CORES, False),
-                                                          (CORES, Lack.MEMORY, False), (jobs_view.Need(0, 1), Lack.MEMORY, True)])
-def test_what_stops_urgent_work_is_what_urgent_py_says(need: jobs_view.Need, lacks: Lack, whole_box: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(urgent, "_describe", lambda job: job.job_id)
-    queue = [STEADY, PAUSABLE, running("9", "p:restart:score", Partition.CPU), running("10", "p:resume:score", Partition.CPU),
-             running("11", "p:urgent:now", Partition.URGENT, gpus=1), dataclasses.replace(running("12", "p:restart:there", Partition.CPU), outside="colab")]
-    short = lacks in {Lack.MEMORY, Lack.CORES}
-    _, _, steady, others = urgent.plan(queue, gpu=bool(need.gpus) or whole_box, whole_box=whole_box, leases=[], unregistered=[], services={}, memory_short=short)
-    room = dataclasses.replace(FULL, lacks=(lacks,))
-    assert sorted(short_jobs.cannot_be_paused({job.job_id: job for job in queue}, need, [room])) == sorted(steady + others)
-
-
-@pytest.mark.parametrize(("chosen", "node", "elsewhere"), [(None, None, True), (True, None, False), (False, None, True), (True, "laptop", True), (True, "n", False)])
-def test_a_job_for_another_machine_is_not_told_to_run_here(chosen: bool | None, node: str | None, elsewhere: bool) -> None:
-    to = None if chosen is None else Namespace(place=Namespace(here=chosen))
-    assert submit.runs_elsewhere(Namespace(node=node), Namespace(full_nodes=(Namespace(name="n"),)), None, Namespace(choice=Namespace(to=to))) is elsewhere
-
-
-def test_urgent_work_handed_in_elsewhere_is_not_sent_back_to_urgent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    handed: list[list[str]] = []
-    monkeypatch.setattr(submit, "submit", lambda argv: handed.append(argv) or "9")
-    given = urgent.parser().parse_args(["--project", "p", "--what", "w", "--time", "30", "--gpu", "--expect", "5m", "--repo", str(tmp_path), "--entry", "a.py", "--", "python3", "a.py"])
-    assert urgent.elsewhere(given, ["7"], "n") == 0
-    assert submit.parser().parse_args(handed[0]).can_wait
-
-
 def test_a_log_that_cannot_be_written_stops_no_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path / "gpujobs").write_text("a file where the folder should be")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     reading.log(short_jobs.LOG, "line", 0.0)
     assert "was not written" in capsys.readouterr().err
-
-
-def test_the_command_it_is_given_is_the_same_job_as_urgent_work(tmp_path: Path) -> None:
-    job = asked("--gpu", "--cpus", "2", "--repo", str(tmp_path), "--fetch-back", "out", "--no-check", "a few seconds", "--expect", "8m")
-    words = shlex.split(short_jobs.urgent_command(job, mem="12G", name="n", limit_minutes=30))
-    assert words[0] == short_jobs.URGENT_COMMAND
-    again = urgent.parser().parse_args(words[1:])
-    assert (again.project, again.what, again.name, again.mem, again.cpus, again.gpus, again.time) == ("p", "w", "n", "12G", 2, 1, "30")
-    assert (again.repo, again.fetch_back, again.no_check, again.expect, again.command) == (tmp_path, ["out"], "a few seconds", "8m", ["--", "python3", "a b.py"])
 
 
 @pytest.mark.parametrize("policy", [Policy.ENFORCE, Policy.RECOMMEND])

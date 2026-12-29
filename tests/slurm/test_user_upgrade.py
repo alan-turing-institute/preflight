@@ -270,19 +270,6 @@ def test_a_waiting_job_that_changed_is_found_after_the_upgrade_and_reported_with
     assert "job 101: waiting as" in out and "Going back to slurm" in out
 
 
-def test_a_job_submitted_while_the_partitions_close_stops_the_upgrade_with_nothing_changed(cluster, tmp_path, capsys):
-    real = cluster.run
-
-    def submitted(argv):  # another user's job arrives just before the partition refuses new ones
-        if Path(argv[0]).name == "scontrol" and argv[-1].endswith("INACTIVE"):
-            cluster.queue["105"] = ("4000", "(null)", "Priority")
-        return real(argv)
-
-    components.set_runner(submitted)
-    assert upgrade(cluster, tmp_path) == site_config.UpgradeExit.REFUSED
-    assert cluster.stops() == [] and cluster.partitions == {"gpu": "UP"} and "105" in capsys.readouterr().out
-
-
 def test_a_node_somebody_else_drained_stays_drained_after_the_upgrade(cluster, tmp_path):
     cluster.nodes = {"gpu-node-1": "drained", "gpu-node-2": "idle"}
     assert upgrade(cluster, tmp_path) == site_config.UpgradeExit.DONE

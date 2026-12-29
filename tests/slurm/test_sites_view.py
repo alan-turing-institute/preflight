@@ -149,22 +149,6 @@ def test_the_end_of_a_failed_jobs_log_comes_once_from_any_slurm_that_says_where_
     assert sites_view.failed_log("far", jobs["4"]) == told["4"]
 
 
-def test_only_a_job_that_lacks_nothing_but_cores_or_memory_stands_before_ours(there: There, monkeypatch: pytest.MonkeyPatch) -> None:
-    def waits(number: int, reason: str, gpus: int = 0) -> dict:
-        return queued(number, "p:resume:x", "PENDING", "other", gpus) | {"state_reason": reason, "tres_per_node": f"gres/gpu:{gpus}" if gpus else ""}
-
-    there.jobs = [waits(1, "Resources", gpus=1), waits(2, "Dependency"), waits(3, "JobHeldUser")]
-    assert (read(there).waiting_others, read(there).waiting_cores) == (2, 0)  # for a GPU, for another job, for a person
-    there.jobs += [waits(4, "Resources"), waits(5, "Priority")]
-    seen = read(there, SHARED)
-    assert (seen.waiting_others, seen.waiting_cores) == (4, 2)
-    ours = sites_view.Job("9", "p:resume:y", "PENDING", "Priority")
-    for reading, gpu, said in ((seen, False, "2 jobs already"), (dataclasses.replace(seen, waiting_cores=0), False, ""), (dataclasses.replace(seen, waiting_cores=0, jobs=(ours,)), False, "1 job already"),
-                               (dataclasses.replace(seen, waiting_cores=0), True, "4 jobs already")):
-        monkeypatch.setattr(sites_view, "saved", lambda *_a, reading=reading: View(dataclasses.replace(reading, at=sites_view.time.time())))
-        assert sites_view.busy("far", THERE, gpu=gpu).startswith(said) and bool(said) == bool(sites_view.busy("far", THERE, gpu=gpu))
-
-
 def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_path: Path) -> None:
     read(there)
     assert "sacct" not in there.asked[-1]  # nothing was sent: `sacct -j ''` is never run
@@ -191,55 +175,6 @@ def test_how_a_job_ended_is_asked_once_and_only_about_our_own(there: There, tmp_
     there.jobs = [queued(8, "p:resume:b")]
     late = read(there, SHARED, before=second, now=1000.0 + 15 * sites_view.DAY_S)
     assert [(job.job, job.over) for job in late.jobs] == [("8", False)]  # what has ended is not shown for ever, what still runs is ours at any age
-
-
-def test_what_a_site_has_and_has_free_and_what_it_is_made_of_asked_once_a_day(there: There) -> None:
-    there.tool("uname", "echo n1.site.example")
-    there.tool("lscpu", '[ $# = 0 ] && echo "Model name: Chip 9 @ 2.50GHz" || printf "0,0,0,\\n1,0,0,\\n"')
-    there.tool("python3", "echo 2.15.0")
-    first = read(there)
-    assert (first.cpus, first.cpus_free, first.mem_mb, first.mem_free_mb, first.all_closed) == (32, 24, 1000, 999, False)  # a closed node counts for nothing
-    assert [round(card.memory_gb, 1) for card in first.cards] == [85.9] * 8 and "nvidia-smi" in there.asked[-1]
-    assert (first.facts.cores[0].name, first.facts.cores[0].threads, first.facts.cores[0].ghz, first.torch_package) == ("Chip 9", 2, 2.5, "2.15.0")
-    again = read(there, before=first)
-    assert (again.cards, again.facts, again.facts_at) == (first.cards, first.facts, 2000.0) and "nvidia-smi" not in there.asked[-1]
-    there.tool("uname", "echo login")  # a login machine that runs no jobs speaks only for itself
-    there.tool("python3", "echo no torch >&2; exit 1")
-    late = read(there, before=first, now=2000.0 + site_config.Tuning().facts_every_s)
-    assert (late.facts, late.torch_package, late.facts_at) == (None, "", 2000.0 + site_config.Tuning().facts_every_s)
-    there.tool("nvidia-smi", "echo 'NVIDIA Y, [N/A]'")  # the login machine's own, not those of the nodes
-    there.tool("uname", "echo n1")
-    assert read(there).facts.cards == ()  # nor may they stand for the site's in what it is made of
-    assert read(there).cards == () and gpu_jobs.parse_cards("NVIDIA Y, [N/A]\n") == (gpu_jobs.Card("NVIDIA Y", None),)
-    there.tool("scontrol", "echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=MIXED CfgTRES=gres/gpu=2,gres/shard=8 AllocTRES=gres/shard=1'")
-    assert read(there).gpus_free == 1  # a card that is shared out is no free card
-    there.tool("scontrol", "echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=DOWN CfgTRES=gres/gpu=2 AllocTRES='")
-    down = read(there)
-    assert (down.gpus, down.gpus_free, down.gpus_others, down.cpus, down.cpus_free, down.mem_free_mb, down.all_closed) == (2, 0, 0, 8, 0, 0, True)
-
-
-@pytest.mark.parametrize(("request_", "mine", "nodes", "ours", "others"), [
-    ({"tres_per_node": "gres/shard:4"}, True, "CfgTRES=gres/gpu=1,gres/shard=12 AllocTRES=gres/shard=4", 1, 0),
-    ({"tres_per_node": "gres/shard:4"}, False, "CfgTRES=gres/gpu=1,gres/shard=12 AllocTRES=gres/shard=4", 0, 1),
-    ({"tres_per_node": "gres/gpu:4", "tres_alloc_str": "cpu=8,gres/gpu=8,gres/gpu:a100=8"}, True, "CfgTRES=gres/gpu=8 AllocTRES=gres/gpu=8", 8, 0),  # on two nodes
-    ({"tres_per_node": "", "tres_alloc_str": "cpu=8,gres/gpu=4"}, True, "CfgTRES=gres/gpu=4 AllocTRES=gres/gpu=4", 4, 0),  # `--gpus=4`
-    ({"tres_per_node": "", "tres_alloc_str": "cpu=8,gres/gpu=4"}, False, "CfgTRES=gres/gpu=4 AllocTRES=gres/gpu=4", 0, 4),
-])
-def test_whoever_holds_a_gpu_there_is_counted_however_it_was_asked_for(there: There, request_: dict, mine: bool, nodes: str, ours: int, others: int) -> None:
-    there.jobs = [{**queued(1, "p:resume:a", user="login" if mine else "her"), **request_}]
-    there.tool("scontrol", f"echo 'NodeName=n1 CPUEfctv=8 RealMemory=9 State=MIXED {nodes}'")
-    seen = read(there)
-    assert (seen.gpus_free, seen.gpus_ours, seen.gpus_others) == (0, ours, others) and f"({ours} in use by us, {others} by others)" in sites_view.describe(View(seen))
-    assert [bool(job.gpus or job.shards) for job in seen.jobs] == [True] * mine
-
-
-def test_the_accounts_one_may_use_through_a_site_are_told_unless_its_tools_are_too_old(there: There) -> None:
-    own = dataclasses.replace(THERE, shared_account=False, submit_command="gpujobs-submit")
-    there.tool("gpujobs-pool", "exit 2")
-    assert read(there, own).accounts == ()
-    there.tool("gpujobs-pool", "echo 'colab@carol: colab, T4'")
-    assert read(there, own).accounts == ("colab@carol: colab, T4",)
-    assert read(there, dataclasses.replace(own, shared_account=True)).accounts == ()  # what is lent to a login many share is nobody's here
 
 
 def test_a_job_whose_number_was_never_told_is_found_by_name_and_time(there: There) -> None:

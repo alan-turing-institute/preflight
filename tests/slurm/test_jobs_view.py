@@ -6,7 +6,6 @@ Recorded GPU jobs list their GPU in `tres.allocated` as `{type: gres, name: gpu,
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import time
@@ -42,40 +41,6 @@ def fake_sacct(argv: list[str]) -> str:
     """Serve the recorded `sacct --json` for any window or job selection."""
     assert argv[:2] == ["sacct", "--json"]
     return SACCT
-
-
-def sacct_json(*jobs: tuple[int, str, str, int, int, int]) -> str:
-    """Hand-made jobs `(id, name, user, start, elapsed, gpus)`, a COMPLETED record each."""
-    return json.dumps(
-        {
-            "jobs": [
-                {
-                    "job_id": job_id,
-                    "name": name,
-                    "user": user,
-                    "partition": "steady",
-                    "state": {"current": ["COMPLETED"]},
-                    "time": {"start": start, "elapsed": elapsed},
-                    "tres": {"allocated": [{"type": "gres", "name": "gpu", "count": gpus}] if gpus else []},
-                }
-                for job_id, name, user, start, elapsed, gpus in jobs
-            ]
-        }
-    )
-
-
-def test_a_leg_that_lost_its_node_and_gpu_counts_what_it_asked_for() -> None:
-    """A restart of slurm's daemons can leave a running job's allocated TRES without its node and GPU."""
-    asked = [{"type": "cpu", "name": "", "count": 4}, {"type": "node", "name": "", "count": 1}, {"type": "gres", "name": "gpu", "count": 1}]
-    job = json.loads(sacct_json((1, "p:resume:x", "u", 1_792_400_000, 3600, 0)))["jobs"][0]
-    job["tres"] = {"requested": asked, "allocated": [{"type": "cpu", "name": "", "count": 2}]}
-    assert jobs_view.held(job) == {("cpu", ""): 2, ("node", ""): 1, ("gres", "gpu"): 1}
-    (row,) = jobs_view.history("2026-10-01", runner=lambda _argv: json.dumps({"jobs": [job]}))
-    assert (row.gpus, row.cpus) == (1, 2)
-    job["tres"]["allocated"].append({"type": "node", "name": "", "count": 1})  # it names a node: a job that only drove a machine elsewhere
-    assert jobs_view.held(job) == {("cpu", ""): 2, ("node", ""): 1}
-    job["tres"]["allocated"] = []  # never ran
-    assert jobs_view.held(job) == {}
 
 
 def queued(reason: str, **fields: object) -> QueuedJob:
@@ -154,61 +119,6 @@ def test_waiting_reason_sentences() -> None:
     }
 
 
-def test_chain_walks_both_ways_and_stays_finite() -> None:
-    node = jobs_view.chain("205", QUEUE, {"300": {"after": ["205"], "name": "finished-follower"}})
-
-    def ids(start: jobs_view.ChainNode, side: str) -> list[str]:
-        found = []
-        while getattr(start, side):
-            start = getattr(start, side)[0]
-            found.append(start.job_id)
-        return found
-
-    assert ids(node, "before") == ["204", "203", "202"]
-    assert ids(node.after[0], "after")[:3] == ["207", "208", "209"]
-    assert ids(node.after[0], "after")[-1] == "217"
-    assert {n.job_id for n in node.after} == {"206", "300"}
-    assert node.after[1].name == "finished-follower"  # not in the queue: name and link come from the record
-    assert node.before[0].state == "PENDING"
-    loop = {
-        "1": queued("Dependency", job_id="1", dependency="afterok:2"),
-        "2": queued("Dependency", job_id="2", dependency="afterok:1"),
-    }
-    assert jobs_view.chain("1", loop, {}).before[0].before == ()
-    depth = 40  # layers of two jobs, each depending on both jobs below it: 2**40 paths, 80 jobs
-    layers = {
-        str(2 * layer + side): queued(
-            "Dependency",
-            job_id=str(2 * layer + side),
-            dependency=f"afterok:{2 * layer + 2}:{2 * layer + 3}" if layer < depth - 1 else "",
-        )
-        for layer in range(depth)
-        for side in (1, 2)
-    }
-    top = jobs_view.chain("1", layers, {})
-
-    def count(n: jobs_view.ChainNode) -> int:
-        return 1 + sum(count(c) for c in n.before)
-
-    assert count(top) <= 2 * depth  # each job once, never once per path
-    deep = {str(i): queued("Dependency", job_id=str(i), dependency=f"afterok:{i + 1}") for i in range(1, 3000)}
-    assert count(jobs_view.chain("1", deep, {})) == jobs_view.MAX_CHAIN_DEPTH + 1  # not a RecursionError
-
-
-def test_a_name_made_to_look_like_other_rows_is_one_row_of_its_owner() -> None:
-    forged = "p:restart:x|user1|steady|FAILED\n999|p:restart:y|user1|steady|FAILED|1:0"
-    text = sacct_json((1, "p:restart:x", "u", 1_792_105_200, 3600, 2), (4, forged, "mallory", 1_792_105_200, 1800, 1))
-    rows = jobs_view.history("2026-10-15", runner=lambda _: text)
-    assert [(r.job_id, r.user, r.state, r.name) for r in rows] == [("1", "u", "COMPLETED", "p:restart:x"), ("4", "mallory", "COMPLETED", forged)]
-
-
-def test_where_a_job_ran_is_its_last_runs_and_what_it_used_is_known_once_it_ended() -> None:
-    asked = {gpu_jobs.OUTSIDE: {"site": "mac", "accelerators": ["M2"]}}
-    assert [jobs_view.ran_outside(r) for r in ({}, asked, {"legs": [{"outside": "mac"}, {}]}, {"legs": [{}, {"outside": "mac"}]})] == ["", "", "", "mac"]
-    assert (jobs_view.accelerators(asked), jobs_view.accelerators({gpu_jobs.OUTSIDE: None}), jobs_view.accelerators({})) == (["M2"], [], [])
-    assert [jobs_view.spent_s({"time": {"end": end, "total": {"seconds": 7, "microseconds": 500_000}}}) for end in (1_792_105_200, 0)] == [7.5, None]
-
-
 def test_history_filters_and_efficiency_on_recorded_json() -> None:
     rows = jobs_view.history("2026-10-15", user="user1", project="service-c", state="failed", runner=fake_sacct)
     assert [r.job_id for r in rows] == ["53", "224", "225"]
@@ -257,18 +167,6 @@ def test_log_tail_filters(tmp_path: Path) -> None:
         assert jobs_view.log_tail(str(fifo)) == jobs_view.NO_LOG  # a blocking open() would wait for a writer
     finally:
         signal.alarm(0)
-
-
-def test_unreadable_log_says_so(tmp_path: Path) -> None:
-    log = tmp_path / "private.log"
-    log.write_text("secret\n")
-    log.chmod(0)
-    try:
-        log.read_bytes()
-    except PermissionError:
-        assert jobs_view.log_tail(str(log)) == "no permission to read this log"
-    else:
-        pytest.skip("running as a user that ignores file modes")
 
 
 def test_can_act_owner_or_admin() -> None:

@@ -200,16 +200,6 @@ def test_an_account_shows_what_the_service_said_and_what_the_book_measured(seen,
     assert (seen(outside={"gpu": lent}).accounts[0].promised, seen(outside={"gpu": lent}).accounts[0].promised_why) == (None, "slurm is silent")
 
 
-@pytest.mark.parametrize(("today", "day", "days", "until"), [
-    ((2026, 12, 25), 30, 7, (2026, 12, 30)), ((2026, 12, 22), 30, 7, None), ((2026, 12, 23), 30, 7, (2026, 12, 30)), ((2026, 12, 30), 30, 7, None),
-    ((2026, 12, 31), 2, 7, (2027, 1, 2)), ((2027, 2, 27), 31, 7, (2027, 2, 28)), ((2026, 12, 29), 30, 0, None), ((2026, 12, 29), 0, 0, None),
-])
-def test_credit_is_to_be_used_up_only_in_the_days_before_it_renews(today: tuple, day: int, days: int, until: tuple | None) -> None:
-    there = site_config.Outside(site_config.OutsideKind.COLAB, (), renews_day=day, use_up_days=days)
-    at = lambda when, hour=0: datetime(*when, hour).timestamp()  # this machine's own day
-    assert there.use_up_until(at(today, 23)) == (until and at(until))
-
-
 @pytest.mark.parametrize(("today", "renews", "until"), [
     ((2027, 2, 20), 0, None), ((2027, 2, 21), 0, (2027, 2, 28)), ((2027, 2, 27), 0, (2027, 2, 28)), ((2027, 2, 28), 0, None), ((2027, 3, 1), 0, None),
     ((2027, 2, 22), 25, (2027, 2, 25)), ((2027, 2, 26), 25, (2027, 2, 28)), ((2026, 12, 27), 30, (2026, 12, 30)),

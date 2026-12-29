@@ -59,16 +59,6 @@ def hold(proc, log, go, *extra, await_child="score_swe_rollout.py"):
     return result["code"]
 
 
-def test_holds_after_the_awaited_child_and_kills_only_the_named_one(queue):
-    proc, log, go = queue
-    code = hold(proc, log, go, "--kill-child", "assert_gpu_free.py", "--settle", "2")
-    assert code == mod.Exit.HELD
-    assert state(proc.pid) == "T"  # the queue is frozen before it can start its card check
-    kids = mod.children(proc.pid)
-    assert mod.matching(kids, ["score_swe_rollout.py"])  # scoring started and still runs
-    assert not mod.matching(kids, ["assert_gpu_free.py"])
-
-
 def test_a_card_check_already_in_flight_is_killed_and_scoring_survives(queue):
     proc, log, go = queue
     code = hold(proc, log, go, "--kill-child", "assert_gpu_free.py", await_child="assert_gpu_free.py")

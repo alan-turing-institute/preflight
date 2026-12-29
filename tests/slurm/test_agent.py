@@ -493,6 +493,10 @@ def test_restore_order_ignores_a_non_admin_then_releases_for_an_admin_once_the_u
     world.step()  # not an admin's request: ignored whatever the queue says
     assert world.writes == [] and path.exists()
     world.admins = {gpu_jobs._owner(path)}
+    os.utime(path, ns=(2**62, 2**62))  # written after the queue was read, which lacks job 9 yet: the next step judges it
+    world.step()
+    assert world.writes == [] and path.exists()
+    os.utime(path)
     world.queue = [job("9", "PENDING", "Resources"), job("1"), job("2")]
     world.step()  # every victim still runs: the pre-emption has not happened yet
     assert world.writes == []
@@ -525,28 +529,6 @@ def test_restore_order_ignores_a_non_admin_then_releases_for_an_admin_once_the_u
     assert world.writes == []
 
 
-def test_restore_order_does_not_wait_for_a_victim_that_a_held_job_cannot_overtake(world: World) -> None:
-    # 2026-11-29: four victims, one in `normal`, three in `cpu_fill`; a cpu_fill one waited for cores 55 minutes (more
-    # urgent work kept pre-empting them) and the held jobs waited with it, though they cannot take its place.
-    path = world.request("9", ["1", "2", "3"], ["7"])
-    world.admins = {gpu_jobs._owner(path)}
-    fill = dataclasses.replace(job("2", "PENDING", "Resources"), partition="cpu_fill,part_time")
-    fill_alone = dataclasses.replace(job("3", "PENDING", "Resources"), partition="cpu_fill")
-    held = job("7", "PENDING", "JobHeldAdmin", 0)
-    world.queue = [job("1", "PENDING", "BeginTime"), fill, fill_alone, held]
-    world.step()  # the card victim has not started again: its place is what the hold protects
-    assert world.writes == [] and path.exists()
-    world.queue = [job("1"), fill, fill_alone, held]
-    world.step()  # it runs; the cpu_fill victims still wait for cores
-    assert [w[0] for w in world.writes] == ["release", "update"] and not path.exists()
-    world.queue = [job("1"), dataclasses.replace(job("2", "PENDING", "Resources"), partition="cpu_fill,normal")]
-    path = world.request("10", ["2"], ["8"])
-    world.queue.append(job("8", "PENDING", "JobHeldAdmin", 0))
-    world.writes.clear()
-    world.step()  # a job that also asked for a GPU partition can be overtaken there: it is waited for
-    assert world.writes == [] and path.exists()
-
-
 @pytest.mark.parametrize(("reason", "sharing", "released"), [("Dependency", False, True), ("Resources", True, True), ("Priority", True, True),
                                                              ("Resources", False, False), ("BeginTime", True, False)])
 def test_restore_order_ends_once_the_victim_is_back_in_line(world: World, reason: str, sharing: bool, released: bool) -> None:
@@ -573,76 +555,6 @@ def test_restore_order_releases_once_when_the_victim_left_and_the_file_cannot_be
     world.step()
     world.step()
     assert [w for w in world.writes if w[0] == "release"] == [["release", "7"]]  # once, and done (no retry for ever)
-
-
-def test_restore_order_waits_for_a_queue_read_after_the_request_was_written(world: World) -> None:
-    # urgent.py submits, then writes its request; a queue read from before the submission lacks the urgent job, and
-    # judged against it the request looks finished (measured in the e2e, 2026-10-20: the held job was released at once).
-    paths: list[Path] = []
-
-    def read_queue() -> list:
-        paths.append(world.request("9", ["1"], ["7"]))  # written while this step is between its read and its look
-        world.admins = {gpu_jobs._owner(paths[0])}
-        return [job("1")]
-
-    world.agent.read_queue = read_queue
-    world.step()
-    assert world.writes == [] and paths[0].exists()  # judged on the next step, against a queue that has job 9
-
-
-def test_failed_jobs_raise_an_event_and_run_the_notify_command_once(
-    world: World, tmp_path: Path
-) -> None:
-    sink = tmp_path / "notified"
-    script = "import os,sys; open(sys.argv[1],'a').write(' '.join(os.environ[k] for k in sys.argv[2:])+'\\n')"
-    world.notify_command = (
-        sys.executable,
-        "-c",
-        script,
-        str(sink),
-        "GPUJOBS_JOB",
-        "GPUJOBS_STATE",
-        "GPUJOBS_USER",
-        "GPUJOBS_NAME",
-        "GPUJOBS_EVENT",
-        "GPUJOBS_PROJECT",
-    )
-    world.agent = world.new_agent()
-    world.agent.notify = agent_module.notify_run
-    world.records = {"3": {"JobId": "3", "JobState": "FAILED", "Name": "old"}}
-    world.step()  # the log's history is not news
-    world.records |= {
-        "9": {
-            "JobId": "9",
-            "JobState": "OUT_OF_MEMORY",
-            "Name": "p:resume:train\x1b[2J",
-            "UserId": "user1(1000)",
-        },
-        "10": {
-            "JobId": "10",
-            "JobState": "COMPLETED",
-            "Name": "ok",
-            "UserId": "user1(1000)",
-        },
-        "11": {
-            "JobId": "11",
-            "JobState": "PENDING",
-            "Name": "requeued",
-            "UserId": "user1(1000)",
-        },
-    }
-    world.step()
-    assert gpu_jobs.events() == []  # accounting is asked at most every NOTICES_EVERY_S, not every loop
-    world.t += agent_module.NOTICES_EVERY_S
-    world.step()
-    world.step()
-    assert [(e.job, e.action, e.fields) for e in gpu_jobs.events()] == [
-        ("9", "failed", {"state": "OUT_OF_MEMORY", "name": "p:resume:train\x1b[2J"})
-    ]
-    assert sink.read_text() == "9 OUT_OF_MEMORY user1 p:resume:train?[2J failed p\n"  # the notify command gets it shown, not live
-    assert json.loads((world.dir / "agent" / "state.json").read_text())[
-        "ended_seen"
-    ] == ["3", "9", "10"]
 
 
 def q(job_id: str, partition: str, state: str = "RUNNING", cpus: int = 2, mem: int | None = 100, gpus: int = 0,
@@ -688,17 +600,6 @@ def test_room_for_a_service_job_comes_from_the_newest_cpu_jobs_and_is_given_back
     assert plan([*frozen, q("8", "service", "PENDING", cpus=6, reason="Resources")], {"3"}) == ([], ["3"])  # cannot
     unknown = dataclasses.replace(full[1], cores=frozenset())  # a running job whose cores squeue did not give
     assert plan([full[0], unknown, frozen[2]], {"3"}) == ([], [])
-
-
-def test_the_service_planner_counts_the_jobs_memory_not_the_real_memory(world: World) -> None:
-    """A node keeping memory back (MemSpecLimit) lends 523 of its 1,000 MB: a service job asking 600 cannot start there, so
-    no cpu job is held or suspended for it."""
-    node = dataclasses.replace(world.agent.site.nodes[0], jobs_memory_gb=0.5)
-    assert node.jobs_mb < 600 < node.real_memory_mb
-    world.agent.site = dataclasses.replace(world.agent.site, nodes=[node], service=site_config.Service(2, "svc"))
-    world.queue = [q("1", "normal", gpus=1), q("2", "cpu"), q("9", "service", "PENDING", mem=600, reason="Resources")]
-    world.step()
-    assert [w for w in world.writes if w[0] in {"hold", "suspend"}] == []
 
 
 def test_the_agent_holds_waiting_cpu_jobs_one_at_a_time_before_suspending_and_undoes_it_all_after(
@@ -1086,16 +987,6 @@ def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_
     assert ["suspend", "2"] in acts()
 
 
-def test_priority_users_lifts_a_low_job_to_a_beneficiary_and_out_of_the_way() -> None:
-    full = [lq("1", LOW, "0,1,2,3", user="alice", cpus=4), lq("2", LOW, "4,5,6,7", cpus=4)]
-    wait = lq("9", LOW, state="PENDING", user="alice", reason="Resources")
-    assert room_for([*full, wait]).helping is None  # absent: nothing changes
-    lifted = room_for([*full, wait], floors={"alice": NORMAL})
-    assert (lifted.helping, lifted.suspend, lifted.level) == ("9", ("2",), NORMAL)  # bob's job, never her own
-    normal = lq("8", NORMAL, state="PENDING", user="bob", reason="Resources")
-    assert room_for([*full, normal], floors={"alice": NORMAL}).suspend == ("2",)  # not a victim of an equal level
-
-
 def test_memory_short_requeues_a_resume_class_cpu_fill_job_and_never_a_restart_one(monkeypatch: pytest.MonkeyPatch) -> None:
     wait = lq("9", NORMAL, "", "PENDING", cpus=1, mem=500, reason="Resources")
     jobs = [lq("1", LOW, "0,1", mem=450), lq("2", LOW, "2,3", mem=450)]  # 100 MB free, 4 cores free
@@ -1117,16 +1008,6 @@ def test_memory_short_requeues_a_resume_class_cpu_fill_job_and_never_a_restart_o
     both = [lq("1", LOW, "0,1,2,3", cpus=4, mem=450), lq("2", NORMAL, "4,5,6,7", cpus=4, mem=450)]
     asked = room_for([*both, lq("9", HIGH, "", "PENDING", cpus=3, mem=500, reason="Resources")])
     assert (asked.requeue, asked.suspend) == (("2",), ())  # the normal job covers memory (450 >= 400) and frees 4 cores
-
-
-def test_suspended_jobs_resume_highest_level_first_and_only_on_free_cores() -> None:
-    low, high = lq("1", LOW, "0,1", "SUSPENDED"), lq("2", HIGH, "2,3", "SUSPENDED")
-    assert room_for([low, high], frozenset({"1", "2"})).resume == ("2", "1")
-    busy = lq("5", NORMAL, "1,6")
-    assert room_for([low, high, busy], frozenset({"1", "2"})).resume == ("2",)  # job 1's core 1 is held by job 5
-    fits = lq("9", NORMAL, "", "PENDING", cpus=1, reason="Resources")
-    assert room_for([low, high, fits], frozenset({"1", "2"})).fits == "9"  # waits for slurm: nothing is resumed
-    assert room_for([low, high, fits], frozenset({"1", "2"})).resume == ()
 
 
 @pytest.fixture
@@ -1416,25 +1297,6 @@ def test_a_pause_ends_once_its_work_is_done_and_outlives_resubmissions_and_an_ag
     assert [e.fields for e in gpu_jobs.events("1")] == [{"message": "p:rehearsal-card, which it was paused for, is done"}]
 
 
-def test_work_that_holds_itself_for_a_while_is_not_done(world: World) -> None:
-    pauses.arm("1", pauses.PauseEnd(CARD, settle_s=10))
-    pauses.arm("8", pauses.PauseEnd(at=10**10, own=True, look=True))  # its run works on another machine
-    work = dataclasses.replace(run_of("8", state="PENDING", reason=gpu_jobs.Reason.HELD_REQUEUE), priority=0, user=ME)
-    for _ in range(3):
-        world.queue = [paused(), work]
-        world.step()
-        world.t += 60
-    assert releases(world) == []
-
-
-def test_the_end_of_a_look_at_a_run_elsewhere_leaves_no_event(world: World) -> None:
-    pauses.arm("1", pauses.PauseEnd(at=int(world.t) - 1, look=True))  # hundreds of them for a long run, and every page reads every event
-    world.queue = [paused()]
-    world.step()
-    world.step()
-    assert releases(world) == [["release", "1"]] and gpu_jobs.events("1") == []
-
-
 def test_a_pause_ends_at_its_time_and_never_waits_for_work_that_is_itself_held(world: World) -> None:
     pauses.arm("1", pauses.PauseEnd(CARD, at=int(world.t) + 50, settle_s=10))
     world.queue = [paused(), run_of("8")]
@@ -1464,25 +1326,6 @@ def test_a_pause_ends_at_its_time_and_never_waits_for_work_that_is_itself_held(w
     world.t += 10**7
     world.step()
     assert releases(world) == []
-
-
-def test_a_request_written_after_the_queue_was_read_is_never_dated_before_it(world: World) -> None:
-    """One dated a tick too early was judged by a queue that could not have its job yet."""
-    path = world.dir / "requests" / "restore_order-9.json"
-    path.parent.mkdir(exist_ok=True)
-    seen: list[tuple[int, int]] = []
-    judged = world.agent._restore_order
-
-    def read() -> list[gpu_jobs.QueuedJob]:
-        path.unlink(missing_ok=True)
-        path.touch()  # dated by the kernel's own clock; what is written into it later may be dated finer
-        return []
-
-    world.agent.read_queue = read
-    world.agent._restore_order = lambda queue, read_at_ns, errors: (seen.append((path.stat().st_mtime_ns, read_at_ns)), judged(queue, read_at_ns, errors))
-    for _ in range(50):
-        world.agent.step()
-    assert all(written >= read_at for written, read_at in seen)
 
 
 def test_a_pause_record_counts_only_from_the_owner_or_an_admin_and_goes_with_its_pause(

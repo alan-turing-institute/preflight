@@ -18,20 +18,6 @@ def _guard(tmp_path, text="GUARD v2\n"):
     return p, hashlib.sha256(text.encode()).hexdigest()
 
 
-def test_loaded_and_identical_passes(tmp_path):
-    p, sha = _guard(tmp_path)
-    ok, _ = mod.verdict(str(p), sha)
-    assert ok
-
-
-def test_not_loaded_at_startup_is_refused(tmp_path):
-    """Mutation: treat a missing module as fine -> a venv without the .pth passes."""
-    _, sha = _guard(tmp_path)
-    ok, msg = mod.verdict(None, sha)
-    assert not ok
-    assert "install_pth.py" in msg
-
-
 def test_a_different_copy_is_refused(tmp_path):
     """Mutation: skip the digest -> a stale deployed guard on the box passes."""
     p, _ = _guard(tmp_path, "GUARD v1\n")

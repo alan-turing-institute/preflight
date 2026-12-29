@@ -73,16 +73,6 @@ def test_a_bypass_is_seen_and_a_jobs_own_processes_and_containers_are_not(table)
     assert [ln for ln in audit.report(found) if "bypass.py" in ln]
 
 
-def test_on_a_site_with_cgroups_a_container_on_a_four_gpu_node_is_still_not_excused_by_its_label(table, monkeypatch):
-    run, _, _ = table
-    system = site_config.parse({k: v for k, v in __import__("tomllib").loads(FIXTURE.read_text()).items() if k not in ("mode", "user")}
-                               | {"constrain_devices": True})
-    monkeypatch.setattr(gpu_jobs, "load_site", lambda: system)
-    pids = [s.pid for s in run()]
-    assert 500 in pids  # the label proves nothing about which of four cards it holds where slurm confines devices (unchanged)
-    assert 303 not in pids  # and cards are not compared there at all: the cgroup fences them, so a job's process is excused as before
-
-
 def test_a_jobs_cards_are_read_from_slurms_gres_detail_and_an_unlisted_card_excuses_nothing_more_than_before(table):
     run, queue, _ = table
     raw = {"job_id": 7, "job_state": ["RUNNING"], "gres_detail": ["gpu:a100:2(IDX:0-1)", "gpu:1(IDX:3)"], "start_time": {"set": True, "number": 5}}

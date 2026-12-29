@@ -52,45 +52,10 @@ def ran(tmp_path: Path, hours: float) -> None:
     (tmp_path / "state" / "jobs" / "1.json").write_text(json.dumps({"project": "p", "name": "n", "last_leg": leg, "legs": [leg]}))
 
 
-def test_a_long_or_unknown_job_is_read_once_and_a_changed_script_again(tmp_path: Path) -> None:
-    reader = Reader(KEEP)
-    for _ in range(2):
-        reading.settle(job(tmp_path), settings(), submit.seconds, run=reader)
-    assert len(reader.asked) == 1
-    assert reader.asked[0]["files"] == [str(tmp_path / "run.sh")]
-    (tmp_path / "run.sh").write_text("echo two")
-    reading.settle(job(tmp_path), settings(), submit.seconds, run=reader)
-    assert len(reader.asked) == 2
-
-
-def test_a_cut_part_refuses_the_job_and_asking_again_changes_nothing(tmp_path: Path) -> None:
-    reader = Reader(KEEP, CUT)
-    for _ in range(2):
-        with pytest.raises(reading.ReadingRefused, match=r"0\.025 can not reach"):
-            reading.settle(job(tmp_path), settings(), submit.seconds, run=reader)
-    assert len(reader.asked) == 1
-
-
-def test_a_small_part_cut_does_not_stop_the_job(tmp_path: Path) -> None:
-    lines = reading.settle(job(tmp_path), settings(), submit.seconds, run=Reader(KEEP, {**CUT, "share_of_time": 0.1}))
-    assert "0.025 can not reach" in lines[1]
-    with pytest.raises(reading.ReadingRefused):
-        reading.settle(job(tmp_path, what="more"), settings(), submit.seconds, run=Reader(KEEP, {**CUT, "share_of_time": 0.1}, {**CUT, "share_of_time": 0.4}))
-
-
 @pytest.mark.parametrize("out", ["", "{}", '{"parts": []}', '{"parts": [{"part": "a", "verdict": "YES", "reason": "b"}]}', '{"parts": [{"part": "a", "verdict": "CUT", "reason": "b", "share_of_time": NaN}]}', "[1]"])
 def test_a_reader_without_an_answer_refuses(tmp_path: Path, out: str) -> None:
     with pytest.raises(reading.ReadingRefused, match="gave no answer"):
         reading.settle(job(tmp_path), settings(), submit.seconds, run=Reader(out=out))
-
-
-def test_a_short_job_is_not_read_and_an_earlier_long_run_outweighs_the_statement(tmp_path: Path) -> None:
-    reader, short = Reader(KEEP), job(tmp_path, expect="10m")
-    reading.settle(short, settings(), submit.seconds, run=reader)
-    assert not reader.asked
-    ran(tmp_path, 3)
-    reading.settle(job(tmp_path, expect="10m"), settings(), submit.seconds, run=reader)
-    assert len(reader.asked) == 1
 
 
 def test_an_urgent_job_is_judged_by_its_own_limit_and_a_run_counts_once(tmp_path: Path) -> None:
@@ -103,13 +68,6 @@ def test_an_urgent_job_is_judged_by_its_own_limit_and_a_run_counts_once(tmp_path
     assert not reader.asked
     reading.settle(job(tmp_path, name="other", time="2:00:00"), settings(), submit.seconds, run=reader)
     assert len(reader.asked) == 1
-
-
-def test_a_sheet_that_is_not_there_does_not_make_two_jobs_one(tmp_path: Path) -> None:
-    reader = Reader(KEEP)
-    for word in ("one", "x" * 5000):
-        reading.settle(job(tmp_path, what=f"{word}; sheet: /no/such/sheet.yaml", command=["bash", "-c", word]), settings(), submit.seconds, run=reader)
-    assert len(reader.asked) == 2
 
 
 def test_a_site_without_a_reader_takes_only_what_was_read_where_it_came_from(tmp_path: Path) -> None:

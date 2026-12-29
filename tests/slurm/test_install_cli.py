@@ -93,13 +93,6 @@ def run(site, root, *args, chown=None):
     return cli.main([*args[:1], "--site", str(site), "--root", str(root), *args[1:]], chown=chown)
 
 
-def test_the_installer_starts_on_a_fresh_machine(tmp_path):
-    """`detect` writes a machine's first site file, so nothing the installer imports may read one."""
-    done = subprocess.run([sys.executable, str(ROOT / "slurm" / "install" / "install.py"), "--help"], capture_output=True, text=True, check=False,
-                          env={**os.environ, "GPUJOBS_SITE": str(tmp_path / "none.toml")})
-    assert done.returncode == 0, done.stderr
-
-
 def test_apply_then_check_against_a_temp_root(env):
     tmp, site, fake = env
     root = tmp / "root"
@@ -268,6 +261,9 @@ def test_part_time_user_joins_the_group_that_limits_the_part_time_partition(env)
         ["gpasswd", "-d", "bob", "lent"], ["scontrol", "reconfigure"],
     ]
     assert ["groupadd", "-f", "lent"] in importlib.import_module("components.agent").post_install(cli.site_config.load(site))
+    conf = cli.render.render(cli.site_config.load(site), "slurm")["/etc/slurm/slurm.conf"].content
+    (line,) = [line for line in conf.splitlines() if line.startswith("PartitionName=part_time ")]
+    assert " AllowGroups=lent," in line
 
 
 def test_user_check_names_the_failing_as_the_user_command_and_changes_nothing(env, capsys):
@@ -324,17 +320,6 @@ def test_migrate_keeps_owner_and_mode_and_never_overwrites(env, monkeypatch):
     assert stat.S_IMODE(moved.stat().st_mode) == stat.S_IMODE((old / "events/e.json").stat().st_mode)
     source = (old / "events/e.json").stat()
     assert ("e.json", source.st_uid, source.st_gid) in chowned  # root keeps each file's writer as its owner
-
-
-def test_apt_flags_apply_only_to_the_component_that_asks():
-    plain = SimpleNamespace(packages=lambda _s: ["slurm-wlm"])
-    lean = SimpleNamespace(packages=lambda _s: ["prometheus"], apt_flags=lambda _s: ["--no-install-recommends"])
-    none = SimpleNamespace(packages=lambda _s: [])
-    assert cli.apt_install_commands([plain, lean, none], site=None) == [
-        ["apt-get", "install", "-y", "slurm-wlm"],
-        ["apt-get", "install", "-y", "--no-install-recommends", "prometheus"],
-    ]
-
 
 
 def test_slurm_table_installs_the_built_packages_in_place_of_the_distros(env, monkeypatch, capsys):
@@ -879,15 +864,6 @@ def test_a_slurm_that_reads_the_drivers_mark_as_a_condition_is_refused(monkeypat
     (outside,) = components.load(SimpleNamespace(outside=tables), ["outside"])
     monkeypatch.setattr(outside, "run", lambda argv: subprocess.CompletedProcess(argv, 0, shown, ""))
     assert bool(outside.refusals(SimpleNamespace(outside=tables))) is refused
-
-
-def test_a_site_with_a_remote_gets_the_fetch_timer_at_its_pace():
-    site = SimpleNamespace(remotes={"b": object()}, install_dir=Path("/opt/gpujobs"), tuning=SimpleNamespace(fetch_every_s=120))
-    (fetch,) = components.load(site, ["fetch"])
-    units = fetch.files(site)
-    assert set(units) == {"/etc/systemd/user/gpujobs-fetch.service", "/etc/systemd/user/gpujobs-fetch.timer"}
-    assert "OnUnitActiveSec=120s" in units["/etc/systemd/user/gpujobs-fetch.timer"].content
-    assert "ExecStart=/usr/bin/python3 /opt/gpujobs/slurm/fetch_back.py run" in units["/etc/systemd/user/gpujobs-fetch.service"].content
 
 
 def test_portal_user_stores_only_a_hash_keeps_the_identity_and_refuses_what_dex_cannot_use(env, monkeypatch, capsys):

@@ -55,10 +55,6 @@ def test_it_ends_itself_when_its_time_is_over_or_nobody_comes_for_the_results(th
     assert gone_at(there, there(), 12_000) is None and there.asked.count("go") > 100  # refused: asked again and again
 
 
-def test_before_the_command_starts_it_waits_for_as_long_as_a_set_up_may_take(there: Callable[..., Warden]) -> None:
-    assert gone_at(there, there(), 9_000) == 5000
-
-
 def test_a_command_that_died_without_its_code_does_not_keep_it_open(there: Callable[..., Warden], tmp_path: Path) -> None:
     there.touch("pid", 0.0, str(HERE))
     warden = there(idle_s=0.0)

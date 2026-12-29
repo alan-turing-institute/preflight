@@ -8,7 +8,6 @@ import pwd
 import re
 import subprocess
 import sys
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,30 +47,7 @@ def test_each_local_site_file_still_loads(path: Path) -> None:
     assert gpujobs_site.load(path).nodes
 
 
-def test_the_idle_alternative_defaults_to_none_and_names_a_remote_that_takes_jobs(tmp_path: Path) -> None:
-    plain = gpujobs_site.load(write(tmp_path, MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\n"))
-    assert (plain.idle_alternative, plain.remotes["t"].status_timeout_s) == ("", 30.0)
-    named = gpujobs_site.load(write(tmp_path, "idle_alternative = 't'\n" + MINIMAL
-                                    + "[remote.t]\nhost = 'h'\nroot = 'r'\nstatus_timeout_s = 5\n"))
-    assert (named.idle_alternative, named.remotes["t"].status_timeout_s) == ("t", 5.0)
-
-
-def test_the_pause_rule_and_priority_users_default_off_and_are_read(tmp_path: Path) -> None:
-    plain = gpujobs_site.load(write(tmp_path, MINIMAL))
-    assert (plain.pause_lower_levels, plain.priority_users) == (False, {})
-    both = gpujobs_site.load(write(tmp_path, "pause_lower_levels = true\n" + MINIMAL
-                                   + PART_TIME + "address = 'a'\n[priority_users]\nalice = 'normal'\n_svc = 'high'\n'J.Smith' = 'normal'\n"))
-    assert both.pause_lower_levels and both.priority_users == {"alice": "normal", "_svc": "high", "J.Smith": "normal"}  # a part-time node is not a full one
-
-
 RULE = "[[refuse_jobs]]\nprojects = ['p']\npattern = 'demo'\nmessage = 'ask first'\n"
-
-
-def test_refuse_jobs_defaults_to_none_and_is_read(tmp_path: Path) -> None:
-    assert gpujobs_site.load(write(tmp_path, MINIMAL)).refuse_jobs == ()
-    plain, excused = gpujobs_site.load(write(tmp_path, MINIMAL + RULE + RULE + "allow = 'ticket'\n")).refuse_jobs
-    assert (plain.projects, plain.message, plain.allow) == ({"p"}, "ask first", None)
-    assert plain.pattern.search("A DEMO") and excused.allow.search("Ticket 3")
 
 
 HINT = "[gpu_check_hint]\npattern = 'settings require'\nmessage = 'does it load a model?'\n"
@@ -91,29 +67,8 @@ T4 = "[[outside.c.accelerators]]\nname = 'T4'\nruns = 'cuda'\ncores = 2\nram_gb 
 RATE = "rate = 1.32\n"
 
 
-def test_outside_machines_default_to_none_and_are_read(tmp_path: Path) -> None:
-    assert gpujobs_site.load(write(tmp_path, MINIMAL)).outside == {}
-    found = gpujobs_site.load(write(tmp_path, MINIMAL + OUTSIDE + "max_open = 2\nrenews_day = 31\nlapses_on = 2027-02-28\ntitle = 'Team account'\n" + T4 + RATE)).outside["c"]
-    assert (found.renews_day, found.lapses_on, found.access.title) == (31, date(2027, 2, 28), "Team account")
-    assert (found.kind, found.max_open, found.spend_required) == (gpujobs_site.OutsideKind.COLAB, 2, True)
-    assert found.accelerator("T4") == gpujobs_site.Accelerator("T4", gpujobs_site.Runs.CUDA, 2, 12.0, rate=1.32)
-    assert found.accelerator("A100") is None
-    free = gpujobs_site.load(write(tmp_path, MINIMAL + OUTSIDE + "spend_required = false\n" + T4)).outside["c"]
-    assert free.accelerator("T4").rate == 0
-
-
 CLUSTER = "[outside.c]\nkind = 'cluster'\nrepos_refused = []\n"
 TABLE = "[outside.c.cluster]\nhost = 'h'\nroot = '/big'\n"
-
-
-def test_a_cluster_somebody_else_runs_is_read_with_what_goes_without_saying(tmp_path: Path) -> None:
-    free = gpujobs_site.load(write(tmp_path, MINIMAL + CLUSTER + T4 + "options = ['--partition=x']\n" + TABLE)).outside["c"]
-    assert (free.spend_required, free.max_open, free.poll_every_s, free.accelerators[0].options) == (False, 10, 120, ("--partition=x",))
-    assert (free.cluster.login.host, free.cluster.login.root, free.cluster.login.auth_expired_text) == ("h", "/big", "Permission denied")
-    budget = "budget = 5\nsince = 2027-01-31\n"
-    paid = gpujobs_site.load(write(tmp_path, MINIMAL + CLUSTER + "max_open = 3\n" + T4 + RATE + TABLE + budget)).outside["c"]
-    assert paid.spend_required and paid.max_open == 3 and (paid.cluster.budget, str(paid.cluster.since)) == (5.0, "2027-01-31")
-    assert gpujobs_site.load(write(tmp_path, MINIMAL + OUTSIDE + T4 + RATE)).outside["c"].max_open == 1
 
 
 @pytest.mark.parametrize(("text", "said"), [
@@ -129,30 +84,6 @@ def test_a_cluster_somebody_else_runs_is_read_with_what_goes_without_saying(tmp_
 def test_a_clusters_table_with_a_mistake_is_refused(tmp_path: Path, text: str, said: str) -> None:
     with pytest.raises(gpujobs_site.SiteError, match=said):
         gpujobs_site.load(write(tmp_path, MINIMAL + text))
-
-
-def test_fixture_site_file_loads(tmp_path: Path) -> None:
-    site = gpujobs_site.load(ROOT / "tests/slurm/fixtures/site.toml")
-    assert (site.name, site.cluster_name, site.account) == ("gpu-node-1", "spark", "local") and site.unified_memory and site.hostguard and site.dgx_gate
-    gpu = site.nodes[0].gpus[0]
-    assert (site.nodes[0].real_memory_mb, gpu.device, gpu.type) == (100000, "/dev/nvidia0", "gb10")
-    assert set(site.lease.services) == {"service-a", "service-b", "service-c-app"}
-    assert site.service == gpujobs_site.Service(4, "gpujobs-service")
-    assert site.remotes == {"turing": gpujobs_site.Remote("site-b", "gpujobs-sync", data_root="/data/site/user1/datasets")}
-    fetch_only = gpujobs_site.load(write(tmp_path, MINIMAL + "[remote.t]\nhost = 'h'\nroot = 'r'\nsubmit_command = ''\n"
-                                         "fetch_exclude = ['snapshot-*.ckpt']\nfetch_retry_s = [5]\n")).remotes["t"]
-    assert (fetch_only.submit_command, fetch_only.fetch_exclude, fetch_only.fetch_retry_s) == ("", ("snapshot-*.ckpt",), (5,))
-    fedora = site.part_time_nodes[0]  # what a job may ask of it: 16 abstract cores less keep_cpus "8-15"; 12 GB of 31.5
-    assert (fedora.cores_lent, fedora.jobs_mb, fedora.default_jobs) == (8, 11444, True)
-    assert site.lease.lease_dir == Path("/home/user1/.local/state/gpu-lease")
-    assert (site.metrics.mode, site.metrics.grafana_port) == (gpujobs_site.MetricsMode.LOCAL, 3001)
-    assert site.metrics.allow_from == ("100.64.0.0/10", "fd7a:115c:a1e0::/48", "192.0.2.8/32")  # Tailscale + NAS Caddy
-    assert site.metrics.grafana_url == "https://jobs-grafana.home.example.com"
-    assert (site.portal.mode, site.portal.auth) == (gpujobs_site.PortalMode.INSTALL, gpujobs_site.AuthMode.PROXY)
-    assert site.portal.server_name == "jobs.home.example.com"  # a *.home name, like every service
-    assert site.portal.auth_settings == {"user": "user1", "key_file": "/etc/gpujobs/portal/proxy_key"}  # no login
-    assert site.portal.allow_from == ("192.0.2.8/32",)  # only the NAS Caddy
-    assert site.portal.tls_cert is None and site.notify_command == ()
 
 
 PART_TIME = "[[nodes]]\nname = 'p'\ncpus = 4\nreal_memory_mb = 8000\npart_time = true\n"

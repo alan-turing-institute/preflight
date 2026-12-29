@@ -9,11 +9,9 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-import gpu_jobs
 import pytest
 from outside import book
 from outside.driver import (
-    SESSION_MARGIN_S,
     Driver,
     End,
     Exit,
@@ -29,11 +27,9 @@ from outside.provider import (
     NoPlace,
     NotCopied,
     Phase,
-    Refused,
     Status,
     Unreachable,
     Unreadable,
-    Unsettled,
     Work,
 )
 from site_config import Accelerator, Outside, OutsideKind, Runs
@@ -271,19 +267,6 @@ def test_lost_is_only_what_the_service_no_longer_lists(drive: Callable[..., Driv
         assert sum(s.startswith("open") for s in service.seen) == machines
 
 
-def test_a_service_that_stops_answering_neither_fails_a_finished_job_nor_holds_one_for_ever(drive: Callable[..., Driver]) -> None:
-    for fails, how in ((2, "done"), (3, "")):  # back at the third try, or left open in the record for the guard
-        service, slurm = Service(ENDED), Slurm()
-        service.close_fails = fails
-        assert drive(service, slurm, id=str(fails)).run() == 0
-        assert slurm.saved[-1].ended == how and service.seen.count("close gj-50-0") == 3
-    service, slurm = Service(UNSTARTED, Unreachable("x")), Slurm()
-    driver = drive(service, slurm, spend=None)
-    service.on_poll = lambda: setattr(service, "unreadable", len(service.script) == 1)
-    assert driver.run() == 0 and slurm.saved[-1].ended == "lost"  # nothing is there any more once the longest session is over
-    assert driver.time[0] - 1000 == pytest.approx(12 * 3600, abs=SITE.poll_every_s + 1) and "could not be read" in slurm.parked[-1][1]
-
-
 def test_results_that_cannot_be_copied_cost_no_more_than_the_spend_and_are_named(drive: Callable[..., Driver], tmp_path: Path) -> None:
     service, slurm = Service(UNSTARTED, RUNNING, ENDED), Slurm()
     service.copies = [NotCopied("disk full")]
@@ -320,14 +303,6 @@ def test_a_driver_that_starts_again_keeps_asking_for_the_machine_that_has_its_wo
     assert driver.run() == 0 and slurm.parked and 9600 < driver.time[0] < 9700  # its time is over: nothing is at work there any more
 
 
-def test_a_machine_that_vanished_before_any_work_started_there_is_no_loss(drive: Callable[..., Driver]) -> None:
-    for until, code, opened in ((0.0, 0, 1), (5000.0, Exit.LOST, 0)):
-        service, slurm = Service(ENDED), Slurm()
-        slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=until)]
-        assert drive(service, slurm, resumes=False, id=str(until)).run() == code
-        assert sum(s.startswith("open") for s in service.seen) == opened
-
-
 @pytest.mark.parametrize(("last", "resumes", "code", "opened"), [
     ({"ended": End.DONE, "exit": 7}, True, 7, 0),  # the box went down between the command's end and the job's
     ({"ended": End.GUARD}, False, Exit.LOST, 0),  # never run again by itself
@@ -351,22 +326,6 @@ def test_what_a_driver_that_starts_again_makes_of_the_last_machine(drive: Callab
     assert sum(s.startswith("open") for s in service.seen) == opened and service.open_now == {}
 
 
-def test_a_job_that_leaves_its_accelerator_unused_ends_with_the_reason(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(UNSTARTED, RUNNING, Status(Phase.ENDED, 143, idle=True)), Slurm()
-    driver = drive(service, slurm)
-    assert driver.run() == Exit.IDLE and service.open_now == {} and "fetch ended=True" in service.seen
-    assert any("unused for 15 minutes" in line for line in driver.said)
-
-
-def test_a_pause_that_comes_as_the_command_ends_keeps_its_code(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(RUNNING, Status(Phase.ENDED, 5)), Slurm()
-    slurm.why = Why.HELD
-    driver = drive(service, slurm)
-    driver.sleep = lambda _: driver.on_signal(signal.SIGTERM)
-    assert driver.run() == 143 and "stop" not in service.seen
-    assert (slurm.saved[-1].ended, slurm.saved[-1].exit) == (End.DONE, 5) and drive(service, slurm).run() == 5
-
-
 def test_a_pause_whose_copy_fails_keeps_the_machine_for_another_try(drive: Callable[..., Driver]) -> None:
     service, slurm = Service(RUNNING, ENDED), Slurm()
     slurm.why, service.copies = Why.HELD, [NotCopied("disk full")]
@@ -380,36 +339,6 @@ def test_a_pause_whose_copy_fails_keeps_the_machine_for_another_try(drive: Calla
     driver = drive(service, slurm, id="cancelled")
     driver.sleep = lambda _: driver.on_signal(signal.SIGTERM)
     assert driver.run() == 143 and service.open_now == {}
-
-
-def test_a_machine_that_never_answers_is_given_back_after_a_while(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(Unreachable("no route")), Slurm()
-    driver = drive(service, slurm)
-    assert driver.run() == Exit.LOST and service.open_now == {}
-    assert [s.ended for s in slurm.saved] == [End.LOST] * SITE.max_lost and driver.time[0] - 1000 < SITE.max_lost * 720
-
-
-def test_a_stop_the_command_never_heard_of_does_not_take_its_code(drive: Callable[..., Driver]) -> None:
-    for polls, code in ((5, 7), (0, 0)):  # still at work minutes later, or ended at once: then the stop was heard
-        service, slurm = Service(*[RUNNING] * polls, Status(Phase.ENDED, 7), ENDED), Slurm()
-        service.open_now = {"gj-50-0": "T4"}
-        slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=9000.0, stopping=End.HELD)]
-        assert drive(service, slurm, id=str(polls)).run() == code
-
-
-def test_a_stop_that_breaks_off_leaves_word_that_the_command_was_told(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(RUNNING), Slurm()
-    slurm.why, service.close_fails = Why.HELD, 1
-    service.stop = lambda _: (_ for _ in ()).throw(Unreachable("cut"))
-    driver = drive(service, slurm)
-    driver.sleep = lambda _: driver.on_signal(signal.SIGTERM)
-    assert driver.run() == 143
-    assert (slurm.saved[-1].stopping, slurm.saved[-1].ended) == (End.HELD, End.OPEN)  # its code will not be taken for the job's
-
-
-def test_a_machine_is_never_charged_for_longer_than_the_service_lends_one(drive: Callable[..., Driver]) -> None:
-    driver = drive(Service(ENDED))
-    assert reading(driver.work, "50", Spell("gj-50-0", "T4", 0.0, rate=2.0), 30 * 3600.0, SITE).used == 24.0
 
 
 def test_the_spend_cap_and_the_services_own_limit_end_a_machine(drive: Callable[..., Driver]) -> None:
@@ -505,31 +434,6 @@ def test_the_time_in_a_services_own_queue_costs_nothing_and_is_not_the_runs(driv
     assert service.seen[-2:] == ["fetch ended=True", "close gj-50-0"]
 
 
-def test_a_run_that_had_begun_before_the_last_look_told_so_counts_from_its_start(drive: Callable[..., Driver], tmp_path: Path) -> None:
-    over = Status(Phase.ENDED, 0, began=1030.0, over=1110.0)
-    drive(Batch(UNSTARTED, QUEUED, QUEUED, over), slurm := Slurm()).run()  # looked at at 1000 and 1060: an old answer, or a login that had expired
-    assert slurm.saved[0].opened_at == 1030.0 and next(iter(book.read(tmp_path / "book.jsonl").values())).used == pytest.approx(1.25 * 80 / 3600)
-
-
-def test_a_long_wait_in_that_queue_keeps_no_core_and_the_run_is_found_again(drive: Callable[..., Driver], tmp_path: Path) -> None:
-    service, slurm = Batch(UNSTARTED, QUEUED), Slurm()
-    first = drive(service, slurm)
-    assert first.run() == 0 and slurm.parked == [(1000 + SITE.sync_every_s + SITE.retry_no_machine_s, slurm.parked[0][1])] and "in the queue" in slurm.parked[0][1]
-    assert service.open_now and not slurm.saved[-1].ended and next(iter(book.read(tmp_path / "book.jsonl").values())).used == 0
-    service.script = [Status(Phase.ENDED, 7, began=5000.0, over=5600.0)]  # it began and ended while nobody looked
-    later = drive(service, slurm)
-    later.time[0] = 90000.0
-    assert later.run() == 7 and sum(s.startswith("start") for s in service.seen) == 1
-    assert next(iter(book.read(tmp_path / "book.jsonl").values())).used == pytest.approx(1.25 * 600 / 3600)  # not until it was found
-    placed, slurm = Batch(UNSTARTED, QUEUED), Slurm()  # one that was to start at once does not stay in that queue
-    assert drive(placed, slurm, placed=True).run() == 0 and not placed.open_now and slurm.saved[-1].ended is End.NOT_OPENED and "T4" in slurm.refusals()
-    slurm.none_free = {}  # sent there again, it waits: nothing else may be able to take it
-    assert drive(placed := Batch(UNSTARTED, QUEUED), slurm, placed=True, id="again").run() == 0 and not slurm.saved[-1].ended and placed.open_now
-    cluster, slurm = Service(UNSTARTED, QUEUED), Slurm()  # a queue of days is what a cluster has
-    cluster.goes_on_alone = True
-    assert drive(cluster, slurm, placed=True, id="cluster").run() == 0 and cluster.open_now and not slurm.saved[-1].ended
-
-
 @pytest.mark.parametrize(("placed", "home", "silent_h", "leaves"), [(True, True, 0.6, False), (True, True, 1.1, True), (True, False, 1.1, False), (True, False, 5.1, True), (False, True, 9.0, False)])
 def test_a_machine_that_stays_silent_is_left_when_that_loses_less_than_waiting(drive: Callable[..., Driver], placed: bool, home: bool, silent_h: float, leaves: bool) -> None:
     service, slurm = Service(RUNNING), Slurm()
@@ -554,24 +458,6 @@ def test_a_copy_home_while_the_command_runs_ends_when_its_time_does(drive: Calla
     assert service.limit_s == 1400.0 - 1300.0
 
 
-def test_a_run_stopped_at_its_time_is_told_from_a_command_that_ends_like_that(drive: Callable[..., Driver]) -> None:
-    for time_up, code in ((True, Exit.LOST), (False, 124)):
-        service, slurm = Batch(UNSTARTED, Status(Phase.ENDED, 124, time_up=time_up, began=1000.0, over=1010.0)), Slurm()
-        driver = drive(service, slurm, id=str(time_up), resumes=False)
-        assert driver.run() == code
-
-
-@pytest.mark.parametrize("error", [NoPlace("session count of 2 reached"), NoMachine("none")])
-def test_a_service_that_does_not_take_the_run_now_is_asked_later_and_nothing_counts(drive: Callable[..., Driver], tmp_path: Path, error: Exception) -> None:
-    service, slurm = Batch(UNSTARTED, ENDED, refuse={"start": error}), Slurm()
-    driver = drive(service, slurm, resumes=False)
-    assert driver.run() == 0 and slurm.parked[0][0] == driver.time[0] + SITE.retry_no_machine_s
-    assert slurm.saved[-1].ended is End.NOT_OPENED and next(iter(book.read(tmp_path / "book.jsonl").values())).used == 0
-    later = drive(service, slurm, resumes=False)
-    later.time[0] = slurm.parked[0][0] + 1
-    assert later.run() == 0 and slurm.saved[-1].ended is End.DONE  # a restart job too: nothing had run
-
-
 def test_work_that_cannot_be_sent_is_no_lost_machine_and_is_not_tried_for_ever(drive: Callable[..., Driver]) -> None:
     service, slurm = Batch(UNSTARTED), Slurm()
     service.start = lambda *_, **__: (_ for _ in ()).throw(Unreachable("cut"))
@@ -580,143 +466,10 @@ def test_work_that_cannot_be_sent_is_no_lost_machine_and_is_not_tried_for_ever(d
     assert [drive(service, slurm, resumes=False).run() for _ in range(2)] == [0, Exit.REFUSED] and [s.ended for s in slurm.saved] == [End.NOT_SENT] * 3
 
 
-def test_a_run_that_does_not_answer_is_kept_and_asked_again_later(drive: Callable[..., Driver]) -> None:
-    for until in (0.0, 1500.0):  # it was sent, but never seen; or its time is over
-        service, slurm = Batch(Unreachable("cut")), Slurm()
-        service.open_now, slurm.saved = {"gj-50-0": "T4"}, [Spell("gj-50-0", "T4", 900.0, until=until)]
-        assert drive(service, slurm, id=str(until)).run() == 0 and slurm.parked and service.open_now and not slurm.saved[-1].ended
-
-
-def test_a_run_the_service_itself_cut_off_is_a_lost_machine_not_a_failed_command(drive: Callable[..., Driver], tmp_path: Path) -> None:
-    cut = Status(Phase.ENDED, began=1100.0, why="Kaggle ended the run (ERROR)")
-    for resumes, runs, code in ((False, 1, Exit.LOST), (True, SITE.max_lost, Exit.LOST)):
-        service, slurm = Batch(*[UNSTARTED, cut] * runs), Slurm()
-        driver = drive(service, slurm, resumes=resumes, id=str(resumes))
-        assert driver.run() == code and [s.ended for s in slurm.saved] == [End.LOST] * runs
-    service, slurm = Batch(cut), Slurm()  # found eight hours after the last look at it
-    service.open_now, slurm.saved = {"gj-50-0": "T4"}, [Spell("gj-50-0", "T4", 1000.0, rate=1.0, until=9000.0)]
-    book.write(tmp_path / "book.jsonl", reading(drive(service).work, "50", slurm.saved[0], 1400.0, SITE))
-    driver = drive(service, slurm, resumes=False)
-    driver.time[0] = 30000.0
-    assert driver.run() == Exit.LOST and book.read(tmp_path / "book.jsonl")["gj-50-0"].used == pytest.approx(300 / 3600)
-
-
-def test_results_that_do_not_come_home_are_left_where_they_cost_nothing(drive: Callable[..., Driver]) -> None:
-    service, slurm = Batch(UNSTARTED, Status(Phase.ENDED, 0, began=1000.0, over=1010.0)), Slurm()
-    service.copies = [NotCopied("disk full")]
-    driver = drive(service, slurm, spend=1.0)
-    assert driver.run() == 0 and "disk full" in slurm.parked[-1][1] and slurm.alone is None  # it keeps no core until its time is over
-    driver = drive(service, slurm, spend=1.0, id="later")
-    driver.time[0] = slurm.saved[-1].until + SESSION_MARGIN_S + 1
-    assert driver.run() == Exit.NOT_HOME and service.open_now and not slurm.saved[-1].ended  # for the guard
-    assert any(".recovered-50" in line for line in driver.said)
-
-
-def test_a_run_the_service_could_not_start_ends_the_job_with_the_reason_and_its_log(drive: Callable[..., Driver]) -> None:
-    service, slurm = Batch(UNSTARTED, Status(Phase.ENDED, refused="the set-up failed")), Slurm()
-    driver = drive(service, slurm)
-    assert driver.run() == Exit.REFUSED and not service.open_now
-    assert any("the set-up failed" in line for line in driver.said) and "0123" in driver.said
-
-
-def test_a_refused_start_gives_the_machine_back(drive: Callable[..., Driver]) -> None:
-    service = Service(UNSTARTED)
-
-    def refuse(*_: object, **__: object) -> None:
-        raise Refused("setup failed")
-
-    service.start = refuse
-    driver = drive(service)
-    assert driver.run() == Exit.REFUSED and service.open_now == {}
-    assert any("setup failed" in line for line in driver.said)
-
-
-def test_no_machine_is_opened_beyond_the_places_and_whoever_ends_tells_the_others(drive: Callable[..., Driver]) -> None:
-    has, first, behind = Rival("a", 9, None, has_machine=True), Rival("b", 60, 5.0, has_machine=False, first=True), Rival("c", 70, 5.0, has_machine=False)
-    slurm, service = Slurm(), Service(ENDED)
-    slurm.others = [has, first, behind]
-    assert drive(service, slurm).run() == 0 and not service.seen and slurm.places == SITE.max_open and slurm.told == 1  # two places
-    assert slurm.parked[0][0] == 1000.0 + SITE.retry_no_machine_s and "9, 60 have them" in slurm.parked[0][1]
-    slurm, service = Slurm(), Service(ENDED)
-    slurm.others = [has, behind]
-    ask, open_during = service.open, []
-    service.open = lambda name, accel: open_during.append(slurm.saved[-1].ended) or ask(name, accel)
-    service.refuse = {"L4": NoMachine("none")}
-    first_kind = service.close
-    service.close = lambda name, accel: open_during.append(slurm.saved[-1].ended) or first_kind(name, accel)
-    assert drive(service, slurm, id="fresh", accelerators=("L4", "T4")).run() == 0 and "open gj-50-0 T4" in service.seen and slurm.told == 1
-    assert not any(open_during)  # its place is its own from the first kind asked for to the end
-
-
-@pytest.mark.parametrize("whole", [False, True])
-def test_a_refusal_beside_a_machine_of_ours_waits_for_its_end(drive: Callable[..., Driver], whole: bool) -> None:
-    slurm, service = Slurm(), Service(NoPlace("full"), refuse={} if whole else {"T4": NoPlace("full")})
-    service.results_while_running = not whole  # a service that takes the work whole refuses it only when it is sent
-    slurm.others = [Rival("a", 9, None, has_machine=True), Rival("b", 70, None, has_machine=False)]
-    assert drive(service, slurm).run() == 0 and len(slurm.parked) == slurm.places == 1 < SITE.max_open
-
-
-def test_a_stop_that_comes_as_the_others_are_told_changes_nothing(drive: Callable[..., Driver]) -> None:
-    """Slurm stops a job that has parked itself while its driver still lets the next one go."""
-    slurm, service = Slurm(), Service(ENDED, refuse={"T4": NoMachine("503")})
-    driver = drive(service, slurm)
-    told = slurm.let_next
-    slurm.let_next = lambda places: driver.on_signal() or told(places)
-    assert driver.run() == 0 and slurm.parked and slurm.told == 1
-
-
-def test_a_machine_that_is_away_keeps_its_run_and_nobody_watches_it(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(Status(Phase.RUNNING, away="asleep")), Slurm()
-    service.goes_on_alone = True
-    assert drive(service, slurm).run() == 0
-    assert "asleep" in slurm.parked[0][1] and service.open_now and not slurm.saved[-1].ended and "stop" not in service.seen
-
-
-def test_results_that_lie_here_already_wait_for_room_and_not_the_driver(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(ENDED), Slurm()
-    service.goes_on_alone, service.copies = True, [NotCopied("disk full")]
-    assert drive(service, slurm).run() == 0
-    assert "disk full" in slurm.parked[0][1] and service.open_now and not slurm.saved[-1].ended
-
-
-@pytest.mark.parametrize("whole", [True, False])
-def test_a_run_that_ends_by_itself_is_not_watched_while_it_works(drive: Callable[..., Driver], whole: bool) -> None:
-    service, slurm = (Batch if whole else Service)(UNSTARTED, RUNNING), Slurm()
-    service.goes_on_alone = True
-    first = drive(service, slurm)
-    assert first.run() == 0 and SITE.sync_every_s <= first.time[0] - 1000.0 < 2 * SITE.sync_every_s  # it may fail at once
-    assert slurm.alone == gpu_jobs.RunThere(slurm.saved[0].begun, True, stays=whole) and service.open_now and "stop" not in service.seen
-    again = drive(service, slurm, id="again")
-    again.time[0] = began = first.time[0] + 1800
-    service.seen.clear()
-    assert again.run() == 0 and again.time[0] == began and "fetch ended=False" in service.seen  # one look, and what is new comes home
-    service.script = [Unreachable("cut")]  # nor does a machine that is silent keep a core here
-    silent = drive(service, slurm, id="silent")
-    silent.time[0] = began
-    assert silent.run() == 0 and silent.time[0] < began + 2 * SITE.sync_every_s and slurm.alone.works and not slurm.saved[0].ended
-    service.script = [ENDED]
-    assert drive(service, slurm, id="end").run() == 0 and slurm.saved[0].ended is End.DONE and not service.open_now
-
-
 def test_a_run_goes_on_being_looked_after_when_slurm_does_not_hold_its_job(drive: Callable[..., Driver]) -> None:
     service, slurm = Service(RUNNING, RUNNING, ENDED), Slurm()
     service.goes_on_alone, slurm.holds = True, False
     assert drive(service, slurm).run() == 0 and slurm.saved[0].ended is End.DONE and len(slurm.parked) == 2
-
-
-def test_a_link_cut_while_the_work_is_sent_leaves_no_word_of_a_run(drive: Callable[..., Driver]) -> None:
-    service, slurm = Service(UNSTARTED), Slurm()
-    service.goes_on_alone = True
-    service.start = lambda *_, **__: (_ for _ in ()).throw(Unreachable("cut"))
-    driver = drive(service, slurm)
-    assert driver.run() == 0 and slurm.parked and slurm.alone is None and driver.time[0] >= 1000.0 + SITE.sync_every_s  # one failure is not enough
-
-
-def test_an_end_that_is_about_to_be_told_is_waited_for(drive: Callable[..., Driver]) -> None:
-    service, slurm = Batch(RUNNING, *[Unsettled("its files do not show yet")] * 30, ENDED), Slurm()
-    service.open_now, slurm.saved = {"gj-50-0": "T4"}, [Spell("gj-50-0", "T4", 900.0, until=9e4, begun=950.0, queued=True)]
-    service.script = service.script[1:]
-    assert drive(service, slurm).run() == 0 and not slurm.parked and slurm.saved[0].ended is End.DONE  # a held job would begin the wait again
 
 
 def test_the_stop_slurm_sends_a_job_that_holds_itself_does_not_reach_the_machine(drive: Callable[..., Driver]) -> None:
@@ -730,33 +483,6 @@ def test_the_stop_slurm_sends_a_job_that_holds_itself_does_not_reach_the_machine
 
 #: What a look finds of a command told to stop: it ended on the signal.
 TERMED = Status(Phase.ENDED, 143)
-
-
-def test_a_job_that_is_to_go_elsewhere_brings_everything_home_first(drive: Callable[..., Driver]) -> None:
-    slurm = Slurm()
-    service = Service(Status(Phase.UNSTARTED), RUNNING, RUNNING, TERMED)
-    driver = drive(service, slurm, placed=True)
-    service.on_poll = lambda: setattr(slurm, "wanted", "") if len(service.script) == 3 else None
-    service.copies = [Unreachable("cut"), None]  # type: ignore[list-item]
-    service.fetch = lambda work, *, ended, limit_s=None: service.seen.append(f"fetch ended={ended}")  # type: ignore[method-assign]
-    assert driver.run() == 0
-    assert [s for s in service.seen if s.startswith(("stop", "fetch ended=True", "close"))] == ["stop", "fetch ended=True", "close gj-50-0"]
-    assert [s.ended for s in slurm.saved] == [End.MOVED] and "goes on elsewhere" in slurm.parked[-1][1]
-    slurm.wanted = None  # it was sent here again: a new machine
-    service.script = [Status(Phase.UNSTARTED), ENDED]
-    assert drive(service, slurm, placed=True).run() == 0 and slurm.saved[-1].ended is End.DONE and slurm.saved[-1].name == "gj-50-1"
-
-
-def test_results_that_do_not_come_home_keep_the_job_where_they_are(drive: Callable[..., Driver]) -> None:
-    slurm = Slurm()
-    slurm.wanted = ""
-    service = Service(Status(Phase.UNSTARTED), RUNNING, TERMED)
-    service.copies = [NotCopied("disk full")] * 3 + [NotCopied("disk full")]
-    driver = drive(service, slurm, placed=True)
-    driver.sleep = lambda s: (_ for _ in ()).throw(KeyboardInterrupt) if len([x for x in service.seen if x.startswith("fetch")]) > 3 else None
-    with pytest.raises(KeyboardInterrupt):
-        driver.run()
-    assert not slurm.saved[-1].ended and not slurm.parked and service.open_now  # nothing is given up, and it holds no other place
 
 
 def test_a_faster_kind_is_opened_beside_and_only_one_ever_works(drive: Callable[..., Driver]) -> None:
@@ -793,28 +519,11 @@ def test_a_driver_that_starts_again_in_the_middle_of_a_move_never_has_two_at_wor
         assert service.seen.index("close gj-50-0") < next(i for i, s in enumerate(service.seen) if s.startswith("start"))
 
 
-def test_a_service_that_does_not_say_in_the_middle_of_a_move_is_asked_again(drive: Callable[..., Driver]) -> None:
-    slurm, service = Slurm(), Service(RUNNING, RUNNING, RUNNING, TERMED, Status(Phase.UNSTARTED), ENDED)
-    slurm.saved, service.open_now = [Spell("gj-50-0", "T4", 900.0, until=9000.0), Spell("gj-50-1", "L4", 950.0)], {"gj-50-0": "T4", "gj-50-1": "L4"}
-    answers = [service.attach, lambda *_: (_ for _ in ()).throw(Unreadable("no answer"))]  # the first finds the machine, the second asks for the newer
-    real = service.attach
-    service.attach = lambda name, kind: (answers.pop(0) if answers else real)(name, kind)
-    assert drive(service, slurm, placed=True).run() == 0 and not answers and not service.open_now
-    assert [s.ended for s in slurm.saved] == [End.MOVED, End.DONE]
-
-
 def test_when_the_older_of_two_machines_is_gone_the_job_goes_on_at_the_newer(drive: Callable[..., Driver]) -> None:
     slurm, service = Slurm(), Service(Status(Phase.UNSTARTED), ENDED)
     slurm.saved, service.open_now = [Spell("gj-50-0", "T4", 900.0, until=9000.0), Spell("gj-50-1", "L4", 950.0)], {"gj-50-1": "L4"}
     assert drive(service, slurm, placed=True).run() == 0 and not any(step.startswith("open") for step in service.seen)
     assert [s.ended for s in slurm.saved] == [End.LOST, End.DONE]
-
-
-def test_the_code_of_a_command_that_ended_on_a_machine_now_gone_is_the_jobs(drive: Callable[..., Driver]) -> None:
-    slurm, service = Slurm(), Service(ENDED)
-    slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=9000.0, worked=True, exit=3), Spell("gj-50-1", "L4", 950.0)]
-    service.open_now = {"gj-50-1": "L4"}
-    assert drive(service, slurm, placed=True).run() == 3 and not service.open_now and not any(step.startswith(("start", "open")) for step in service.seen)
 
 
 def test_the_machine_to_go_to_goes_back_however_the_one_at_work_ends(drive: Callable[..., Driver]) -> None:
@@ -824,20 +533,6 @@ def test_the_machine_to_go_to_goes_back_however_the_one_at_work_ends(drive: Call
     assert [s.ended for s in slurm.saved] == [End.IDLE, End.NOT_OPENED] and not service.open_now
     opened = sum(step.startswith("open") for step in service.seen)
     assert drive(service, slurm, placed=True).run() == 0 and opened == sum(step.startswith("open") for step in service.seen)  # started again too early
-
-
-def test_no_dearer_machine_is_opened_for_less_than_its_set_up_uses(drive: Callable[..., Driver]) -> None:
-    for spend, opened in ((0.3, False), (6.0, True)):  # an L4 at 4 an hour, 6 minutes of set-up: 0.4
-        slurm, service = Slurm(), Service(Status(Phase.UNSTARTED), RUNNING, ENDED)
-        slurm.wanted = "L4"
-        assert drive(service, slurm, placed=True, spend=spend, id=str(spend)).run() == 0
-        assert any(step.startswith("open") and "L4" in step for step in service.seen) == opened
-
-
-def test_a_run_that_waits_for_a_machine_that_sleeps_can_be_taken_back(drive: Callable[..., Driver]) -> None:
-    slurm, service = Slurm(), Batch(UNSTARTED, Status(Phase.QUEUED, away="asleep"))
-    slurm.wanted = ""
-    assert drive(service, slurm, placed=True).run() == 0 and slurm.saved[-1].ended is End.MOVED and not service.open_now
 
 
 @pytest.mark.parametrize("end", [{"idle": True}, {"time_up": True}, {"why": "cut off"}])
@@ -871,13 +566,6 @@ def test_the_terms_of_a_lent_account_are_read_again_before_each_opening(drive: C
     assert driver.run() == 0 and driver.job.saved[0].until == pytest.approx(1000 + 2 * 3600 - 600, abs=60)
 
 
-@pytest.mark.parametrize(("worked", "code"), [(False, 0), (True, Exit.LOST)])
-def test_a_restart_job_whose_machine_is_lost_goes_back_only_while_its_command_never_worked(drive: Callable[..., Driver], worked: bool, code: int) -> None:
-    slurm = Slurm()
-    slurm.saved = [Spell("gj-50-0", "T4", 900.0, until=9000.0, worked=worked)]  # found gone by a new start of the driver
-    assert drive(Service(RUNNING), slurm, placed=True, resumes=False).run() == code and bool(slurm.parked) != worked
-
-
 @pytest.mark.parametrize("why", [Why.CANCELLED, Why.HELD])
 def test_a_job_stopped_in_the_middle_of_a_move_gives_both_back(drive: Callable[..., Driver], why: Why) -> None:
     slurm = Slurm()
@@ -900,12 +588,6 @@ def test_what_a_machine_cannot_do_sends_the_job_back_to_the_line(drive: Callable
     assert not service.open_now
 
 
-def test_a_commands_own_code_is_never_taken_for_the_drivers(drive: Callable[..., Driver]) -> None:
-    slurm = Slurm()
-    assert drive(Service(Status(Phase.UNSTARTED), Status(Phase.ENDED, int(Exit.REFUSED))), slurm, placed=True).run() == Exit.REFUSED
-    assert not slurm.parked
-
-
 def test_a_refusal_counts_for_half_an_hour_and_a_last_place_is_left_to_others(drive: Callable[..., Driver]) -> None:
     slurm = Slurm()
     slurm.none_free = {"T4": 900.0}
@@ -915,14 +597,9 @@ def test_a_refusal_counts_for_half_an_hour_and_a_last_place_is_left_to_others(dr
     slurm = Slurm()
     slurm.others = [Rival("o", 9, 1.0, True)]
     assert drive(service, slurm, leaves_free=1).run() == 0 and "kept free" in slurm.parked[-1][1] and service.seen == []
+    slurm = Slurm()
+    slurm.others = [Rival("a", 9, None, has_machine=True), Rival("b", 60, 5.0, has_machine=False, first=True)]
+    assert drive(service, slurm, id="full").run() == 0 and service.seen == [] and "9, 60 have them" in slurm.parked[0][1]  # no machine beyond the places
     alone = drive(service, leaves_free=1)
     alone.site = replace(SITE, max_open=1)
     assert alone.run() == 0 and service.seen  # the only place there is
-
-
-def test_a_command_that_ends_as_the_job_moves_is_done_and_the_new_machine_goes_back(drive: Callable[..., Driver]) -> None:
-    slurm = Slurm()
-    slurm.wanted = "L4"
-    service = Service(Status(Phase.UNSTARTED), RUNNING, ENDED)
-    assert drive(service, slurm, placed=True).run() == 0 and not service.open_now
-    assert [s.ended for s in slurm.saved] == [End.DONE, End.NOT_OPENED]

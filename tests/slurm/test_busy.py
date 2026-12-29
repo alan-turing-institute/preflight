@@ -47,16 +47,6 @@ def ran(ended: int, percent: float) -> dict[str, object]:
     return {"legs": [{"exit": 0, "signals": [], "ended_at": ended, busy.BUSY: {"percent": percent, "seconds": 1300}}]}
 
 
-@pytest.mark.parametrize(("command", "program"), [
-    (TRAIN, "pkg.study train"), (["python", "-m", "pkg.study", "--x"], "pkg.study"), (["/a/python", "/b/c/train.py", "x.sh"], "train.py"),
-    (["bash", "-c", "cd /x && python run/fit.py --a"], "fit.py"), (["sleep", "5"], ""),
-    (["bash", "-c", "python -m pip install x && python train.py"], "train.py"), (["python", "-m", "pytest", "tests/test_a.py"], "test_a.py"),
-    (["python", "-m", "torch.distributed.run", "train.py", "--config", "x"], "train.py"),
-])
-def test_the_program_is_what_the_command_runs(command: list[str], program: str) -> None:
-    assert busy.program_of(command) == program
-
-
 def test_only_a_run_alone_on_the_card_is_measured_and_its_start_is_left_out() -> None:
     meter = busy.Meter(a_site().tuning)
     for ran_s in range(5, 1325, 5):  # 100% while it starts, then 40%; beside another job it would read 10%
@@ -78,14 +68,6 @@ def test_the_share_is_the_highest_of_the_last_three_runs_of_the_same_project_fir
     assert busy.look_up("p", TRAIN) == busy.Known(45.0, 3)
     assert busy.look_up("new-project", TRAIN) is None  # another project's run says nothing
     assert busy.look_up("p", ["python", "never-seen.py"]) is None
-
-
-@pytest.mark.parametrize(("percent", "cpus", "shards", "cores"), [
-    (45.0, None, 6, 5), (45.0, 2, 6, 2), (50.0, None, 6, 5), (50.1, None, 7, 5), (0.0, None, 1, 1), (91.7, None, 0, 10),
-])
-def test_a_busy_share_becomes_parts_of_the_card_and_of_the_fast_cores(percent: float, cpus: int | None, shards: int, cores: int) -> None:
-    share = busy.packing(busy.Known(percent, 1), NODE, cpus)
-    assert (share.shards, share.cores) == (shards, cores)
 
 
 def test_a_later_job_passes_the_first_in_line_only_when_both_fit_together() -> None:

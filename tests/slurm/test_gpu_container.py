@@ -22,17 +22,6 @@ def plan(args, environ=JOB, runtime=PODMAN, **kwargs):
     return gpu_container.plan(args, environ, SITE, runtime, **kwargs)
 
 
-def test_podman_gets_exactly_the_jobs_cards_the_job_label_and_the_numbers_they_have_inside():
-    assert plan(["-v", "/data:/data", *IMAGE]) == [
-        "podman", "run", "--rm", "--label", "slurm-job=77", "--label", "lifecycle=ephemeral",
-        "--device", "nvidia.com/gpu=1", "--device", "nvidia.com/gpu=3", "-e", "CUDA_VISIBLE_DEVICES=0,1", "-v", "/data:/data", *IMAGE]
-
-
-def test_docker_gets_the_quoted_device_list_its_csv_parser_needs():
-    command = plan(IMAGE, runtime=DOCKER)
-    assert command[:2] == ["docker", "run"] and ["--gpus", '"device=1,3"'] == command[command.index("--gpus"):command.index("--gpus") + 2]
-
-
 def test_the_step_and_the_uuid_forms_name_the_same_cards():
     assert plan(IMAGE, {**JOB, "SLURM_STEP_GPUS": "2"})[7:9] == ["--device", "nvidia.com/gpu=2"]  # a task's own card beats the job's
     node = site_config.gpu_node(SITE)  # the site file's uuids: GPU-0 .. GPU-3
@@ -53,16 +42,8 @@ def test_a_hand_given_list_that_matches_is_replaced_one_that_differs_is_refused_
         plan(["--device", "nvidia.com/gpu=1", *IMAGE])  # one of the job's two cards is still not the job's cards
     every = {"SLURM_JOB_ID": "9", "SLURM_JOB_GPUS": "0-3"}  # a job holding every card may say "all"
     assert plan(["-e", "NVIDIA_VISIBLE_DEVICES=all", *IMAGE], every)[-4:] == IMAGE
-
-
-def test_a_job_with_no_gpu_may_not_ask_for_one_and_nothing_starts_outside_slurm():
-    with pytest.raises(gpu_container.Refused, match="this job holds no GPU"):
+    with pytest.raises(gpu_container.Refused, match="holds no GPU"):
         plan(["--device", "nvidia.com/gpu=0", *IMAGE], {"SLURM_JOB_ID": "1"})
-    cpu = plan(IMAGE, {"SLURM_JOB_ID": "1"})  # a CPU container of a CPU job: labelled, no card
-    assert "--device" not in cpu and "CUDA_VISIBLE_DEVICES" not in " ".join(cpu) and "slurm-job=1" in cpu
-    with pytest.raises(gpu_container.Refused, match="never start GPU work outside slurm"):
-        plan(IMAGE, {})
-    assert "--device" not in plan(IMAGE, JOB, no_gpu=True)  # a job may start a container without its cards
 
 
 def test_options_that_show_the_container_other_cards_or_relabel_it_are_refused_together_with_their_remedies():

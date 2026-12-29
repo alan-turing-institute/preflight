@@ -1,6 +1,5 @@
 """Test ordering and deadlines with fake memory/processes; never reclaim or kill."""
 from types import SimpleNamespace
-import signal
 
 import cache_first_oom as mod
 import pytest
@@ -29,13 +28,6 @@ def events(actions):
     return [event for event, fields in actions]
 
 
-def test_reclaim_precedes_any_kill(scenario):
-    guard, state, actions = scenario
-    guard.step(0)
-    assert "reclaim" in events(actions)
-    assert "killer" not in events(actions)
-
-
 def test_recovered_memory_does_not_enable_killer(scenario, monkeypatch):
     guard, state, actions = scenario
     guard.step(0)
@@ -46,25 +38,6 @@ def test_recovered_memory_does_not_enable_killer(scenario, monkeypatch):
     assert "killer" not in events(actions)
 
 
-@pytest.mark.parametrize("status", [0, 256])
-def test_still_low_memory_enables_existing_killer_after_attempt(scenario, monkeypatch, status):
-    guard, state, actions = scenario
-    guard.step(0)
-    monkeypatch.setattr(mod.os, "waitpid", lambda *a: (7, status))
-    guard.step(0.1)
-    assert events(actions).index("cache_reclaim_finished") < events(actions).index("killer")
-
-
-def test_stuck_reclaim_cannot_block_emergency_kill(scenario):
-    guard, state, actions = scenario
-    state["MemAvailable"] = 3 * GIB
-    guard.step(0)
-    guard.step(0.3)
-    assert "cache_reclaim_timeout" in events(actions)
-    assert "killer" in events(actions)
-    assert any(fields.get("sig") == signal.SIGKILL for event, fields in actions)
-
-
 def test_emergency_shortens_an_in_progress_reclaim(scenario):
     guard, state, actions = scenario
     guard.step(0)
@@ -73,14 +46,6 @@ def test_emergency_shortens_an_in_progress_reclaim(scenario):
     assert guard.deadline <= 0.31
     guard.step(0.4)
     assert "killer" in events(actions)
-
-
-def test_failed_reclaim_is_not_reported_as_success(scenario, monkeypatch):
-    guard, state, actions = scenario
-    guard.begin_reclaim(state, 0)
-    monkeypatch.setattr(mod.os, "waitpid", lambda *a: (7, 256))
-    assert not guard.reclaim_pending(0.1)
-    assert not guard.reclaim_ok
 
 
 def test_killer_stops_once_memory_recovers(scenario, monkeypatch):

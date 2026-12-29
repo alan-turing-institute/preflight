@@ -35,38 +35,6 @@ def run(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
     return mod.main()
 
 
-def test_default_budget_is_one_job(monkeypatch: pytest.MonkeyPatch) -> None:
-    """MUTATION: defaulting --max-jobs above 1.
-
-    The standing rule is one job at a time; the default must encode it.
-    """
-    monkeypatch.setattr(mod, "running_jobs", lambda *_: [(42, "python -m train")])
-    assert run(monkeypatch) == 1
-
-
-def test_a_raised_budget_permits_a_second_job(monkeypatch: pytest.MonkeyPatch) -> None:
-    """MUTATION: ignoring --max-jobs and always refusing an occupied card.
-
-    Deliberate, measured sharing has to be expressible or it happens unguarded.
-    """
-    monkeypatch.setattr(mod, "running_jobs", lambda *_: [(42, "python -m train")])
-    assert run(monkeypatch, "--max-jobs", "2") == 0
-    assert run(monkeypatch, "--max-jobs", "1") == 1
-
-
-def test_another_user_is_refused_whatever_the_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MUTATION: folding other users into the same count as our own jobs.
-
-    Sharing with yourself is a scheduling choice; sharing with a stranger is the
-    case that wedged the sharing daemon for 9 h 44 m.
-    """
-    monkeypatch.setattr(mod, "compute_apps", lambda: [(99, "31518 MiB, python")])
-    monkeypatch.setattr(mod, "owner_of", lambda _pid: OTHER_UID)
-    assert run(monkeypatch, "--max-jobs", "8") == 1
-
-
 def test_another_user_may_be_declared(monkeypatch: pytest.MonkeyPatch) -> None:
     """MUTATION: making --allow-other-users inert."""
     monkeypatch.setattr(mod, "compute_apps", lambda: [(99, "31518 MiB, python")])

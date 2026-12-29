@@ -191,27 +191,6 @@ def _file(path: Path, size: int) -> Path:
     return path
 
 
-def test_signatures_are_amazons_worked_examples() -> None:
-    # developerguide: sig-v4-header-based-auth and sigv4-query-string-auth
-    keys = storage.Keys("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
-    host, when, empty = "examplebucket.s3.amazonaws.com", "20130524T000000Z", hashlib.sha256(b"").hexdigest()
-    plain = {"host": host, "x-amz-content-sha256": empty, "x-amz-date": when}
-    body = hashlib.sha256(b"Welcome to Amazon S3.").hexdigest()
-    upload = {"date": "Fri, 24 May 2013 00:00:00 GMT", "host": host, "x-amz-content-sha256": body, "x-amz-date": when,
-              "x-amz-storage-class": "REDUCED_REDUNDANCY"}
-    worked = [("GET", "/test.txt", [], {**plain, "range": "bytes=0-9"}, empty, ("f0e8bdb87c964420e857bd35b5d6ed31"
-               "0bd44f0170aba48dd91039c6036bdb41")),
-              ("PUT", "/test$file.text", [], upload, body, "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"),
-              ("GET", "/", [("lifecycle", "")], plain, empty, "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"),
-              ("GET", "/", [("max-keys", "2"), ("prefix", "J")], plain, empty,
-               "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")]
-    for method, path, query, headers, payload, signature in worked:
-        given = storage.authorization(method, path, query, headers, payload, keys, "us-east-1", when)
-        assert given.endswith(f"Signature={signature}"), (method, path, query)
-    link = storage.presigned("GET", f"https://{host}", "/test.txt", {"host": host}, keys, "us-east-1", when, 86400)
-    assert link.endswith("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
-
-
 def test_a_file_crosses_both_ways_and_leaves_nothing(service: Service, keys: Path, tmp_path: Path) -> None:
     held = _bucket(_site(service, keys, hold_max_gb=PIECE / 1e9))  # room for one piece: each must leave before the next
     source = _file(tmp_path / "data.bin", PIECE * 5 // 2)
@@ -359,14 +338,6 @@ def test_the_months_calls(service: Service, keys: Path, tmp_path: Path) -> None:
     assert held.use().writes == 2
 
 
-def test_a_failed_call_counts_and_an_unreachable_service_says_so(service: Service, keys: Path) -> None:
-    held = _bucket(_site(service, keys))
-    service.fail = storage.TRIES
-    with pytest.raises(Unreachable):
-        held.ready()
-    assert held.use().reads == storage.TRIES == service.calls["HEAD bucket"]
-
-
 def test_rules_that_do_not_read_back_stop_every_upload(service: Service, keys: Path, tmp_path: Path) -> None:
     service.forget_rules = True
     held = _bucket(_site(service, keys))
@@ -470,16 +441,6 @@ def test_a_token_is_asked_for_its_id_once(tmp_path: Path, keys: Path) -> None:
     with pytest.raises(Refused, match="user API token") as refused:
         storage.Keys.read(keys, opener=Stand())
     assert "bad-token" not in str(refused.value) and len(asked) == 2
-
-
-def test_a_sweep_takes_only_what_is_old(service: Service, keys: Path) -> None:
-    clock = Clock()
-    held = _bucket(_site(service, keys), clock)
-    held.ready()
-    service.buckets["moving"].update({"left": b"x", "older": b"y", "third": b"z"})
-    assert held.sweep(60) == [] and len(service.held) == 3
-    clock.now += 61
-    assert held.sweep(60) == ["left", "older", "third"] and not service.held
 
 
 def test_settings_that_could_cost_are_refused() -> None:

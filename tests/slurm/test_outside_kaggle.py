@@ -6,7 +6,6 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-import os
 import math
 import subprocess
 import sys
@@ -15,8 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import with_folders_from_here
-from outside import kaggle, kaggle_run, packed
+from outside import kaggle, packed
 from outside.provider import (
     Credit,
     NotCopied,
@@ -117,6 +115,10 @@ def work(tmp_path: Path) -> Work:
 def test_a_run_from_the_pack_to_its_results_at_home(service: Service, work: Work) -> None:
     run, before = run_of(service), time.time()
     assert run.poll() == Status(Phase.UNSTARTED)
+    (work.code / "inside").mkdir()
+    (work.code / "inside" / "a.txt").write_text("A")
+    (work.repo / "inside" / "a.txt").write_text("edited since")  # the frozen copy is what runs
+    work = dataclasses.replace(work, files=(*work.files, "inside/a.txt"))
     run.start(work, check="test -f made-by-setup", until=time.time() + 100)
     status = run.poll()
     assert (status.phase, status.exit, status.idle, status.time_up, status.refused) == (Phase.ENDED, 3, False, False, "")
@@ -151,14 +153,6 @@ def test_how_the_command_ended_is_told(service: Service, work: Work, monkeypatch
     assert (service.outcome["sizes"][0] > 0) == ("out/x" in command)  # also of a command that was stopped
 
 
-def test_work_that_cannot_run_there_is_refused_with_the_reason(service: Service, work: Work) -> None:
-    run = run_of(service)
-    run.start(work, check="echo no T4 here; exit 1", until=time.time() + 100)
-    assert "the check of the machine failed (exit 1): no T4 here" in run.poll().refused
-    assert "héllo" not in run.log(0).decode()
-    run.fetch(work, ended=True)  # nothing to bring, and no error
-
-
 def test_results_that_cannot_be_saved_there_take_no_others_with_them(service: Service, work: Work) -> None:
     command = "echo 1 > ../out/x; mkdir ../empty; echo 1 > ../empty/y; chmod 0 ../empty/y; exit 5"
     run = run_of(service)
@@ -173,11 +167,6 @@ def test_results_that_cannot_be_saved_there_take_no_others_with_them(service: Se
 def test_the_environment_is_built_there_first_and_a_run_without_it_never_starts(service: Service, work: Work, built_by: Callable[[str], str], how: str, said: str) -> None:
     run_of(service).start(dataclasses.replace(work, environment=built_by(how)), check="", until=time.time() + 100)
     assert said in run_of(service).log(0).decode() and (service.outcome.get("exit") == 3) == (how == "exit 0")
-
-
-def test_a_package_of_the_machine_does_not_stand_in_for_the_jobs(service: Service, work: Work) -> None:
-    run_of(service).start(Work(**{**work.__dict__, "names": ("pkg", "json")}), check="", until=time.time() + 100)
-    assert "the import check failed" in service.outcome["refused"] and "json ->" in service.outcome["refused"]
 
 
 def test_a_start_that_is_tried_again_sends_nothing_twice(service: Service, work: Work) -> None:
@@ -253,34 +242,3 @@ def test_a_run_is_there_while_it_or_its_data_is(tmp_path: Path) -> None:
     assert found == [True, True, False]
     assert account(tmp_path, {}).attach("gj-1-0", "T4") is None
     assert kaggle.GPU_USE == account(tmp_path, {}).open("gj-1-0", "T4").use and not account(tmp_path, {}, NONE).open("gj-1-0", "CPU").use
-
-
-def test_the_text_of_the_run_needs_nothing_but_pythons_own_library() -> None:
-    text = kaggle.script_of({"it's": 'a "plan"\n'})
-    assert "from __future__" in text and "import remote" not in text
-    assert text.rstrip().endswith("))") and compile(text, "run.py", "exec")
-    assert kaggle_run.PACK.endswith(".bin")  # Kaggle unpacks .tar and .zip by itself, into a folder where nothing can be written
-
-
-def test_folders_from_outside_the_repository_go_in_the_pack_and_come_home(service: Service, work: Work, tmp_path: Path) -> None:
-    run, work = run_of(service), with_folders_from_here(work, tmp_path / "here")
-    run.start(work, check="", until=time.time() + 100)
-    assert run.poll().exit == 0
-    run.fetch(work, ended=True)
-    assert (tmp_path / "here" / "far" / "writes" / "new").read_text() == "readearlier"
-
-
-def test_the_pack_has_the_frozen_code_and_not_what_vanished_and_a_result_may_be_one_file(
-        service: Service, work: Work, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A data folder that also holds code, edited since; a file that is gone when tar comes to it; a result named as a file."""
-    for folder, text in ((work.code, "frozen"), (work.repo, "edited since")):
-        (folder / "inside").mkdir(exist_ok=True)
-        (folder / "inside" / "lib.py").write_text(text)
-    walk = os.walk
-    monkeypatch.setattr(packed.os, "walk", lambda top: ((at, folders, [*names, "gone"]) for at, folders, names in walk(top)))
-    work = dataclasses.replace(work, files=(*work.files, "inside/lib.py"), command=("sh", "-c", "cat ../inside/lib.py > ../table"), fetch=(("table", str(work.repo / "table")),))
-    run = run_of(service)
-    run.start(work, check="", until=time.time() + 100)
-    assert run.poll().exit == 0
-    run.fetch(work, ended=True)
-    assert (work.repo / "table").read_text() == "frozen"

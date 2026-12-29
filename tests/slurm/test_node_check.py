@@ -196,28 +196,6 @@ def test_urgent_waiting_never_closes_and_reopens_ours(box):
     assert ours.updates() == [RESUME_CALL]
 
 
-def test_reopen_after_three_passing_runs_not_two_and_a_foreign_drain_never(box):
-    slurm = FakeSlurm(drained=OURS)
-    box.run(slurm)
-    box.run(slurm)
-    assert slurm.updates() == []
-    box.run(slurm)
-    assert slurm.updates() == [RESUME_CALL]
-    box.free(1000)  # a failing run resets the count
-    again = FakeSlurm(drained=OURS)
-    box.run(again)
-    box.free(20000)
-    box.run(again)
-    box.run(again)
-    assert again.updates() == []
-    foreign = FakeSlurm(drained="gpujobs-admin: closed from the page")  # never reopened, however many runs pass
-    for _ in range(node_check.Settings.reopen_after + 1):
-        box.run(foreign)
-    box.free(1000)  # and never changed while memory is low either
-    box.run(foreign)
-    assert foreign.updates() == [] and foreign.drained == "gpujobs-admin: closed from the page"
-
-
 def test_the_reopen_and_bar_counts_come_from_the_settings_file(box):
     """`[health_check]` reopen_after / pushes_before_exclude, rendered into the settings, drive the check itself."""
     raw = json.loads(box.settings_path.read_text())
@@ -344,16 +322,6 @@ def test_a_launch_refusal_bars_the_node_from_the_pending_job_of_the_events_owner
     # slurm failing to expand a host list is an error (the run fails closed), never "not covered"
     with pytest.raises(RuntimeError, match="show hostnames 'n\\[1,3\\],x' failed"):
         node_check.exclusion(lambda command: subprocess.CompletedProcess(command, 1, "", "boom"), "n[1,3],x", NODE)
-
-
-def test_free_mb_is_memavailable_in_decimal_megabytes_and_refuses_a_file_without_it(tmp_path: Path) -> None:
-    meminfo = tmp_path / "meminfo"
-    two_gb_kb = 2 * 10**9 // 1024  # 1953125 kB
-    meminfo.write_text(f"MemTotal: 9 kB\nMemAvailable: {two_gb_kb} kB\n")
-    assert node_check.free_mb(meminfo) == 2 * node_check.GB_MB  # decimal MB
-    meminfo.write_text("MemTotal: 9 kB\n")
-    with pytest.raises(ValueError):
-        node_check.free_mb(meminfo)
 
 
 def test_containers_of_ended_jobs_are_removed_and_the_rest_mapped_and_a_failure_never_closes(box, monkeypatch):

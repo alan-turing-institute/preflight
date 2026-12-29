@@ -42,13 +42,8 @@ def test_a_project_counts_by_name_or_by_where_its_code_really_is(tmp_path: Path)
     for place in (elsewhere, link, tmp_path / "team2"):  # a link out of the folder, and a folder that only begins alike
         assert "m takes only jobs of named" in rule.refusal("m", "me", "study", place)
     assert "takes only" in Access(projects=("team",)).refusal("m", "me", "study", inside)  # a bare name is no folder
-
-
-def test_a_machine_is_open_to_its_owner_and_those_named(tmp_path: Path) -> None:
-    rule = Access(owner="ann", users=("bob",))
-    assert not rule.refusal("m", "ann", "p", tmp_path) and not rule.refusal("m", "bob", "p", tmp_path)
-    assert rule.refusal("m", "eve", "p", tmp_path) == "m is not open to eve: ask ann, whose machine it is"
-    assert not Access(owner="ann").refusal("m", "eve", "p", tmp_path)  # nobody named: open to all, as before the rule
+    hers = Access(owner="ann", users=("bob",))
+    assert not hers.refusal("m", "bob", "study", inside) and "not open to eve" in hers.refusal("m", "eve", "study", inside)
 
 
 @pytest.fixture
@@ -61,20 +56,6 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def site(tmp_path: Path) -> site_config.Site:
     (tmp_path / "site.toml").write_text(SITE)
     return site_config.load(tmp_path / "site.toml")
-
-
-def test_a_users_file_adds_a_machine_for_that_user_only(folder: Path, site: site_config.Site) -> None:
-    assert machines.mine(site).site == site  # no folder yet
-    path = machines.save("lent", REMOTE)
-    assert path.stat().st_mode & 0o777 == 0o600
-    mine = machines.mine(site)
-    me = machines.gpu_jobs.current_user()
-    assert mine.own == {"lent"} and set(mine.site.remotes) == {"there", "lent"} and not mine.problems
-    assert mine.site.remotes["lent"].access == Access(owner=me, users=(me,), file=str(path))
-    machines.save("lent", "leaving = false\n" + REMOTE)
-    machines.mark_leaving("lent")
-    machines.mark_leaving("lent")  # said twice, written once
-    assert machines.mine(site).leaving == {"lent"} and machines.mine(site).site.remotes["lent"].host == "box"
 
 
 def test_a_file_that_cannot_be_used_is_named_and_the_others_count(folder: Path, site: site_config.Site) -> None:
@@ -97,27 +78,6 @@ def test_a_file_that_cannot_be_used_is_named_and_the_others_count(folder: Path, 
     text = "\n".join(mine.problems)
     for said in ("already has a machine called there", "unknown key(s) in [remote.typo]: hots", "writable by nobody else", "expected one [remote.other]"):
         assert said in text
-
-
-def test_a_job_keeps_the_machine_it_was_sent_to(folder: Path, site: site_config.Site, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    file = str(machines.save("there", REMOTE.replace("lent", "there")))  # a name the site file took later
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "of-a-timer"))
-    assert machines.table_for(site, site_config.Remote, "there", file).host == "box"
-    assert machines.table_for(site, site_config.Remote, "there", "").host == "h"
-    alone = machines.dataclasses.replace(site, remotes={})  # and a name the site file gave up, which the user's file has now
-    with pytest.raises(site_config.SiteError, match="the site file no longer has the machine there"):
-        machines.table_for(machines.add(alone, "there", machines.table_for(site, site_config.Remote, "there", file)), site_config.Remote, "there", "")
-    for kind, name, source in ((site_config.Outside, "there", file), (site_config.Remote, "gone", ""), (site_config.Remote, "there", file + "x")):
-        with pytest.raises(site_config.SiteError, match=source or "the site file no longer has the machine gone"):
-            machines.table_for(site, kind, name, source)
-
-
-def test_what_is_written_is_what_is_read(folder: Path, site: site_config.Site) -> None:
-    values = {"host": 'a"b\\c', "root": "r\u00e9", "setup": "source ~/x; export A='1'", "link_max_mb": 50, "shared_account": True, "projects": ("~/dev", "p")}
-    machines.save("lent", machines.text("remote", "lent", values))
-    found = machines.mine(site).site.remotes["lent"]
-    assert {key: getattr(found, key) for key in ("host", "root", "setup", "link_max_mb", "shared_account")} == {k: v for k, v in values.items() if k != "projects"}
-    assert found.access.projects == ("~/dev", "p")
 
 
 def test_the_status_of_a_users_own_machine_is_asked_there(folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

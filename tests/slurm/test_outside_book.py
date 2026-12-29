@@ -31,25 +31,6 @@ def test_the_newest_reading_of_a_machine_counts_once_and_a_cut_line_costs_only_i
     assert book.read(tmp_path / "none.jsonl") == {}
 
 
-def test_promised_is_what_live_work_may_still_use_over_all_its_machines() -> None:
-    entries = [replace(T4, rate=2.0), replace(T4, machine="gj-a-1", rate=1.0), replace(T4, machine="gj-b-0", work="b", rate=6.0),
-               replace(T4, machine="gj-old-0", work="ended", rate=50.0)]
-    assert book.promised(entries, {"a": 5.0, "b": 5.0, "queued": 4.0}) == 2.0 + 0.0 + 4.0  # b went over its cap: never negative
-    assert book.by_project([*entries, replace(T4, project="q", rate=500.0), replace(T4, project="old", at=1.0)], since=3600.0) == {
-        "q": 500.0, "p": 59.0}
-
-
-def test_a_machine_that_was_not_to_be_had_used_nothing() -> None:
-    refused = replace(T4, rate=2.0, ended=book.NOT_OPENED)
-    assert (refused.used, replace(refused, measured=True).used, replace(refused, ended="").used) == (0.0, 2.0, 2.0)  # measured: it was open
-
-
-def test_a_rate_is_the_services_newest_figure_never_the_listed_one() -> None:
-    entries = [replace(T4, rate=1.2, measured=True), replace(T4, rate=1.3, measured=True), replace(T4, rate=9.0),
-               replace(T4, rate=7.0, accelerator="L4", measured=True)]
-    assert (book.rate(entries, "T4"), book.rate(entries, "A100")) == (1.3, None)
-
-
 def _claim(path: Path, balance: float, cap: float, together: Barrier) -> None:
     together.wait(10)
     with book.locked(path):

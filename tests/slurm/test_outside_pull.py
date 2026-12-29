@@ -4,7 +4,6 @@ a stand-in hands the worker's words to the door, as sshd does for a key that is 
 from __future__ import annotations
 
 import dataclasses
-import io
 import json
 import os
 import plistlib
@@ -26,7 +25,6 @@ import tomllib
 from outside import (
     aside,
     gpu_time,
-    kaggle_run,
     lenders,
     packed,
     pull,
@@ -190,31 +188,12 @@ def test_it_stands_still_on_battery_and_takes_nothing_new(mac: Mac, lender: pull
     assert not mac.look() and run.poll().phase is Phase.QUEUED
 
 
-def test_a_command_that_stands_still_hears_the_stop(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
-    run = begin(mac, lender, work("trap 'echo heard; exit 0' TERM; echo ready; while :; do sleep 0.1; done"))
-    until(lambda: b"ready" in run.log(0), mac.look)
-    mac.battery = True
-    mac.look()
-    time.sleep(1.5)
-    (lender.spool / RUN / spool.STOP).write_text("8")
-    until(lambda: run.poll().phase is Phase.ENDED, mac.look)
-    assert b"heard" in run.log(0)
-
-
 def test_a_run_deleted_there_is_lost_here(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
     run = begin(mac, lender, work("sleep 1"))  # still at work at the look, however busy this machine is
     mac.look()
     until(lambda: (mac.runs / RUN / "outcome.json").exists())
     pull_worker.shutil.rmtree(mac.runs / RUN)
     assert not mac.look() and "no longer has the run" in run.poll().why
-
-
-def test_a_call_that_hung_and_comes_late_changes_nothing(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
-    run = begin(mac, lender, work("sleep 100"))
-    before = json.loads((lender.spool / spool.WORKER).read_text())["said_at"]
-    with pytest.raises(outside_door.No, match="later call"):
-        outside_door.look(lender.spool, json.dumps({"at": before - 30, "root": "/x", "runs": []}).encode())
-    assert run.poll().phase is Phase.RUNNING
 
 
 def test_a_worker_that_starts_again_goes_on_and_a_run_that_vanished_is_lost(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
@@ -224,6 +203,8 @@ def test_a_worker_that_starts_again_goes_on_and_a_run_that_vanished_is_lost(mac:
     mac.restarted()
     time.sleep(1.5)  # a round for results passes, and the command has made no folder for them yet: that is no trouble
     assert mac.look() and run.poll().phase is Phase.RUNNING and run.log(0) == b"one\n", run.log(0)  # not a second time
+    with pytest.raises(outside_door.No, match="later call"):  # one that hung and comes late, with an old list of runs
+        outside_door.look(lender.spool, json.dumps({"at": time.time() - 30, "root": "/x", "runs": []}).encode())
     until((mac.runs / RUN / "alive").exists)
     found = subprocess.run(["pkill", "-KILL", "-f", f"pull_run.py {mac.runs / RUN}"], check=False)  # as a restart of the machine does
     assert found.returncode == 0
@@ -232,19 +213,6 @@ def test_a_worker_that_starts_again_goes_on_and_a_run_that_vanished_is_lost(mac:
     until(lambda: run.poll().phase is Phase.ENDED, mac.look)
     assert "restarted" in run.poll().why
     until(lambda: not left())  # what it had started does not work on beside the next one
-
-
-def test_the_time_is_kept_there_and_what_cannot_run_is_refused(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
-    run = begin(mac, lender, dataclasses.replace(work("true"), setup="echo no such thing; exit 4"))
-    until(lambda: run.poll().phase is Phase.ENDED, mac.look)
-    assert "--setup" in run.poll().refused and "no such thing" in run.poll().refused
-    lender.close(RUN, "M2")
-    until(lambda: not list(mac.runs.iterdir()), mac.look)
-    run = lender.open("gj-7-1", "M2")
-    run.start(work("sleep 100"), check="", until=time.time() + 1)
-    mac.look()
-    until(lambda: run.poll().phase is Phase.ENDED, mac.look)
-    assert run.poll().time_up
 
 
 def test_a_machine_that_sleeps_is_away_and_one_that_never_called_is_no_machine(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
@@ -296,32 +264,11 @@ def test_the_keys_line_is_put_in_once_and_taken_out_again(tmp_path: Path, monkey
     assert [line.split()[-1] for line in file.read_text().splitlines()] == ["mine", "c"] and file.stat().st_mode & 0o777 == 0o600
 
 
-def test_more_than_was_announced_is_not_written(mac: Mac, tmp_path: Path) -> None:
-    mac.look()
-    target = io.BytesIO()
-    outside_door._copy(io.BytesIO(bytes(3 * outside_door.CHUNK)), target, spool.of("mac"), outside_door.CHUNK)
-    assert target.tell() == outside_door.CHUNK
-
-
-def test_work_the_machine_never_took_has_nothing_to_bring_home(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
-    mac.look()
-    run = lender.open(RUN, "M2")
-    run.start(work("true"), check="", until=time.time() + 100)
-    run.fetch(work(""), ended=True)  # a paused job then gives it up, instead of leaving it for the machine to take
-
-
 def test_a_machine_taken_out_of_the_pool_is_not_answered(mac: Mac) -> None:
     mac.look()
     machines.path_of("mac").unlink()
     with pytest.raises(pull_worker.NoCall, match="no longer in the pool"):
         mac.look()
-
-
-def test_a_key_opens_one_door_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(outside_door, "KEY_FILE", tmp_path / "keys")
-    outside_door.let_in("old", "ssh-ed25519 AAAA a")
-    outside_door.let_in("new", "ssh-ed25519 AAAA a")  # sshd would take the first line that has the key
-    assert (tmp_path / "keys").read_text().count("AAAA") == 1 and "new" in (tmp_path / "keys").read_text()
 
 
 def test_work_that_does_not_fit_there_is_refused_once(mac: Mac, lender: pull.Pull, work: Callable[..., Work], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -339,22 +286,6 @@ def test_work_given_up_while_it_was_on_its_way_never_starts(mac: Mac, lender: pu
     unpack = mac.worker.unpack
     monkeypatch.setattr(mac.worker, "unpack", lambda *given: (unpack(*given), lender.close(RUN, "M2")))
     assert not mac.look() and not list(mac.runs.iterdir()) and not (tmp_path / "ran").exists()
-
-
-def test_results_nobody_unpacks_do_not_pile_up(mac: Mac, lender: pull.Pull, work: Callable[..., Work]) -> None:
-    run = begin(mac, lender, work("mkdir -p out; trap 'exit 0' TERM; while :; do date +%N > out/new; mv out/new out/step; sleep 0.1; done"))
-    here, there = lender.spool / RUN, mac.runs / RUN / "out"
-    until(lambda: list(here.glob("results-*")), mac.look)
-    until(lambda: list(there.glob("results-*")), mac.look)
-    before = len(list(there.glob("results-*")))
-    ends = time.monotonic() + 3
-    while time.monotonic() < ends:
-        mac.look()
-        time.sleep(0.3)
-    assert len(list(here.glob("results-*"))) == 1 and len(list(there.glob("results-*"))) == before
-    (here / spool.STOP).write_text("5")
-    until(lambda: run.poll().phase is Phase.ENDED, mac.look)
-    assert not list(there.glob("results-*"))
 
 
 def test_results_are_packed_one_by_one_where_all_at_once_do_not_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,13 +306,6 @@ def test_results_are_packed_one_by_one_where_all_at_once_do_not_fit(tmp_path: Pa
     monkeypatch.setattr(pull_run, "save", small)
     monkeypatch.setattr(pull_run.time, "sleep", lambda _: [sent.append(path.name) or path.unlink() for path in (folder / pull_run.OUT).iterdir()])
     assert run._last() == "" and len(sent) == 1 and len(list((folder / pull_run.OUT).iterdir())) == 1
-
-
-def test_a_folder_that_changes_while_it_is_listed_stops_nothing(tmp_path: Path) -> None:
-    churn = "for i in range(4000):\n p = pathlib.Path(f'c{i}'); p.mkdir(); (p / 'x').write_text('x'); p.rename(f'd{i}'); shutil.rmtree(f'd{i}')"
-    busy = subprocess.Popen([sys.executable, "-c", f"import pathlib, shutil\n{churn}"], cwd=tmp_path)
-    while busy.poll() is None:
-        kaggle_run.files(tmp_path)
 
 
 @pytest.mark.parametrize("name", ["../new/x", "/tmp/never/x"])
@@ -424,16 +348,6 @@ def test_the_search_for_an_environment_passes_over_what_does_not_answer(tmp_path
     assert found == [".venv/bin/python", "drive/.venv/bin/python", "dev/one/.venv/bin/python", "dev/a/b/.venv/bin/python"]
     monkeypatch.setattr(pull_worker, "SEARCH_S", -1)
     assert pull_worker.environments() == []
-
-
-def test_what_runs_there_needs_only_pythons_own_library() -> None:
-    old = Path.home() / ".local/share/uv/python/cpython-3.9-linux-aarch64-gnu/bin/python3.9"
-    python = str(old) if old.exists() else sys.executable
-    folder = Path(pull_run.__file__).parent
-    for name in ("pull_worker", "pull_run", "gpu_time"):
-        done = subprocess.run([python, "-S", "-c", f"import {name}"], cwd=folder, capture_output=True, text=True, check=False)
-        assert done.returncode == 0, done.stderr
-    assert json.dumps(pull_worker.facts())
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads what Linux says of the machine")

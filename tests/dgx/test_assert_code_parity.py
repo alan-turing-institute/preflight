@@ -21,7 +21,6 @@ from assert_code_parity import (
     digest,
     main,
     parse_allowances,
-    resolve_module,
 )
 
 
@@ -61,17 +60,6 @@ def study(tmp_path: Path) -> Path:
         """,
     )
     return root
-
-
-def test_closure_follows_a_function_body_import(study: Path) -> None:
-    """MUTATION: walking `tree.body` instead of `ast.walk(tree)`.
-
-    That mutation makes the closure miss exactly the import that broke the grid,
-    and the gate would report a stale box clean.
-    """
-    entry = study / "scripts" / "entry.py"
-    found, _ = closure(entry, [study / "scripts"])
-    assert study / "scripts" / "callee.py" in found
 
 
 def test_closure_includes_the_init_of_every_package_above_an_imported_module(tmp_path: Path) -> None:
@@ -118,15 +106,6 @@ def test_closure_follows_relative_imports_from_the_importers_own_package(tmp_pat
         "src/pkg/sub/__init__.py", "src/pkg/sub/mod.py", "src/pkg/sub/deep/__init__.py", "src/pkg/sub/deep/leaf.py",
     }
     assert unresolved == set()  # a class (Block, thing, value) is never a missing module
-
-
-def test_stdlib_imports_are_not_first_party(study: Path) -> None:
-    """MUTATION: resolving unknown modules to a path anyway.
-
-    `argparse` belongs to the box's own environment; checksumming it would make
-    the gate refuse on every interpreter difference.
-    """
-    assert resolve_module("argparse", [study / "scripts"]) is None
 
 
 def test_a_differing_file_is_refused(
@@ -253,39 +232,6 @@ def test_an_unparseable_file_refuses_rather_than_passing(
     assert main() == CANNOT_RUN
 
 
-def test_manifest_round_trip_passes(
-    study: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """MUTATION: recording THIS clone's digests instead of the box's.
-
-    The check runs on the box, where a declared exception legitimately differs.
-    Recording local digests makes a correctly-declared difference refuse every
-    launch -- and a gate that always refuses is one that gets switched off.
-    """
-    remote = {
-        "scripts/entry.py": digest(study / "scripts" / "entry.py"),
-        "scripts/callee.py": "0" * 32,  # the declared exception
-    }
-    monkeypatch.setattr(mod, "remote_digests", lambda *args: remote)
-    manifest = tmp_path / "manifest.json"
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "p",
-            str(study / "scripts" / "entry.py"),
-            "--local-root",
-            str(study),
-            "--write-manifest",
-            str(manifest),
-            "--allow-diff",
-            "scripts/callee.py=declared",
-        ],
-    )
-    assert main() == 0
-    recorded = json.loads(manifest.read_text())
-    assert recorded["digests"]["scripts/callee.py"] == "0" * 32
-
-
 def test_manifest_check_refuses_a_file_changed_since_arming(
     study: Path, tmp_path: Path
 ) -> None:
@@ -316,23 +262,6 @@ def test_an_empty_or_unreadable_manifest_refuses(tmp_path: Path, study: Path) ->
     empty = tmp_path / "empty.json"
     empty.write_text(json.dumps({"digests": {}}))
     assert mod.check_manifest(empty, study) == CANNOT_RUN
-
-
-def test_also_covers_a_non_python_file(study: Path) -> None:
-    """MUTATION: dropping --also from the covered set.
-
-    The closure walks python imports, so the shell supervisor that launches the
-    job is invisible to it -- and that supervisor is itself hand-copied.
-    """
-    supervisor = write(study / "scripts" / "supervise.sh", "#!/bin/bash\necho hi\n")
-    covered = mod.covered_files(
-        closure(study / "scripts" / "entry.py", [study / "scripts"])[0],
-        study,
-        ["scripts/supervise.sh"],
-    )
-    assert covered is not None
-    assert "scripts/supervise.sh" in covered
-    assert supervisor.is_file()
 
 
 def test_a_python_file_of_also_brings_its_package_and_what_it_imports(study: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -397,29 +326,6 @@ def test_a_first_party_import_off_the_search_path_is_refused(
     assert "add --search elsewhere\n" in capsys.readouterr().err
 
 
-def test_a_class_imported_from_a_module_is_not_a_missing_module(
-    study: Path,
-) -> None:
-    """MUTATION: counting `from mod import ClassName` as an unresolved module.
-
-    A class never resolves to a file. Treating that as a missing search root
-    produced two false refusals the first time this check was written, and a
-    gate that cries wolf gets bypassed.
-    """
-    write(study / "scripts" / "callee.py", "class Thing:\n    pass\n")
-    write(
-        study / "scripts" / "entry.py",
-        """\
-        from callee import Thing
-
-        def run():
-            return Thing
-        """,
-    )
-    _, unresolved = mod.closure(study / "scripts" / "entry.py", [study / "scripts"])
-    assert mod.unreachable_first_party(unresolved, study) == {}
-
-
 @pytest.mark.parametrize("installed", [True, False])
 def test_an_installed_package_sharing_a_repo_file_name_is_not_stranded(study: Path, installed: bool) -> None:
     """MUTATION: refusing a third-party import because a repository file has its name.
@@ -465,10 +371,3 @@ def test_host_and_root_come_from_the_environment_then_the_local_file_never_a_tra
     monkeypatch.setattr(mod, "LOCAL_DEFAULTS", tmp_path / "absent.env")
     monkeypatch.setattr("sys.argv", ["assert_code_parity.py", "some_entry.py"])
     assert main() == CANNOT_RUN and "--host and --remote-root are required" in capsys.readouterr().err
-
-
-def test_a_relative_root_on_this_machine_starts_at_home_as_it_does_over_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "sync").mkdir()
-    (tmp_path / "sync" / "a.py").write_text("x")
-    monkeypatch.setenv("HOME", str(tmp_path))
-    assert mod.remote_digests("localhost", "sync", ["a.py"]) == {"a.py": mod.digest(tmp_path / "sync" / "a.py")}

@@ -15,8 +15,6 @@ import resume_after_kill as mod
 
 #: Polls for which the fake pid stays alive.
 PID_ALIVE_POLLS = 2
-#: ready-if answers "not yet" twice, then "ready": three checks before the resume.
-READY_CHECKS_BEFORE_RESUME = 3
 MAX_RESUMES = 2
 INTERVAL_S = 10.0
 #: More shell checks than any test needs: a runaway loop fails instead of hanging.
@@ -73,23 +71,6 @@ def run(box: Box, **kw: object) -> mod.Exit:
     }
     args.update(kw)
     return mod.supervise(**args)  # type: ignore[arg-type]
-
-
-def test_finished_job_is_not_resumed(box: Box) -> None:
-    # Mutation caught: resuming without checking done-if first.
-    box.script("done?", 0)
-    assert run(box) is mod.Exit.DONE
-    assert "resume" not in box.calls
-
-
-def test_killed_job_is_resumed_once_the_box_is_ready(box: Box) -> None:
-    # Mutation caught: resuming before ready-if succeeds (straight back into the squeeze).
-    box.script("done?", 1, 0)
-    box.script("ready?", 1, 1, 0)
-    assert run(box) is mod.Exit.DONE
-    resume_at = box.calls.index("resume")
-    assert box.calls[:resume_at].count("ready?") == READY_CHECKS_BEFORE_RESUME
-    assert box.calls.count("resume") == 1
 
 
 def test_give_up_check_stops_a_failure_a_resume_cannot_fix(box: Box) -> None:

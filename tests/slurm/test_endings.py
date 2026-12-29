@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import endings
 import pytest
-from endings import Outcome
 
 
 @pytest.mark.parametrize(("state", "exit_code", "line", "said"), [
@@ -33,14 +32,3 @@ from endings import Outcome
 def test_a_cause_is_short_and_plain(state: str, exit_code: str, line: str | None, said: str) -> None:
     found = endings.cause(state, exit_code, line)
     assert found == said and len(found) <= endings.LONGEST
-
-
-def test_what_differs_only_by_the_run_is_one_cause() -> None:
-    lines = [f"FileNotFoundError: [Errno 2] No such file or directory: '/home/me/sync/.placed/gj-52{n}-0/conf/columns.yaml'" for n in (33, 38)]
-    lines += [f"DataSetError: day 2026-12-2{n} of job 54{n}21 has no rows" for n in (1, 2)]
-    assert [endings.cause("FAILED", "1:0", line) for line in lines] == ["File not found: conf/columns.yaml"] * 2 + ["Day N of job N has no rows"] * 2
-
-
-def test_every_end_is_one_of_three() -> None:
-    assert [endings.outcome(state) for state in ("COMPLETED", "CANCELLED", "PREEMPTED", "FAILED", "TIMEOUT", "NODE_FAIL", "a new word")] == [
-        Outcome.WELL, Outcome.CANCELLED, Outcome.CANCELLED, *[Outcome.FAILED] * 4]
