@@ -770,7 +770,7 @@ class Underway:
     helping: frozenset[str] = frozenset()
     held_below: int | None = None
     stopping: frozenset[str] = frozenset()
-    looking: frozenset[str] = frozenset()  # jobs that only look at their run elsewhere (`jobs_view.run_there`): nothing makes way for that
+    looking: frozenset[str] = frozenset()  # jobs whose work elsewhere is looked after without a core (`outside/without_core.py`), or soon will be: nothing makes way for that
     rested: frozenset[str] = frozenset()  # running jobs that went on only lately after such a pause: not paused for one again yet
 
 

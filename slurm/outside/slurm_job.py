@@ -28,6 +28,8 @@ CANCELLED = "CANCELLED"
 PARKED = "parked.json"
 #: There once a driver has ended or parked itself: slurm shows its job as running for a while yet.
 OVER = "over.json"
+#: There once a driver outside slurm (`without_core`) is done with the job, which then only slurm can end.
+ENDS = "ends.json"
 #: There once a machine cannot serve this job, with the reason: `placement` never sends it there again.
 LEFT = "left.json"
 #: There while the service does not answer, with the time of the first look in vain.
@@ -94,11 +96,14 @@ class SlurmJob:
         newest = gpu_jobs.write_event(self.id, gpu_jobs.EventAction.PAUSE, reason=why, until=pauses.PauseEnd(at=int(until) + 1, own=True).saved(), **told)
         if left:  # a long run is looked at hundreds of times, and each page reads every event: the newest look stands for all
             gpu_jobs.forget_looks(self.id, but=newest)
+        return self._hold()
+
+    def _hold(self) -> bool:
         return gpu_jobs.run_slurm(["scontrol", "requeuehold", self.id]) == 0
 
     def begin(self) -> None:
         """A driver starts: what the last start of this job left about the waiting line is over."""
-        for name in (PARKED, OVER):
+        for name in (PARKED, OVER, ENDS):
             (self.folder / name).unlink(missing_ok=True)
 
     def let_next(self, places: int) -> None:

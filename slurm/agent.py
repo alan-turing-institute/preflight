@@ -451,15 +451,16 @@ class HoldBar:
 
     by: str
     level: levels.Level | None
+    brief: bool = False  # `by` only begins or ends work on another machine
 
     @property
     def rank(self) -> int:
         """Which of two bars holds more (`levels.rank`: no level holds every job)."""
         return levels.rank(self.level)
 
-    def saved(self) -> dict[str, str | None]:
+    def saved(self) -> dict[str, str | bool | None]:
         """As the state file keeps it."""
-        return {"job": self.by, "level": self.level}
+        return {"job": self.by, "level": self.level, **({"brief": True} if self.brief else {})}
 
 
 def _paused_for(value: object) -> dict[str, HoldBar]:
@@ -471,7 +472,7 @@ def _paused_for(value: object) -> dict[str, HoldBar]:
         if isinstance(entry, dict) and isinstance(entry.get("job"), str):
             level = entry.get("level")
             known = isinstance(level, str) and level in set(levels.Level)
-            found[job_id] = HoldBar(entry["job"], levels.Level(level) if known else None)
+            found[job_id] = HoldBar(entry["job"], levels.Level(level) if known else None, entry.get("brief") is True)
     return found
 
 
@@ -679,6 +680,7 @@ class Agent:
         self.dir = state_dir / "agent"
         self.metrics = state_dir / "metrics"
         self._mem_samples: dict[str, tuple[int, int]] = {}  # job -> (sum of memory samples, how many) since the agent saw it
+        self._driver_since: dict[str, float] = {}  # job that waits for a core only to use another machine -> since when
         self._cores_peak: dict[str, float] = {}  # job -> highest "cores now" this agent has seen for it
         self._cpu_prev: dict[str, tuple[float, float]] = {}  # job -> (wall time, cpu seconds) at the last sample
         self.requests = state_dir / "requests"
@@ -998,8 +1000,10 @@ class Agent:
                 print(f"[agent] {kind} {job_id} did not start {ROOM_WAIT_S:.0f} s after room was made; "
                       "giving its room back", flush=True)
         bar = self._bar(jobs)
+        drivers = [j for j in queue if j.waiting and self._drives_briefly(j)]
+        self._driver_since = {j.job_id: self._driver_since.get(j.job_id, now) for j in drivers}
         underway = gpu_jobs.Underway(frozenset(s.helping), bar.rank if bar is not None else None, self._stopping(),
-                                     frozenset(j.job_id for j in queue if j.waiting and self._drives_briefly(j) and jobs_view.run_there(j, gpu_jobs.events(j.job_id))),
+                                     frozenset(j.job_id for j in drivers if now - self._driver_since[j.job_id] < self.site.tuning.core_wait_s or jobs_view.run_there(j, gpu_jobs.events(j.job_id))),
                                      frozenset(j.job_id for j in queue if j.pausable and self._changed_for_s(j.job_id, gpu_jobs.GaveWay.RESUMED) < self.site.tuning.brief_pause_s))
         on_card = card_room.plan(queue, self._rules(), self._turn, s.turns, underway, frozenset(s.given_up), self._rests) if self._rules().node.gpus else gpu_jobs.Room()
         room = on_card
@@ -1092,7 +1096,7 @@ class Agent:
         for job_id in room.suspend:
             victim = jobs[job_id]
             s.suspended.append(job_id)  # write-ahead: a failed suspend is pruned at the next step
-            s.paused_for[job_id] = HoldBar(helped, room.level)
+            s.paused_for[job_id] = HoldBar(helped, room.level, bool(jobs[helped].outside))
             self._save_state()
             if call(self.scontrol, ["scontrol", "suspend", job_id]).returncode:  # kept: a timed-out call may have worked
                 errors.append(f"suspending job {job_id} for job {helped} failed; checked again at the next step")
@@ -1113,7 +1117,8 @@ class Agent:
         still waiting holds every job below its own level, so none takes its room; once it runs, a job paused for it holds
         only the jobs below the paused job's own level, so none of them takes its cores before it resumes, while every
         other job may use the cores still free (owner's mandate: no cores sacrificed; D23: nothing idle while jobs wait).
-        A job paused for a service job, or with no record, holds every level as D20 does."""
+        A job paused for a service job, or with no record, holds every level as D20 does; so does one paused for a job that begins or ends work
+        elsewhere, but only while that is so (29 December 2026: turned to run here, it kept all others held for as long as it ran)."""
         s = self.state
         bars = [extra] if extra is not None else []
         for job_id in s.helping:
@@ -1122,7 +1127,8 @@ class Agent:
                 bars.append(HoldBar(job_id, None if job.partition == gpu_jobs.Partition.SERVICE or job.outside else self._level_of(job)))
         for job_id in s.suspended:
             paused = s.paused_for.get(job_id)
-            if paused is None or paused.level is None or job_id not in jobs:
+            over = paused is not None and paused.brief and not (paused.by in jobs and self._drives_briefly(jobs[paused.by]))  # gone, or turned to run here
+            if paused is None or (paused.level is None and not over) or job_id not in jobs:
                 bars.append(HoldBar(paused.by if paused is not None and paused.by else job_id, None))
             else:
                 bars.append(HoldBar(paused.by or job_id, self._level_of(jobs[job_id])))

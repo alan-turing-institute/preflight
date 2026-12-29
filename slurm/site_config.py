@@ -584,6 +584,8 @@ class Tuning:
     busy_skip_s: float = 120.0  # ... its start left out; a run that ended cleanly counts once it was seen this long after it
     moved_again_after_s: float = 3600.0  # a low job put back for a higher one is left alone until its next run has lasted this long (D103)
     brief_pause_s: float = 600.0  # a CPU job paused so that others can begin work elsewhere: after this long no new one of them keeps it paused, and once it goes on it is left alone for as long
+    core_wait_s: float = 150.0  # a job that waits this long for a core only to begin or end work elsewhere has a CPU job paused for it: by then its user's own service has not taken it over (`outside/without_core.py`), or it only has to end
+    drivers_without_core: int = 8  # so many of those services work at once
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 

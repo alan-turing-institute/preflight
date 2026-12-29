@@ -961,6 +961,9 @@ def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_
     other = lq("6", NORMAL, state="PENDING", reason="Priority")
     world.queue = [*full, *drivers, other]
     world.step()
+    assert acts() == []  # their work there is looked after without a core; one that still waits then only has to end
+    world.t += world.agent.site.tuning.core_wait_s
+    world.step()
     assert acts() == [["hold", "6"], ["suspend", "2"]]  # nobody else takes its cores, and the others that need one keep their place
     world.writes.clear()
     held = dataclasses.replace(other, reason="JobHeldAdmin")
@@ -972,6 +975,8 @@ def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_
     world.step()
     assert acts() == []  # it takes a core that is free there
     world.t += world.agent.site.tuning.brief_pause_s + 1
+    world.step()  # slurm has a minute to start it
+    world.t += agent_module.ROOM_WAIT_S + 1
     world.step()
     assert acts() == [["hold", "13"]]  # else one after another could keep job 2 paused all night
     world.writes.clear()
@@ -985,6 +990,15 @@ def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_
     world.t += world.agent.site.tuning.brief_pause_s
     world.step()
     assert ["suspend", "2"] in acts()
+    world.writes.clear()
+    began = dataclasses.replace(late, state="RUNNING", cores=frozenset({"n1:0:2"}))
+    world.queue = [away, full[2], began, other]
+    world.step()
+    assert acts() == [["hold", "6"]]
+    world.writes.clear()
+    world.queue = [away, full[2], dataclasses.replace(began, outside="", partition="cpu_fill"), held]  # turned to run here, on job 2's core
+    world.step()
+    assert acts() == [["release", "6"]]  # 5876 and 5878, 29 December 2026: every other job was held for as long as that one ran
 
 
 def test_memory_short_requeues_a_resume_class_cpu_fill_job_and_never_a_restart_one(monkeypatch: pytest.MonkeyPatch) -> None:

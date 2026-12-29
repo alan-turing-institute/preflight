@@ -26,7 +26,7 @@ import slurm_release
 import specs
 import submit
 from conftest import a_reading, a_record
-from outside import files, slurm_job, submission
+from outside import files, slurm_job, submission, without_core
 from outside.arrivals import Arrivals
 from outside.driver import End, Spell
 from outside.lenders import CORES
@@ -574,19 +574,43 @@ def test_a_lent_machine_is_asked_for_the_folders_a_job_names(world: World, monke
     assert {str(tmp_path / "far" / "in"), str(tmp_path / "far" / "out")} <= set(judged) and not any(path.endswith("results") for path in judged)
 
 
-def test_a_full_machine_here_rules_no_other_out_when_a_running_job_can_make_way(world: World) -> None:
+@pytest.mark.parametrize("ends", [True, False])
+def test_with_every_core_taken_here_a_job_begins_its_work_elsewhere_without_one(world: World, monkeypatch: pytest.MonkeyPatch, *, ends: bool) -> None:
+    """29 December 2026: a GPU job, an urgent one and two drivers held all 20 cores, none may make way, and no job could leave for a free machine."""
     lend(world, gpus_free=1)
     world.gpu_free = world.core_free = False
     job = world.hand_in()
-    assert world.where(job) == "here"
-    node = world.site.full_nodes[0].name
-    world.jobs["50"] = gpu_jobs.QueuedJob("50", "cpu_fill", "RUNNING", "None", "q:resume:other", user="sam", cpus=5, level=levels.Level.HIGH, node=node)
-    world.site = dataclasses.replace(world.site, pause_lower_levels=True)
+    assert world.where(job) == "lent"  # at once, whatever runs here
+    monkeypatch.setattr(gpu_jobs, "read_queue", world.queue)
+    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda argv: world.change(argv[2], reason=gpu_jobs.Reason.HELD_USER.value, priority=0) or 0)
+    world.change(job, reason="Resources")
+    folder, begun = world.folder(job), []
+    serve = lambda at_work=0: without_core.start(world.site, world.queue(), at_work=lambda: at_work, run=lambda argv, *_: bool(begun.append(argv)) or True)  # noqa: E731
+    serve(world.site.tuning.drivers_without_core)
+    assert not begun  # so many at once and no more
+    serve()
+    assert [argv[-1] for argv in begun] == [job]
+
+    def drive(held: SlurmJob, _work: object) -> int:
+        held.begin()
+        assert world.jobs[job].held
+        world.step()  # the placer comes by before anything is written down there
+        serve()
+        assert world.where(job) == "lent" and world.jobs[job].held and len(begun) == 1
+        spell = Spell(f"gj-{job}-0", "gpu", world.now, until=9e12, begun=world.now, worked=True)
+        files.save_spells(folder, job, [dataclasses.replace(spell, ended=End.DONE, exit=3) if ends else spell])
+        return 3 if ends else int(not held.park(time.time() + 1800, "it runs", left=gpu_jobs.RunThere(world.now, True, False)))
+
+    without_core.look_after(job, folder, files.load_work(folder / "work.json"), drive)
     world.step()
-    assert world.where(job) == "here"  # that one ranks above it
-    world.change("50", level=levels.Level.NORMAL)
-    world.step()
-    assert world.where(job) == "lent"
+    world.release()
+    assert world.where(job) == "lent" and world.jobs[job].held is not ends  # over: only slurm can end it, with a core
+    if ends:
+        world.change(job, reason="Resources")
+        serve()
+    assert len(begun) == 1
+    world.start(job)
+    assert without_core.look_after(job, folder, files.load_work(folder / "work.json"), lambda *_: pytest.fail("slurm has started it")) == 0
 
 
 def test_the_first_choice_is_waited_for_only_until_the_job_has_run(world: World) -> None:

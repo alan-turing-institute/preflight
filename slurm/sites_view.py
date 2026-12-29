@@ -612,17 +612,17 @@ def start_refresh(site: site_config.Site, python: str = sys.executable, *, accou
         if not alone:
             return False
     command = [python, str(Path(__file__).resolve()), "refresh", *([ACCOUNTS] if accounts else [])]
-    if not _start_apart(command):
+    if not start_apart(command):
         subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return True
 
 
-def _start_apart(command: list[str]) -> bool:
-    """Start `command` through the user's own systemd; whether that took it. A page's service may be allowed to reach only a few
+def start_apart(command: list[str], *options: str) -> bool:
+    """Start `command` through the user's own systemd, with these `options` of systemd-run; whether that took it. A page's service may be allowed to reach only a few
     hosts, and what it starts itself inherits that: a reading started there finds no service at all."""
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     try:
-        done = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--", *command], env={**os.environ, "XDG_RUNTIME_DIR": runtime},
+        done = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", *options, "--", *command], env={**os.environ, "XDG_RUNTIME_DIR": runtime},
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=SYSTEMD_RUN_S, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""What a job sent to an outside machine runs here (`submit.py --site NAME`, `[outside.NAME]`): `outside_run.py WORK.json`."""
+"""What a job sent to an outside machine runs here (`submit.py --site NAME`, `[outside.NAME]`): `outside_run.py WORK.json`.
+
+`--without-core JOB` after it: outside slurm, for a job that slurm has no core for (`outside/without_core.py`)."""
 
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_record
 import gpu_jobs
 import machines
-from outside import book, borrowed, files, lenders
+from outside import book, borrowed, files, lenders, without_core
 from outside.driver import PREFIX, Driver, Exit
 from outside.provider import Refused, Work
 from outside.slurm_job import SlurmJob
@@ -46,6 +48,8 @@ def refused(job: SlurmJob, work: Work, why: str) -> int:
 def main(argv: list[str]) -> int:
     work_file = Path(argv[1])
     work = files.load_work(work_file)
+    if argv[2:3] == [without_core.WITHOUT_CORE]:
+        return without_core.look_after(argv[3], work_file.parent, work, drive)
     job = SlurmJob(os.environ["SLURM_JOB_ID"], work_file.parent, work.site, work.placed)
     with fetch_record.alone_in(job.folder, wait=False) as free:
         if free:

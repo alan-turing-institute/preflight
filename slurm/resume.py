@@ -19,6 +19,13 @@ import gpu_jobs  # noqa: E402 - path set just above
 import pauses
 
 
+def _why(job_id: str) -> str:
+    """What the agent last said of it."""
+    told = gpu_jobs.agent_notices(job_id, frozenset({gpu_jobs.EventAction.GAVE_WAY}))
+    newest = max(told, key=lambda event: event.at, default=None)
+    return f" ({newest.fields.get('message')})" if newest else ""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("job_ids", nargs="*")
@@ -43,6 +50,10 @@ def main() -> int:
         for job_id in arguments.job_ids:
             pauses.disarm(job_id)  # its pause is over: nothing is left for the agent to end
             gpu_jobs.write_event(job_id, gpu_jobs.EventAction.RESUME)
+        for job in gpu_jobs.read_queue() or []:  # slurm says nothing of a release that changes nothing
+            if job.job_id in arguments.job_ids and job.state == gpu_jobs.State.SUSPENDED:
+                print(f"[resume] job {job.job_id} is still paused: the agent paused it for another job, and lets it go on by itself once its own cores are free{_why(job.job_id)}")
+                status = 1
     return status
 
 

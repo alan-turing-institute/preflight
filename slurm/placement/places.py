@@ -16,7 +16,6 @@ from pathlib import Path
 
 import gpu_jobs
 import jobs_view
-import levels
 import machines
 import site_config
 import sites_view
@@ -162,7 +161,7 @@ class Now:
             found = [option if option.place.out or self.runs_of(option.site, option.kind) == begun_on else
                      replace(option, place=replace(option.place, out=stays)) for option in found]
         if not (drives or found[0].place.out) and (none := self._no_core(asked)):  # one that cannot run here waits for its core in its turn
-            found = [replace(option, busy=option.busy or none) if option.site and not self._core_comes(option.site, job) else option for option in found]
+            found = [replace(option, busy=option.busy or none) if option.site and option.site not in self.mine.site.driven_briefly else option for option in found]
         order = {place.name: at for at, place in enumerate(rules.ranked(option.place for option in found))}
         return sorted(found, key=lambda option: (bool(option.place.out), order[option.place.name]))
 
@@ -172,21 +171,10 @@ class Now:
         return tuple(sorted({*asked.excluded, *(gpu_jobs.hostnames(shown) or ())}))
 
     def _no_core(self, asked: Asked) -> str:
-        """Why the job could not drive a machine elsewhere now, "" when it could or slurm does not say."""
+        """Why the job could not drive a machine elsewhere for as long as it works there, "" when it could or slurm does not say. Where the run goes
+        on alone, no core is needed (`outside/without_core.py`)."""
         need = jobs_view.Need(DRIVER.mem_mb, DRIVER.cpus, partitions=DRIVER.partition, excluded=frozenset(asked.excluded))
         return "no core is free here for the job that drives it" if self.rooms and all(room.lacks for room in self.rooms(need)) else ""
-
-    def _core_comes(self, name: str, job: str) -> bool:
-        """Whether the agent would pause a running job here so that this one can begin its work there (`gpu_jobs._driver_room`). Not at a machine
-        of the user's own: the agent does not know those."""
-        site = self.mine.site
-        there = {**site.remotes, **site.outside}.get(name)
-        if there is None or there.access.file or not site.pause_lower_levels or name not in site.driven_briefly:
-            return False
-        mine = next((one for one in self.queue if one.job_id == job), None)
-        level = levels.effective(mine.level, mine.user, site.priority_users) if mine else levels.Level.LOW
-        nodes = {node.name for node in site.full_nodes}
-        return any(one.node in nodes and gpu_jobs.makes_way_for_driver(one, level, site.priority_users) for one in self.queue)
 
     def _ms(self, asked: Asked, name: str, machine: site_config.Node | machines.Machine, kind: str = "", known: specs.Facts | None = None) -> float | None:
         """None for a job without a GPU: what is timed is a GPU's work, and such a job goes elsewhere only for room."""
@@ -296,7 +284,7 @@ class Now:
     def could_take(self, name: str, there: machines.Machine, asked: Asked) -> bool:
         """Whether a machine that the job, as it is written, cannot use would take it now, at no cost, if it were written in another way."""
         found = [self._slurm(name, there, asked, "", "")] if isinstance(there, Remote) else self._service(name, there, asked, None, Path(), "", "")
-        return not self._no_core(asked) and any(option.free and not option.place.paid for option in found)
+        return (name in self.mine.site.driven_briefly or not self._no_core(asked)) and any(option.free and not option.place.paid for option in found)
 
     def stands_free(self, name: str, there: Outside) -> bool:
         """Whether an account whose machines cost nothing has one for one more job now."""
