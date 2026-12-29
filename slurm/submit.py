@@ -68,14 +68,14 @@ TURING FIRST (site field `idle_alternative`, `turing_first.py`): a local GPU sub
 no `--after`: a dependency does not cross boxes) that cannot start now on this box, by the room figures printed as `[submit] room:`, is REFUSED while the site's idle
 alternative (a `[remote.NAME]`) is idle: its node idle and its card free, read with the code `status.py --site NAME`
 uses, within that remote's `status_timeout_s`. The refusal prints the user's own arguments with `--site NAME` put first,
-and what to add for a remote job (`--repo` and `--entry`, `--data`, `--remote-python`). `--local-reason 'why'` keeps the
-job here (data that exists only on this box, a job that must run here): the reason is printed and kept in the job's
-record. A remote that does not answer, or whose output is not understood, allows the job (fail open) and says so. Every
+and what to add for a remote job (`--repo` and `--entry`, `--data`, `--remote-python`). `--only here` keeps the
+job here. A remote that does not answer, or whose output is not understood, allows the job (fail open) and says so. Every
 decision, a `--dry-run` too, prints one `[submit] turing-first: ...` line. Nothing is moved by itself.
 
-SAY WHERE (site field `say_where`): a job that could run on another machine of its user names its results folder (`--fetch-back`, see below), says why
-it stays (`--local-reason`), or names its machine (`--site`, `--node`). One that does none of these is told so (`recommend`), refused when it has a GPU
+SAY WHERE (site field `say_where`): a job that could run on another machine of its user names its results folder (`--fetch-back`, see below), stays
+on this machine (`--only here`, no reason asked), or names its machine (`--site`, `--node`). One that does none of these is told so (`recommend`), refused when it has a GPU
 and would wait here (`waiting`), or always refused (`enforce`). Not asked: more than one GPU, `--service`, `--anywhere`, a user with no other machine.
+One with `--only here` that would wait while another machine could start it now is asked back once (`staying.py`).
 
 SHORT JOBS (site table `[short_jobs]`, `short_jobs.py`): a job of a few minutes that would wait here is refused with the `urgent.py` command that runs it
 now, or, where what is in its way cannot be paused, sent to the front of the line; `--can-wait 'why'` queues it as it is.
@@ -130,6 +130,7 @@ import remote
 import short_jobs
 import site_config
 import sites_view
+import staying
 import turing_first
 import wait
 from access import TOOLS_PROJECT, Access
@@ -394,7 +395,7 @@ def tell_unshared(name: str | None, rooms: list[jobs_view.NodeRoom] | None, queu
 
 def silent(arguments: argparse.Namespace, site: site_config.Site, gpus: int) -> list[str]:
     """The user's other machines that this job could run on, when it does not say where it may run (the module docstring's SAY WHERE); else none."""
-    said = ("site", "fetch_back", "local_reason", "node", "service", "anywhere")
+    said = ("site", "fetch_back", "only", "node", "service", "anywhere", "sent_here")
     if site.say_where is site_config.SayWhere.OFF or gpus > 1 or any(getattr(arguments, name, None) for name in said):
         return []
     return hand_in.others(machines.mine(site), arguments.project, _place(arguments), gpu=bool(gpus))
@@ -418,9 +419,9 @@ def settle_turing_first(argv: list[str], arguments: argparse.Namespace, site: si
     closed = there.access.refusal(site.idle_alternative, gpu_jobs.current_user(), arguments.project, _place(arguments)) if there else ""
     decision = turing_first.decide(
         alternative=site.idle_alternative, closed=closed, asks=bool(unsaid), gpus=arguments.gpus, via_site=bool(arguments.site), after=arguments.after,
-        local=turing_first.local_verdict(rooms), reason=arguments.local_reason or "",
+        local=turing_first.local_verdict(rooms), stays=bool(staying.is_kept(arguments) or arguments.node or arguments.sent_here),
         read_remote=lambda: turing_first.read(site, site.idle_alternative))
-    print(gpu_jobs.printable(decision.line(site.idle_alternative)))  # the reason is what its submitter typed
+    print(gpu_jobs.printable(decision.line(site.idle_alternative)))
     if decision.verdict is turing_first.Verdict.REFUSED:
         raise Refused(turing_first.remedy(argv, site.idle_alternative, arguments))
     if decision.verdict is turing_first.Verdict.UNSAID:
@@ -1023,8 +1024,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--size", nargs=2, default=None, metavar=("COUNT", "UNIT"),
                    help="the job's size in a unit of the project's choosing (e.g. 30 detectors): memory is then sized from "
                         "earlier runs of this project that declared the same unit (D48, site field memory_from_size)")
-    p.add_argument("--local-reason", default=None, metavar="TEXT",
-                   help="why this GPU job must run here and on no other machine; printed, kept in the job's record and shown on its page")
+    p.add_argument("--sent-here", action="store_true",
+                   help="written by `--site` at another cluster, whose user has chosen this machine: nothing is asked about where it runs (older tools write --local-reason)")
+    staying.add_arguments(p)
     checks.add_arguments(p)
     reading.add_arguments(p)
     short_jobs.add_arguments(p)
@@ -1055,6 +1057,9 @@ def submit(argv: list[str]) -> str:
     if arguments.gpus is not None and arguments.gpus < 1:
         msg = f"--gpus {arguments.gpus}: ask for at least one GPU, or leave it out for a CPU job"
         raise Refused(msg)
+    staying.settle_spelling(arguments)
+    kept = staying.is_kept(arguments)
+    arguments.no_anywhere = arguments.no_anywhere or arguments.same_as is not None or (kept and not arguments.anywhere)  # nor on a machine that is lent
     arguments.gpus = 1 if arguments.gpu else arguments.gpus or 0
     arguments.gpu = arguments.gpus > 0
     placing = bool(arguments.fetch_back) and not arguments.site
@@ -1078,14 +1083,10 @@ def submit(argv: list[str]) -> str:
             hand_in.refuse(arguments)
         except outside_provider.Refused as refusal:
             raise Refused(str(refusal)) from None
-    elif only := hand_in.given_only_here(arguments):
+    elif (only := hand_in.given_only_here(arguments)) and not (kept and list(only) == ["--only"] and not arguments.site):
         raise Refused(f"{', '.join(only)}: for a job that may run on several machines (--fetch-back, no --site)")
     if (arguments.data or arguments.data_base or arguments.data_env or arguments.remote_python) and not (arguments.site or placing):
         msg = "--data, --data-base, --data-env and --remote-python go with --site (they say what to sync to that site and how to check it)"
-        raise Refused(msg)
-    if arguments.local_reason is not None and (arguments.site or not arguments.local_reason.strip()):
-        msg = ("--local-reason goes with a local submission (not --site) and needs the reason as its text: why this job "
-               "must be queued on this box")
         raise Refused(msg)
     fetching = (arguments.fetch_to or arguments.fetch_filters or arguments.fetch_then or arguments.fetch_max_size
                 or arguments.fetch_on or arguments.fetch_existing
@@ -1254,7 +1255,7 @@ def submit(argv: list[str]) -> str:
         if unsaid:
             warn(unsaid)
         # one that asks for a machine or a share of the card by name has chosen
-        chosen = outside or arguments.node or shares_by_hand or arguments.local_reason or arguments.after
+        chosen = outside or arguments.node or shares_by_hand or kept or arguments.after
         if arguments.gpus == 1 and not chosen and turing_first.local_verdict(rooms) is turing_first.Local.WAITS:
             total_gb = need.mem_mb * gpu_jobs.SLURM_MB / gpu_jobs.GB if need.mem_mb else None  # None or 0: the whole machine
             for line in hand_in.another_gpu(machines.mine(site), arguments.project, _place(arguments), total_gb, queue, time.time(), more=", with --fetch-back RESULTS"):
@@ -1262,6 +1263,12 @@ def submit(argv: list[str]) -> str:
     warn_device(arguments, queue)
     warn_chain(arguments, card_gpus, packing.shards, queue)
     settle_short(arguments, site, named=named, mem=mem, need=need, rooms=rooms, queue=queue, elsewhere=runs_elsewhere(arguments, site, outside, handed))
+    stayed, asked_back = ({}, "") if site.say_where is site_config.SayWhere.OFF else staying.settle(
+        arguments, site, rooms=rooms, expected_s=lambda: reading.expected_s(arguments, named, seconds),
+        free=lambda: staying.free_elsewhere(machines.mine(site), arguments, placement_record.Shape(
+            partition, arguments.cpus, gpu_jobs.mem_mb_or_none(mem) or site.default_mem_mb, arguments.gpus), _place(arguments), queue or [], time.time(), named=named))
+    if asked_back:
+        raise Refused(asked_back)
     if arguments.dry_run:
         settle_check(arguments, site, dry_run=not arguments.run_check)  # --run-check: the check runs, its pass is kept
         if gated and arguments.run_check:  # all that a real submission tries before it queues
@@ -1321,10 +1328,10 @@ def submit(argv: list[str]) -> str:
         **({gpu_jobs.OUTSIDE: {"site": outside.work.site, "folder": str(outside.folder), "work": outside.work.id,
                         "accelerators": outside.work.accelerators, "spend": outside.work.spend}} if outside else {}),
         **(handed.fields() if handed else {}),
-        **({"turing_first": {"verdict": str(first.verdict), "alternative": site.idle_alternative,
-                             "local_reason": arguments.local_reason}}
+        **({"turing_first": {"verdict": str(first.verdict), "alternative": site.idle_alternative}}
            if first.verdict is not turing_first.Verdict.NOT_APPLICABLE else {}),
-        **({"local_reason": arguments.local_reason} if arguments.local_reason else {}),
+        **({"only_here": True} if kept else {}),
+        **stayed,
         **({"asked_node": arguments.node} if arguments.node else {}),
         **({"anywhere": True} if arguments.anywhere else {}),
         **({"can_wait": arguments.can_wait} if arguments.can_wait else {}),

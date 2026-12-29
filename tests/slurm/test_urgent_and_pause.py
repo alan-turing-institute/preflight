@@ -335,13 +335,12 @@ def test_urgent_work_says_where_it_may_run_too(tmp_path: Path, monkeypatch: pyte
                        (("--mem", "1G"), "run on cores.*gpujobs-submit --level high")):  # no --mem: the whole machine, its GPU too
         assert urgent.run([*argv, *more, "--", "true"]) == 1
         assert re.search(f"REFUSED: .*{said}", capsys.readouterr().err, re.DOTALL)
-    assert urgent.run([*argv, "--local-reason", " ", "--", "true"]) == 1
-    assert urgent.run([*argv, "--mem", "1G", "--local-reason", "it times this machine", "--", "true"]) == 0
-    assert gpu_jobs.read_sidecar("9")["local_reason"] == "it times this machine"
+    assert urgent.run([*argv, "--mem", "1G", "--only", "here", "--", "true"]) == 0
+    assert gpu_jobs.read_sidecar("9")["only_here"]
     path.write_text(path.read_text().replace("enforce", "waiting"))
     capsys.readouterr()
     assert urgent.run([*argv, "--mem", "1G", "--", "true"]) == 0  # it runs at once: told, never refused
-    assert "warning: this job says neither" in capsys.readouterr().err
+    assert "warning: this job does not say which folders" in capsys.readouterr().err
 
 
 def test_entry_runs_the_gate_before_anything_is_held_and_mem_auto_sizes_the_job(

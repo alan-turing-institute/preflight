@@ -1286,6 +1286,8 @@ def own_records_where(match: Callable[[Mapping[str, object]], bool]) -> Iterator
         yield record
 
 
+#: The field of a job that stayed here though another machine was free (`staying.py`): {"free": [those machines], "at": when it was handed in}.
+STAYED = "stayed"
 #: The field of a job's record that says it drives an outside machine (`outside/files.py`).
 OUTSIDE = "outside"
 #: The field that says it may run on several machines, with its folder (`placement/record.py`).

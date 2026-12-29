@@ -97,7 +97,7 @@ class Policy(StrEnum):
 
 
 class SayWhere(StrEnum):
-    """What a site does about a job that names neither its results folder, so that it may run elsewhere, nor why it stays (`say_where`), mildest first."""
+    """What a site does about a job that names neither its results folder, so that it may run elsewhere, nor that it stays (`say_where`), mildest first."""
 
     OFF = "off"  # nothing
     RECOMMEND = "recommend"  # tell it so, and queue it
@@ -586,6 +586,7 @@ class Tuning:
     brief_pause_s: float = 600.0  # a CPU job paused so that others can begin work elsewhere: after this long no new one of them keeps it paused, and once it goes on it is left alone for as long
     core_wait_s: float = 150.0  # a job that waits this long for a core only to begin or end work elsewhere has a CPU job paused for it: by then its user's own service has not taken it over (`outside/without_core.py`), or it only has to end
     drivers_without_core: int = 8  # so many of those services work at once
+    stay_answer_s: float = 3600.0  # a job asked back because `--only here` costs it time goes through when it is handed in again within this long (D119)
     room_search_sets: int = 5000  # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 
 
@@ -689,7 +690,7 @@ class Site:
     memory_from_size: Policy = Policy.RECOMMEND  # memory for a job given --size, from runs of its project and unit (D48)
     sharing_from_history: Policy = Policy.RECOMMEND  # the share of a card a GPU job asks for, from how busy its program kept it (D82)
     require_check: Policy = Policy.RECOMMEND  # every submission states --check or --no-check REASON (D47)
-    say_where: SayWhere = SayWhere.OFF  # a job names its results folder, so that it may run elsewhere, or says why it stays (D82, D111)
+    say_where: SayWhere = SayWhere.OFF  # a job names its results folder, so that it may run elsewhere, or says that it stays (D82, D111, D119)
     idle_alternative: str = ""  # a `[remote.NAME]` a local GPU job that cannot start now is refused for while it is idle; "" = none
     tuning: Tuning = field(default_factory=Tuning)  # `[tuning]`: the numbers a site may tune
     part_time_group: str = ""  # Unix group (and admins) allowed on the part_time partition (AllowGroups); "" = every user

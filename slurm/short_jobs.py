@@ -85,7 +85,7 @@ def urgent_command(arguments: argparse.Namespace, *, mem: str | None, name: str 
     single = {"--project": arguments.project, "--what": arguments.what, "--time": f"{limit_minutes:.0f}", "--name": name, "--mem": mem, "--cpus": arguments.cpus,
               "--gpus": arguments.gpus or None, "--entry": arguments.entry, "--repo": arguments.repo and arguments.repo.resolve(), "--log": arguments.log and arguments.log.resolve(),
               "--workdir": arguments.workdir.resolve(), "--wait-limit": arguments.wait_limit,
-              "--check": arguments.check, "--no-check": arguments.no_check, "--expect": arguments.expect, "--local-reason": arguments.local_reason}
+              "--check": arguments.check, "--no-check": arguments.no_check, "--expect": arguments.expect, "--only": arguments.only or None}
     several = {"--search": arguments.search, "--fetch-back": arguments.fetch_back, "--spend": arguments.spend}
     words = [word for flag, value in single.items() if value is not None for word in (flag, str(value))]
     words += [word for flag, values in several.items() for value in values for word in (flag, str(value))]

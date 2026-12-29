@@ -61,18 +61,21 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
                    help="on another machine ~ is the home the --data and --fetch-back folders came from (HOME is changed for the job there: what it keeps in its "
                         "own home there, such as a sign-in, is not found). default: when a file of the job names one of those folders as ~/...")
     p.add_argument("--only", default="", metavar="MACHINE[,MACHINE]",
-                   help="run only on these: `here`, a machine's name, or NAME@KIND (colab@A100). For runs that are compared with each other on equal hardware")
+                   help="run only on these: `here`, a machine's name, or NAME@KIND (colab@A100). `here` alone also for a job without --fetch-back: it stays on this machine, "
+                        "and no reason is asked")
+    p.add_argument("--same-as", default=None, metavar="JOB",
+                   help="run only on machines whose GPU (without --gpu: whose processor) is of the type that this earlier job ran on. For a run that is compared with it")
     p.add_argument("--wait-first", default="0", metavar="TIME", help="wait up to this long for the fastest machine that can take the job, before it goes to another (2h)")
 
 
 #: Those of the options above that a job without a GPU has too.
-FOR_ANY = frozenset({"--wait-first", "--same-home", "--only"})
+FOR_ANY = frozenset({"--wait-first", "--same-home", "--only", "--same-as"})
 
 
 def given_only_here(arguments: argparse.Namespace) -> dict[str, object]:
     """The options above that were given."""
     said = {"--paid": arguments.paid, "--paid-why": arguments.paid_why, "--network": arguments.network is not Network.LARGE, "--card-gb": arguments.card_gb,
-            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home is not None, "--only": arguments.only}
+            "--runs": arguments.runs != Runs.CUDA, "--wait-first": arguments.wait_first != "0", "--same-home": arguments.same_home is not None, "--only": arguments.only, "--same-as": arguments.same_as}
     return {flag: value for flag, value in said.items() if value}
 
 
@@ -285,6 +288,11 @@ def _runs(text: str) -> tuple[Runs, ...]:
         raise Refused(f"--runs {text}: one or more of {', '.join(Runs)}") from None
 
 
+def runs_of(arguments: argparse.Namespace) -> tuple[Runs, ...]:
+    """The hardware that the job's code runs on."""
+    return _runs(arguments.runs) if arguments.gpus else (Runs.CPU,)
+
+
 def _pythons(given: Sequence[str], known: Sequence[str]) -> dict[str, str]:
     found = {}
     for text in given:
@@ -306,6 +314,22 @@ def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine],
     if (paid is Paid.NOW or not all(kinds[name] for name in named)) and not arguments.paid_why.strip():
         raise Refused("--paid now, and a dear kind named with --accel, need --paid-why 'TEXT': what waits for the result")
     return named
+
+
+def ran_on(job_id: str) -> tuple[str, str]:
+    """The machine ("": this one) and the kind of it on which an earlier job last began to work."""
+    record_ = gpu_jobs.read_sidecar(job_id, gpu_jobs.current_user())
+    if record_ is None:
+        raise Refused(f"--same-as {job_id}: no job of yours with that number is on record here; name the machines with --only")
+    if gpu_jobs.remote_files("jobs", f"{job_id}.json"):
+        raise Refused(f"--same-as {job_id}: it ran on a machine that is lent; name it with --node")
+    placed = record.of_job(record_)
+    folders = [Path(folder) for folder in record.load_asked(placed).works.values()] if placed else [folder] if (folder := files.of_job(record_)) else []
+    begun = [(spell.begun, files.load_work(folder / "work.json").site, spell.accelerator) for folder in folders for spell in files.spells(folder)[1] if spell.begun]
+    begun += [(float(leg["started_at"]), "", "") for leg in gpu_jobs.legs_here(record_) if leg.get("started_at")]
+    if not begun:
+        raise Refused(f"--same-as {job_id}: it has not begun to work yet")
+    return max(begun)[1:]
 
 
 def _only(text: str, there: Mapping[str, machines.Machine]) -> tuple[str, ...]:
@@ -399,7 +423,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     user, site = gpu_jobs.current_user(), mine.site
     there = {each: found for each, found in {**site.remotes, **site.outside}.items()
              if found.access.admits(user) and each not in mine.leaving and (not isinstance(found, Remote) or found.submit_command)}
-    runs, paid = _runs(arguments.runs) if arguments.gpus else (Runs.CPU,), arguments.paid or Paid.DEFAULT
+    runs, paid = runs_of(arguments), arguments.paid or Paid.DEFAULT
     if not arguments.gpus:  # what costs credit is for jobs with a GPU
         there = {each: found for each, found in there.items() if isinstance(found, Remote) or not found.spend_required}
     there = {each: found for each, found in there.items() if any(kind.runs in runs for kind in lenders.terms(found).accelerators)}
@@ -409,6 +433,11 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     named, spends, pythons = _named(arguments, there, paid, now), submission.spends(arguments.spend), _pythons(arguments.remote_python, list(there))
     if odd := set(spends) - {"", *there}:
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
+    if arguments.only and arguments.same_as:
+        raise Refused("--only and --same-as both say where it may run: give one")
+    only = places.of_the_same_kind(mine, there, *ran_on(arguments.same_as), gpu=bool(arguments.gpus)) if arguments.same_as else _only(arguments.only, there)
+    if arguments.same_as and not only:
+        raise Refused(f"--same-as {arguments.same_as}: what that machine is made of is not known (gpujobs-pool specs tells); name the machines with --only")
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
     mem = mem if arguments.gpus or mem else f"{here.mem_mb}M"
     (sent, known), work_id = _parcel(arguments), submission.new_id(arguments.name)
@@ -425,7 +454,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     card_gb, other_gb, split_known = places.needs(name, here.mem_mb or None, arguments.card_gb)
     asked = Asked(work_id, arguments.project, arguments.name, arguments.job_class == gpu_jobs.JobClass.RESUME, here, bound, tuple(sorted(excluded)),
                   {each: str(files.folder_of(work)) for each, work in works.items()}, out, tuple(map(str, runs)), card_gb, other_gb, str(sent.plan.repo),
-                  tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, _only(arguments.only, there), seconds(arguments.wait_first), split_known)
+                  tuple(sent.plan.files), tuple(target for _, target in sent.folders), str(log), arguments.network, named, only, seconds(arguments.wait_first), split_known)
     places.look(mine, {**works, **wording}, now)
     options = Now(mine, queue, now).options(asked, works)
     lines, ask = [*home_said, *_not_found_there(known, in_files, words_to_find(arguments.command, arguments.check or ""))] if works else [], ""
@@ -499,7 +528,7 @@ def hours_unsaid(project: str, now: float) -> float:
     """How long the project's jobs of the last week ran on this machine because they did not say where else they may run."""
     def silent(record: Mapping[str, object]) -> bool:
         return (record.get("project") == project and float(record.get("submitted_at") or 0) >= now - 7 * DAY_S
-                and not any(record.get(said) for said in ("local_reason", "fetch_back", "asked_node", "anywhere", gpu_jobs.PLACED, gpu_jobs.OUTSIDE))
+                and not any(record.get(said) for said in ("only_here", "local_reason", "fetch_back", "asked_node", "anywhere", gpu_jobs.PLACED, gpu_jobs.OUTSIDE))
                 and "may_suspend" not in record and int(record.get("gpus") or 0) <= 1)  # a stand-in of a service, or a job with several GPUs, is not asked
 
     legs = (leg for record in gpu_jobs.own_records_where(silent) for leg in gpu_jobs.legs_here(record) if leg.get("ended_at") and leg.get("started_at"))

@@ -32,11 +32,11 @@ state_dir = "/var/lib/gpujobs"
 # A GPU job whose --check does not run this site's own test is told so, and queued all the same: see [gpu_check_hint] below.
 # Turing first (README, 'Sending a job to another site'): the name of a [remote.NAME] below. A GPU job submitted here
 # that cannot start now on this box is refused while that site is idle (its node idle, its card free), with the command to
-# run there instead; `--local-reason 'why'` keeps a job here. A site that does not answer lets the job through.
+# run there instead; `--only here` keeps a job here. A site that does not answer lets the job through.
 # Default: "" (no alternative; every GPU job queues here as before)
 # idle_alternative = "turing"
 # A job says where it may run (README, 'The best machine by default'): it names its results folder with --fetch-back, and starts on
-# the best machine that is free, or says with --local-reason why it stays. "off", "recommend" (print the two ways, queue it here),
+# the best machine that is free, or says with --only here that it stays. "off", "recommend" (print the two ways, queue it here),
 # "waiting" (refuse a GPU job that would wait here, print them for every other) or "enforce" (refuse it). It concerns only users who
 # have another machine for the job. Default: off
 # say_where = "off"
@@ -363,6 +363,7 @@ python = "/opt/gpujobs/venv/bin/python"       # interpreter with localmodels ins
 # brief_pause_s = 600.0           # after this long no new job that begins work elsewhere keeps a CPU job paused; it is then left alone as long
 # core_wait_s = 150.0              # a job that waits this long for a core only to begin or end work elsewhere has a CPU job paused for it; until then its user's own service takes it over
 # drivers_without_core = 8        # so many of those services work at once
+# stay_answer_s = 3600.0          # a job asked back because `--only here` costs it time goes through when it is handed in again within this long
 # room_search_sets = 5000         # the pause rule tries at most this many sets of jobs of one size (D59; about 0.75 s)
 # move_cost_s = 360               # what moving a job to another machine takes, until the job has made such a copy and set-up itself
 # credit_ask_share = 0.1          # its owner is asked before a project's queued jobs may use over this share of an account's credit

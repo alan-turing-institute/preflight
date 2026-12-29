@@ -15,7 +15,7 @@ import argparse
 import csv
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -96,6 +96,15 @@ class Total:
     gpu_hours: float
     core_hours: float
     credit: dict[str, float]  # by unit
+
+
+@dataclass(frozen=True)
+class Waited:
+    """What a project's jobs waited for this machine while their launcher had offered them another that was free."""
+
+    project: str
+    hours: float
+    jobs: int
 
 
 def _inside(start: float, end: float, since: datetime, until: datetime) -> tuple[float, float, float]:
@@ -202,6 +211,46 @@ def elsewhere(site: site_config.Site, user: str, since: datetime, until: datetim
 def of(site: site_config.Site, user: str, since: datetime, until: datetime, now: float, runner: jobs_view.Runner = jobs_view.run_command) -> list[Use]:
     """All of it, as far as `user` may see it."""
     return [*here(site, since, until, now, runner), *accounts(site, user, since, until), *elsewhere(site, user, since, until, now)]
+
+
+def kept_by_choice(record: Mapping[str, object]) -> list[str]:
+    """The machines that were free when the job was kept here all the same; [] for no such job or a note that cannot be read."""
+    stayed = record.get(gpu_jobs.STAYED)
+    free = stayed.get("free") if isinstance(stayed, dict) else None
+    return free if isinstance(free, list) and all(isinstance(name, str) and name for name in free) else []
+
+
+def _waited_until(job: Mapping[str, object], now: float) -> float | None:
+    """By accounting, when a job with no run in its record stopped waiting: its start, else its cancelling; `now` while it waits."""
+    times, state = job.get("time"), job.get("state")
+    times = times if isinstance(times, dict) else {}
+    if str(job.get("nodes") or "") not in ("", jobs_view.NO_NODE) and times.get("start"):  # before that, `start` is a guess or a filler
+        return float(times["start"])
+    if isinstance(state, dict) and gpu_jobs.State.PENDING in (state.get("current") or ()):
+        return now
+    return float(times["end"]) if times.get("end") else None
+
+
+def waited(since: datetime, until: datetime, now: float, runner: jobs_view.Runner = jobs_view.run_command) -> list[Waited]:
+    """By project, the hours in the window from hand-in to first start of the jobs kept here by choice, the most first. From the
+    user's own job records; accounting is asked only for those that hold no run yet."""
+    records = list(gpu_jobs.own_records_where(lambda record: bool(kept_by_choice(record))))
+    started = {str(record.get("job_id")): min((float(leg["started_at"]) for leg in gpu_jobs.legs_here(record) if leg.get("started_at")), default=None)
+               for record in records}
+    unstarted = sorted(job for job, start in started.items() if start is None)
+    for job in jobs_view.sacct(runner, "-X", "-j", ",".join(unstarted)) if unstarted else []:
+        started[str(job.get("job_id"))] = _waited_until(job, now)
+    found: dict[str, tuple[float, int]] = {}
+    for record in records:
+        handed_in, start = record.get("submitted_at"), started[str(record.get("job_id"))]
+        if not (isinstance(handed_in, int | float) and start):
+            continue
+        share, first, last = _inside(handed_in, start, since, until)
+        if share:
+            project = str(record.get("project") or "")
+            hours, jobs = found.get(project, (0.0, 0))
+            found[project] = hours + (last - first) / jobs_view.SECONDS_PER_HOUR, jobs + 1
+    return [Waited(project, hours, jobs) for project, (hours, jobs) in sorted(found.items(), key=lambda item: (-item[1][0], item[0]))]
 
 
 def recorded_since(outside: str) -> float | None:

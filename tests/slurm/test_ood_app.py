@@ -76,6 +76,7 @@ class Fake:
             finished=lambda _j: None,
             now=lambda: datetime(2026, 10, 19, 12, 0),  # noqa: DTZ001 - local, like the times sacct prints
             project_slots=lambda: {"proj": 0},
+            waited=lambda *_a: [],  # never the live job records
             capacity=lambda: {"cpus": 20, "cpus_used": 8, "mem_mb": 102400, "mem_used_mb": 65536, "gpus": 1, "gpus_used": 1,
                               "nodes": 1, "here": 1},
             node_capacity=lambda: [],  # one machine: never the live cluster's
@@ -1100,6 +1101,12 @@ def test_use_compares_only_what_was_recorded_and_its_parts_make_the_whole() -> N
         page = app.projects_page(backend, {})
         month = app.projects_page(backend, {"since": ["2026-09-20"]})
         silent = app.projects_page(app.replace(backend, used=lambda *_a: [], recorded=lambda _name: None), {})
+        kept = [app.usage.Waited("p", 3.25, 2)]
+        stayed = [app.projects_page(app.replace(backend, waited=lambda *_a: kept, **more), {}) for more in ({}, {"used": lambda *_a: []})]
+    assert "Waited here by choice" not in page + silent
+    for with_waits in stayed:  # also in a time in which nothing ran
+        part = with_waits[with_waits.index("Waited here by choice"):]
+        assert re.search(r'p</span></td><td class="num r">3\.2</td><td class="num r">2</td>', part) and "while another one was free." in part
     plain = html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"<svg.*?</svg>", "", page, flags=re.DOTALL)))
     said = " ".join(plain.split())
     assert "own 82% of the time its GPU had a job up from 8% in the same time before" in said and "Most idle: Thu 15 Oct , no job for 18.0 of 24 h" in said  # 128 of 156 hours: jobs that share the GPU cover their hours once; today is emptier, and not over
@@ -1145,7 +1152,10 @@ def test_no_page_loses_anything_it_told(monkeypatch: pytest.MonkeyPatch) -> None
     live = {"cpu": 2 * 10**9, "mem_avg": 10**9, "mem_peak": 3 * 10**9, "cores_now_milli": 500, "cores_peak_milli": 1500, "cpu_ms": 60_000}
     fake.application = app.make_application(app.replace(fake.backend, pool=lambda: pool, node_capacity=lambda: [node], history=lambda *_a: [over], live_memory=lambda _j: live,
                                                         queue=lambda: [app.replace(queued("7", "alice"), cpus=4), queued("8", "bob")],
-                                                        record=lambda *_a, **_k: {"what": "a study", "job_class": "restart"}))
+                                                        record=lambda job_id, **_k: {"what": "a study", "job_class": "restart",
+                                                                                     **({"stayed": {"free": ["Turing DGX"], "at": 1}} if job_id == "7" else {"local_reason": "old words"})}))
+    old = call(fake, "/job/8")[1]
+    assert "old words" not in old and "Kept here by choice" not in old and "stays_here" not in call(fake, "/api/jobs")[1]
     pages = {path: call(fake, path)[1] for path in (*HEADINGS, "/job/7")}
     site = site_config.parse({"name": "t", "nodes": [{"name": "gpu-node-1", "cpus": 20, "real_memory_mb": 60000, "gpus": [{"type": "g", "device": "/dev/nvidia0", "index": 0, "uuid": "u"}]}]})
     start = datetime(2026, 10, 18).timestamp()  # noqa: DTZ001
@@ -1155,6 +1165,7 @@ def test_no_page_loses_anything_it_told(monkeypatch: pytest.MonkeyPatch) -> None
         there = {re.sub(r"<[^>]+>", "", text).strip() for text in re.findall(r"<(?:th|h2|h3|dt)\b[^>]*>(.*?)</(?:th|h2|h3|dt)>", pages[path], flags=re.DOTALL)}
         assert not (gone := [h for h in headings if h not in there]), f"{path} no longer tells: {gone}; it has {sorted(there)}"
     assert not [word for word in JOB_PAGE if f">{word}<" not in pages["/job/7"]]
+    assert re.search(r"<dt[^>]*>Kept here by choice</dt><dd[^>]*>free then: Turing DGX</dd>", pages["/job/7"])
     queue, (mine, ended) = pages["/"], (row_of(pages["/"], i) for i in ("7", "20"))
     assert (cells(mine)["user"], cells(row_of(queue, "8"))["user"], cells(ended)["user"]) == ("alice", "bob", "bob")
     assert 'title="a study\nClass restart: Never pre-empted' in mine and cells(mine)["level"] == "Normal" and "a study" in ended

@@ -57,7 +57,7 @@ def hours(uses: list[usage.Use], by: usage.By = usage.By.PERSON) -> dict[str, tu
     return {total.key[0]: (total.gpu_hours, total.core_hours) for total in usage.totals(uses, [by])}
 
 
-def test_a_use_counts_in_each_day_for_the_hours_it_had_there() -> None:
+def test_a_use_counts_in_each_day_for_the_hours_it_had_there(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     evening = T0 + 22 * HOUR  # Sunday 1 March, 22:00: two hours of it, two of Monday
     def read(*legs: dict) -> list[usage.Use]:
         return usage.here(gpu_jobs.load_site(), SINCE, UNTIL, evening + 4 * HOUR, lambda _argv: json.dumps({"jobs": list(legs)}))
@@ -76,6 +76,30 @@ def test_a_use_counts_in_each_day_for_the_hours_it_had_there() -> None:
     assert read(leg(T0, 0, tres(2, 1)), leg(T0, 1, tres(2, 1), nodes=jobs_view.NO_NODE)) == []  # never started
     (shared,) = read(leg(T0, 6, tres(3, shards=3)))
     assert (shared.gpu_hours, shared.kind) == (1.5, "gb10")  # 3 of the card's 12 shards
+
+    monkeypatch.setattr(gpu_jobs, "STATE_DIR", state / "jobs-state")
+
+    def kept(job: str, project: str, handed_in: float, started: float | None = None, stayed: object = None) -> None:
+        legs = {} if started is None else {"legs": [{"started_at": int(started + HOUR)}, {"started_at": int(started)}]}
+        gpu_jobs.write_json(gpu_jobs.sidecar_path(job), {"job_id": job, "project": project, "submitted_at": int(handed_in),
+                                                         "stayed": {"free": ["far"], "at": handed_in} if stayed is None else stayed, **legs})
+
+    kept("1", "p", T0 - HOUR, T0 + 2 * HOUR)  # an hour of its wait lies before the window
+    kept("2", "p", T0, T0 + HOUR)
+    for job in ("3", "4", "5", "6"):
+        kept(job, "q", T0)
+    kept("7", "p", T0, T0 + HOUR, stayed={"free": "far"})  # a note that cannot be read counts as none
+    asked: list[str] = []
+
+    def accounting(argv: list[str]) -> str:
+        asked.append(argv[-1])
+        found = [("3", "PENDING", NODE, 0, 0), ("4", "CANCELLED", jobs_view.NO_NODE, 4294967294, T0 + 3 * HOUR),
+                 ("5", "RUNNING", NODE, T0 + 5 * HOUR, 0)]  # nothing is known of job 6
+        return json.dumps({"jobs": [{"job_id": int(job), "state": {"current": [word]}, "nodes": jobs_view.NO_NODE if word == "PENDING" else where,
+                                     "time": {"start": start, "end": end}} for job, word, where, start, end in found]})
+
+    assert usage.waited(SINCE, UNTIL, T0 + 10 * HOUR, accounting) == [usage.Waited("q", 18.0, 3), usage.Waited("p", 3.0, 2)]
+    assert asked == ["3,4,5,6"]
 
 
 def test_an_account_book_counts_the_borrower_and_outlives_its_site() -> None:

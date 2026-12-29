@@ -42,7 +42,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
                            memory_from_size=memory_from_size, sharing_from_history=sharing_from_history, require_check=require_check,
-                           idle_alternative=idle_alternative, say_where=site_config.Policy.OFF, part_time_group=part_time_group,
+                           idle_alternative=idle_alternative, say_where=site_config.SayWhere.OFF, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
                            fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs,
                            gpu_check_hint=gpu_check_hint, reading=None, short_jobs=None, outside={}, unified_memory=True, places_jobs=places_jobs)
@@ -900,8 +900,7 @@ def first_site(monkeypatch: pytest.MonkeyPatch, alternative: str = "turing", *, 
         (True, remote.RemoteRefused("ssh failed (exit 255)"), [], False, "turing",
          "allowed: turing could not be read (ssh failed (exit 255)); failing open", 1),
         (True, "garbage", [], False, "turing", "allowed: turing could not be read (its status output has no node", 1),
-        (True, IDLE_STATUS, ["--local-reason", "data only on this box"], False, "turing",
-         "allowed: declared reason: data only on this box", 0),
+        (True, IDLE_STATUS, ["--only", "here"], False, "turing", "allowed: it stays on this machine", 0),
         (None, IDLE_STATUS, [], False, "turing", "allowed: slurm gave no room figures here", 0),
         (True, IDLE_STATUS, [], True, "turing", "not applicable (CPU-only job)", 0),
         (True, IDLE_STATUS, [], False, "", "not applicable (no idle_alternative in the site file)", 0),
@@ -953,26 +952,26 @@ def test_the_refusal_names_the_users_own_command_with_site_and_what_to_add(monke
             "--mem 4G --cpus 2 --name gpu-test -- python -m pytest tests/gpu -x") in text
     assert "--repo DIR and --entry SCRIPT" in text and "--data DIR" in text
     assert "--remote-python" not in text  # the command starts with a Python
-    assert "--local-reason 'why'" in text and "only on this box" in text  # where it may be wrong
-    assert "environ" not in text.lower() and "export " not in text  # no bypass but the declared reason
+    assert "--only here" in text  # where it may be wrong
+    assert "environ" not in text.lower() and "export " not in text  # no other way around it
     with pytest.raises(submit.Refused) as refused:  # a command that is no Python also needs --remote-python
         submit.submit(["--dry-run", *JOB_3331, "--repo", ".", "--entry", "t.py", "--", "bash", "run.sh"])
     assert "--remote-python PATH" in str(refused.value) and "--repo DIR and --entry" not in str(refused.value)
 
 
-def test_a_declared_local_reason_is_kept_in_the_job_record_and_must_be_given_in_words(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("old_or_new", [("--only", "here"), ("--local-reason", "data only on this box")])
+def test_a_job_stays_here_without_a_reason_and_an_old_one_is_not_read(
+        old_or_new: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     first_site(monkeypatch)
     local_card(monkeypatch, held=True)
     Box(monkeypatch, IDLE_STATUS)
-    with pytest.raises(submit.Refused, match="--local-reason"):
-        dry(*JOB_3331, "--local-reason", "  ", *PYTEST)
-    with pytest.raises(submit.Refused, match="not --site"):
-        dry(*JOB_3331, "--local-reason", "x", "--site", "turing", *PYTEST)
-    record = submit_for_real(monkeypatch, tmp_path, job=[*JOB_3331, "--local-reason", "data only on this box", "--can-wait", "for tomorrow", *PYTEST])
+    with pytest.raises(submit.Refused, match="--only"):
+        dry(*JOB_3331, "--only", "here", "--site", "turing", *PYTEST)
+    record = submit_for_real(monkeypatch, tmp_path, job=[*JOB_3331, *old_or_new, "--can-wait", "for tomorrow", *PYTEST])
     assert record["can_wait"] == "for tomorrow"
-    assert record["turing_first"] == {"verdict": "declared", "alternative": "turing", "local_reason": "data only on this box"}
-    assert "[submit] turing-first: allowed: declared reason: data only on this box" in capsys.readouterr().out
+    assert record["turing_first"] == {"verdict": "declared", "alternative": "turing"}
+    assert record["only_here"] and "local_reason" not in record
+    assert "[submit] turing-first: allowed: it stays on this machine" in capsys.readouterr().out
 
 
 def test_a_dry_run_runs_the_check_only_with_run_check_and_a_failing_one_is_refused(

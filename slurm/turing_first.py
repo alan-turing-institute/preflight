@@ -5,8 +5,8 @@ one. It lived only in memory and was skipped (a pytest GPU job waited ~2 h behin
 other box sat idle). `submit.py` calls this; the decision is a small pure function so it can be tested alone.
 
 The three inputs of the decision: whether the job can start here now (`local_verdict`, from the same room figures
-`submit.py` prints), what the other box's own status output says (`read`, through `remote.status`), and a declared
-reason (`--local-reason`). Nothing here moves a job: a refusal names the remedy and the user re-runs it.
+`submit.py` prints), what the other box's own status output says (`read`, through `remote.status`), and whether it is
+to stay (`--only here`). Nothing here moves a job: a refusal names the remedy and the user re-runs it.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ class Verdict(StrEnum):
     REMOTE_BUSY = "remote_busy"
     REMOTE_UNREADABLE = "remote_unreadable"
     REFUSED = "refused"
-    UNSAID = "unsaid"  # it says neither where its results go nor why it stays, and the site refuses one that waits (`say_where`)
+    UNSAID = "unsaid"  # it says neither where its results go nor that it stays, and the site refuses one that waits (`say_where`)
 
 
 @dataclass(frozen=True)
@@ -71,11 +71,11 @@ class Decision:
             Verdict.NOT_APPLICABLE: f"not applicable ({self.detail})",
             Verdict.STARTS_HERE: "allowed: it starts now here",
             Verdict.ROOM_UNKNOWN: "allowed: slurm gave no room figures here, so whether it waits could not be judged",
-            Verdict.DECLARED: f"allowed: declared reason: {self.detail}",
+            Verdict.DECLARED: "allowed: it stays on this machine",
             Verdict.REMOTE_BUSY: f"allowed: {alternative} is not idle ({self.detail})",
             Verdict.REMOTE_UNREADABLE: f"allowed: {alternative} could not be read ({self.detail}); failing open",
             Verdict.REFUSED: f"refused: it would wait here and {alternative} is idle ({self.detail})",
-            Verdict.UNSAID: "refused: it would wait here, and it says neither where its results go nor why it must stay",
+            Verdict.UNSAID: "refused: it would wait here, and it says neither where its results go nor that it stays",
         }[self.verdict]
         return f"{PREFIX if alternative or self.verdict is Verdict.NOT_APPLICABLE else WHERE} {text}"
 
@@ -113,11 +113,11 @@ def read(site: site_config.Site, name: str) -> Reading:
         return Reading(RemoteState.UNREADABLE, str(error))
 
 
-def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str], local: Local, reason: str,
+def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str], local: Local, stays: bool,
            read_remote: Callable[[], Reading], closed: str = "", asks: bool = False) -> Decision:
-    """The rule. `read_remote` is called only when the answer depends on it (the job would wait here, no reason given).
+    """The rule. `read_remote` is called only when the answer depends on it (the job would wait here, and may leave).
     `closed`: why the alternative does not take this job (`access.py`), "" when it does. `asks`: the job says neither where
-    its results go nor why it stays, has another machine to run on, and the site refuses such a job when it would wait.
+    its results go nor that it stays, has another machine to run on, and the site refuses such a job when it would wait.
 
     A job queued `--after` a job of this box's slurm is not the rule's: a slurm dependency does not cross boxes, and
     such a job usually reads its upstream's output here. It is also the case the room figures misread, since the card
@@ -137,8 +137,8 @@ def decide(*, alternative: str, gpus: int, via_site: bool, after: Sequence[str],
         return Decision(Verdict.STARTS_HERE)
     if local is Local.UNKNOWN:
         return Decision(Verdict.ROOM_UNKNOWN)
-    if reason:
-        return Decision(Verdict.DECLARED, reason)
+    if stays:
+        return Decision(Verdict.DECLARED)
     unsaid = Decision(Verdict.UNSAID)
     if closed or not alternative:
         return unsaid
@@ -164,16 +164,16 @@ def both_ways(others: Sequence[str], folders: Sequence[str], *, pays: Sequence[s
     named = f" Its command names {', '.join(folders)}." if folders else ""
     first = f"without {without}, which such a job cannot have, " if without else ""
     credit = f" One that costs credit ({', '.join(pays)}) also needs --spend N." if pays else ""
-    return (f"this job says neither where its results go nor why it stays here, and it could also run on {', '.join(others)}. Say one of two things.\n"
+    return (f"this job does not say which folders it writes, and it could also run on {', '.join(others)}. Say one of two things.\n"
             f"  1. Where its results go: {first}--fetch-back DIR for each folder it writes, and --data DIR for each it only reads (inside the project or not). "
             f"{then}; code, data and settings are sent, the command's paths follow, and the results come home.{credit}{named}\n"
-            "  2. Why it must run here: --local-reason 'why' (it times this machine, it talks to a program here, it takes a minute). "
-            "Data or earlier results that lie on this machine are no reason: --data sends them.")
+            "  2. That it stays on this machine: --only here. No reason is asked. Data and earlier results that lie here can go along: --data sends them. "
+            "For a run that is compared with an earlier job, --same-as JOB with the folders of 1 keeps it on the same type of hardware.")
 
 
 def remedy(argv: list[str], alternative: str, arguments: object) -> str:
     """The refusal's text: the user's own arguments with `--site NAME` put first, what they must add for a remote
-    submission, and where the refusal may be wrong. Names no way around the rule other than `--local-reason`."""
+    submission, and where the refusal may be wrong. Names no way around the rule other than `--only here`."""
     again = shlex.join([SUBMIT_COMMAND, "--site", alternative, *argv])
     must = []
     if getattr(arguments, "repo", None) is None or not getattr(arguments, "entry", None):
@@ -186,5 +186,4 @@ def remedy(argv: list[str], alternative: str, arguments: object) -> str:
                 "and --data-env)")
     return (f"this GPU job cannot start now on this box and {alternative} is idle. Run it there instead:\n  {again}\n"
             f"with, if not already given: {'; '.join(must)}.\n"
-            "The refusal may be wrong when the job's data exists only on this box or the job must run on this box: "
-            "then add --local-reason 'why', and it is queued here with that reason kept in its record.")
+            "If it has to run on this machine, add --only here, and it is queued here.")

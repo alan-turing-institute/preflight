@@ -74,14 +74,14 @@ how it was checked, and gives the command after `--`:
 | `--dry-run` | print the batch script and change nothing; add `--run-check` to run the check too |
 
 One of `--check` or `--no-check` is required. A job may be refused until it says where its results go (`--fetch-back DIR`, section 5,
-"A job for the best machine that is free") or why it must run here (`--local-reason 'why'`). `gpujobs-submit` prints the job number and its log:
+"A job for the best machine that is free") or that it stays here (`--only here`, no reason asked). `gpujobs-submit` prints the job number and its log:
 
     [submit] job 4012 (steady: ...); log /var/lib/gpujobs/logs/baseline-20261211-153000.log
 
 **Example 1, first job: see the GPU from inside slurm.**
 
     gpujobs-submit --project myproj --what 'first GPU test' --class restart --gpu --name gpu-hello --mem 4G \
-        --no-check 'the job is itself the test' --local-reason 'it looks at this machine' -- nvidia-smi -L
+        --no-check 'the job is itself the test' --only here -- nvidia-smi -L
     gpujobs-wait <job number>       # returns when it has finished, with its final state and usage
     cat <the log path it printed>
 
@@ -151,7 +151,7 @@ this one or another, and may move while it runs (a job without a GPU: below):
 
 `--repo` and `--entry` may be left out when you stand in the project's git folder and the command starts Python. Folders outside the
 project work too: name each one the job writes with `--fetch-back` and each one it only reads with `--data`, and settings files with
-`--also`; the paths in your command are changed for the machine it runs on. A job that must run here says why with `--local-reason 'why'`.
+`--also`; the paths in your command are changed for the machine it runs on. A job that must run here says `--only here`; if that makes it wait while another machine is free, it is asked back once.
 
 It stays one job here, with one number and one log, and its results come home to `runs/train1` all the time. Write
 checkpoints into that folder: a `resume` job moves to a faster machine when that saves time, and goes on from them. A

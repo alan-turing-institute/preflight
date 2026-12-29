@@ -295,7 +295,7 @@ def _words(target: Target, site: site_config.Site, level: str, folder: Path) -> 
     if not isinstance(there, Outside):
         out += ["--mem", MEMORY, *(["--gpu"] if gpu else [])]
     if isinstance(there, Node):
-        out += ["--node", there.name, *(["--anywhere"] if there.part_time else []), "--local-reason", "it times this very machine"]
+        out += ["--node", there.name, *(["--anywhere"] if there.part_time else [])]
         out += [] if gpu else ["--cpus", str(min(measure.CORES, there.cores_lent))]
         python, program = site.node_python, [str(TOOLS / "slurm" / "measure.py")]
     else:

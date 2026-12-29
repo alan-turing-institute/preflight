@@ -320,10 +320,14 @@ def require_remote_checks(remote: site_config.Remote) -> None:
         )
 
 
+#: What tools from before `--sent-here` write as the reason for it.
+CHOSEN = "chosen-by-its-user"
+
+
 def chosen_by_its_user(submit_command: str) -> str:
-    """Words for a shell line there: a reason to run on that site, when its `submit.py` takes one. A job would else be
+    """Words for a shell line there: that its user chose that site, as its `submit.py` calls it. A job would else be
     refused by that site's own rule (`say_where`, `idle_alternative`), though its user or the placer has chosen the site."""
-    return f"$({submit_command} --help 2>/dev/null | grep -q -- --local-reason && echo --local-reason=chosen-by-its-user)"
+    return (f"$(case $({submit_command} --help 2>/dev/null) in *--sent-here*) echo --sent-here;; *--local-reason*) echo --local-reason={CHOSEN};; esac)")
 
 
 def forwarded(arguments: argparse.Namespace, env: list[str] = (), takes_reading: bool = False) -> list[str]:

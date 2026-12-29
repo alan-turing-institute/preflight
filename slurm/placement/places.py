@@ -101,6 +101,26 @@ def look(mine: machines.Mine, names: Iterable[str], now: float) -> None:
         sites_view.refresh(mine.site, old)
 
 
+def of_the_same_kind(mine: machines.Mine, there: Mapping[str, machines.Machine], site: str, kind: str, *, gpu: bool) -> tuple[str, ...]:
+    """The places, as `--only` calls them, with the same type of GPU, or without `gpu` of processor, as `kind` at `site` ("": this slurm); none
+    where that type is not known."""
+    records = specs.load()
+
+    def made_of(name: str, machine: site_config.Node | machines.Machine, kind: str = "") -> object:
+        good = sites_view.saved(name, sites_view.identity(machine)).good if isinstance(machine, Remote) else None
+        facts = specs.figures(records, specs.key(name, machine, kind), specs.identity(name, machine, kind), good.facts if isinstance(good, sites_view.Reading) else None).facts
+        if facts is None:
+            return None
+        return ({card.name for card in facts.cards} or facts.other_gpu) if gpu else {(core.name, core.ghz) for core in facts.cores}
+
+    node = site_config.gpu_node(mine.site) if gpu else next(iter(mine.site.full_nodes), None)
+    found = {(HERE, ""): made_of(node.name, node)} if node else {}
+    found |= {(name, one.name if isinstance(machine, Outside) else ""): made_of(name, machine, one.name if isinstance(machine, Outside) else "")
+              for name, machine in there.items() for one in lenders.terms(machine).accelerators}
+    wanted = found.get((site or HERE, kind if isinstance(there.get(site), Outside) else ""))
+    return tuple(dict.fromkeys(f"{name}@{one}" if one else name for (name, one), made in found.items() if wanted and made == wanted))
+
+
 class Now:
     """The machines at one moment, less what was given out since."""
 

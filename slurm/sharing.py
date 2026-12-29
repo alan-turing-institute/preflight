@@ -244,7 +244,7 @@ def measure(arguments: argparse.Namespace) -> int:
         job_id = submit.submit(["--project", arguments.project, "--what", what, "--class", gpu_jobs.JobClass.RESTART.value,
                                 "--gpu", "--name", arguments.name,
                                 "--no-check", "the sharing probe is itself a measurement run",
-                                "--local-reason", "it measures how jobs share this card",
+                                "--only", "here",
                                 "--can-wait", "a measurement of the card, longer than the job it is named after", "--", *body])
     except submit.Refused as error:
         sys.exit(f"[sharing] REFUSED: {error}")

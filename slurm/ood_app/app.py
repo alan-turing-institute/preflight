@@ -344,6 +344,7 @@ class Backend:
     now: Callable[[], datetime] = datetime.now
     project_slots: Callable[[], Mapping[str, int]] = lambda: _project_slots()
     used: Callable[..., list[usage.Use]] = usage.of  # (site, user, since, until, now): by person and machine
+    waited: Callable[..., list[usage.Waited]] = usage.waited  # (since, until, now): by project, the viewer's own jobs
     capacity: Callable[[], Mapping[str, int]] = gpu_jobs.capacity
     node_capacity: Callable[[], list[dict[str, int | str]] | None] = gpu_jobs.node_capacity
     partition_tiers: Callable[[], Mapping[str, gpu_jobs.PartitionTier] | None] = gpu_jobs.partition_tiers
@@ -459,7 +460,6 @@ def _job_rows(backend: Backend, events: list[gpu_jobs.Event]) -> list[tuple[dict
                 "description": str(record.get("what") or ""),
                 "state": job.state,
                 "reason": str(job.reason),
-                "stays_here": str(record.get("local_reason") or ""),
                 "waiting": jobs_view.waiting_reason(job, by_id, records, events),
                 "waits_on": _waits_on(job, by_id, records),
                 "elapsed": ran,
@@ -2755,8 +2755,8 @@ def job_page(backend: Backend, job_id: str, root: str = "") -> str | None:
     elif node := (job.node if job is not None else row.node if row else ""):
         kinds = f", {had}" if outside and (had := _had_there(record, drove, job_id)) else ""
         facts.insert(1, ("Runs on" if job is not None else "Ran on", esc(_place(node, outside, _titles(backend.pool_site() or backend.site())) + kinds)))
-    if reason := record.get("local_reason"):
-        facts.insert(2, ("Stays here", _wraps(str(reason))))
+    if free := usage.kept_by_choice(record):
+        facts.insert(2, ("Kept here by choice", esc(f"free then: {', '.join(free)}")))
     site = backend.site()
     if job is not None and site is not None and (pauses_note := jobs_view.pauses_for(job, site)):
         facts.insert(1, ("Gives way", esc(pauses_note)))
@@ -3363,6 +3363,15 @@ def _use_rows(uses: Sequence[usage.Use], by: usage.By, line: Callable[[str, str,
     return table(totals[:ROWS_SHOWN]) + more
 
 
+def _waited_rows(waited: Sequence[usage.Waited]) -> str:
+    """Of each project, what its jobs waited here although another machine was free; "" without any."""
+    if not waited:
+        return ""
+    rows = "".join(f'<tr><td>{_project(w.project)}</td><td class="num r">{_amount(w.hours)}</td><td class="num r">{w.jobs}</td></tr>' for w in waited)
+    return (f'<table class="uses"><thead><tr><th scope="col">Waited here by choice</th><th scope="col" class="r">hours</th><th scope="col" class="r">jobs</th></tr></thead><tbody>{rows}</tbody></table>'
+            '<details class="tap" data-key="use-waited"><summary><span>What this is</span></summary><div class="more">These jobs were kept on this machine while another one was free.</div></details>')
+
+
 def _most(uses: Sequence[usage.Use], earlier: Sequence[usage.Use], span: Span, recorded: Mapping[str, float | None], known: Callable[[str], bool], titles: Mapping[str, str]) -> str:
     """The project and the machine with the most GPU-hours, and all machines together. A figure of the time before stands only where that time was recorded."""
     every_known = all(known(machine) for machine, first in recorded.items() if first is not None)
@@ -3449,8 +3458,10 @@ def projects_page(backend: Backend, query: Mapping[str, list[str]], root: str = 
     named = "" if span.words else _day_short(span.start) if until and since[:10] == until[:10] else f"{_day_short(span.start)} to {_day_short(date.fromisoformat(until[:10])) if until else 'now'}"
     form = (f'<form method="get" action="{root}projects" class="toolbar" aria-label="Dates"><label class="field">From <input type="date" name="since" value="{esc(since[:10])}"></label>'
             f'<label class="field">To <input type="date" name="until" value="{esc((until or "")[:10])}"></label><button type="submit" class="primary">Show</button></form>')
-    used = "" if not uses else _template("used.html").substitute(
-        projects=_use_rows(uses, usage.By.PROJECT, _use_line(lambda project: f'<a href="{root}{Tab.HISTORY}?{esc(urlencode({"since": since, **({"until": until} if until else {}), "project": project}))}#{HISTORY_ANCHOR}">{_project(project)}</a>')),
+    waited = _waited_rows(backend.waited(span.start, span.end, now.timestamp()))
+    # a job can have waited in a time in which none ran
+    used = (waited and f'<div class="lists"><section class="card" aria-label="Projects">{waited}</section></div>') if not uses else _template("used.html").substitute(
+        projects=_use_rows(uses, usage.By.PROJECT, _use_line(lambda project: f'<a href="{root}{Tab.HISTORY}?{esc(urlencode({"since": since, **({"until": until} if until else {}), "project": project}))}#{HISTORY_ANCHOR}">{_project(project)}</a>')) + waited,
         machines=_use_rows(uses, usage.By.MACHINE, lambda name, under, cells: _machine_line(titles.get(name, name), cells, root, name=name, under=under), note),
         people=_use_rows(uses, usage.By.PERSON, _use_line(esc)), buckets=buckets,
         chart=_chart(rows, periods, [p for p, _hours in gpu.most_common()], bucket),

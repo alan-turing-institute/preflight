@@ -269,6 +269,18 @@ def test_a_job_that_names_its_only_machines_waits_for_them_and_stays(world: Worl
     assert world.where(behind) == "" and not world.jobs[behind].gpus  # else it would start here the moment the other one ends
     with pytest.raises(submit.Refused, match="paid@A100"):
         world.hand_in("--only", "paid@H100")
+    # `--same-as`: any machine with the GPU, or without `--gpu` the processor, that an earlier job ran on
+    monkeypatch.setattr(specs, "load", lambda: tuple(a_record(key, card=gpu_jobs.Card(name, 16.0, "1")) for key, name in (("n1", "GB10"), ("colab@A100", "A100"), ("colab@L4", "L4"), ("colab@T4", "T4"))))
+    first = world.hand_in("--only", "free")
+    with pytest.raises(submit.Refused, match="has not begun to work yet"):
+        world.hand_in("--same-as", first)
+    world.at_work(first, "T4")
+    same = record.load_asked(record.of_job(gpu_jobs.read_sidecar(world.hand_in("--same-as", first))))
+    assert same.only == ("paid@T4", "free@T4")
+    with pytest.raises(submit.Refused, match="no job of yours"):
+        world.hand_in("--same-as", "4242")
+    with pytest.raises(submit.Refused, match="give one"):
+        world.hand_in("--same-as", first, "--only", "here")
 
 
 def test_a_setup_that_makes_the_projects_environment_brings_its_files_and_its_python(world: World) -> None:
@@ -479,7 +491,7 @@ def test_a_job_without_a_gpu_goes_to_a_machine_that_fetches_its_work(world: Worl
     world.site = dataclasses.replace(world.site, outside={"mac": dataclasses.replace(mine, accelerators=(dataclasses.replace(mine.accelerators[1], cores=3),))})
     assert cores(world, world.hand_in(gpu=False)) != "mac" and "it needs 4 cores, and that machine lends 3" in capsys.readouterr().out
     now = time.time()
-    for number, day, more in (("901", 1, {}), ("902", 1, {"local_reason": "x"}), ("903", 9, {}), ("904", 1, {"project": "q"}), ("905", 1, {"gpus": 4}), ("906", 1, {"asked_node": "n1"}), ("907", 1, {"may_suspend": []}), ("908", 1, {"anywhere": True})):
+    for number, day, more in (("901", 1, {}), ("902", 1, {"only_here": True}), ("903", 9, {}), ("904", 1, {"project": "q"}), ("905", 1, {"gpus": 4}), ("906", 1, {"asked_node": "n1"}), ("907", 1, {"may_suspend": []}), ("908", 1, {"anywhere": True})):
         gpu_jobs.update_sidecar(number, **{"project": "p", "submitted_at": now - day * 86400, "legs": [{"started_at": 1, "ended_at": 1 + 4.25 * 3600}], **more})
     submit.submit(["--project", "p", "--what", "w", "--class", "restart", "--mem", "1G", "--workdir", str(world.repo), "--no-check", "x", "--name", "n", "--", "true"])
     said = capsys.readouterr().err
@@ -872,7 +884,7 @@ def test_a_job_takes_its_folders_from_outside_the_repository_along(world: World,
     assert "note: train: in the command, and also a folder here that does not go" in said and "of pkg only what git tracks goes (big.npy does not)" in said
 
 
-REFUSED, TOLD, NOTHING = "refused", "told", "nothing"
+REFUSED, TOLD, NOTHING, ASKED = "refused", "told", "nothing", "asked back once"
 
 
 @pytest.mark.parametrize(("policy", "extra", "busy_here", "becomes"), [
@@ -880,7 +892,7 @@ REFUSED, TOLD, NOTHING = "refused", "told", "nothing"
     ("enforce", (), False, REFUSED),  # also one without a GPU
     ("enforce", ("--gpu", "--max-jobs", "2"), False, REFUSED),
     ("enforce", ("--gpu", "--after", "77"), True, REFUSED),
-    ("enforce", ("--gpu", "--local-reason", "it times this machine"), True, NOTHING),
+    ("enforce", ("--gpu", "--only", "here", "--class", "resume", "--resume-ok"), True, ASKED),
     ("enforce", ("--gpu", "--node", "n1"), True, NOTHING),
     ("waiting", ("--gpu",), True, REFUSED),
     ("waiting", ("--gpu",), False, TOLD),
@@ -890,7 +902,7 @@ REFUSED, TOLD, NOTHING = "refused", "told", "nothing"
     ("recommend", ("--gpu",), True, TOLD),
     ("off", ("--gpu",), True, NOTHING),
 ])
-def test_a_job_says_where_its_results_go_or_why_it_stays(
+def test_a_job_says_where_its_results_go_or_that_it_stays(
         world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str, extra: tuple[str, ...], busy_here: bool, becomes: str) -> None:
     shared = site_config.Node("n1", 20, 1000, (site_config.Gpu(0, "GPU-1", "/dev/nvidia0", "x", shards=12),))  # there a job without --max-jobs has a level too
     world.site, world.gpu_free = dataclasses.replace(world.site, say_where=site_config.SayWhere(policy), nodes=(shared,)), not busy_here
@@ -907,14 +919,33 @@ def test_a_job_says_where_its_results_go_or_why_it_stays(
     if becomes == REFUSED:
         with pytest.raises(submit.Refused, match=f"could also run on .*{others}") as refused:
             submit.submit(argv)
-        assert "--fetch-back DIR" in str(refused.value) and "--local-reason" in str(refused.value) and f"names {tmp_path}." in str(refused.value)
+        assert "--fetch-back DIR" in str(refused.value) and "--only here" in str(refused.value) and f"names {tmp_path}." in str(refused.value)
         assert ("without --max-jobs, which such a job cannot have" in str(refused.value)) == ("--max-jobs" in extra)
         assert bool(read) == (policy == "waiting")  # one always refused is not read first, which takes minutes
         world.site = dataclasses.replace(world.site, outside={}, remotes={})  # a user with no other machine is asked nothing
+    if becomes == ASKED:
+        world.site = dataclasses.replace(world.site, short_jobs=site_config.ShortJobs(site_config.Policy.OFF, 15, 30, frozenset({"by-program:*"})))
+        for more in ((), ("--dry-run",)):  # a dry run asks too, and either counts for both
+            with pytest.raises(submit.Refused, match="^it would wait here, and free could start it now"):
+                submit.submit([*argv[:-5], "--project", f"p{len(more)}", *more, *argv[-5:]])
+        argv[1] = "p0"
+        assert submit.submit([*argv[:-5], "--dry-run", *argv[-5:]])
+        argv[1] = "p1"
     capsys.readouterr()
     job = submit.submit(argv)
     assert ("could also run on" in capsys.readouterr().err) == (becomes == TOLD)
-    assert gpu_jobs.read_sidecar(job).get("local_reason") == (extra[-1] if "--local-reason" in extra else None)
+    assert gpu_jobs.read_sidecar(job).get("stayed", {}).get("free") == (["free"] if becomes == ASKED else None)
+    if becomes == ASKED:
+        old = time.time() - 2 * world.site.tuning.stay_answer_s
+        for note in (submit.staying.cache_dir() / "stays").iterdir():
+            os.utime(note, (old, old))
+        with pytest.raises(submit.Refused, match="could start it now"):  # an answer of hours ago is none
+            submit.submit(argv)
+        for less in (("--expect", "5m", "--can-wait", "x"), ("--sent-here",), ("--after", "77"), ("--project", "by-program")):  # short, chosen by the user of another cluster, or it waits for a job here
+            argv[1] = f"q{less[0]}"
+            submit.submit([*argv[:-5], *less, *argv[-5:]])
+        world.gpu_free, argv[1] = True, "p2"
+        submit.submit(argv)  # it starts at once
 
 
 def test_memory_that_nobody_shared_out_is_counted_once_and_the_submitter_is_told(world: World, capsys: pytest.CaptureFixture[str]) -> None:
@@ -991,7 +1022,7 @@ def test_a_waiting_job_is_told_once_of_a_free_gpu_that_nvidia_code_does_not_run_
     ordinary("--after", "77")
     world.hand_in("--only", "here")
     world.hand_in("--runs", "cuda,xpu")  # it has said what its code runs on, and waits
-    ordinary("--local-reason", "it times this machine")
+    ordinary("--only", "here", "--after", "77")
     shut.append("closed")
     world.hand_in()
     ordinary()
