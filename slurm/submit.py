@@ -1392,6 +1392,8 @@ def drive_outside(arguments: argparse.Namespace, site: site_config.Site) -> subm
     if not arguments.dry_run and (why := guard.switch_on()):
         warn(f"the leak guard's timer did not start ({why}): a machine whose job was killed would stay open until {arguments.site} "
              "ends it. Start it with `gpujobs-credit enable`, or run `gpujobs-credit guard` from cron every 5 minutes")
+    if not arguments.dry_run and arguments.site in site.driven_briefly and (why := guard.switch_on(timer=PLACE_TIMER)):
+        warn(f"{PLACE_TIMER} did not start ({why}): while every core here is taken, the job waits for one before its work is sent")
     # a name of its own: this small job's memory and cores must never size the user's local jobs of that name
     arguments.name = f"{arguments.name}@{arguments.site}"
     arguments.command, arguments.cpus, arguments.mem = prepared.command, submission.DRIVER_CPUS, submission.DRIVER_MEM

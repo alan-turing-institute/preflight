@@ -237,7 +237,7 @@ def _starts(job: gpu_jobs.QueuedJob, folder: Path) -> bool:
     if job.active:
         return not (folder / OVER).exists()
     if job.waiting:  # priority 0: slurm holds it, whatever the reason it still shows
-        return bool(job.priority) and not job.depends_on and job.reason != gpu_jobs.Reason.DEPENDENCY
+        return bool(job.priority) and not job.depends_on and job.reason != gpu_jobs.Reason.DEPENDENCY and not (folder / ENDS).exists()
     waits = _waits(job, folder)
     end = pauses.PauseEnd.parse(gpu_jobs.read_json(waits[0])) if waits else None
     return end is not None and end.at is not None and end.at <= time.time()

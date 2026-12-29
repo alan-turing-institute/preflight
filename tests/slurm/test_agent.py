@@ -996,6 +996,10 @@ def test_one_running_job_pauses_for_the_jobs_that_only_begin_work_elsewhere_and_
     world.step()
     assert acts() == [["hold", "6"]]
     world.writes.clear()
+    other_driver = dataclasses.replace(began, job_id="14", cores=frozenset({"n1:0:3"}))
+    world.queue = [away, full[2], other_driver, held]
+    world.step()
+    assert acts() == []  # job 13 is gone, and another of them still has a core of job 2
     world.queue = [away, full[2], dataclasses.replace(began, outside="", partition="cpu_fill"), held]  # turned to run here, on job 2's core
     world.step()
     assert acts() == [["release", "6"]]  # 5876 and 5878, 29 December 2026: every other job was held for as long as that one ran

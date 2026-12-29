@@ -680,6 +680,7 @@ class Agent:
         self.dir = state_dir / "agent"
         self.metrics = state_dir / "metrics"
         self._mem_samples: dict[str, tuple[int, int]] = {}  # job -> (sum of memory samples, how many) since the agent saw it
+        self._over: set[str] = set()  # jobs still paused though none that they were paused for begins or ends work elsewhere any more
         self._driver_since: dict[str, float] = {}  # job that waits for a core only to use another machine -> since when
         self._cores_peak: dict[str, float] = {}  # job -> highest "cores now" this agent has seen for it
         self._cpu_prev: dict[str, tuple[float, float]] = {}  # job -> (wall time, cpu seconds) at the last sample
@@ -967,7 +968,7 @@ class Agent:
     def _paused_long(self) -> bool:
         """Whether a job paused for those that begin work elsewhere has been so for long enough: the ones that still wait then wait for it."""
         return any(paused.level is None and self._changed_for_s(job_id, gpu_jobs.GaveWay.PAUSED) > self.site.tuning.brief_pause_s
-                   for job_id, paused in self.state.paused_for.items() if job_id in self.state.suspended)
+                   for job_id, paused in self.state.paused_for.items() if job_id in self.state.suspended and job_id not in self._over)
 
     def _paused_level(self, job_id: str) -> levels.Level | None:
         """The level a suspended job was paused for; None for a service job, or when the state has no entry."""
@@ -985,6 +986,8 @@ class Agent:
         s.suspended = [j for j in s.suspended if j in jobs and jobs[j].state == gpu_jobs.State.SUSPENDED]
         s.paused_for = {j: entry for j, entry in s.paused_for.items() if j in s.suspended}
         s.given_up = {j: at for j, at in s.given_up.items() if j in jobs and now - at < ROOM_RETRY_S}
+        self._over = {j for j, paused in s.paused_for.items() if paused.brief and j in jobs and not any(
+            self._drives_briefly(other) and (other.job_id == paused.by or other.cores & jobs[j].cores) for other in queue)}
         node = self._rules().node.name
         completing = any(j.state == gpu_jobs.State.COMPLETING and j.node in {node, ""} for j in queue)
         for job_id, since in list(s.helping.items()):
@@ -1000,7 +1003,7 @@ class Agent:
                 print(f"[agent] {kind} {job_id} did not start {ROOM_WAIT_S:.0f} s after room was made; "
                       "giving its room back", flush=True)
         bar = self._bar(jobs)
-        drivers = [j for j in queue if j.waiting and self._drives_briefly(j)]
+        drivers = [j for j in queue if j.waiting and j.reason in {gpu_jobs.Reason.RESOURCES, gpu_jobs.Reason.PRIORITY} and self._drives_briefly(j)]
         self._driver_since = {j.job_id: self._driver_since.get(j.job_id, now) for j in drivers}
         underway = gpu_jobs.Underway(frozenset(s.helping), bar.rank if bar is not None else None, self._stopping(),
                                      frozenset(j.job_id for j in drivers if now - self._driver_since[j.job_id] < self.site.tuning.core_wait_s or jobs_view.run_there(j, gpu_jobs.events(j.job_id))),
@@ -1127,8 +1130,7 @@ class Agent:
                 bars.append(HoldBar(job_id, None if job.partition == gpu_jobs.Partition.SERVICE or job.outside else self._level_of(job)))
         for job_id in s.suspended:
             paused = s.paused_for.get(job_id)
-            over = paused is not None and paused.brief and not (paused.by in jobs and self._drives_briefly(jobs[paused.by]))  # gone, or turned to run here
-            if paused is None or (paused.level is None and not over) or job_id not in jobs:
+            if paused is None or (paused.level is None and job_id not in self._over) or job_id not in jobs:
                 bars.append(HoldBar(paused.by if paused is not None and paused.by else job_id, None))
             else:
                 bars.append(HoldBar(paused.by or job_id, self._level_of(jobs[job_id])))

@@ -207,8 +207,8 @@ class Pass:
             if one.asked.resumes and one.job.state == gpu_jobs.State.RUNNING:
                 self._move(one, works)
             return
-        if one.job.outside in works and without_core.busy(works[one.job.outside].folder):
-            return  # a driver outside slurm, or the leak guard, has it now
+        if one.job.outside in works and ((works[one.job.outside].folder / slurm_job.ENDS).exists() or without_core.busy(works[one.job.outside].folder)):
+            return  # it only has to end, or a driver outside slurm, or the leak guard, has it now
         held = self._own_pause(one, works)
         if at := finished_at(works):
             to = next((option for option in self._options(one, works) if option.site == at), None)
@@ -462,7 +462,8 @@ def main() -> int:
         found = Pass(machines.mine(gpu_jobs.load_site()), queue, time.time())
         if found.placed:
             found.step()
-        without_core.start(found.mine.site, gpu_jobs.read_queue() or [])
+        if (now := gpu_jobs.read_queue()) is not None:
+            without_core.start(found.mine.site, now)
     return 0
 
 

@@ -28,7 +28,7 @@ import submit
 from conftest import a_reading, a_record
 from outside import files, slurm_job, submission, without_core
 from outside.arrivals import Arrivals
-from outside.driver import End, Spell
+from outside.driver import End, Exit, Spell, Why
 from outside.lenders import CORES
 from outside.provider import PROJECT, Credit
 from outside.slurm_job import WISH, SlurmJob
@@ -582,12 +582,14 @@ def test_with_every_core_taken_here_a_job_begins_its_work_elsewhere_without_one(
     job = world.hand_in()
     assert world.where(job) == "lent"  # at once, whatever runs here
     monkeypatch.setattr(gpu_jobs, "read_queue", world.queue)
-    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda argv: world.change(argv[2], reason=gpu_jobs.Reason.HELD_USER.value, priority=0) or 0)
+    hold = lambda argv: world.change(argv[2], reason=gpu_jobs.Reason.HELD_USER.value, priority=0) or 0  # noqa: E731
+    monkeypatch.setattr(gpu_jobs, "run_slurm", hold)
     world.change(job, reason="Resources")
     folder, begun = world.folder(job), []
-    serve = lambda at_work=0: without_core.start(world.site, world.queue(), at_work=lambda: at_work, run=lambda argv, *_: bool(begun.append(argv)) or True)  # noqa: E731
-    serve(world.site.tuning.drivers_without_core)
-    assert not begun  # so many at once and no more
+    stopped: list[str] = []
+    serve = lambda at_work=frozenset(): without_core.start(world.site, world.queue(), at_work=lambda: set(at_work), stop=stopped.append, run=lambda argv, *_: bool(begun.append(argv)) or True)  # noqa: E731
+    serve({job, *map(str, range(1, world.site.tuning.drivers_without_core))})
+    assert not begun and job not in stopped and "1" in stopped  # so many at once and no more; one whose job is gone has to stop
     serve()
     assert [argv[-1] for argv in begun] == [job]
 
@@ -598,10 +600,12 @@ def test_with_every_core_taken_here_a_job_begins_its_work_elsewhere_without_one(
         serve()
         assert world.where(job) == "lent" and world.jobs[job].held and len(begun) == 1
         spell = Spell(f"gj-{job}-0", "gpu", world.now, until=9e12, begun=world.now, worked=True)
-        files.save_spells(folder, job, [dataclasses.replace(spell, ended=End.DONE, exit=3) if ends else spell])
-        return 3 if ends else int(not held.park(time.time() + 1800, "it runs", left=gpu_jobs.RunThere(world.now, True, False)))
+        files.save_spells(folder, job, [dataclasses.replace(spell, ended=End.LOST) if ends else spell])  # lost: a restart job may not run a second time
+        return Exit.LOST if ends else int(not held.park(time.time() + 1800, "it runs", left=gpu_jobs.RunThere(world.now, True, False)))
 
     without_core.look_after(job, folder, files.load_work(folder / "work.json"), drive)
+    if ends:
+        world.gpu_free, _ = True, lend(world, gpus_free=0)  # nor may the placer give it another machine then
     world.step()
     world.release()
     assert world.where(job) == "lent" and world.jobs[job].held is not ends  # over: only slurm can end it, with a core
@@ -609,6 +613,18 @@ def test_with_every_core_taken_here_a_job_begins_its_work_elsewhere_without_one(
         world.change(job, reason="Resources")
         serve()
     assert len(begun) == 1
+    assert slurm_job.places_taken("lent", world.queue()) == int(not ends)  # one that only has to end leaves its place to others
+    held = without_core.HeldJob(job, folder, "lent", placed=True)
+    pauses.arm(job, pauses.PauseEnd())
+    assert held.why_stopped() is Why.HELD and held.park(9e9, "x")  # paused by hand meanwhile: the leak guard sees to its run
+    gone = world.jobs.pop(job)
+    monkeypatch.setattr(gpu_jobs, "run_slurm", lambda _: 1)  # slurm holds no job that was cancelled
+    pauses.disarm(job)
+    assert held.why_stopped() is Why.CANCELLED and held.park(9e9, "x")
+    world.jobs[job] = dataclasses.replace(gone, state="PENDING", reason="Resources", outside="free")
+    (folder / slurm_job.ENDS).unlink(missing_ok=True)
+    monkeypatch.setattr(gpu_jobs, "run_slurm", hold)
+    assert not held.take() and world.jobs[job].waiting  # it is to go to another machine by now
     world.start(job)
     assert without_core.look_after(job, folder, files.load_work(folder / "work.json"), lambda *_: pytest.fail("slurm has started it")) == 0
 
