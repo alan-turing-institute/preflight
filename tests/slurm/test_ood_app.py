@@ -340,7 +340,8 @@ def test_a_running_jobs_cpu_seconds_are_read_from_the_agents_metrics_file(tmp_pa
         gpu_jobs.STATE_DIR = old
 
 
-def test_both_tables_sort_search_and_filter_from_the_address() -> None:
+def test_both_tables_sort_search_and_filter_from_the_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app, "_today", lambda: date(2026, 10, 20))  # else 1 October is, on one day a year, the page's own "last 90 days"
     fake = Fake()
     fake.backend.queue = lambda: [app.replace(queued("7", "alice"), cpus=2), app.replace(queued("8", "bob", partition="steady"), cpus=8)]
     fake.application = app.make_application(fake.backend)

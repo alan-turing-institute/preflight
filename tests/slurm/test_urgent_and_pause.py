@@ -205,6 +205,13 @@ def test_site_admin_check_multi_gpu_plan_and_request_file(
     assert "service svc: yields in a minute" in out
     assert "PAUSABLE  5 p:x:5" in out  # the running job holding 2 GPUs is a candidate
     assert "--gres=gpu:2" in out
+    for silent in ({}, {"updated": 1}):  # no agent to release them (a site without one; one that stopped): nothing is held
+        if silent:
+            beat(**silent)
+        assert urgent.run([*argv, "--", "true"]) == 0
+        assert "['6'] not held: no agent was heard from here" in capsys.readouterr().out
+        assert not (tmp_path / "requests").exists() and gpu_jobs.events("6") == []
+    beat()
     assert urgent.run([*argv, "--", "true"]) == 0
     request = next((tmp_path / "requests").glob("restore_order-*.json"))
     assert json.loads(request.read_text()) == {"urgent": "9", "victims": ["5"], "held": ["6"]}
@@ -401,6 +408,7 @@ def test_entry_runs_the_gate_before_anything_is_held_and_mem_auto_sizes_the_job(
     assert calls == [] and "ask first" in capsys.readouterr().err
     site_file.write_text(plain_site, encoding="utf-8")
 
+    beat()  # an agent runs, so the other waiting job may be held
     # the gate passes: its manifest copy goes to the job wrapper and the job's record; --mem auto is the measured peak plus 10%
     assert urgent.run([*argv, "--entry", "scripts/e.py", "--", "true"]) == 0
     assert gates[-1] == (tmp_path.resolve(), "scripts/e.py", ["true"], tmp_path / "manifests", ["third_party/x"])

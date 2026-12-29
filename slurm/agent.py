@@ -777,7 +777,7 @@ class Agent:
             self._memory_step(queue, now, errors)
         if errors:
             self.last_error, self.last_error_at = "; ".join(errors), int(now)
-        return self._persist(now)
+        return self._persist()
 
     def _save_state(self) -> None:
         s = self.state
@@ -802,10 +802,10 @@ class Agent:
             },
         )
 
-    def _persist(self, now: float) -> dict[str, object]:
+    def _persist(self) -> dict[str, object]:
         self._save_state()
         beat: dict[str, object] = {
-            "updated": int(now),
+            "updated": int(self.clock()),  # as it is written: a step may take long
             "boot_reconciled_at": self.boot_reconciled_at,
             "last_error": self.last_error,
             "last_error_at": self.last_error_at,

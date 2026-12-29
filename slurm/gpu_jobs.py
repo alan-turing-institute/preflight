@@ -565,6 +565,17 @@ def keeper_state_path() -> Path:
     return STATE_DIR / "keeper" / "keeper.json"
 
 
+#: The agent steps every 5 seconds: one not heard of for this long is not running (a fact of its loop, not tuning).
+AGENT_SILENT_S = 60
+
+
+def agent_beat(now: float) -> dict[str, object] | None:
+    """The agent's last heartbeat; None when no agent runs here, so that nothing would act on a request left for it."""
+    beat = read_json(STATE_DIR / "agent" / "agent.json") or {}
+    updated = beat.get("updated")
+    return beat if isinstance(updated, int) and now - updated <= AGENT_SILENT_S else None
+
+
 def oom_kill_path(job_id: str, state_dir: Path | None = None) -> Path:
     """The agent's record of the host's OOM guard killing a process of this job (agent/ is the agent's alone, D11's
     reason: a record any user could write could end any job)."""

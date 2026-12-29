@@ -46,9 +46,6 @@ import site_config
 import submit
 from urgent import elapsed  # noqa: E402
 
-#: The agent steps every 5 seconds: one not heard of for this long is not running (a fact of its loop, not tuning).
-AGENT_SILENT_S = 60
-
 
 def moment(text: str, now: datetime) -> int:
     """`--until-time` as epoch seconds: `+2h`, the next `14:30`, or a date and time, on this machine's clock."""
@@ -108,9 +105,7 @@ def end_of(arguments: argparse.Namespace, queue: Sequence[gpu_jobs.QueuedJob], n
 
 def agent_missing(now: float) -> str:
     """Why nothing would end the pause, "" when the agent runs and ends pauses (one from before D62 does not say it does)."""
-    beat = gpu_jobs.read_json(gpu_jobs.STATE_DIR / "agent" / "agent.json") or {}
-    updated = beat.get("updated")
-    if not isinstance(updated, int) or now - updated > AGENT_SILENT_S:
+    if (beat := gpu_jobs.agent_beat(now)) is None:
         return "the agent, which would end it, is not running: sudo systemctl start gpujobs-agent"
     if "pauses" not in beat:
         return "the agent running here is too old to end it: install the new one (install.py apply --component agent)"

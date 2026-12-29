@@ -22,6 +22,7 @@ Design 3.6 (`design notes`).
 4. ORDER AFTERWARDS: a requeued job cannot start for the requeue wait, so an urgent job shorter than that
    would hand the card to another queued job first. Other pending tier-1 GPU jobs are held and recorded in
    `requests/restore_order-<ns>.json`; the agent releases them once every pre-empted job is running again or has left.
+   Where no agent runs nothing would release them, so none is held, and it says that they may start first.
 """
 
 from __future__ import annotations
@@ -383,6 +384,10 @@ def run(argv: list[str]) -> int:
         if job.waiting and job.partition != gpu_jobs.Partition.URGENT and job.job_id not in victims
         and job.uses_card
     ]
+    if victims and held and gpu_jobs.agent_beat(time.time()) is None:
+        print(f"[urgent] {held} not held: no agent was heard from here for {gpu_jobs.AGENT_SILENT_S} s, and only it would release them. "
+              f"They may start before the pre-empted jobs {victims}")
+        held = []
     if victims and held and gpu_jobs.run_slurm(["scontrol", "hold", ",".join(held)]):
         # slurm holds the ids it can and refuses the rest (one that started meanwhile): release them all
         subprocess.run(["scontrol", "release", ",".join(held)], capture_output=True, check=False)
