@@ -42,7 +42,7 @@ def fake_site(monkeypatch: pytest.MonkeyPatch, *, lease: object, dgx_gate: bool,
                            part_time_nodes=part_time_nodes, node_python=node_python,
                            sharing_memory_fraction=sharing_memory_fraction, cpus_from_history=cpus_from_history,
                            memory_from_size=memory_from_size, sharing_from_history=sharing_from_history, require_check=require_check,
-                           idle_alternative=idle_alternative, say_where=site_config.SayWhere.OFF, part_time_group=part_time_group,
+                           idle_alternative=idle_alternative, default_mem_mb=2048, say_where=site_config.SayWhere.OFF, part_time_group=part_time_group,
                            admin_group="admins", remotes=remotes or {}, pause_lower_levels=False, priority_users={},
                            fill_fast_cores=fill_fast_cores, refuse_jobs=refuse_jobs,
                            gpu_check_hint=gpu_check_hint, reading=None, short_jobs=None, outside={}, unified_memory=True, places_jobs=places_jobs)

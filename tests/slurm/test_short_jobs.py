@@ -78,6 +78,8 @@ def test_the_launcher_refuses_or_warns_and_keeps_the_decision(policy: Policy, tm
     if policy is Policy.ENFORCE:
         with pytest.raises(submit.Refused, match="--time 30 .*--mem 2048"):  # without memory urgent.py would take the whole machine
             submit.settle_short(asked("--expect", "8m"), site, **given)
+        with pytest.raises(submit.Refused, match="--only here,free.* --same-as 4 "):
+            submit.settle_short(asked("--expect", "8m", "--only", "here,free", "--same-as", "4"), site, **given)
         with pytest.raises(submit.Refused) as whole:
             submit.settle_short(asked("--expect", "8m"), site, **{**given, "mem": submit.WHOLE_BOX})
         assert "--mem" not in str(whole.value)

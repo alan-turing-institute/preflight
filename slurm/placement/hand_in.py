@@ -316,17 +316,22 @@ def _named(arguments: argparse.Namespace, there: Mapping[str, machines.Machine],
     return named
 
 
-def ran_on(job_id: str) -> tuple[str, str]:
+def ran_on(job_id: str, mine: machines.Mine) -> tuple[str, str]:
     """The machine ("": this one) and the kind of it on which an earlier job last began to work."""
+    if there := next((found.access.title or name for name, found in mine.site.remotes.items() if any(one.job == job_id for one in sites_view.sent(name, found.host))), ""):
+        raise Refused(f"--same-as {job_id}: a job of yours at {there} has that number too, so which one is meant is not clear; name the machines with --only")
     record_ = gpu_jobs.read_sidecar(job_id, gpu_jobs.current_user())
     if record_ is None:
         raise Refused(f"--same-as {job_id}: no job of yours with that number is on record here; name the machines with --only")
     if gpu_jobs.remote_files("jobs", f"{job_id}.json"):
         raise Refused(f"--same-as {job_id}: it ran on a machine that is lent; name it with --node")
-    placed = record.of_job(record_)
-    folders = [Path(folder) for folder in record.load_asked(placed).works.values()] if placed else [folder] if (folder := files.of_job(record_)) else []
-    begun = [(spell.begun, files.load_work(folder / "work.json").site, spell.accelerator) for folder in folders for spell in files.spells(folder)[1] if spell.begun]
-    begun += [(float(leg["started_at"]), "", "") for leg in gpu_jobs.legs_here(record_) if leg.get("started_at")]
+    begun, placed = [(float(leg["started_at"]), "", "") for leg in gpu_jobs.legs_here(record_) if leg.get("started_at")], record.of_job(record_)
+    try:
+        folders = [Path(folder) for folder in record.load_asked(placed).works.values()] if placed else [folder] if (folder := files.of_job(record_)) else []
+        begun += [(spell.begun, files.load_work(folder / "work.json").site, spell.accelerator) for folder in folders for spell in files.spells(folder)[1] if spell.begun]
+    except (OSError, ValueError, TypeError, KeyError):  # deleted a month after its end (`keep_work_days`)
+        if not begun:
+            raise Refused(f"--same-as {job_id}: where it ran is not on record any more; name the machines with --only") from None
     if not begun:
         raise Refused(f"--same-as {job_id}: it has not begun to work yet")
     return max(begun)[1:]
@@ -435,7 +440,7 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
         raise Refused(f"--spend {', '.join(sorted(odd))}=...: your machines are {', '.join(there) or 'none'}")
     if arguments.only and arguments.same_as:
         raise Refused("--only and --same-as both say where it may run: give one")
-    only = places.of_the_same_kind(mine, there, *ran_on(arguments.same_as), gpu=bool(arguments.gpus)) if arguments.same_as else _only(arguments.only, there)
+    only = places.of_the_same_kind(mine, there, *ran_on(arguments.same_as, mine), gpu=bool(arguments.gpus)) if arguments.same_as else _only(arguments.only, there)
     if arguments.same_as and not only:
         raise Refused(f"--same-as {arguments.same_as}: what that machine is made of is not known (gpujobs-pool specs tells); name the machines with --only")
     there_asked = argparse.Namespace(**{**vars(arguments), "cpus": named_cpus if arguments.gpus else here.cpus})
@@ -473,9 +478,9 @@ def prepare(arguments: argparse.Namespace, mine: machines.Mine, here: Shape, *, 
     if choice.to and choice.to.site:
         works[choice.to.site] = ready(works[choice.to.site], choice.kinds, options, paid)
     waits = not arguments.after and (choice.to is None or bool(choice.to.busy))
-    if waits and arguments.gpus and runs == (Runs.CUDA,) and not arguments.only:
+    if waits and arguments.gpus and runs == (Runs.CUDA,) and not only:
         lines += another_gpu(mine, arguments.project, sent.plan.repo, asked.total_gb, queue, now)
-    if waits and not arguments.only and (shut := [name for name, found in wording.items() if Now(mine, queue, now).could_take(name, found, asked)]):
+    if waits and not only and (shut := [name for name, found in wording.items() if Now(mine, queue, now).could_take(name, found, asked)]):
         lines.append(f"{ONLY_THE_WORDING}: " + "; ".join(f"{there[name].access.title or name}: {out[name]}" for name in shut))
     guests = [f"{there[each].access.title or each}: as a guest: nothing of it stays there" for each, work in works.items() if work.guest]
     lines += submission.not_locked(recipes.values())

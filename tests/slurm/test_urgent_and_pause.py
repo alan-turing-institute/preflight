@@ -243,6 +243,15 @@ def test_site_admin_check_multi_gpu_plan_and_request_file(
     assert "denied" in err and "would not hold ['6']" in err
 
     queue[:] = [gpu_jobs.QueuedJob("2", "steady", "RUNNING", "None", "p:x:2", gpus=2)]
+    # with its folders it goes elsewhere, with what was said of where it may run; never one that is to stay here
+    handed: list[list[str]] = []
+    monkeypatch.setattr(urgent.submit, "submit", lambda words: handed.append(words) or "77")
+    away = [*argv[:-1], "1", "--repo", str(tmp_path), "--entry", "e.py", "--fetch-back", "out"]
+    assert urgent.run([*away, "--only", "here,free", "--", "true"]) == 0 and handed[0][handed[0].index("--only") + 1] == "here,free"
+    assert urgent.run([*away, "--same-as", "4", "--", "true"]) == 0 and handed[1][handed[1].index("--same-as") + 1] == "4"
+    assert urgent.run([*away, "--only", "here", "--", "true"]) == 1 and urgent.run([*away, "--local-reason", "x", "--", "true"]) == 1
+    assert len(handed) == 2 and "cannot be paused" in capsys.readouterr().err
+    assert urgent.run([*away, "--only", "free", "--", "true"]) == 1 and "urgent work starts on this machine" in capsys.readouterr().err
     monkeypatch.setattr(urgent.subprocess, "run", refusing_sbatch)
     calls.clear()
     assert urgent.run([*argv, "--", "true"]) == 1

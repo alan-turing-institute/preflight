@@ -3,7 +3,7 @@
 Whoever hands a job in decides where it runs, and the launcher sees to it that they decide with the facts: when the job would wait here and
 another machine of theirs that costs nothing could start it now, the first try ends with a refusal that tells both. The same job handed in again
 within `[tuning] stay_answer_s` goes through, and its record keeps which machines were free (`gpu_jobs.STAYED`), for the Use page. Not asked: a short
-job (`[short_jobs] under_minutes`: `short_jobs.py` judges it), one after another job, with several GPUs, or that a program hands in (`leave_out` there).
+job (`[short_jobs] under_minutes`: `short_jobs.py` judges it), one after another job, with `--service`, `--node` or several GPUs, or that a program hands in (`leave_out` there).
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ def settle(arguments: argparse.Namespace, site: site_config.Site, *, rooms: list
     are asked only when the answer hangs on them."""
     now = time.time() if now is None else now
     short, who = site.short_jobs, f"{arguments.project}:{arguments.name}"
-    if (not is_kept(arguments) or arguments.sent_here or arguments.after or arguments.gpus > 1 or not rooms or any(not room.lacks for room in rooms)
+    if (not is_kept(arguments) or arguments.sent_here or arguments.after or arguments.service or arguments.node or arguments.gpus > 1 or not rooms or any(not room.lacks for room in rooms)
             or (short and any(fnmatch.fnmatchcase(who, pattern) for pattern in short.leave_out))):
         return {}, ""
     if short and 0 < expected_s() <= short.under_minutes * 60:

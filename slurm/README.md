@@ -1340,7 +1340,7 @@ one with `--service` or `--anywhere`, one with more than one GPU, and a user who
 A job with `--only here` is asked back once when that costs it time: it would wait here, another machine of yours that costs nothing could start it now,
 and it takes over 15 minutes (`under_minutes` of `[short_jobs]`) or nobody knows how long. The first try, a dry run too, is refused and says which
 machine is free. Leave the option out and name the folders, or hand the job in once more within an hour (`stay_answer_s`) to keep it here. The
-"Use" page then counts, for each project, the hours that such jobs waited. Not asked: a job after another one, and one that a program hands in
+"Use" page then counts, for each project, the hours that such jobs waited. Not asked: a job after another one, one with `--node` or `--service`, and one that a program hands in
 (`leave_out` of `[short_jobs]`).
 
 A run that is compared with an earlier job says `--same-as JOB` beside its folders: it then goes to any machine with the same type of GPU, or

@@ -277,6 +277,20 @@ def test_a_job_that_names_its_only_machines_waits_for_them_and_stays(world: Worl
     world.at_work(first, "T4")
     same = record.load_asked(record.of_job(gpu_jobs.read_sidecar(world.hand_in("--same-as", first))))
     assert same.only == ("paid@T4", "free@T4")
+    gpu_jobs.update_sidecar(first, legs=[{"started_at": 5}])
+    away = record.of_job(gpu_jobs.read_sidecar(first)) / record.JOB
+    kept = away.read_text()
+    away.unlink()  # a month later: the runs here are still in its own record
+    assert hand_in.ran_on(first, machines.Mine(world.site)) == ("", "")
+    gpu_jobs.update_sidecar(first, legs=[])
+    with pytest.raises(submit.Refused, match="not on record any more"):
+        world.hand_in("--same-as", first)
+    away.write_text(kept)
+    monkeypatch.setattr(sites_view, "sent", lambda *_a: [SimpleNamespace(job=first)])
+    world.site = dataclasses.replace(world.site, remotes={"far": site_config.Remote("box", "sync")})
+    with pytest.raises(submit.Refused, match="a job of yours at far has that number too"):
+        world.hand_in("--same-as", first)
+    world.site = dataclasses.replace(world.site, remotes={})
     with pytest.raises(submit.Refused, match="no job of yours"):
         world.hand_in("--same-as", "4242")
     with pytest.raises(submit.Refused, match="give one"):
@@ -941,7 +955,7 @@ def test_a_job_says_where_its_results_go_or_that_it_stays(
             os.utime(note, (old, old))
         with pytest.raises(submit.Refused, match="could start it now"):  # an answer of hours ago is none
             submit.submit(argv)
-        for less in (("--expect", "5m", "--can-wait", "x"), ("--sent-here",), ("--after", "77"), ("--project", "by-program")):  # short, chosen by the user of another cluster, or it waits for a job here
+        for less in (("--expect", "5m", "--can-wait", "x"), ("--sent-here",), ("--after", "77"), ("--project", "by-program"), ("--node", "n1"), ("--mem", "0")):  # short, chosen by the user of another cluster, or it waits for a job here
             argv[1] = f"q{less[0]}"
             submit.submit([*argv[:-5], *less, *argv[-5:]])
         world.gpu_free, argv[1] = True, "p2"
@@ -960,13 +974,13 @@ def test_memory_that_nobody_shared_out_is_counted_once_and_the_submitter_is_told
     assert told.split_known and told.total_gb == pytest.approx(42.9, abs=0.1) and world.where(job) == "free"
 
 
-def test_a_waiting_job_is_told_of_a_free_machine_that_only_its_wording_rules_out(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_waiting_job_is_told_of_a_free_machine_that_only_its_wording_rules_out(world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     """26 December 2026: a job's Python stood inside `bash -c`, so it waited here beside a free machine, and only the table of a submission said why."""
     lend(world, gpus_free=1)
 
-    def told(*command: str) -> list[str]:
+    def told(*command: str, extra: tuple[str, ...] = ()) -> list[str]:
         submit.submit(["--project", "p", "--what", "w", "--class", "resume", "--resume-ok", "--gpu", "--mem", "10G", "--repo", str(world.repo), "--entry", "run.py", "--workdir", str(world.repo),
-                       "--fetch-back", "results", "--no-check", "x", "--name", "n", "--dry-run", "--", *command])
+                       "--fetch-back", "results", "--no-check", "x", "--name", "n", "--dry-run", *extra, "--", *command])
         return [line for line in capsys.readouterr().out.splitlines() if hand_in.ONLY_THE_WORDING in line]
 
     hidden = ("bash", "-c", "python run.py && python run.py")
@@ -974,6 +988,9 @@ def test_a_waiting_job_is_told_of_a_free_machine_that_only_its_wording_rules_out
     world.gpu_free = False
     (line,) = told(*hidden)
     assert "lent" in line and "--remote-python NAME=PATH" in line
+    monkeypatch.setattr(hand_in, "ran_on", lambda *_a: ("", ""))
+    monkeypatch.setattr(places, "of_the_same_kind", lambda *_a, **_k: (places.HERE,))
+    assert told(*hidden, extra=("--same-as", "4")) == []  # it may not go there
     assert told("python", "run.py") == []  # it goes there
     world.lent = dataclasses.replace(world.lent, gpus_free=0)
     assert told(*hidden) == []  # not free either

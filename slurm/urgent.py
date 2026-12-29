@@ -189,7 +189,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--fetch-back", action="append", default=[], metavar="PATH",
                    help="the folder of --repo with the job's results: when it cannot start here, it is handed in as `gpujobs-submit --paid now`, "
                         "for the best machine that is free")
-    p.add_argument("--only", default="", choices=["", HERE], metavar=HERE, help="it stays on this machine, for a job without --fetch-back; no reason is asked")
+    p.add_argument("--only", default="", metavar="MACHINE[,MACHINE]", help="`here`: it stays on this machine, and no reason is asked. More names, `here` among them, go with --fetch-back: "
+                        "where else it may run when it cannot start here")
+    p.add_argument("--same-as", default=None, metavar="JOB", help="with --fetch-back: elsewhere it runs only on the type of hardware that this earlier job ran on")
     staying.add_arguments(p)
     p.add_argument("--spend", action="append", default=[], metavar="N|NAME=N", help="with --fetch-back: the most it may use at a service that costs credit")
     checks.add_arguments(p)
@@ -209,7 +211,8 @@ def elsewhere(arguments: argparse.Namespace, blocked: list[str], named: str | No
     expect = arguments.expect or (f"{limit:.0f}" if (limit := reading.slurm_time_s(arguments.time)) else None)  # slurm's form there, seconds here
     several = {"--search": arguments.search, "--fetch-back": arguments.fetch_back, "--spend": arguments.spend}
     argv += [word for flag, values in several.items() for value in values for word in (flag, value)]
-    single = {"--name": named, "--mem": arguments.mem, "--log": arguments.log, "--check": arguments.check, "--no-check": arguments.no_check, "--expect": expect}
+    single = {"--name": named, "--mem": arguments.mem, "--log": arguments.log, "--check": arguments.check, "--no-check": arguments.no_check, "--expect": expect,
+              "--only": arguments.only or None, "--same-as": arguments.same_as}
     argv += [word for flag, value in single.items() if value is not None for word in (flag, str(value))]
     try:
         print(submit.submit([*argv, *(["--dry-run"] if arguments.dry_run else []), "--", *arguments.command]))
@@ -255,6 +258,9 @@ def run(argv: list[str]) -> int:
         print(gpu_jobs.printable(f"[urgent] {ruled}"), file=sys.stderr)
     gpus = arguments.gpus or int(arguments.gpu or arguments.whole_box or arguments.mem is None)
     staying.settle_spelling(arguments)
+    if arguments.only and HERE not in (word.strip() for word in arguments.only.split(",")):
+        print(f"[urgent] REFUSED: --only {arguments.only}: urgent work starts on this machine; hand it in with {turing_first.SUBMIT_COMMAND} for another", file=sys.stderr)
+        return 1
     if others := submit.silent(arguments, site, gpus):
         told = submit.say_where(arguments, site, others, turing_first.HERE_OR_ELSEWHERE if gpus else turing_first.AS_AN_ORDINARY_JOB)
         if site.say_where is site_config.SayWhere.ENFORCE:
@@ -340,7 +346,7 @@ def run(argv: list[str]) -> int:
     print(f"[urgent] expected start: slurm's own {SLURM_START_S[0]}-{SLURM_START_S[1]} s after the pre-empted jobs "
           "end (trial), plus the slowest yield above")
     blocked = wait_only + ([] if arguments.requeue_steady else steady)
-    if blocked and not arguments.wait and arguments.fetch_back and arguments.gpus == 1 and arguments.repo and arguments.entry:
+    if blocked and not arguments.wait and arguments.fetch_back and arguments.gpus == 1 and arguments.repo and arguments.entry and not staying.is_kept(arguments):
         return elsewhere(arguments, blocked, named)
     if blocked and not arguments.wait:
         print(f"[urgent] STOPPED, nothing submitted: {blocked} cannot be paused. Pass --wait to queue behind them"

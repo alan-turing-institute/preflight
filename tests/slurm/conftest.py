@@ -21,6 +21,7 @@ os.environ["XDG_CONFIG_HOME"] = str(SLURM.parent / "tests" / "slurm" / "fixtures
 # Nor may one write into that person's own records (`submit.py --site` notes what it sent).
 _STATE = tempfile.TemporaryDirectory(prefix="gpujobs-tests-")
 os.environ["XDG_STATE_HOME"] = _STATE.name
+os.environ["XDG_CACHE_HOME"] = f"{_STATE.name}/cache"  # nor into their cache
 # Nor may one queue or cancel a job here, or reach another machine. These stand-ins go when the tests end, so nothing a test starts may
 # outlive it (`tests/conftest.py`). A test that needs these commands puts its own before them.
 _GUARD = Path(_STATE.name) / "no-real-commands"

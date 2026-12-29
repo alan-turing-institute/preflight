@@ -1059,7 +1059,7 @@ def submit(argv: list[str]) -> str:
         raise Refused(msg)
     staying.settle_spelling(arguments)
     kept = staying.is_kept(arguments)
-    arguments.no_anywhere = arguments.no_anywhere or arguments.same_as is not None or (kept and not arguments.anywhere)  # nor on a machine that is lent
+    arguments.no_anywhere = arguments.no_anywhere or arguments.same_as is not None or (kept and not (arguments.anywhere or arguments.node))  # nor on a machine that is lent
     arguments.gpus = 1 if arguments.gpu else arguments.gpus or 0
     arguments.gpu = arguments.gpus > 0
     placing = bool(arguments.fetch_back) and not arguments.site
@@ -1225,7 +1225,8 @@ def submit(argv: list[str]) -> str:
     queue = gpu_jobs.read_queue()  # once: the places, room, device and chain lines all describe the same moment
     fill = () if outside else fill_request(partition, site)
     # a shape names a figure for memory: where the job names none, the one slurm would give it
-    handed = place(arguments, site, placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX) if mem or arguments.gpus else site.default_mem_mb, arguments.gpus, packing.shards, bool(fill)), named=named,
+    shape = placement_record.Shape(partition, arguments.cpus, gpu_jobs.mem_mb(mem or WHOLE_BOX) if mem or arguments.gpus else site.default_mem_mb, arguments.gpus, packing.shards, bool(fill))
+    handed = place(arguments, site, shape, named=named,
                    bound=bool(bound), excluded=excluded, log=log, mem=mem, named_cpus=named_cpus, queue=queue) if placing else None
     if outside:  # never requeued to make room: the machine there goes on meanwhile
         partition = gpu_jobs.Partition.CPU
@@ -1265,8 +1266,7 @@ def submit(argv: list[str]) -> str:
     settle_short(arguments, site, named=named, mem=mem, need=need, rooms=rooms, queue=queue, elsewhere=runs_elsewhere(arguments, site, outside, handed))
     stayed, asked_back = ({}, "") if site.say_where is site_config.SayWhere.OFF else staying.settle(
         arguments, site, rooms=rooms, expected_s=lambda: reading.expected_s(arguments, named, seconds),
-        free=lambda: staying.free_elsewhere(machines.mine(site), arguments, placement_record.Shape(
-            partition, arguments.cpus, gpu_jobs.mem_mb_or_none(mem) or site.default_mem_mb, arguments.gpus), _place(arguments), queue or [], time.time(), named=named))
+        free=lambda: staying.free_elsewhere(machines.mine(site), arguments, shape, _place(arguments), queue or [], time.time(), named=named))
     if asked_back:
         raise Refused(asked_back)
     if arguments.dry_run:
